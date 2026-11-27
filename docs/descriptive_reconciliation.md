@@ -1,5 +1,31 @@
 # Descriptive metadata reconciliation
 
+## Digital creation timestamp reconciliation (0.8.33)
+
+Use `reconcile_creation_timestamp()` from `openmeta/metadata_reconcile.h` for
+the separate digital creation group. It reads `xmp:CreateDate`, the EXIF
+`DateTimeDigitized` group, and IPTC-IIM DigitalCreationDate/Time (2:62/63).
+The input is a finalized store for one logical document. The result is one
+replacement store that can go through the normal snapshot and transfer APIs.
+
+The default fails if participating families disagree. Select
+`PreferSourceOrder` to use the first present family in `family_priority`
+(XMP, EXIF, IPTC by default). Date precision, fraction digits and the presence
+and sign of the offset are retained, including negative zero. `Z` and
+`+00:00` agree. The transaction does not infer a timezone or shift a clock time.
+Disable EXIF participation to reconcile partial dates or dates without time.
+Disable IPTC participation to reconcile fractional seconds. A selected native
+family that cannot represent the full value makes the transaction fail.
+
+The default ignores deletions. `PropagateDirty` accepts a dirty primary-key
+deletion as an explicit request to clear the group and its companions. A
+missing family does not supply authority. A retained timestamp explicitly
+clears absent EXIF companions on writeback. Duplicate active values, mixed
+origin blocks within a native family, malformed dates, and structured XMP in
+the managed property are errors. The input and output may be the same store.
+
+## Standard descriptive values (0.8.27)
+
 Version 0.8.27 adds experimental C++ contract 1 in
 `openmeta/metadata_reconcile.h`. It resolves a bounded set of shared descriptive
 fields before creation, editing, serialization and transfer. Each input store

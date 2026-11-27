@@ -12,7 +12,7 @@
 
 /**
  * \file metadata_reconcile.h
- * \brief Bounded reconciliation for standard descriptive metadata families.
+ * \brief Bounded reconciliation for shared metadata fields.
  */
 
 OPENMETA_PUBLIC_BEGIN
@@ -38,6 +38,7 @@ enum class MetadataReconcileField : uint8_t {
     Creator,
     Keywords,
     Rights,
+    CreationTimestamp,
 };
 
 enum class MetadataReconcileFamily : uint8_t {
@@ -83,6 +84,7 @@ enum class MetadataReconcileStatus : uint8_t {
     OperationLimitExceeded,
     ProjectionFailure,
     InternalError,
+    UnsupportedPrecision,
 };
 
 /// Caller-selected participation, family priority, policy, and hard-bounded work.
@@ -153,6 +155,47 @@ MetadataReconcileResult
 reconcile_descriptive_metadata(const MetaStore& source,
                                const MetadataReconcileOptions& options,
                                MetaStore* out_store) noexcept;
+
+/// Policy and work limits for one document's digital creation timestamp.
+struct MetadataCreationTimestampReconcileOptions final {
+    /// XMP always participates. A disabled native family is left untouched.
+    bool participate_iptc = true;
+    bool participate_exif = true;
+    /// Must contain each of Xmp, Exif, and Iptc exactly once.
+    std::array<MetadataReconcileFamily, 3U> family_priority
+        = { MetadataReconcileFamily::Xmp, MetadataReconcileFamily::Exif,
+            MetadataReconcileFamily::Iptc };
+    MetadataReconcileConflictPolicy conflict_policy
+        = MetadataReconcileConflictPolicy::FailOnConflict;
+    MetadataReconcileDeletionPolicy deletion_policy
+        = MetadataReconcileDeletionPolicy::Ignore;
+    uint32_t max_source_entries     = kMetadataReconcileMaxSourceEntries;
+    uint64_t max_source_arena_bytes = kMetadataReconcileMaxSourceArenaBytes;
+    uint32_t max_operations         = kMetadataReconcileMaxOperations;
+};
+
+/**
+ * \brief Reconcile digital creation time across XMP, EXIF, and IPTC-IIM.
+ *
+ * Uses only xmp:CreateDate, EXIF DateTimeDigitized/OffsetTimeDigitized/
+ * SubSecTimeDigitized, and IPTC record 2 datasets 62/63. Timestamp components
+ * must belong to one origin block per family. A missing group does not vote.
+ * Under PropagateDirty a dirty deletion of the primary field owns its
+ * companions. Conflicts include differences in precision or offset presence.
+ * Z and +00:00 agree. No timezone is inferred or instant converted.
+ *
+ * A selected native destination must represent the complete timestamp without
+ * lowering precision. EXIF requires a date and time. IPTC cannot store
+ * fractional seconds. The caller may exclude either destination family.
+ * Preparation may allocate. On failure the output is unchanged, and on
+ * success source/output aliasing is supported. The caller synchronizes any
+ * shared stores.
+ */
+MetadataReconcileResult
+reconcile_creation_timestamp(
+    const MetaStore& source,
+    const MetadataCreationTimestampReconcileOptions& options,
+    MetaStore* out_store) noexcept;
 
 const char*
 metadata_reconcile_status_name(MetadataReconcileStatus status) noexcept;

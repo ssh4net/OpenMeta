@@ -774,10 +774,11 @@ struct PreparedTransferBundle final {
     std::vector<TimePatchSlot> time_patch_map;
     std::vector<std::byte> generated_xmp_sidecar;
     /// Remove the primary ICC carrier (JPEG leading ICC_PROFILE APP2 chain,
-    /// TIFF/DNG IFD0 tag 34675, PNG iCCP, or WebP ICCP) during an edit. This is explicit
-    /// whole-carrier intent; preparation does not infer it from omitted ICC
-    /// output or native ICC tombstones. Fresh emit and non-edit consumers
-    /// reject this intent.
+    /// TIFF/DNG IFD0 tag 34675, PNG iCCP, WebP ICCP, or JP2/JPH jp2h/colr
+    /// methods 2 and 3) during an edit. JP2/JPH removal requires another colr
+    /// box to remain. This is explicit whole-carrier intent; preparation does
+    /// not infer it from omitted ICC output or native ICC tombstones. Fresh
+    /// emit and non-edit consumers reject this intent.
     bool remove_existing_icc = false;
 };
 
@@ -986,9 +987,14 @@ struct PrepareTransferRequest final {
     bool xmp_exiftool_gpsdatetime_alias   = false;
     /// Shared bounds for selected explicit custom-XMP structures.
     XmpStructureLimits xmp_structures;
-    /// Explicitly remove the primary ICC carrier on JPEG, TIFF/DNG, PNG or WebP.
+    /// Explicitly remove the primary ICC carrier on JPEG, TIFF/DNG, PNG, WebP,
+    /// or JP2/JPH.
     /// This suppresses source ICC output even when include_icc_app2 is true.
     bool remove_existing_icc = false;
+    /// In file and snapshot preparation with portable custom XMP preservation,
+    /// fill missing languages in a live top-level custom LangAlt from other
+    /// live LangAlt providers. Existing provider precedence chooses conflicts.
+    bool xmp_merge_custom_lang_alt = false;
 };
 
 /// Result details for preparation.

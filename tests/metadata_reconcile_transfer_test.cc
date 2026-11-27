@@ -3,6 +3,7 @@
 #include "custom_xmp_test_fixture.h"
 #include "metadata_container_test_fixture.h"
 #include "openmeta/container_scan.h"
+#include "openmeta/meta_edit.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_value.h"
 #include "openmeta/metadata_authoring.h"
@@ -1280,6 +1281,104 @@ TEST(MetadataReconcileTransfer,
     EXPECT_TRUE(has_text(source,
                          openmeta::make_exif_tag_key_view("ifd0", 0x010EU),
                          "Description from EXIF"));
+}
+
+TEST(MetadataReconcileTransfer,
+     CreationTimestampEditsRoundTripAndClearOldOffsets)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for XMP readback.";
+#endif
+    using namespace openmeta;
+    constexpr std::string_view xmp_ns = "http://ns.adobe.com/xap/1.0/";
+    const MetaKeyView creation        = make_xmp_property_key_view(xmp_ns,
+                                                                   "CreateDate");
+    const MetaKeyView digitized = make_exif_tag_key_view("exififd", 0x9004U);
+    const MetaKeyView offset    = make_exif_tag_key_view("exififd", 0x9012U);
+    const std::array<MetadataAuthoringEntry, 1U> initial = {
+        make_xmp_text_entry(xmp_ns, "CreateDate", "2024-02-29T03:04:05+09:30"),
+    };
+    MetaStore source;
+    ASSERT_TRUE(create_metadata_store(initial, &source).ok());
+    MetadataCreationTimestampReconcileOptions reconcile;
+    ASSERT_EQ(reconcile_creation_timestamp(source, reconcile, &source).status,
+              MetadataReconcileStatus::Ok);
+    const TransferSourceSnapshot initial_snapshot
+        = build_transfer_source_snapshot(source);
+
+    const std::span<const EntryId> ids = source.find_all(creation);
+    ASSERT_EQ(ids.size(), 1U);
+    MetaEdit edit;
+    edit.set_value(ids.front(), make_text(edit.arena(), "2025-03-01T06:07:08",
+                                          TextEncoding::Utf8));
+    MetaStore edited = commit(source, std::span<const MetaEdit>(&edit, 1U));
+    reconcile.conflict_policy
+        = MetadataReconcileConflictPolicy::PreferSourceOrder;
+    ASSERT_EQ(reconcile_creation_timestamp(edited, reconcile, &edited).status,
+              MetadataReconcileStatus::Ok);
+    Bytes serialized;
+    ASSERT_EQ(serialize_transfer_source_snapshot(
+                  build_transfer_source_snapshot(edited), &serialized)
+                  .status,
+              TransferStatus::Ok);
+    TransferSourceSnapshot edited_snapshot;
+    ASSERT_EQ(deserialize_transfer_source_snapshot(serialized, &edited_snapshot)
+                  .status,
+              TransferStatus::Ok);
+
+    for (TransferTargetFormat format :
+         { TransferTargetFormat::Jpeg, TransferTargetFormat::Tiff,
+           TransferTargetFormat::Dng }) {
+        SCOPED_TRACE(static_cast<unsigned>(format));
+        Bytes target;
+        if (format == TransferTargetFormat::Jpeg) {
+            ASSERT_TRUE(make_carrier_target(CarrierKind::Jpeg, &target));
+        } else {
+            container_test::TiffFixtureVariant variant {};
+            variant.dng = format == TransferTargetFormat::Dng;
+            target      = container_test::make_tiff_fixture(variant);
+        }
+        const CarrierCase carrier { "timestamp", CarrierKind::Jpeg, format,
+                                    true };
+        ExecutePreparedTransferSnapshotOptions options;
+        options.prepare = prepare_request_for(carrier);
+        if (format == TransferTargetFormat::Dng) {
+            options.prepare.dng_target_mode = DngTargetMode::ExistingTarget;
+            options.edit_target_path        = "target.dng";
+        }
+        options.execute.edit_apply = true;
+        const ExecutePreparedTransferFileResult seeded
+            = execute_prepared_transfer_snapshot(initial_snapshot, target,
+                                                 options);
+        ASSERT_EQ(seeded.execute.edit_apply.status, TransferStatus::Ok)
+            << seeded.execute.edit_plan_message;
+        ASSERT_FALSE(seeded.execute.edited_output.empty());
+        const ReadTransferSourceSnapshotBytesResult before
+            = read_transfer_source_snapshot_bytes(seeded.execute.edited_output,
+                                                  {});
+        ASSERT_EQ(before.status, TransferStatus::Ok);
+        EXPECT_TRUE(has_text(before.snapshot.store, offset, "+09:30"));
+
+        const ExecutePreparedTransferFileResult output
+            = execute_prepared_transfer_snapshot(edited_snapshot,
+                                                 seeded.execute.edited_output,
+                                                 options);
+        ASSERT_EQ(output.execute.edit_apply.status, TransferStatus::Ok)
+            << output.execute.edit_plan_message;
+        ASSERT_FALSE(output.execute.edited_output.empty());
+        const ReadTransferSourceSnapshotBytesResult after
+            = read_transfer_source_snapshot_bytes(output.execute.edited_output,
+                                                  {});
+        ASSERT_EQ(after.status, TransferStatus::Ok);
+        const MetaStore& store = after.snapshot.store;
+        EXPECT_TRUE(has_text(store, creation, "2025-03-01T06:07:08"));
+        EXPECT_TRUE(has_text(store, digitized, "2025:03:01 06:07:08"));
+        EXPECT_TRUE(store.find_all(offset).empty());
+        EXPECT_TRUE(
+            has_text(store, make_iptc_dataset_key_view(2U, 62U), "20250301"));
+        EXPECT_TRUE(
+            has_text(store, make_iptc_dataset_key_view(2U, 63U), "060708"));
+    }
 }
 
 TEST(MetadataReconcileTransfer,

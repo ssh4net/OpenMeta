@@ -267,6 +267,7 @@ namespace {
         case MetadataReconcileField::Creator: return options.creators;
         case MetadataReconcileField::Keywords: return options.keywords;
         case MetadataReconcileField::Rights: return options.copyright;
+        case MetadataReconcileField::CreationTimestamp:
         case MetadataReconcileField::None: return false;
         }
         return false;
@@ -2644,6 +2645,7 @@ namespace {
             case MetadataReconcileField::Rights:
                 translation.copyright_to_iptc_copyright = true;
                 break;
+            case MetadataReconcileField::CreationTimestamp:
             case MetadataReconcileField::None: break;
             }
         }
@@ -2778,6 +2780,7 @@ namespace {
             case MetadataReconcileField::Rights:
                 translation.copyright = true;
                 break;
+            case MetadataReconcileField::CreationTimestamp:
             case MetadataReconcileField::None: break;
             }
         }
@@ -4267,6 +4270,8 @@ metadata_reconcile_status_name(MetadataReconcileStatus status) noexcept
     case MetadataReconcileStatus::ProjectionFailure:
         return "projection_failure";
     case MetadataReconcileStatus::InternalError: return "internal_error";
+    case MetadataReconcileStatus::UnsupportedPrecision:
+        return "unsupported_precision";
     }
     return "unknown";
 }

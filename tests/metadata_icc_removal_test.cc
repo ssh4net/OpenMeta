@@ -92,6 +92,27 @@ namespace {
         bytes->push_back(static_cast<std::byte>(value));
     }
 
+    static void append_u64be(std::vector<std::byte>* bytes, uint64_t value)
+    {
+        append_u32be(bytes, static_cast<uint32_t>(value >> 32U));
+        append_u32be(bytes, static_cast<uint32_t>(value));
+    }
+
+    static uint32_t read_u32be_test(std::span<const std::byte> bytes,
+                                    size_t offset)
+    {
+        return (static_cast<uint32_t>(std::to_integer<uint8_t>(bytes[offset]))
+                << 24U)
+               | (static_cast<uint32_t>(
+                      std::to_integer<uint8_t>(bytes[offset + 1U]))
+                  << 16U)
+               | (static_cast<uint32_t>(
+                      std::to_integer<uint8_t>(bytes[offset + 2U]))
+                  << 8U)
+               | static_cast<uint32_t>(
+                   std::to_integer<uint8_t>(bytes[offset + 3U]));
+    }
+
     static void append_jumbf_box(std::vector<std::byte>* bytes,
                                  std::array<char, 4U> type,
                                  std::span<const std::byte> payload)
@@ -102,6 +123,108 @@ namespace {
                 static_cast<std::byte>(static_cast<uint8_t>(character)));
         }
         bytes->insert(bytes->end(), payload.begin(), payload.end());
+    }
+
+    static std::vector<std::byte>
+    make_jp2_icc_fixture(bool include_non_icc_colr, uint32_t icc_count,
+                         bool truncated_colr       = false,
+                         uint32_t filler_box_count = 0U)
+    {
+        std::vector<std::byte> bytes;
+        static constexpr std::array<std::byte, 4U> signature = {
+            std::byte { 0x0DU },
+            std::byte { 0x0AU },
+            std::byte { 0x87U },
+            std::byte { 0x0AU },
+        };
+        append_jumbf_box(&bytes, { 'j', 'P', ' ', ' ' }, signature);
+
+        static constexpr std::array<std::byte, 12U> ftyp = {
+            std::byte { 'j' }, std::byte { 'p' }, std::byte { '2' },
+            std::byte { ' ' }, std::byte { 0U },  std::byte { 0U },
+            std::byte { 0U },  std::byte { 0U },  std::byte { 'j' },
+            std::byte { 'p' }, std::byte { '2' }, std::byte { ' ' },
+        };
+        append_jumbf_box(&bytes, { 'f', 't', 'y', 'p' }, ftyp);
+
+        std::vector<std::byte> header;
+        static constexpr std::array<std::byte, 14U> ihdr = {
+            std::byte { 0U }, std::byte { 0U }, std::byte { 0U },
+            std::byte { 1U }, std::byte { 0U }, std::byte { 0U },
+            std::byte { 0U }, std::byte { 1U }, std::byte { 0U },
+            std::byte { 1U }, std::byte { 7U }, std::byte { 7U },
+            std::byte { 0U }, std::byte { 0U },
+        };
+        append_jumbf_box(&header, { 'i', 'h', 'd', 'r' }, ihdr);
+        for (uint32_t index = 0U; index < filler_box_count; ++index) {
+            append_jumbf_box(&header, { 'f', 'r', 'e', 'e' },
+                             std::span<const std::byte> {});
+        }
+        if (include_non_icc_colr) {
+            static constexpr std::array<std::byte, 7U> enumerated = {
+                std::byte { 1U },  std::byte { 0U }, std::byte { 0U },
+                std::byte { 0U },  std::byte { 0U }, std::byte { 0U },
+                std::byte { 16U },
+            };
+            append_jumbf_box(&header, { 'c', 'o', 'l', 'r' }, enumerated);
+        }
+        for (uint32_t index = 0U; index < icc_count; ++index) {
+            std::vector<std::byte> profile = {
+                std::byte { static_cast<uint8_t>(index == 0U ? 2U : 3U) },
+                std::byte { 0U },
+                std::byte { 0U },
+                std::byte { 'I' },
+                std::byte { 'C' },
+                std::byte { 'C' },
+                std::byte { static_cast<uint8_t>(index) },
+            };
+            if (truncated_colr) {
+                profile.resize(2U);
+            }
+            append_jumbf_box(&header, { 'c', 'o', 'l', 'r' }, profile);
+        }
+        append_jumbf_box(&bytes, { 'j', 'p', '2', 'h' }, header);
+        static constexpr std::array<std::byte, 4U> codestream = {
+            std::byte { 0xFFU },
+            std::byte { 0x4FU },
+            std::byte { 0xFFU },
+            std::byte { 0xD9U },
+        };
+        append_jumbf_box(&bytes, { 'j', 'p', '2', 'c' }, codestream);
+        return bytes;
+    }
+
+    static std::vector<std::byte>
+    make_extended_jp2h_with_terminal_codestream(std::vector<std::byte> bytes)
+    {
+        constexpr size_t jp2h_offset = 32U;
+        if (bytes.size() < jp2h_offset + 8U
+            || read_u32be_test(bytes, jp2h_offset + 4U) != 0x6A703268U) {
+            return {};
+        }
+        const uint32_t size = read_u32be_test(bytes, jp2h_offset);
+        if (size < 8U || jp2h_offset + size > bytes.size())
+            return {};
+        std::vector<std::byte> extended(bytes.begin(),
+                                        bytes.begin() + jp2h_offset);
+        append_u32be(&extended, 1U);
+        append_u32be(&extended, 0x6A703268U);
+        append_u64be(&extended, static_cast<uint64_t>(size) + 8U);
+        extended.insert(extended.end(), bytes.begin() + jp2h_offset + 8U,
+                        bytes.begin() + jp2h_offset + size);
+        const size_t codestream_offset = extended.size();
+        extended.insert(extended.end(), bytes.begin() + jp2h_offset + size,
+                        bytes.end());
+        if (codestream_offset + 8U > extended.size()
+            || read_u32be_test(extended, codestream_offset + 4U)
+                   != 0x6A703263U) {
+            return {};
+        }
+        extended[codestream_offset + 0U] = std::byte { 0U };
+        extended[codestream_offset + 1U] = std::byte { 0U };
+        extended[codestream_offset + 2U] = std::byte { 0U };
+        extended[codestream_offset + 3U] = std::byte { 0U };
+        return extended;
     }
 
     static std::vector<std::byte> make_c2pa_app11_payload()
@@ -782,16 +905,24 @@ TEST(MetadataIccRemoval, RequestOverridesSourceProfileAndDoesNotInferIntent)
     PreparedTransferBundle unsupported;
     EXPECT_EQ(prepare_metadata_for_target(source, request, &unsupported).status,
               TransferStatus::Unsupported);
+
+    request.target_format    = TransferTargetFormat::Jp2;
+    request.include_icc_app2 = true;
+    PreparedTransferBundle jp2_removed;
+    ASSERT_EQ(prepare_metadata_for_target(source, request, &jp2_removed).status,
+              TransferStatus::Ok);
+    EXPECT_TRUE(jp2_removed.remove_existing_icc);
+    EXPECT_FALSE(bundle_has_route(jp2_removed, "jp2:box-jp2h-colr"));
 }
 
 TEST(MetadataIccRemoval, EmptySourceStillPreparesExplicitRemovalForAllTargets)
 {
     MetaStore empty;
     empty.finalize();
-    static constexpr std::array<TransferTargetFormat, 5U> kTargets = {
+    static constexpr std::array<TransferTargetFormat, 6U> kTargets = {
         TransferTargetFormat::Jpeg, TransferTargetFormat::Tiff,
         TransferTargetFormat::Dng,  TransferTargetFormat::Png,
-        TransferTargetFormat::Webp,
+        TransferTargetFormat::Webp, TransferTargetFormat::Jp2,
     };
     for (const TransferTargetFormat target : kTargets) {
         PrepareTransferRequest request;
@@ -1560,6 +1691,143 @@ TEST(MetadataIccRemoval, PngAndWebpRemoveOnlyActiveIccAndReplayExactly)
             EXPECT_EQ(forbidden.calls, 0U);
         }
     }
+}
+
+TEST(MetadataIccRemoval,
+     Jp2RemovesIccColrPreservesFallbackAndRejectsUnsafeRemoval)
+{
+    const PreparedTransferBundle removal = make_icc_removal_bundle(
+        TransferTargetFormat::Jp2);
+    const std::vector<std::byte> input    = make_jp2_icc_fixture(true, 2U);
+    const std::vector<std::byte> expected = make_jp2_icc_fixture(true, 0U);
+
+    ExecutePreparedTransferOptions options;
+    options.edit_requested        = true;
+    options.edit_apply            = true;
+    PreparedTransferBundle bundle = removal;
+    const ExecutePreparedTransferResult result
+        = execute_prepared_transfer(&bundle, input, options);
+    ASSERT_EQ(result.compile.status, TransferStatus::Ok)
+        << result.compile.message;
+    ASSERT_EQ(result.edit_plan_status, TransferStatus::Ok)
+        << result.edit_plan_message;
+    ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+        << result.edit_apply.message;
+    EXPECT_EQ(result.edited_output, expected);
+
+    PreparedTransferPackageBatch batch;
+    ASSERT_EQ(build_executed_transfer_package_batch(input, bundle, result,
+                                                    &batch)
+                  .status,
+              TransferStatus::Ok);
+    PackageReplayCapture capture;
+    PreparedTransferPackageReplayCallbacks callbacks;
+    callbacks.begin_batch = capture_package_begin;
+    callbacks.emit_chunk  = capture_package_chunk;
+    callbacks.end_batch   = capture_package_end;
+    callbacks.user        = &capture;
+    ASSERT_EQ(replay_prepared_transfer_package_batch(batch, callbacks).status,
+              TransferStatus::Ok);
+    EXPECT_EQ(capture.output, expected);
+    expect_full_copy_package_rejected(input, removal);
+
+    std::vector<std::byte> jph_input    = input;
+    std::vector<std::byte> jph_expected = expected;
+    ASSERT_GT(jph_input.size(), 30U);
+    ASSERT_GT(jph_expected.size(), 30U);
+    jph_input[22U]                    = std::byte { 'h' };
+    jph_input[30U]                    = std::byte { 'h' };
+    jph_expected[22U]                 = std::byte { 'h' };
+    jph_expected[30U]                 = std::byte { 'h' };
+    PreparedTransferBundle jph_bundle = removal;
+    const ExecutePreparedTransferResult jph_result
+        = execute_prepared_transfer(&jph_bundle, jph_input, options);
+    ASSERT_EQ(jph_result.edit_apply.status, TransferStatus::Ok)
+        << jph_result.edit_apply.message;
+    EXPECT_EQ(jph_result.edited_output, jph_expected);
+
+    const std::vector<std::byte> no_icc  = make_jp2_icc_fixture(true, 0U);
+    PreparedTransferBundle no_icc_bundle = removal;
+    const ExecutePreparedTransferResult no_op
+        = execute_prepared_transfer(&no_icc_bundle, no_icc, options);
+    ASSERT_EQ(no_op.edit_apply.status, TransferStatus::Ok)
+        << no_op.edit_apply.message;
+    EXPECT_EQ(no_op.edited_output, no_icc);
+
+    for (const std::vector<std::byte>& unsafe : {
+             make_jp2_icc_fixture(false, 1U),
+             make_jp2_icc_fixture(true, 1U, true),
+         }) {
+        PreparedTransferBundle unsafe_bundle = removal;
+        const ExecutePreparedTransferResult rejected
+            = execute_prepared_transfer(&unsafe_bundle, unsafe, options);
+        EXPECT_NE(rejected.edit_plan_status, TransferStatus::Ok);
+        EXPECT_TRUE(rejected.edited_output.empty());
+    }
+
+    PreparedTransferBundle conflict = removal;
+    PreparedTransferBlock replacement;
+    replacement.kind    = TransferBlockKind::Other;
+    replacement.route   = "jp2:box-jp2h-colr";
+    replacement.payload = { std::byte { 2U }, std::byte { 0U },
+                            std::byte { 0U }, std::byte { 'x' } };
+    conflict.blocks.push_back(std::move(replacement));
+    const ExecutePreparedTransferResult conflict_result
+        = execute_prepared_transfer(&conflict, input, options);
+    EXPECT_NE(conflict_result.compile.status, TransferStatus::Ok);
+    EXPECT_TRUE(conflict_result.edited_output.empty());
+}
+
+TEST(MetadataIccRemoval, Jp2RemovalChecksBoxLimitAndExtendedFraming)
+{
+    const PreparedTransferBundle removal = make_icc_removal_bundle(
+        TransferTargetFormat::Jp2);
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+
+    const std::vector<std::byte> at_limit  = make_jp2_icc_fixture(true, 1U,
+                                                                  false, 4090U);
+    PreparedTransferBundle at_limit_bundle = removal;
+    const ExecutePreparedTransferResult accepted
+        = execute_prepared_transfer(&at_limit_bundle, at_limit, options);
+    ASSERT_EQ(accepted.edit_apply.status, TransferStatus::Ok)
+        << accepted.edit_apply.message;
+    EXPECT_FALSE(accepted.edited_output.empty());
+
+    const std::vector<std::byte> over_limit
+        = make_jp2_icc_fixture(true, 1U, false, 4091U);
+    PreparedTransferBundle over_limit_bundle = removal;
+    const ExecutePreparedTransferResult rejected
+        = execute_prepared_transfer(&over_limit_bundle, over_limit, options);
+    EXPECT_EQ(rejected.edit_apply.status, TransferStatus::LimitExceeded)
+        << rejected.edit_apply.message;
+    EXPECT_TRUE(rejected.edited_output.empty());
+
+    const std::vector<std::byte> extended
+        = make_extended_jp2h_with_terminal_codestream(
+            make_jp2_icc_fixture(true, 1U));
+    ASSERT_FALSE(extended.empty());
+    PreparedTransferBundle extended_bundle = removal;
+    const ExecutePreparedTransferResult extended_result
+        = execute_prepared_transfer(&extended_bundle, extended, options);
+    ASSERT_EQ(extended_result.edit_apply.status, TransferStatus::Ok)
+        << extended_result.edit_apply.message;
+    ASSERT_GE(extended_result.edited_output.size(), 12U);
+    const size_t terminal = extended_result.edited_output.size() - 12U;
+    EXPECT_EQ(read_u32be_test(extended_result.edited_output, terminal), 0U);
+    EXPECT_EQ(read_u32be_test(extended_result.edited_output, terminal + 4U),
+              0x6A703263U);
+    static constexpr std::array<std::byte, 4U> codestream = {
+        std::byte { 0xFFU },
+        std::byte { 0x4FU },
+        std::byte { 0xFFU },
+        std::byte { 0xD9U },
+    };
+    EXPECT_TRUE(
+        std::equal(codestream.begin(), codestream.end(),
+                   extended_result.edited_output.end()
+                       - static_cast<std::ptrdiff_t>(codestream.size())));
 }
 
 TEST(MetadataIccRemoval, PngAndWebpNoopSuppressionAndPreparedCompanions)

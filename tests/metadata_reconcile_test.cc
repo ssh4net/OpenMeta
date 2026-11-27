@@ -53,10 +53,11 @@ namespace {
     static EntryId add_exif_text(MetaStore* store, BlockId block, uint16_t tag,
                                  std::string_view text, uint16_t wire_type = 2U,
                                  TextEncoding encoding = TextEncoding::Ascii,
-                                 EntryFlags flags      = EntryFlags::Dirty)
+                                 EntryFlags flags      = EntryFlags::Dirty,
+                                 std::string_view ifd  = "ifd0")
     {
         Entry entry;
-        entry.key              = make_exif_tag_key(store->arena(), "ifd0", tag);
+        entry.key               = make_exif_tag_key(store->arena(), ifd, tag);
         entry.value            = make_text(store->arena(), text, encoding);
         entry.origin.block     = block;
         entry.origin.wire_type = { WireFamily::Tiff, wire_type };
@@ -1383,6 +1384,380 @@ namespace {
             EXPECT_NE(entry.key.kind, MetaKeyKind::ExifTag);
         EXPECT_EQ(find_xmp(output, kDc, "title[@xml:lang=x-default]"), title);
         EXPECT_EQ(find_xmp(output, kDc, "subject[1]"), keyword);
+    }
+
+    static constexpr std::string_view kCreationXmpNs
+        = "http://ns.adobe.com/xap/1.0/";
+
+    static void expect_creation_text(const MetaStore& store,
+                                     const MetaKeyView& key,
+                                     std::string_view expected)
+    {
+        const std::span<const EntryId> ids = store.find_all(key);
+        ASSERT_EQ(ids.size(), 1U);
+        EXPECT_EQ(entry_text(store, store.entry(ids.front())), expected);
+    }
+
+    TEST(CreationTimestampReconcile, ExifAuthorityPreservesOffsetAndFraction)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        const EntryId date
+            = add_exif_text(&source, block, 0x9004U, "2024:02:29 03:04:05", 2U,
+                            TextEncoding::Ascii, EntryFlags::None, "exififd");
+        add_exif_text(&source, block, 0x9012U, "-00:00", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        add_exif_text(&source, block, 0x9292U, "0100", 2U, TextEncoding::Ascii,
+                      EntryFlags::None, "exififd");
+        const EntryId unrelated = add_xmp_text(&source, block, kCreationXmpNs,
+                                               "ModifyDate", "unrelated");
+        source.finalize();
+
+        MetadataCreationTimestampReconcileOptions options;
+        EXPECT_EQ(reconcile_creation_timestamp(source, options, &source).status,
+                  MetadataReconcileStatus::UnsupportedPrecision);
+        EXPECT_EQ(source.entries().size(), 4U);
+        options.participate_iptc = false;
+        const MetadataReconcileResult result
+            = reconcile_creation_timestamp(source, options, &source);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        EXPECT_EQ(result.groups_reconciled, 1U);
+        const MetaKeyView xmp = make_xmp_property_key_view(kCreationXmpNs,
+                                                           "CreateDate");
+        expect_creation_text(source, xmp, "2024-02-29T03:04:05.0100-00:00");
+        EXPECT_TRUE(any(source.entry(date).flags, EntryFlags::Dirty));
+        EXPECT_EQ(entry_text(source, source.entry(unrelated)), "unrelated");
+
+        const MetadataReconcileResult repeated
+            = reconcile_creation_timestamp(source, options, &source);
+        ASSERT_EQ(repeated.status, MetadataReconcileStatus::Ok);
+        EXPECT_EQ(repeated.entries_added + repeated.entries_updated
+                      + repeated.entries_removed,
+                  0U);
+    }
+
+    TEST(CreationTimestampReconcile,
+         PriorityResolvesConflictAndKeepsFamilyBlock)
+    {
+        MetaStore source;
+        const BlockId xmp_block    = source.add_block(BlockInfo {});
+        const BlockId native_block = source.add_block(BlockInfo {});
+        add_xmp_text(&source, xmp_block, kCreationXmpNs, "CreateDate",
+                     "2024-02-29T03:04:05Z");
+        const EntryId date = add_exif_text(&source, native_block, 0x9004U,
+                                           "2020:02:29 03:04:05", 2U,
+                                           TextEncoding::Ascii,
+                                           EntryFlags::None, "exififd");
+        source.finalize();
+
+        MetaStore output = source;
+        MetadataCreationTimestampReconcileOptions options;
+        const MetadataReconcileResult conflict
+            = reconcile_creation_timestamp(source, options, &output);
+        EXPECT_EQ(conflict.status, MetadataReconcileStatus::Conflict);
+        EXPECT_EQ(conflict.entries_added + conflict.entries_updated
+                      + conflict.entries_removed,
+                  0U);
+        EXPECT_EQ(entry_text(output, output.entry(date)),
+                  "2020:02:29 03:04:05");
+
+        options.conflict_policy
+            = MetadataReconcileConflictPolicy::PreferSourceOrder;
+        options.max_operations = 1U;
+        EXPECT_EQ(reconcile_creation_timestamp(source, options, &output).status,
+                  MetadataReconcileStatus::OperationLimitExceeded);
+        EXPECT_EQ(entry_text(output, output.entry(date)),
+                  "2020:02:29 03:04:05");
+
+        options.max_operations = kMetadataReconcileMaxOperations;
+        ASSERT_EQ(reconcile_creation_timestamp(source, options, &output).status,
+                  MetadataReconcileStatus::Ok);
+        const MetaKeyView offset = make_exif_tag_key_view("exififd", 0x9012U);
+        expect_creation_text(output, offset, "+00:00");
+        expect_creation_text(output, make_iptc_dataset_key_view(2U, 63U),
+                             "030405+0000");
+        const std::span<const EntryId> offsets = output.find_all(offset);
+        ASSERT_EQ(offsets.size(), 1U);
+        EXPECT_EQ(output.entry(offsets.front()).origin.block, native_block);
+
+        options.conflict_policy
+            = MetadataReconcileConflictPolicy::FailOnConflict;
+        EXPECT_EQ(reconcile_creation_timestamp(output, options, &output).status,
+                  MetadataReconcileStatus::Ok);
+    }
+
+    TEST(CreationTimestampReconcile, PartialDigitalDateCanExcludeExif)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        add_iptc_text(&source, block, 62U, "20240200");
+        source.finalize();
+        MetadataCreationTimestampReconcileOptions options;
+        MetaStore output;
+        EXPECT_EQ(reconcile_creation_timestamp(source, options, &output).status,
+                  MetadataReconcileStatus::UnsupportedPrecision);
+        options.participate_exif = false;
+        ASSERT_EQ(reconcile_creation_timestamp(source, options, &output).status,
+                  MetadataReconcileStatus::Ok);
+        expect_creation_text(output,
+                             make_xmp_property_key_view(kCreationXmpNs,
+                                                        "CreateDate"),
+                             "2024-02");
+        EXPECT_TRUE(
+            output.find_all(make_exif_tag_key_view("exififd", 0x9004U)).empty());
+    }
+
+    TEST(CreationTimestampReconcile, ExplicitDeletionOwnsNativeCompanions)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        add_xmp_text(&source, block, kCreationXmpNs, "CreateDate", "",
+                     EntryFlags::Dirty | EntryFlags::Deleted);
+        const EntryId iptc_date = add_iptc_text(&source, block, 62U,
+                                                "20240229");
+        const EntryId iptc_time = add_iptc_text(&source, block, 63U, "030405");
+        source.finalize();
+        MetadataCreationTimestampReconcileOptions options;
+        MetaStore output;
+        ASSERT_EQ(reconcile_creation_timestamp(source, options, &output).status,
+                  MetadataReconcileStatus::Ok);
+        EXPECT_FALSE(any(output.entry(iptc_date).flags, EntryFlags::Deleted));
+        options.deletion_policy
+            = MetadataReconcileDeletionPolicy::PropagateDirty;
+        options.conflict_policy
+            = MetadataReconcileConflictPolicy::PreferSourceOrder;
+        ASSERT_EQ(reconcile_creation_timestamp(source, options, &output).status,
+                  MetadataReconcileStatus::Ok);
+        EXPECT_TRUE(any(output.entry(iptc_date).flags, EntryFlags::Deleted));
+        EXPECT_TRUE(any(output.entry(iptc_time).flags, EntryFlags::Deleted));
+        for (uint16_t tag :
+             { uint16_t(0x9004), uint16_t(0x9012), uint16_t(0x9292) }) {
+            bool intent = false;
+            for (const Entry& entry : output.entries()) {
+                if (entry.key.kind == MetaKeyKind::ExifTag
+                    && entry.key.data.exif_tag.tag == tag
+                    && any(entry.flags, EntryFlags::Deleted)
+                    && any(entry.flags, EntryFlags::Dirty))
+                    intent = true;
+            }
+            EXPECT_TRUE(intent) << tag;
+        }
+    }
+
+    TEST(CreationTimestampReconcile,
+         OffsetPresenceAndFractionPrecisionRemainSignificant)
+    {
+        MetadataCreationTimestampReconcileOptions options;
+        options.participate_iptc = false;
+
+        MetaStore absent_offset;
+        const BlockId absent_xmp_block  = absent_offset.add_block(BlockInfo {});
+        const BlockId absent_exif_block = absent_offset.add_block(BlockInfo {});
+        add_xmp_text(&absent_offset, absent_xmp_block, kCreationXmpNs,
+                     "CreateDate", "2024-02-29T03:04:05Z");
+        add_exif_text(&absent_offset, absent_exif_block, 0x9004U,
+                      "2024:02:29 03:04:05", 2U, TextEncoding::Ascii,
+                      EntryFlags::None, "exififd");
+        absent_offset.finalize();
+        MetaStore output = absent_offset;
+        EXPECT_EQ(reconcile_creation_timestamp(absent_offset, options, &output)
+                      .status,
+                  MetadataReconcileStatus::Conflict);
+        EXPECT_EQ(output.entries().size(), absent_offset.entries().size());
+
+        MetaStore zero_offset;
+        const BlockId zero_xmp_block  = zero_offset.add_block(BlockInfo {});
+        const BlockId zero_exif_block = zero_offset.add_block(BlockInfo {});
+        add_xmp_text(&zero_offset, zero_xmp_block, kCreationXmpNs, "CreateDate",
+                     "2024-02-29T03:04:05Z");
+        add_exif_text(&zero_offset, zero_exif_block, 0x9004U,
+                      "2024:02:29 03:04:05", 2U, TextEncoding::Ascii,
+                      EntryFlags::None, "exififd");
+        add_exif_text(&zero_offset, zero_exif_block, 0x9012U, "+00:00", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        zero_offset.finalize();
+        ASSERT_EQ(
+            reconcile_creation_timestamp(zero_offset, options, &output).status,
+            MetadataReconcileStatus::Ok);
+
+        MetaStore negative_zero;
+        const BlockId negative_xmp_block = negative_zero.add_block(
+            BlockInfo {});
+        const BlockId negative_exif_block = negative_zero.add_block(
+            BlockInfo {});
+        add_xmp_text(&negative_zero, negative_xmp_block, kCreationXmpNs,
+                     "CreateDate", "2024-02-29T03:04:05Z");
+        add_exif_text(&negative_zero, negative_exif_block, 0x9004U,
+                      "2024:02:29 03:04:05", 2U, TextEncoding::Ascii,
+                      EntryFlags::None, "exififd");
+        add_exif_text(&negative_zero, negative_exif_block, 0x9012U, "-00:00",
+                      2U, TextEncoding::Ascii, EntryFlags::None, "exififd");
+        negative_zero.finalize();
+        EXPECT_EQ(reconcile_creation_timestamp(negative_zero, options, &output)
+                      .status,
+                  MetadataReconcileStatus::Conflict);
+
+        MetaStore fraction_precision;
+        const BlockId fraction_xmp_block = fraction_precision.add_block(
+            BlockInfo {});
+        const BlockId fraction_exif_block = fraction_precision.add_block(
+            BlockInfo {});
+        add_xmp_text(&fraction_precision, fraction_xmp_block, kCreationXmpNs,
+                     "CreateDate", "2024-02-29T03:04:05.010");
+        add_exif_text(&fraction_precision, fraction_exif_block, 0x9004U,
+                      "2024:02:29 03:04:05", 2U, TextEncoding::Ascii,
+                      EntryFlags::None, "exififd");
+        add_exif_text(&fraction_precision, fraction_exif_block, 0x9292U, "0100",
+                      2U, TextEncoding::Ascii, EntryFlags::None, "exififd");
+        fraction_precision.finalize();
+        EXPECT_EQ(reconcile_creation_timestamp(fraction_precision, options,
+                                               &output)
+                      .status,
+                  MetadataReconcileStatus::Conflict);
+    }
+
+    TEST(CreationTimestampReconcile,
+         RecreatedActivePrimarySupersedesDirtyDeleteHistory)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        add_xmp_text(&source, block, kCreationXmpNs, "CreateDate", "",
+                     EntryFlags::Dirty | EntryFlags::Deleted);
+        add_xmp_text(&source, block, kCreationXmpNs, "CreateDate",
+                     "2024-02-29T03:04:05Z");
+        add_exif_text(&source, block, 0x9004U, "2024:02:29 03:04:05", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        add_exif_text(&source, block, 0x9012U, "+00:00", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        source.finalize();
+
+        MetadataCreationTimestampReconcileOptions options;
+        options.participate_iptc = false;
+        options.deletion_policy
+            = MetadataReconcileDeletionPolicy::PropagateDirty;
+        const MetadataReconcileResult result
+            = reconcile_creation_timestamp(source, options, &source);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        const MetaKeyView key = make_xmp_property_key_view(kCreationXmpNs,
+                                                           "CreateDate");
+        const std::span<const EntryId> ids = source.find_all(key);
+        ASSERT_EQ(ids.size(), 1U);
+        EXPECT_FALSE(any(source.entry(ids.front()).flags, EntryFlags::Deleted));
+        expect_creation_text(source, key, "2024-02-29T03:04:05Z");
+
+        const MetadataReconcileResult repeated
+            = reconcile_creation_timestamp(source, options, &source);
+        EXPECT_EQ(repeated.status, MetadataReconcileStatus::Ok);
+        EXPECT_EQ(repeated.entries_added + repeated.entries_updated
+                      + repeated.entries_removed,
+                  0U);
+    }
+
+    TEST(CreationTimestampReconcile, IptcCompanionInheritsExistingPrimaryBlock)
+    {
+        MetaStore source;
+        const BlockId xmp_block  = source.add_block(BlockInfo {});
+        const BlockId iptc_block = source.add_block(BlockInfo {});
+        add_xmp_text(&source, xmp_block, kCreationXmpNs, "CreateDate",
+                     "2024-02-29T03:04:05Z");
+        add_iptc_text(&source, iptc_block, 62U, "20240229");
+        source.finalize();
+
+        MetadataCreationTimestampReconcileOptions options;
+        options.participate_exif = false;
+        options.conflict_policy
+            = MetadataReconcileConflictPolicy::PreferSourceOrder;
+        MetaStore output;
+        ASSERT_EQ(reconcile_creation_timestamp(source, options, &output).status,
+                  MetadataReconcileStatus::Ok);
+        const MetaKeyView time = make_iptc_dataset_key_view(2U, 63U);
+        expect_creation_text(output, time, "030405+0000");
+        const std::span<const EntryId> ids = output.find_all(time);
+        ASSERT_EQ(ids.size(), 1U);
+        EXPECT_EQ(output.entry(ids.front()).origin.block, iptc_block);
+    }
+
+    TEST(CreationTimestampReconcile,
+         DuplicateAuthorityRollsBackAndOrphanCompanionsAreRepaired)
+    {
+        MetaStore duplicate;
+        const BlockId duplicate_block = duplicate.add_block(BlockInfo {});
+        add_xmp_text(&duplicate, duplicate_block, kCreationXmpNs, "CreateDate",
+                     "2024-02-29T03:04:05Z");
+        add_xmp_text(&duplicate, duplicate_block, kCreationXmpNs, "CreateDate",
+                     "2024-02-29T03:04:05Z");
+        duplicate.finalize();
+        MetaStore unchanged;
+        const BlockId sentinel_block = unchanged.add_block(BlockInfo {});
+        add_xmp_text(&unchanged, sentinel_block, kCreationXmpNs, "ModifyDate",
+                     "sentinel");
+        unchanged.finalize();
+        MetadataCreationTimestampReconcileOptions options;
+        EXPECT_EQ(
+            reconcile_creation_timestamp(duplicate, options, &unchanged).status,
+            MetadataReconcileStatus::AmbiguousSource);
+        EXPECT_EQ(unchanged.entries().size(), 1U);
+        EXPECT_EQ(entry_text(unchanged, unchanged.entry(0U)), "sentinel");
+
+        MetaStore repair;
+        const BlockId xmp_block  = repair.add_block(BlockInfo {});
+        const BlockId exif_block = repair.add_block(BlockInfo {});
+        add_xmp_text(&repair, xmp_block, kCreationXmpNs, "CreateDate",
+                     "2024-02-29T03:04:05.010+02:30");
+        add_exif_text(&repair, exif_block, 0x9012U, "-07:00", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        add_exif_text(&repair, exif_block, 0x9292U, "9", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        repair.finalize();
+        options.participate_iptc = false;
+        MetaStore repaired;
+        ASSERT_EQ(
+            reconcile_creation_timestamp(repair, options, &repaired).status,
+            MetadataReconcileStatus::Ok);
+        expect_creation_text(repaired,
+                             make_exif_tag_key_view("exififd", 0x9004U),
+                             "2024:02:29 03:04:05");
+        expect_creation_text(repaired,
+                             make_exif_tag_key_view("exififd", 0x9012U),
+                             "+02:30");
+        expect_creation_text(repaired,
+                             make_exif_tag_key_view("exififd", 0x9292U), "010");
+        for (const uint16_t tag :
+             { uint16_t(0x9004), uint16_t(0x9012), uint16_t(0x9292) }) {
+            const std::span<const EntryId> ids = repaired.find_all(
+                make_exif_tag_key_view("exififd", tag));
+            ASSERT_EQ(ids.size(), 1U);
+            EXPECT_EQ(repaired.entry(ids.front()).origin.block, exif_block);
+            EXPECT_TRUE(
+                any(repaired.entry(ids.front()).flags, EntryFlags::Dirty));
+        }
+    }
+
+    TEST(CreationTimestampReconcile,
+         NativeComponentsFromDifferentBlocksAreRejectedTransactionally)
+    {
+        MetaStore source;
+        const BlockId date_block   = source.add_block(BlockInfo {});
+        const BlockId offset_block = source.add_block(BlockInfo {});
+        add_exif_text(&source, date_block, 0x9004U, "2024:02:29 03:04:05", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        add_exif_text(&source, offset_block, 0x9012U, "+09:30", 2U,
+                      TextEncoding::Ascii, EntryFlags::None, "exififd");
+        source.finalize();
+
+        MetaStore output;
+        const BlockId output_block = output.add_block(BlockInfo {});
+        add_xmp_text(&output, output_block, kCreationXmpNs, "ModifyDate",
+                     "sentinel");
+        output.finalize();
+        MetadataCreationTimestampReconcileOptions options;
+        const MetadataReconcileResult result
+            = reconcile_creation_timestamp(source, options, &output);
+        EXPECT_EQ(result.status,
+                  MetadataReconcileStatus::UnsupportedSourceShape);
+        EXPECT_EQ(result.failed_family, MetadataReconcileFamily::Exif);
+        ASSERT_EQ(output.entries().size(), 1U);
+        EXPECT_EQ(entry_text(output, output.entry(0U)), "sentinel");
     }
 
 }  // namespace

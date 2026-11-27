@@ -10,6 +10,23 @@ Package selection does not guarantee unchanged experimental APIs or binary
 compatibility. ABI label 4 alone does not establish compatibility with older
 binaries.
 
+## Creation-time reconciliation and bounded merge/removal (0.8.33)
+
+`reconcile_creation_timestamp(...)` adds one transactional C++ operation for
+XMP `CreateDate`, EXIF `DateTimeDigitized` with its offset/fraction companions,
+and IPTC digital creation date/time. Family priority, conflict and dirty-delete
+policy are explicit. Exact precision and offset presence are preserved; a
+selected destination that cannot represent the result fails without publishing
+partial edits.
+
+`PrepareTransferRequest::xmp_merge_custom_lang_alt` is an opt-in top-level
+custom `LangAlt` merge. It fills only missing direct languages after existing
+provider precedence and graph validation. The default remains whole-root
+selection. `remove_existing_icc` now also supports JP2/JPH `jp2h/colr` methods
+2 and 3 when a non-ICC `colr` remains. No fallback color space is synthesized.
+These C++ layout/API additions remain in unfrozen ABI 4; rebuild consumers with
+matching 0.8.33 headers and binaries. Existing wire versions are unchanged.
+
 ## Bounded metadata work
 
 Patch 0.8.2 adds `JumbfDecodeLimits::max_semantic_work`. It bounds aggregate

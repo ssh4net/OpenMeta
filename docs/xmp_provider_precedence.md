@@ -39,6 +39,19 @@ from competing versions of a root or define general RDF/MWG synchronization.
 Standard namespaces retain their existing rules, including the complete DC
 creator/subject selection added in 0.8.28.
 
+## Merge missing custom languages (0.8.33)
+
+Set `PrepareTransferRequest::xmp_merge_custom_lang_alt` to fill missing
+languages in a live, explicitly declared top-level custom `LangAlt`. This
+works in file and snapshot preparation when portable custom XMP preservation
+is enabled. The selected provider retains the root and its kind. Other live
+`LangAlt` providers can supply missing languages in the existing precedence
+order. Language identity is ASCII case-insensitive. A higher-priority dirty
+language tombstone suppresses a lower live value, while a live value in the
+same provider supersedes its older tombstone. Root deletion retains precedence,
+and incompatible root kinds and nested collections use the existing whole-root
+policy.
+
 ## Validation and bounds
 
 Each provider's explicit graph is checked before precedence removes competing
@@ -54,7 +67,8 @@ whole store for each graph check. File and sidecar decoding can use isolated
 cold scratch before ordered append so decoder validation sees one provider at
 a time. Preparation may allocate; package replay retains its existing contract.
 
-No public API or wire-format version changes are required. ABI 4 remains
+The opt-in merge adds a C++ preparation option. The default remains whole-root
+selection and the wire formats retain their existing versions. ABI 4 remains
 unfrozen. Hosts synchronize shared objects and use matching headers and binaries.
 
 See [XMP synchronization policy](xmp_sync_policy.md),

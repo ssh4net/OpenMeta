@@ -1415,7 +1415,8 @@ namespace {
         return target == TransferTargetFormat::Jpeg
                || transfer_target_is_tiff_family(target)
                || target == TransferTargetFormat::Png
-               || target == TransferTargetFormat::Webp;
+               || target == TransferTargetFormat::Webp
+               || target == TransferTargetFormat::Jp2;
     }
 
     static bool prepared_carrier_removal_intents_are_valid(
@@ -11613,7 +11614,8 @@ namespace {
                     || block.route == "jpeg:app2-icc"
                     || block.route == "tiff:tag-34675-icc"
                     || block.route == "png:chunk-iccp"
-                    || block.route == "webp:chunk-iccp")) {
+                    || block.route == "webp:chunk-iccp"
+                    || block.route == "jp2:box-jp2h-colr")) {
                 return false;
             }
         }
@@ -13846,7 +13848,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
         r.errors = 1U;
         r.message
-            = "primary ICC removal requires a JPEG, TIFF/DNG, PNG or WebP edit";
+            = "primary ICC removal requires a JPEG, TIFF/DNG, PNG, WebP or JP2/JPH edit";
         *out_bundle = std::move(bundle);
         return r;
     }
@@ -24276,6 +24278,19 @@ struct CustomXmpRootMergeRef final {
     std::string_view root;
     size_t first_declaration_scope = 0U;
     size_t owner_scope             = 0U;
+    bool merge_lang_alt            = false;
+    bool lang_alt_conflict         = false;
+    std::array<bool, 3U> active_root_markers {};
+    std::array<bool, 3U> active_root_members {};
+};
+
+struct CustomXmpLangAltMergeRef final {
+    uint32_t root_index = detail::kInvalidXmpStructureNode;
+    size_t scope_index  = 0U;
+    EntryId entry       = kInvalidEntryId;
+    std::string_view language;
+    bool active     = false;
+    bool suppressed = false;
 };
 
 static bool
@@ -24355,10 +24370,106 @@ custom_xmp_root_prefix(std::string_view path) noexcept
     return root;
 }
 
+static bool
+custom_xmp_direct_lang_alt_language(std::string_view path,
+                                    std::string_view root,
+                                    uint32_t max_array_index,
+                                    std::string_view* language) noexcept
+{
+    if (!language)
+        return false;
+    detail::XmpStructurePath parsed;
+    if (!detail::xmp_structure_parse_path(
+            path, static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
+            max_array_index, &parsed)
+        || parsed.root != root || parsed.depth != 1U) {
+        return false;
+    }
+    const detail::XmpStructurePathSegment& segment = parsed.segments[0];
+    if (segment.selector_count != 1U
+        || segment.selectors[0].kind
+               != detail::XmpStructureSelectorKind::Language) {
+        return false;
+    }
+    *language = segment.selectors[0].language;
+    return true;
+}
+
+static char
+custom_xmp_language_lower(char value) noexcept
+{
+    return value >= 'A' && value <= 'Z' ? static_cast<char>(value - 'A' + 'a')
+                                        : value;
+}
+
+static int
+custom_xmp_language_compare_folded(std::string_view a,
+                                   std::string_view b) noexcept
+{
+    const size_t common = std::min(a.size(), b.size());
+    for (size_t i = 0U; i < common; ++i) {
+        const char a_lower = custom_xmp_language_lower(a[i]);
+        const char b_lower = custom_xmp_language_lower(b[i]);
+        if (a_lower < b_lower)
+            return -1;
+        if (a_lower > b_lower)
+            return 1;
+    }
+    if (a.size() < b.size())
+        return -1;
+    if (a.size() > b.size())
+        return 1;
+    return 0;
+}
+
+static bool
+custom_xmp_lang_alt_merge_ref_less(const CustomXmpLangAltMergeRef& a,
+                                   const CustomXmpLangAltMergeRef& b) noexcept
+{
+    if (a.root_index != b.root_index)
+        return a.root_index < b.root_index;
+    const int language_order = custom_xmp_language_compare_folded(a.language,
+                                                                  b.language);
+    if (language_order != 0)
+        return language_order < 0;
+    if (a.scope_index != b.scope_index)
+        return a.scope_index < b.scope_index;
+    if (a.active != b.active)
+        return a.active;
+    return a.entry < b.entry;
+}
+
+static bool
+custom_xmp_lang_alt_entry_ref_less(const CustomXmpLangAltMergeRef& a,
+                                   const CustomXmpLangAltMergeRef& b) noexcept
+{
+    return a.entry < b.entry;
+}
+
+static const CustomXmpLangAltMergeRef*
+find_custom_xmp_lang_alt_entry(
+    const std::vector<CustomXmpLangAltMergeRef>& language_refs,
+    EntryId entry) noexcept
+{
+    size_t low  = 0U;
+    size_t high = language_refs.size();
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2U;
+        if (language_refs[middle].entry < entry)
+            low = middle + 1U;
+        else
+            high = middle;
+    }
+    if (low >= language_refs.size() || language_refs[low].entry != entry)
+        return nullptr;
+    return &language_refs[low];
+}
+
 static detail::XmpStructureBuildResult
-select_first_custom_xmp_roots(
-    MetaStore* store, std::span<const DcCollectionMergeScope> scopes,
-    const XmpStructureLimits& limits)
+select_first_custom_xmp_roots(MetaStore* store,
+                              std::span<const DcCollectionMergeScope> scopes,
+                              const XmpStructureLimits& limits,
+                              bool merge_custom_lang_alt)
 {
     using detail::XmpStructureBuildResult;
     using detail::XmpStructureStatus;
@@ -24420,8 +24531,14 @@ select_first_custom_xmp_roots(
                 invalid.failed_entry = static_cast<EntryId>(id);
                 return invalid;
             }
-            roots.push_back(CustomXmpRootMergeRef {
-                schema_ns, parsed.root, scope_index, invalid_scope });
+            roots.push_back(CustomXmpRootMergeRef { schema_ns,
+                                                    parsed.root,
+                                                    scope_index,
+                                                    invalid_scope,
+                                                    false,
+                                                    false,
+                                                    {},
+                                                    {} });
         }
     }
 
@@ -24464,6 +24581,107 @@ select_first_custom_xmp_roots(
         }
     }
 
+    std::vector<CustomXmpLangAltMergeRef> language_refs;
+    if (merge_custom_lang_alt) {
+        const size_t max_language_refs
+            = std::min(entries.size(),
+                       static_cast<size_t>(limits.max_nodes) * scopes.size());
+        language_refs.reserve(max_language_refs);
+        for (size_t scope_index = 0U; scope_index < scopes.size();
+             ++scope_index) {
+            for (size_t id = scopes[scope_index].begin;
+                 id < scopes[scope_index].end; ++id) {
+                const Entry& entry = entries[id];
+                std::string_view schema_ns;
+                std::string_view path;
+                if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
+                    continue;
+                const std::string_view root = custom_xmp_root_prefix(path);
+                const uint32_t root_index
+                    = find_custom_xmp_root(roots, schema_ns, root);
+                if (root_index == detail::kInvalidXmpStructureNode)
+                    continue;
+                CustomXmpRootMergeRef& ref = roots[root_index];
+                const bool deleted     = any(entry.flags, EntryFlags::Deleted);
+                const bool dirty       = any(entry.flags, EntryFlags::Dirty);
+                const bool declaration = detail::xmp_structure_is_declaration(
+                    entry);
+                if (declaration && path == ref.root) {
+                    if (deleted) {
+                        ref.lang_alt_conflict = ref.lang_alt_conflict || dirty;
+                    } else {
+                        ref.active_root_markers[scope_index] = true;
+                        ref.lang_alt_conflict
+                            = ref.lang_alt_conflict
+                              || xmp_container_kind(entry)
+                                     != XmpContainerKind::LangAlt;
+                    }
+                } else if (!deleted) {
+                    ref.active_root_members[scope_index] = true;
+                    ref.lang_alt_conflict                = ref.lang_alt_conflict
+                                            || path == ref.root;
+                }
+                if (deleted && !dirty)
+                    continue;
+                std::string_view language;
+                if (!custom_xmp_direct_lang_alt_language(path, ref.root,
+                                                         limits.max_array_index,
+                                                         &language)) {
+                    continue;
+                }
+                if (language_refs.size() >= max_language_refs) {
+                    XmpStructureBuildResult limited;
+                    limited.status       = XmpStructureStatus::LimitExceeded;
+                    limited.failed_entry = static_cast<EntryId>(id);
+                    return limited;
+                }
+                language_refs.push_back(CustomXmpLangAltMergeRef {
+                    root_index, scope_index, static_cast<EntryId>(id), language,
+                    !deleted, false });
+            }
+        }
+        for (CustomXmpRootMergeRef& ref : roots) {
+            if (ref.owner_scope == invalid_scope || ref.lang_alt_conflict
+                || !ref.active_root_markers[ref.owner_scope]) {
+                continue;
+            }
+            bool missing_provider_root = false;
+            for (size_t scope_index = 0U; scope_index < scopes.size();
+                 ++scope_index) {
+                missing_provider_root
+                    = missing_provider_root
+                      || (ref.active_root_members[scope_index]
+                          && !ref.active_root_markers[scope_index]);
+            }
+            ref.merge_lang_alt = !missing_provider_root;
+        }
+
+        std::sort(language_refs.begin(), language_refs.end(),
+                  custom_xmp_lang_alt_merge_ref_less);
+        size_t group_begin = 0U;
+        while (group_begin < language_refs.size()) {
+            size_t group_end = group_begin + 1U;
+            while (group_end < language_refs.size()
+                   && language_refs[group_end].root_index
+                          == language_refs[group_begin].root_index
+                   && detail::xmp_structure_language_equal(
+                       language_refs[group_end].language,
+                       language_refs[group_begin].language)) {
+                ++group_end;
+            }
+            const size_t winning_scope = language_refs[group_begin].scope_index;
+            for (size_t i = group_begin; i < group_end; ++i) {
+                if (language_refs[i].active
+                    && language_refs[i].scope_index != winning_scope) {
+                    language_refs[i].suppressed = true;
+                }
+            }
+            group_begin = group_end;
+        }
+        std::sort(language_refs.begin(), language_refs.end(),
+                  custom_xmp_lang_alt_entry_ref_less);
+    }
+
     size_t operation_count = 0U;
     for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
         for (size_t id = scopes[scope_index].begin;
@@ -24490,6 +24708,13 @@ select_first_custom_xmp_roots(
             const bool declaration
                 = detail::xmp_structure_is_declaration(entry);
             const bool active = !any(entry.flags, EntryFlags::Deleted);
+            if (ref.merge_lang_alt && active) {
+                const CustomXmpLangAltMergeRef* language_ref
+                    = find_custom_xmp_lang_alt_entry(language_refs,
+                                                     static_cast<EntryId>(id));
+                if (language_ref && !language_ref->suppressed)
+                    continue;
+            }
             const size_t added = (declaration ? 2U : (active ? 1U : 0U));
             if (added > std::numeric_limits<size_t>::max() - operation_count) {
                 XmpStructureBuildResult limited;
@@ -24527,11 +24752,20 @@ select_first_custom_xmp_roots(
                           : ref.owner_scope;
                 if (scope_index == selected_scope)
                     continue;
+                const bool active = !any(entry.flags, EntryFlags::Deleted);
+                if (ref.merge_lang_alt && active) {
+                    const CustomXmpLangAltMergeRef* language_ref
+                        = find_custom_xmp_lang_alt_entry(language_refs,
+                                                         static_cast<EntryId>(
+                                                             id));
+                    if (language_ref && !language_ref->suppressed)
+                        continue;
+                }
                 if (detail::xmp_structure_is_declaration(entry)) {
                     edit.set_value(static_cast<EntryId>(id), empty_value,
                                    WireType {}, 0U);
                     edit.tombstone(static_cast<EntryId>(id));
-                } else if (!any(entry.flags, EntryFlags::Deleted)) {
+                } else if (active) {
                     edit.tombstone(static_cast<EntryId>(id));
                 }
             }
@@ -24852,9 +25086,10 @@ prepare_metadata_for_target_file_impl(const char* path,
         const detail::XmpStructureBuildResult selected_custom_roots
             = select_first_custom_xmp_roots(
                 &store,
-                std::span<const DcCollectionMergeScope>(
-                    collection_scopes.data(), collection_scope_count),
-                options.prepare.xmp_structures);
+                std::span<const DcCollectionMergeScope>(collection_scopes.data(),
+                                                        collection_scope_count),
+                options.prepare.xmp_structures,
+                options.prepare.xmp_merge_custom_lang_alt);
         if (!selected_custom_roots.ok()) {
             out.prepare.status
                 = selected_custom_roots.status
@@ -28808,6 +29043,7 @@ namespace {
                                bool strip_existing_xmp) noexcept
     {
         Jp2RewritePolicy policy;
+        policy.icc = bundle.remove_existing_icc;
         for (size_t i = 0; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
             if (block.payload.empty()) {
@@ -34167,6 +34403,32 @@ namespace {
                     }
                     return true;
                 }
+                if (chunk.kind
+                        == TransferPackageChunkKind::PreparedTransferBlock
+                    && bundle.target_format == TransferTargetFormat::Jp2) {
+                    std::array<char, 4> type {};
+                    const uint64_t payload_size = block.payload.size();
+                    if (payload_size > UINT32_MAX - 8U
+                        || chunk.size != 8U + payload_size
+                        || !jp2_box_from_route(block.route, &type)) {
+                        return false;
+                    }
+                    if (relative < 4U) {
+                        const uint32_t encoded_size = static_cast<uint32_t>(
+                            chunk.size);
+                        const uint32_t shift = static_cast<uint32_t>(
+                            (3U - relative) * 8U);
+                        *value = static_cast<std::byte>(
+                            static_cast<uint8_t>(encoded_size >> shift));
+                    } else if (relative < 8U) {
+                        *value = static_cast<std::byte>(
+                            type[static_cast<size_t>(relative - 4U)]);
+                    } else {
+                        *value
+                            = block.payload[static_cast<size_t>(relative - 8U)];
+                    }
+                    return true;
+                }
                 uint8_t marker = chunk.jpeg_marker_code;
                 if (chunk.kind
                         == TransferPackageChunkKind::PreparedTransferBlock
@@ -34595,6 +34857,186 @@ namespace {
         return false;
     }
 
+    static bool package_plan_read_bmff_box(
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const PreparedTransferPackagePlan& plan, uint64_t offset,
+        uint64_t parent_end, TransferBmffBox* box) noexcept
+    {
+        if (!box || offset > parent_end || parent_end > plan.output_size
+            || parent_end - offset < 8U) {
+            return false;
+        }
+        uint64_t encoded_size = 0U;
+        uint64_t type         = 0U;
+        if (!package_plan_read_uint(input, bundle, plan, offset, 4U, true,
+                                    &encoded_size)
+            || !package_plan_read_uint(input, bundle, plan, offset + 4U, 4U,
+                                       true, &type)) {
+            return false;
+        }
+        uint64_t header_size = 8U;
+        uint64_t size        = encoded_size;
+        if (encoded_size == 1U) {
+            if (parent_end - offset < 16U
+                || !package_plan_read_uint(input, bundle, plan, offset + 8U, 8U,
+                                           true, &size)
+                || size < 16U) {
+                return false;
+            }
+            header_size = 16U;
+        } else if (encoded_size == 0U) {
+            size = parent_end - offset;
+        } else if (encoded_size < 8U) {
+            return false;
+        }
+        if (size < header_size || size > parent_end - offset) {
+            return false;
+        }
+        box->offset      = offset;
+        box->size        = size;
+        box->header_size = header_size;
+        box->type        = static_cast<uint32_t>(type);
+        box->has_uuid    = false;
+        box->uuid        = {};
+        return true;
+    }
+
+    static bool package_plan_has_primary_jp2_icc(
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const PreparedTransferPackagePlan& plan, bool* found,
+        EmitTransferResult* error) noexcept
+    {
+        if (!found || !error) {
+            return false;
+        }
+        *found = false;
+        if (plan.output_size < 12U) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared JP2 package is too small for ICC validation");
+            return false;
+        }
+
+        bool found_signature = false;
+        bool found_ftyp      = false;
+        bool found_jp2h      = false;
+        bool retained_colr   = false;
+        uint32_t scanned     = 0U;
+        uint64_t offset      = 0U;
+        while (offset < plan.output_size) {
+            if (++scanned > kMaxPrimaryIccScanItems) {
+                set_package_validation_error(
+                    error, TransferStatus::LimitExceeded,
+                    "prepared JP2 package exceeds ICC validation box limit");
+                return false;
+            }
+            TransferBmffBox box;
+            if (!package_plan_read_bmff_box(input, bundle, plan, offset,
+                                            plan.output_size, &box)) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared JP2 package has a malformed top-level box");
+                return false;
+            }
+            if (box.type == fourcc('j', 'P', ' ', ' ')) {
+                static constexpr std::array<std::byte, 4U> kSignature = {
+                    std::byte { 0x0DU },
+                    std::byte { 0x0AU },
+                    std::byte { 0x87U },
+                    std::byte { 0x0AU },
+                };
+                if (box.size != 12U) {
+                    set_package_validation_error(
+                        error, TransferStatus::Malformed,
+                        "prepared JP2 signature box is invalid");
+                    return false;
+                }
+                for (size_t i = 0U; i < kSignature.size(); ++i) {
+                    std::byte byte {};
+                    if (!package_plan_byte_at(input, bundle, plan,
+                                              box.offset + box.header_size + i,
+                                              &byte)
+                        || byte != kSignature[i]) {
+                        set_package_validation_error(
+                            error, TransferStatus::Malformed,
+                            "prepared JP2 signature payload is invalid");
+                        return false;
+                    }
+                }
+                found_signature = true;
+            } else if (box.type == fourcc('f', 't', 'y', 'p')) {
+                found_ftyp = true;
+            } else if (box.type == fourcc('j', 'p', '2', 'h')) {
+                if (found_jp2h) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared JP2 package has multiple jp2h boxes");
+                    return false;
+                }
+                found_jp2h               = true;
+                const uint64_t child_end = box.offset + box.size;
+                uint64_t child_offset    = box.offset + box.header_size;
+                while (child_offset < child_end) {
+                    if (++scanned > kMaxPrimaryIccScanItems) {
+                        set_package_validation_error(
+                            error, TransferStatus::LimitExceeded,
+                            "prepared JP2 header exceeds ICC validation box limit");
+                        return false;
+                    }
+                    TransferBmffBox child;
+                    if (!package_plan_read_bmff_box(input, bundle, plan,
+                                                    child_offset, child_end,
+                                                    &child)) {
+                        set_package_validation_error(
+                            error, TransferStatus::Malformed,
+                            "prepared JP2 header has a malformed child box");
+                        return false;
+                    }
+                    if (child.type == fourcc('c', 'o', 'l', 'r')) {
+                        if (child.size < child.header_size + 3U) {
+                            set_package_validation_error(
+                                error, TransferStatus::Malformed,
+                                "prepared JP2 colr box is truncated");
+                            return false;
+                        }
+                        std::byte method_byte {};
+                        if (!package_plan_byte_at(input, bundle, plan,
+                                                  child.offset
+                                                      + child.header_size,
+                                                  &method_byte)) {
+                            set_package_validation_error(
+                                error, TransferStatus::Malformed,
+                                "prepared JP2 colr method is unreadable");
+                            return false;
+                        }
+                        const uint8_t method = std::to_integer<uint8_t>(
+                            method_byte);
+                        if (method == 2U || method == 3U) {
+                            *found = true;
+                        } else {
+                            retained_colr = true;
+                        }
+                    }
+                    child_offset += child.size;
+                }
+            }
+            offset += box.size;
+        }
+        if (!found_signature || !found_ftyp || !found_jp2h) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared JP2 package lacks required signature, ftyp or jp2h boxes");
+            return false;
+        }
+        if (!*found && !retained_colr) {
+            set_package_validation_error(
+                error, TransferStatus::Unsupported,
+                "prepared JP2 ICC removal requires a retained non-ICC colr box");
+            return false;
+        }
+        return true;
+    }
+
     static EmitTransferResult validate_package_primary_icc_removal(
         std::span<const std::byte> input, const PreparedTransferBundle& bundle,
         const PreparedTransferPackagePlan& plan) noexcept
@@ -34616,6 +35058,9 @@ namespace {
                  || bundle.target_format == TransferTargetFormat::Webp)
                   ? package_plan_has_primary_chunk_icc(input, bundle, plan,
                                                        &found, &out)
+              : bundle.target_format == TransferTargetFormat::Jp2
+                  ? package_plan_has_primary_jp2_icc(input, bundle, plan,
+                                                     &found, &out)
                   : false;
         if (!valid) {
             if (out.status == TransferStatus::Ok) {
@@ -37159,7 +37604,7 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
     const Jp2RewritePolicy policy
         = collect_jp2_rewrite_policy(bundle, strip_existing_xmp);
     uint32_t icc_block_index = 0xFFFFFFFFU;
-    if (policy.icc
+    if (policy.icc && !bundle.remove_existing_icc
         && !find_jp2_rewrite_icc_block_index(bundle, &icc_block_index, &out)) {
         return out;
     }
@@ -37299,7 +37744,8 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
                                     terminal_source_box.size);
     }
 
-    if (emitted_updates == 0U && removed_boxes == 0U) {
+    if (emitted_updates == 0U && removed_boxes == 0U
+        && !bundle.remove_existing_icc) {
         out.status  = TransferStatus::InvalidArgument;
         out.code    = EmitTransferCode::InvalidArgument;
         out.errors  = 1U;
@@ -37382,7 +37828,8 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
         out->message = "jp2 header box is malformed";
         return false;
     }
-    if (icc_block_index >= bundle.blocks.size()) {
+    const bool remove_icc = bundle.remove_existing_icc;
+    if (!remove_icc && icc_block_index >= bundle.blocks.size()) {
         out->status  = TransferStatus::InvalidArgument;
         out->code    = EmitTransferCode::InvalidArgument;
         out->errors  = 1U;
@@ -37390,8 +37837,9 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
         return false;
     }
 
-    const PreparedTransferBlock& icc_block = bundle.blocks[icc_block_index];
-    if (icc_block.route != "jp2:box-jp2h-colr") {
+    const PreparedTransferBlock* icc_block
+        = remove_icc ? nullptr : &bundle.blocks[icc_block_index];
+    if (icc_block && icc_block->route != "jp2:box-jp2h-colr") {
         out->status  = TransferStatus::InvalidArgument;
         out->code    = EmitTransferCode::UnsupportedRoute;
         out->errors  = 1U;
@@ -37402,12 +37850,22 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
     const uint64_t payload_begin = jp2h_box.offset + jp2h_box.header_size;
     const uint64_t payload_end   = jp2h_box.offset + jp2h_box.size;
     std::vector<std::byte> rebuilt_payload;
-    rebuilt_payload.reserve(static_cast<size_t>(
-        jp2h_box.size - jp2h_box.header_size + icc_block.payload.size()));
+    rebuilt_payload.reserve(
+        static_cast<size_t>(jp2h_box.size - jp2h_box.header_size
+                            + (icc_block ? icc_block->payload.size() : 0U)));
 
     bool inserted_icc  = false;
+    bool retained_colr   = false;
+    uint32_t child_count = 0U;
     uint64_t child_off = payload_begin;
     while (child_off < payload_end) {
+        if (++child_count > kMaxPrimaryIccScanItems) {
+            out->status  = TransferStatus::LimitExceeded;
+            out->code    = EmitTransferCode::InvalidPayload;
+            out->errors  = 1U;
+            out->message = "jp2 header exceeds ICC removal child-box limit";
+            return false;
+        }
         TransferBmffBox child;
         if (!parse_transfer_bmff_box(input_jp2, child_off, payload_end,
                                      &child)) {
@@ -37419,11 +37877,34 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
         }
 
         if (child.type == fourcc('c', 'o', 'l', 'r')) {
-            if (!inserted_icc) {
+            if (child.size < child.header_size + 3U) {
+                out->status  = TransferStatus::Malformed;
+                out->code    = EmitTransferCode::InvalidPayload;
+                out->errors  = 1U;
+                out->message = "jp2 colr box is truncated";
+                return false;
+            }
+            const uint8_t method = std::to_integer<uint8_t>(
+                input_jp2[static_cast<size_t>(child.offset + child.header_size)]);
+            if (remove_icc && (method == 2U || method == 3U)) {
+                // Drop only ICC-bearing colour specifications. A distinct
+                // enumerated or otherwise non-ICC colour specification must
+                // remain so removal cannot create an invalid jp2h.
+            } else if (icc_block && !inserted_icc) {
                 rebuilt_payload.insert(rebuilt_payload.end(),
-                                       icc_block.payload.begin(),
-                                       icc_block.payload.end());
+                                       icc_block->payload.begin(),
+                                       icc_block->payload.end());
                 inserted_icc = true;
+                retained_colr = true;
+            } else if (remove_icc) {
+                rebuilt_payload.insert(rebuilt_payload.end(),
+                                       input_jp2.begin()
+                                           + static_cast<std::ptrdiff_t>(
+                                               child.offset),
+                                       input_jp2.begin()
+                                           + static_cast<std::ptrdiff_t>(
+                                               child.offset + child.size));
+                retained_colr = true;
             }
         } else {
             rebuilt_payload.insert(
@@ -37439,9 +37920,17 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
         child_off += child.size;
     }
 
-    if (!inserted_icc) {
-        rebuilt_payload.insert(rebuilt_payload.end(), icc_block.payload.begin(),
-                               icc_block.payload.end());
+    if (remove_icc && !retained_colr) {
+        out->status  = TransferStatus::Unsupported;
+        out->code    = EmitTransferCode::UnsupportedRoute;
+        out->errors  = 1U;
+        out->message = "jp2 ICC removal requires a retained non-ICC colr box";
+        return false;
+    }
+    if (icc_block && !inserted_icc) {
+        rebuilt_payload.insert(rebuilt_payload.end(),
+                               icc_block->payload.begin(),
+                               icc_block->payload.end());
     }
 
     return serialize_jxl_box({ 'j', 'p', '2', 'h' },
@@ -39374,7 +39863,8 @@ namespace {
                         &store,
                         std::span<const DcCollectionMergeScope>(
                             collection_scopes.data(), collection_scope_count),
-                        options.prepare.xmp_structures);
+                        options.prepare.xmp_structures,
+                        options.prepare.xmp_merge_custom_lang_alt);
                 if (!selected_custom_roots.ok()) {
                     out.prepared.prepare.status
                         = selected_custom_roots.status
