@@ -2732,7 +2732,8 @@ make_bmff_foreign_meta_iinf_v2_target()
 static std::vector<std::byte>
 make_bmff_foreign_file_offset_meta_box(uint32_t image_payload_offset,
                                        bool include_iprp         = false,
-                                       bool include_existing_icc = false)
+                                       bool include_existing_icc = false,
+                                       bool include_nclx         = false)
 {
     std::vector<std::byte> pitm_payload;
     append_bmff_fullbox_header(&pitm_payload, 0U);
@@ -2809,6 +2810,20 @@ make_bmff_foreign_file_offset_meta_box(uint32_t image_payload_offset,
             ipco_payload.insert(ipco_payload.end(), old_icc_box.begin(),
                                 old_icc_box.end());
         }
+        if (include_nclx) {
+            std::vector<std::byte> nclx_payload;
+            append_fourcc(&nclx_payload, openmeta::fourcc('n', 'c', 'l', 'x'));
+            append_u16be(&nclx_payload, 1U);
+            append_u16be(&nclx_payload, 13U);
+            append_u16be(&nclx_payload, 1U);
+            nclx_payload.push_back(std::byte { 0x80U });
+            std::vector<std::byte> nclx_box;
+            append_bmff_box(&nclx_box, openmeta::fourcc('c', 'o', 'l', 'r'),
+                            std::span<const std::byte>(nclx_payload.data(),
+                                                       nclx_payload.size()));
+            ipco_payload.insert(ipco_payload.end(), nclx_box.begin(),
+                                nclx_box.end());
+        }
         append_bmff_box(&ipco_box, openmeta::fourcc('i', 'p', 'c', 'o'),
                         std::span<const std::byte>(ipco_payload.data(),
                                                    ipco_payload.size()));
@@ -2817,11 +2832,17 @@ make_bmff_foreign_file_offset_meta_box(uint32_t image_payload_offset,
         append_bmff_fullbox_header(&ipma_payload, 0U);
         append_u32be(&ipma_payload, 1U);
         append_u16be(&ipma_payload, 1U);
-        ipma_payload.push_back(include_existing_icc ? std::byte { 0x02 }
-                                                    : std::byte { 0x01 });
+        const uint8_t association_count = static_cast<uint8_t>(
+            1U + static_cast<uint8_t>(include_existing_icc)
+            + static_cast<uint8_t>(include_nclx));
+        ipma_payload.push_back(static_cast<std::byte>(association_count));
         ipma_payload.push_back(std::byte { 0x01 });
         if (include_existing_icc) {
             ipma_payload.push_back(std::byte { 0x02 });
+        }
+        if (include_nclx) {
+            ipma_payload.push_back(include_existing_icc ? std::byte { 0x03 }
+                                                        : std::byte { 0x02 });
         }
         std::vector<std::byte> ipma_box;
         append_bmff_box(&ipma_box, openmeta::fourcc('i', 'p', 'm', 'a'),
@@ -2856,7 +2877,7 @@ make_bmff_foreign_file_offset_meta_box(uint32_t image_payload_offset,
 }
 
 static std::vector<std::byte>
-make_bmff_foreign_meta_before_mdat_target()
+make_bmff_foreign_meta_before_mdat_target(bool include_existing_icc = false)
 {
     const std::array<uint32_t, 2> compat = {
         openmeta::fourcc('m', 'i', 'f', '1'),
@@ -2875,10 +2896,13 @@ make_bmff_foreign_meta_before_mdat_target()
                                                ftyp_payload.size()));
 
     std::vector<std::byte> meta_box = make_bmff_foreign_file_offset_meta_box(
-        0U);
+        0U, include_existing_icc, include_existing_icc, include_existing_icc);
     const uint32_t mdat_payload_offset = static_cast<uint32_t>(
         ftyp_box.size() + meta_box.size() + 8U);
-    meta_box = make_bmff_foreign_file_offset_meta_box(mdat_payload_offset);
+    meta_box = make_bmff_foreign_file_offset_meta_box(mdat_payload_offset,
+                                                      include_existing_icc,
+                                                      include_existing_icc,
+                                                      include_existing_icc);
 
     static const std::array<std::byte, 4> kMediaData = {
         std::byte { 0xAA },
@@ -2909,18 +2933,31 @@ make_bmff_foreign_meta_existing_ipma_target()
 }
 
 static std::vector<std::byte>
-make_bmff_foreign_meta_existing_icc_property_target()
+make_bmff_foreign_meta_existing_icc_property_target(
+    bool include_nclx = false, openmeta::TransferTargetFormat target
+                               = openmeta::TransferTargetFormat::Heif)
 {
-    std::vector<std::byte> out = make_minimal_bmff_file();
+    std::vector<std::byte> out;
+    if (target == openmeta::TransferTargetFormat::Avif) {
+        const std::array<uint32_t, 2U> compatible = {
+            openmeta::fourcc('m', 'i', 'f', '1'),
+            openmeta::fourcc('a', 'v', 'i', 'f'),
+        };
+        out = make_minimal_bmff_file(
+            openmeta::fourcc('a', 'v', 'i', 'f'),
+            std::span<const uint32_t>(compatible.data(), compatible.size()));
+    } else {
+        out = make_minimal_bmff_file();
+    }
     std::vector<std::byte> meta_box
-        = make_bmff_foreign_file_offset_meta_box(0U, true, true);
+        = make_bmff_foreign_file_offset_meta_box(0U, true, true, include_nclx);
     out.insert(out.end(), meta_box.begin(), meta_box.end());
     return out;
 }
 
 static std::vector<std::byte>
 make_bmff_foreign_meta_multi_item_existing_icc_property_target(
-    bool mark_icc_essential)
+    bool mark_icc_essential, bool share_icc = true)
 {
     std::vector<std::byte> out = make_minimal_bmff_file();
 
@@ -3001,9 +3038,11 @@ make_bmff_foreign_meta_multi_item_existing_icc_property_target(
     ipma_payload.push_back(mark_icc_essential ? std::byte { 0x82 }
                                               : std::byte { 0x02 });
     append_u16be(&ipma_payload, 2U);
-    ipma_payload.push_back(std::byte { 0x01 });
-    ipma_payload.push_back(mark_icc_essential ? std::byte { 0x82 }
-                                              : std::byte { 0x02 });
+    ipma_payload.push_back(share_icc ? std::byte { 0x01 } : std::byte { 0x00 });
+    if (share_icc) {
+        ipma_payload.push_back(mark_icc_essential ? std::byte { 0x82 }
+                                                  : std::byte { 0x02 });
+    }
     std::vector<std::byte> ipma_box;
     append_bmff_box(&ipma_box, openmeta::fourcc('i', 'p', 'm', 'a'),
                     std::span<const std::byte>(ipma_payload.data(),
@@ -60495,6 +60534,109 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
+     ExecutePreparedTransferBmffEditRemovesUnsharedPrimaryIccProperty)
+{
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format       = openmeta::TransferTargetFormat::Heif;
+    bundle.remove_existing_icc = true;
+
+    const std::vector<std::byte> input
+        = make_bmff_foreign_meta_existing_icc_property_target();
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const openmeta::ExecutePreparedTransferResult result
+        = openmeta::execute_prepared_transfer(
+            &bundle, std::span<const std::byte>(input.data(), input.size()),
+            options);
+    ASSERT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok)
+        << result.edit_plan_message;
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok)
+        << result.edit_apply.message;
+
+    const std::span<const std::byte> edited(result.edited_output.data(),
+                                            result.edited_output.size());
+    EXPECT_EQ(payload_ascii_count(edited, "colr"), 0U);
+    EXPECT_TRUE(payload_contains_ascii(edited, "ispe"));
+    uint32_t association_count = 0U;
+    uint32_t property_count    = 0U;
+    ASSERT_TRUE(read_test_bmff_ipma_item_property_count(edited, 1U, 1U,
+                                                        &association_count,
+                                                        &property_count));
+    EXPECT_EQ(association_count, 1U);
+    EXPECT_EQ(property_count, 1U);
+
+    size_t input_mdat_offset  = 0U;
+    size_t input_mdat_size    = 0U;
+    size_t output_mdat_offset = 0U;
+    size_t output_mdat_size   = 0U;
+    ASSERT_TRUE(
+        find_top_level_bmff_box(std::span<const std::byte>(input.data(),
+                                                           input.size()),
+                                openmeta::fourcc('m', 'd', 'a', 't'),
+                                &input_mdat_offset, &input_mdat_size));
+    ASSERT_TRUE(
+        find_top_level_bmff_box(edited, openmeta::fourcc('m', 'd', 'a', 't'),
+                                &output_mdat_offset, &output_mdat_size));
+    ASSERT_EQ(output_mdat_size, input_mdat_size);
+    EXPECT_EQ(std::memcmp(input.data() + input_mdat_offset,
+                          edited.data() + output_mdat_offset, input_mdat_size),
+              0);
+
+    openmeta::PreparedTransferBundle no_op_bundle = bundle;
+    const openmeta::ExecutePreparedTransferResult no_op
+        = openmeta::execute_prepared_transfer(&no_op_bundle, edited, options);
+    ASSERT_EQ(no_op.edit_plan_status, openmeta::TransferStatus::Ok)
+        << no_op.edit_plan_message;
+    ASSERT_EQ(no_op.edit_apply.status, openmeta::TransferStatus::Ok)
+        << no_op.edit_apply.message;
+    EXPECT_EQ(no_op.edited_output, result.edited_output);
+
+    openmeta::PreparedTransferPackageBatch batch;
+    ASSERT_EQ(openmeta::build_executed_transfer_package_batch(
+                  std::span<const std::byte>(input.data(), input.size()),
+                  bundle, result, &batch)
+                  .status,
+              openmeta::TransferStatus::Ok);
+    std::vector<std::byte> serialized_batch;
+    ASSERT_EQ(openmeta::serialize_prepared_transfer_package_batch(
+                  batch, &serialized_batch)
+                  .status,
+              openmeta::TransferStatus::Ok);
+    openmeta::PreparedTransferPackageBatch replay_batch;
+    ASSERT_EQ(openmeta::deserialize_prepared_transfer_package_batch(
+                  std::span<const std::byte>(serialized_batch.data(),
+                                             serialized_batch.size()),
+                  &replay_batch)
+                  .status,
+              openmeta::TransferStatus::Ok);
+    BufferByteWriter replay_writer;
+    ASSERT_EQ(openmeta::write_prepared_transfer_package_batch(replay_batch,
+                                                              replay_writer)
+                  .status,
+              openmeta::TransferStatus::Ok);
+    EXPECT_EQ(replay_writer.out, result.edited_output);
+
+    openmeta::PreparedTransferPackagePlan full_source_plan;
+    full_source_plan.contract_version = bundle.contract_version;
+    full_source_plan.target_format    = bundle.target_format;
+    full_source_plan.input_size       = input.size();
+    full_source_plan.output_size      = input.size();
+    openmeta::PreparedTransferPackageChunk source_chunk;
+    source_chunk.output_offset = 0U;
+    source_chunk.source_offset = 0U;
+    source_chunk.size          = input.size();
+    full_source_plan.chunks.push_back(source_chunk);
+    BufferByteWriter forbidden_writer;
+    EXPECT_NE(openmeta::write_prepared_transfer_package(
+                  std::span<const std::byte>(input.data(), input.size()),
+                  bundle, full_source_plan, forbidden_writer)
+                  .status,
+              openmeta::TransferStatus::Ok);
+    EXPECT_EQ(forbidden_writer.writes, 0U);
+}
+
+TEST(MetadataTransferApi,
      ExecutePreparedTransferBmffEditPreservesEssentialIccAssociations)
 {
     openmeta::PreparedTransferBundle bundle;
@@ -60542,6 +60684,407 @@ TEST(MetadataTransferApi,
     EXPECT_EQ(association_count, 1U);
     EXPECT_EQ(property_count, 1U);
     EXPECT_EQ(essential_count, 1U);
+}
+
+TEST(MetadataTransferApi,
+     ExecutePreparedTransferBmffRemovalKeepsSharedEssentialIccForAuxiliaryItem)
+{
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format       = openmeta::TransferTargetFormat::Heif;
+    bundle.remove_existing_icc = true;
+
+    const std::vector<std::byte> input
+        = make_bmff_foreign_meta_multi_item_existing_icc_property_target(true,
+                                                                         true);
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const openmeta::ExecutePreparedTransferResult result
+        = openmeta::execute_prepared_transfer(
+            &bundle, std::span<const std::byte>(input.data(), input.size()),
+            options);
+    ASSERT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok)
+        << result.edit_plan_message;
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok)
+        << result.edit_apply.message;
+
+    const std::span<const std::byte> edited(result.edited_output.data(),
+                                            result.edited_output.size());
+    EXPECT_EQ(payload_ascii_count(edited, "colr"), 1U);
+    EXPECT_EQ(payload_ascii_count(edited, "OLD!"), 1U);
+    uint32_t association_count = 0U;
+    uint32_t property_count    = 0U;
+    uint32_t essential_count   = 0U;
+    ASSERT_TRUE(read_test_bmff_ipma_item_property_stats(
+        edited, 1U, 2U, &association_count, &property_count, &essential_count));
+    EXPECT_EQ(association_count, 1U);
+    EXPECT_EQ(property_count, 0U);
+    EXPECT_EQ(essential_count, 0U);
+    ASSERT_TRUE(read_test_bmff_ipma_item_property_stats(
+        edited, 2U, 2U, &association_count, &property_count, &essential_count));
+    EXPECT_EQ(association_count, 1U);
+    EXPECT_EQ(property_count, 1U);
+    EXPECT_EQ(essential_count, 1U);
+
+    size_t input_idat_offset  = 0U;
+    size_t input_idat_size    = 0U;
+    size_t output_idat_offset = 0U;
+    size_t output_idat_size   = 0U;
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(
+        std::span<const std::byte>(input.data(), input.size()),
+        openmeta::fourcc('i', 'd', 'a', 't'), &input_idat_offset,
+        &input_idat_size));
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(
+        edited, openmeta::fourcc('i', 'd', 'a', 't'), &output_idat_offset,
+        &output_idat_size));
+    ASSERT_EQ(output_idat_size, input_idat_size);
+    EXPECT_EQ(std::memcmp(input.data() + input_idat_offset,
+                          edited.data() + output_idat_offset, input_idat_size),
+              0);
+}
+
+TEST(MetadataTransferApi,
+     ExecutePreparedTransferAvifRemovalRetainsAndRemapsNclx)
+{
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format       = openmeta::TransferTargetFormat::Avif;
+    bundle.remove_existing_icc = true;
+
+    const std::vector<std::byte> input
+        = make_bmff_foreign_meta_existing_icc_property_target(
+            true, openmeta::TransferTargetFormat::Avif);
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const openmeta::ExecutePreparedTransferResult result
+        = openmeta::execute_prepared_transfer(
+            &bundle, std::span<const std::byte>(input.data(), input.size()),
+            options);
+    ASSERT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok)
+        << result.edit_plan_message;
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok)
+        << result.edit_apply.message;
+
+    const std::span<const std::byte> edited(result.edited_output.data(),
+                                            result.edited_output.size());
+    EXPECT_EQ(payload_ascii_count(edited, "OLD!"), 0U);
+    EXPECT_EQ(payload_ascii_count(edited, "nclx"), 1U);
+    EXPECT_EQ(payload_ascii_count(edited, "colr"), 1U);
+    uint32_t association_count = 0U;
+    uint32_t property_count    = 0U;
+    uint32_t essential_count   = 0U;
+    ASSERT_TRUE(read_test_bmff_ipma_item_property_stats(
+        edited, 1U, 2U, &association_count, &property_count, &essential_count));
+    EXPECT_EQ(association_count, 2U);
+    EXPECT_EQ(property_count, 1U);
+
+    size_t input_ipco_offset  = 0U;
+    size_t input_ipco_size    = 0U;
+    size_t output_ipco_offset = 0U;
+    size_t output_ipco_size   = 0U;
+    ASSERT_TRUE(find_top_level_bmff_meta_iprp_child_box(
+        std::span<const std::byte>(input.data(), input.size()),
+        openmeta::fourcc('i', 'p', 'c', 'o'), &input_ipco_offset,
+        &input_ipco_size));
+    ASSERT_TRUE(find_top_level_bmff_meta_iprp_child_box(
+        edited, openmeta::fourcc('i', 'p', 'c', 'o'), &output_ipco_offset,
+        &output_ipco_size));
+    size_t input_icc_property_offset = 0U;
+    size_t input_icc_property_size   = 0U;
+    ASSERT_TRUE(find_test_bmff_child_box(
+        std::span<const std::byte>(input.data(), input.size()),
+        input_ipco_offset + 8U, input_ipco_offset + input_ipco_size,
+        openmeta::fourcc('c', 'o', 'l', 'r'), &input_icc_property_offset,
+        &input_icc_property_size));
+    size_t input_nclx_property_offset = 0U;
+    size_t input_nclx_property_size   = 0U;
+    ASSERT_TRUE(find_test_bmff_child_box(
+        std::span<const std::byte>(input.data(), input.size()),
+        input_icc_property_offset + input_icc_property_size,
+        input_ipco_offset + input_ipco_size,
+        openmeta::fourcc('c', 'o', 'l', 'r'), &input_nclx_property_offset,
+        &input_nclx_property_size));
+    size_t output_nclx_property_offset = 0U;
+    size_t output_nclx_property_size   = 0U;
+    ASSERT_TRUE(find_test_bmff_child_box(edited, output_ipco_offset + 8U,
+                                         output_ipco_offset + output_ipco_size,
+                                         openmeta::fourcc('c', 'o', 'l', 'r'),
+                                         &output_nclx_property_offset,
+                                         &output_nclx_property_size));
+    ASSERT_EQ(output_nclx_property_size, input_nclx_property_size);
+    EXPECT_EQ(std::memcmp(input.data() + input_nclx_property_offset,
+                          edited.data() + output_nclx_property_offset,
+                          input_nclx_property_size),
+              0);
+
+    openmeta::PreparedTransferBundle mismatched_bundle = bundle;
+    const std::vector<std::byte> heif_input
+        = make_bmff_foreign_meta_existing_icc_property_target();
+    const openmeta::ExecutePreparedTransferResult mismatched
+        = openmeta::execute_prepared_transfer(
+            &mismatched_bundle,
+            std::span<const std::byte>(heif_input.data(), heif_input.size()),
+            options);
+    EXPECT_NE(mismatched.edit_plan_status, openmeta::TransferStatus::Ok);
+    EXPECT_TRUE(mismatched.edited_output.empty());
+}
+
+TEST(MetadataTransferApi,
+     ExecutePreparedTransferBmffRemovalRebasesPrimaryIlocAndPreservesMedia)
+{
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format       = openmeta::TransferTargetFormat::Heif;
+    bundle.remove_existing_icc = true;
+    const std::vector<std::byte> input
+        = make_bmff_foreign_meta_before_mdat_target(true);
+
+    size_t input_mdat_offset = 0U;
+    size_t input_mdat_size   = 0U;
+    ASSERT_TRUE(
+        find_top_level_bmff_box(std::span<const std::byte>(input.data(),
+                                                           input.size()),
+                                openmeta::fourcc('m', 'd', 'a', 't'),
+                                &input_mdat_offset, &input_mdat_size));
+    uint32_t input_iloc_offset = 0U;
+    ASSERT_TRUE(read_test_bmff_primary_iloc_extent_offset(
+        std::span<const std::byte>(input.data(), input.size()),
+        &input_iloc_offset));
+    ASSERT_EQ(input_iloc_offset, input_mdat_offset + 8U);
+
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const openmeta::ExecutePreparedTransferResult result
+        = openmeta::execute_prepared_transfer(
+            &bundle, std::span<const std::byte>(input.data(), input.size()),
+            options);
+    ASSERT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok)
+        << result.edit_plan_message;
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok)
+        << result.edit_apply.message;
+
+    const std::span<const std::byte> edited(result.edited_output.data(),
+                                            result.edited_output.size());
+    EXPECT_EQ(payload_ascii_count(edited, "OLD!"), 0U);
+    EXPECT_EQ(payload_ascii_count(edited, "nclx"), 1U);
+    size_t output_mdat_offset = 0U;
+    size_t output_mdat_size   = 0U;
+    ASSERT_TRUE(
+        find_top_level_bmff_box(edited, openmeta::fourcc('m', 'd', 'a', 't'),
+                                &output_mdat_offset, &output_mdat_size));
+    ASSERT_EQ(output_mdat_size, input_mdat_size);
+    EXPECT_EQ(std::memcmp(input.data() + input_mdat_offset,
+                          edited.data() + output_mdat_offset, input_mdat_size),
+              0);
+    uint32_t output_iloc_offset = 0U;
+    ASSERT_TRUE(
+        read_test_bmff_primary_iloc_extent_offset(edited, &output_iloc_offset));
+    EXPECT_EQ(output_iloc_offset, output_mdat_offset + 8U);
+    EXPECT_LT(output_iloc_offset, input_iloc_offset);
+}
+
+TEST(MetadataTransferApi, ExecutePreparedTransferBmffRemovalWithoutIccIsNoOp)
+{
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format       = openmeta::TransferTargetFormat::Heif;
+    bundle.remove_existing_icc = true;
+    const std::vector<std::byte> input
+        = make_bmff_foreign_meta_existing_ipma_target();
+
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const openmeta::ExecutePreparedTransferResult result
+        = openmeta::execute_prepared_transfer(
+            &bundle, std::span<const std::byte>(input.data(), input.size()),
+            options);
+    ASSERT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok)
+        << result.edit_plan_message;
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok)
+        << result.edit_apply.message;
+    EXPECT_EQ(result.edited_output, input);
+}
+
+TEST(MetadataTransferApi,
+     ExecutePreparedTransferRejectsMalformedAmbiguousOrNonStillIccTargets)
+{
+    struct Case final {
+        const char* label = nullptr;
+        openmeta::TransferTargetFormat target
+            = openmeta::TransferTargetFormat::Heif;
+        std::vector<std::byte> input;
+    };
+    std::vector<Case> cases;
+
+    Case malformed_association;
+    malformed_association.label = "out-of-range primary association";
+    malformed_association.input
+        = make_bmff_foreign_meta_existing_icc_property_target();
+    ASSERT_TRUE(patch_top_level_bmff_meta_ipma_first_association(
+        &malformed_association.input, 4U));
+    cases.push_back(std::move(malformed_association));
+
+    Case duplicate_meta;
+    duplicate_meta.label = "additional foreign meta box";
+    duplicate_meta.input = make_bmff_foreign_meta_existing_icc_property_target();
+    size_t duplicate_meta_offset = 0U;
+    size_t duplicate_meta_size   = 0U;
+    ASSERT_TRUE(find_top_level_bmff_box(
+        std::span<const std::byte>(duplicate_meta.input.data(),
+                                   duplicate_meta.input.size()),
+        openmeta::fourcc('m', 'e', 't', 'a'), &duplicate_meta_offset,
+        &duplicate_meta_size));
+    const std::vector<std::byte> extra_meta(
+        duplicate_meta.input.begin()
+            + static_cast<std::ptrdiff_t>(duplicate_meta_offset),
+        duplicate_meta.input.begin()
+            + static_cast<std::ptrdiff_t>(duplicate_meta_offset
+                                          + duplicate_meta_size));
+    duplicate_meta.input.insert(duplicate_meta.input.end(), extra_meta.begin(),
+                                extra_meta.end());
+    cases.push_back(std::move(duplicate_meta));
+
+    Case timed_movie;
+    timed_movie.label = "movie box in still-image target";
+    timed_movie.input = make_bmff_foreign_meta_existing_icc_property_target();
+    append_bmff_box(&timed_movie.input, openmeta::fourcc('m', 'o', 'o', 'v'),
+                    std::span<const std::byte> {});
+    cases.push_back(std::move(timed_movie));
+
+    Case wrong_target;
+    wrong_target.label  = "HEIF file requested as AVIF";
+    wrong_target.target = openmeta::TransferTargetFormat::Avif;
+    wrong_target.input  = make_bmff_foreign_meta_existing_icc_property_target();
+    cases.push_back(std::move(wrong_target));
+
+    Case sequence_brand;
+    sequence_brand.label  = "AVIF sequence brand";
+    sequence_brand.target = openmeta::TransferTargetFormat::Avif;
+    const std::array<uint32_t, 3U> sequence_compatible = {
+        openmeta::fourcc('m', 'i', 'f', '1'),
+        openmeta::fourcc('a', 'v', 'i', 'f'),
+        openmeta::fourcc('a', 'v', 'i', 's'),
+    };
+    sequence_brand.input = make_minimal_bmff_file(
+        openmeta::fourcc('a', 'v', 'i', 'f'),
+        std::span<const uint32_t>(sequence_compatible.data(),
+                                  sequence_compatible.size()));
+    const std::vector<std::byte> sequence_meta
+        = make_bmff_foreign_file_offset_meta_box(0U, true, true);
+    sequence_brand.input.insert(sequence_brand.input.end(),
+                                sequence_meta.begin(), sequence_meta.end());
+    cases.push_back(std::move(sequence_brand));
+
+    openmeta::PreparedTransferBundle marker_bundle;
+    marker_bundle.target_format = openmeta::TransferTargetFormat::Heif;
+    openmeta::PreparedTransferBlock exif;
+    exif.route   = "bmff:item-exif";
+    exif.payload = make_test_bmff_exif_item_payload();
+    marker_bundle.blocks.push_back(exif);
+    const std::vector<std::byte> marker_seed = make_minimal_bmff_file();
+    openmeta::ExecutePreparedTransferOptions marker_options;
+    marker_options.edit_requested = true;
+    marker_options.edit_apply     = true;
+    const openmeta::ExecutePreparedTransferResult marker_result
+        = openmeta::execute_prepared_transfer(
+            &marker_bundle,
+            std::span<const std::byte>(marker_seed.data(), marker_seed.size()),
+            marker_options);
+    ASSERT_EQ(marker_result.edit_plan_status, openmeta::TransferStatus::Ok)
+        << marker_result.edit_plan_message;
+    size_t marker_meta_offset = 0U;
+    size_t marker_meta_size   = 0U;
+    ASSERT_TRUE(find_top_level_bmff_box(
+        std::span<const std::byte>(marker_result.edited_output.data(),
+                                   marker_result.edited_output.size()),
+        openmeta::fourcc('m', 'e', 't', 'a'), &marker_meta_offset,
+        &marker_meta_size));
+    const std::vector<std::byte> marked_meta(
+        marker_result.edited_output.begin()
+            + static_cast<std::ptrdiff_t>(marker_meta_offset),
+        marker_result.edited_output.begin()
+            + static_cast<std::ptrdiff_t>(marker_meta_offset
+                                          + marker_meta_size));
+    ASSERT_TRUE(
+        payload_contains_ascii(std::span<const std::byte>(marked_meta.data(),
+                                                          marked_meta.size()),
+                               "OpenMetaBmffMeta"));
+    Case marked_meta_competitor;
+    marked_meta_competitor.label = "additional marked OpenMeta meta box";
+    marked_meta_competitor.input
+        = make_bmff_foreign_meta_existing_icc_property_target();
+    marked_meta_competitor.input.insert(marked_meta_competitor.input.end(),
+                                        marked_meta.begin(), marked_meta.end());
+    cases.push_back(std::move(marked_meta_competitor));
+
+    for (size_t i = 0U; i < cases.size(); ++i) {
+        SCOPED_TRACE(cases[i].label);
+        openmeta::PreparedTransferBundle bundle;
+        bundle.target_format       = cases[i].target;
+        bundle.remove_existing_icc = true;
+        openmeta::ExecutePreparedTransferOptions options;
+        options.edit_requested = true;
+        options.edit_apply     = true;
+        const openmeta::ExecutePreparedTransferResult result
+            = openmeta::execute_prepared_transfer(
+                &bundle,
+                std::span<const std::byte>(cases[i].input.data(),
+                                           cases[i].input.size()),
+                options);
+        EXPECT_NE(result.edit_plan_status, openmeta::TransferStatus::Ok);
+        EXPECT_TRUE(result.edited_output.empty());
+    }
+}
+
+TEST(MetadataTransferApi,
+     WritePreparedTransferPackageRejectsChangedPrimaryForIccRemoval)
+{
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format       = openmeta::TransferTargetFormat::Heif;
+    bundle.remove_existing_icc = true;
+    const std::vector<std::byte> input
+        = make_bmff_foreign_meta_multi_item_existing_icc_property_target(false,
+                                                                         false);
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const openmeta::ExecutePreparedTransferResult result
+        = openmeta::execute_prepared_transfer(
+            &bundle, std::span<const std::byte>(input.data(), input.size()),
+            options);
+    ASSERT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok)
+        << result.edit_plan_message;
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok)
+        << result.edit_apply.message;
+
+    std::vector<std::byte> changed_output = result.edited_output;
+    size_t pitm_offset                    = 0U;
+    size_t pitm_size                      = 0U;
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(
+        std::span<const std::byte>(changed_output.data(), changed_output.size()),
+        openmeta::fourcc('p', 'i', 't', 'm'), &pitm_offset, &pitm_size));
+    ASSERT_GE(pitm_size, 14U);
+    ASSERT_TRUE(write_test_u_nbe(&changed_output, pitm_offset + 12U, 2U, 2U));
+
+    openmeta::PreparedTransferPackagePlan plan;
+    plan.contract_version = bundle.contract_version;
+    plan.target_format    = bundle.target_format;
+    plan.input_size       = input.size();
+    plan.output_size      = changed_output.size();
+    openmeta::PreparedTransferPackageChunk inline_chunk;
+    inline_chunk.kind = openmeta::TransferPackageChunkKind::InlineBytes;
+    inline_chunk.output_offset = 0U;
+    inline_chunk.size          = changed_output.size();
+    inline_chunk.inline_bytes  = changed_output;
+    plan.chunks.push_back(std::move(inline_chunk));
+
+    BufferByteWriter forbidden_writer;
+    EXPECT_NE(openmeta::write_prepared_transfer_package(
+                  std::span<const std::byte>(input.data(), input.size()),
+                  bundle, plan, forbidden_writer)
+                  .status,
+              openmeta::TransferStatus::Ok);
+    EXPECT_EQ(forbidden_writer.writes, 0U);
 }
 
 TEST(MetadataTransferApi,

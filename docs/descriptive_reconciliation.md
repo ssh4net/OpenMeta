@@ -1,5 +1,29 @@
 # Descriptive metadata reconciliation
 
+## Use the selected XMP default during transfer
+
+Set `PrepareTransferRequest::xmp_sync_descriptive_to_native` in the C++ file
+or snapshot transfer options to synchronize the selected XMP default language
+for `dc:title`, `dc:description`, and `dc:rights` with their native mappings.
+The existing source, destination-embedded, and destination-sidecar precedence
+chooses the authoritative provider. Non-default languages remain in XMP.
+
+Title maps to IPTC ObjectName. Description maps to IPTC CaptionAbstract and
+EXIF ImageDescription. Rights maps to IPTC CopyrightNotice and EXIF Copyright.
+The option defaults to false. Direct store preparation treats its input as one
+provider. The selected default uses ASCII case-insensitive language matching.
+A winning dirty deletion propagates through the participating native mappings.
+IPTC deletion applies to mapped datasets in the prepared source. Editing
+target-only IPTC datasets requires an explicit native edit. Omission and
+localized alternatives supply no native authority. TIFF-family writers use
+per-tag EXIF removals. Other targets require a prepared replacement EXIF
+carrier when applying an EXIF deletion.
+
+Native participation follows the target's supported carriers and the request's
+EXIF/IPTC inclusion settings. Reconciliation errors stop preparation. See
+[XMP synchronization policy](xmp_sync_policy.md) for the carrier selection
+and projection controls.
+
 ## Digital creation timestamp reconciliation (0.8.33)
 
 Use `reconcile_creation_timestamp()` from `openmeta/metadata_reconcile.h` for
@@ -125,10 +149,10 @@ The existing low-level XMP preservation flag remains available.
 
 Reconcile the chosen source before preparation. Destination-sidecar and embedded
 XMP merge controls are separate writer policies; loading a destination sidecar
-does not import a source sidecar. A later destination winner can change XMP
-without changing native EXIF/IPTC. Use source precedence when the emitted native
-and XMP fields must retain the reconciled source authority, or select/merge the
-complete logical source before reconciliation. XMP-only precedence workflows
+does not import a source sidecar. Under the default transfer policy, a later
+destination winner can produce different XMP and native EXIF/IPTC values. Use
+source precedence to keep the reconciled source's values, or enable descriptive
+transfer sync for the three supported fields. XMP-only workflows
 should disable native emission and generated native projection as appropriate.
 Non-overlapping custom trees are retained; overlapping declared roots can fail
 structural validation instead of being merged heuristically.

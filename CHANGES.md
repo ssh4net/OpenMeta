@@ -1,5 +1,13 @@
 # OpenMeta Changes
 
+## 0.8.35 - 2026-11-29
+
+- Add opt-in C++ transfer synchronization for the selected XMP default title,
+  description, and rights and their supported native EXIF and IPTC mappings.
+- Extend explicit primary ICC removal to bounded HEIF and AVIF item graphs.
+- Retain ABI 4 and the existing package and snapshot wire versions. Rebuild
+  C++ consumers with matching headers and binaries for the request option.
+
 ## 0.8.34 - 2026-11-28
 
 - Add an opt-in bounded provider merge for direct language alternatives under

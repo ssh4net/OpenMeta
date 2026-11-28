@@ -32,6 +32,17 @@ metadata. It does not remove nested copies, JPEG data after SOS, or DNG
 AsShot/Current profile tags. TIFF editing changes active references; historical,
 unreferenced bytes can remain in the file.
 
+Version 0.8.35 adds primary ICC removal for bounded still HEIF and AVIF item
+graphs. The edit removes the primary item's associations to ICC `colr/prof`
+and `colr/rICC` properties and retains profiles still referenced by other
+items. Other color properties and media bytes are preserved. Read back the
+primary item associations to verify removal because a container-level ICC
+inventory can still report a retained shared profile. A file that relied on
+the removed ICC profile can render differently under the decoder's remaining
+color information. This edit supports one top-level image metadata graph in a
+still image file. Competing metadata graphs and timed tracks are outside its
+supported scope.
+
 PNG preserves bytes after its first IEND as opaque trailing data. Removal
 checks only active primary carriers; it does not erase historical or nested
 profile bytes. RIFF sizes and WebP chunk padding remain valid.
@@ -64,11 +75,12 @@ pixel/color-rendering guarantee is inferred from removing a profile.
 
 ## Compatibility
 
-ABI 4 remains unfrozen. Versions 0.8.32 and 0.8.33 add target coverage without changing
-public layouts or package wire versions. Rebuild with matching headers and
-binaries; the request/bundle fields were introduced in 0.8.28. Source snapshot wire 1 and existing package,
-patch and ICC serialization contracts are unchanged. The new request flag is
-C++ only; existing Python operations retain their defaults.
+ABI 4 remains unfrozen. The removal extensions use the existing request and
+bundle fields and the existing package wire versions. Rebuild with matching
+headers and binaries. The request and bundle fields were introduced in 0.8.28.
+Source snapshot wire 1 and existing package, patch and ICC serialization
+contracts continue to apply. Explicit ICC removal is exposed through the C++
+request. Existing Python operations retain their defaults.
 
 See [ICC authoring](icc_authoring.md), [canonical serialization](canonical_serialization.md)
 and [XMP synchronization policy](xmp_sync_policy.md).

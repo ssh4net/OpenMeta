@@ -10,6 +10,19 @@ Package selection does not guarantee unchanged experimental APIs or binary
 compatibility. ABI label 4 alone does not establish compatibility with older
 binaries.
 
+## Descriptive transfer sync and HEIF/AVIF ICC removal (0.8.35)
+
+C++ file and snapshot transfer options can request
+`xmp_sync_descriptive_to_native` to use the selected XMP default title,
+description, and rights for their native mappings. The option defaults to false.
+Existing-target HEIF and AVIF edits can now request primary ICC removal through
+`remove_existing_icc`.
+
+The new request field is part of unfrozen ABI 4. Rebuild consumers against
+matching 0.8.35 headers and binaries. Existing wire versions still apply.
+See [descriptive reconciliation](descriptive_reconciliation.md) and
+[ICC removal](icc_removal.md) for the supported edit shapes.
+
 ## Bounded standard LangAlt provider merge (0.8.34)
 
 `PrepareTransferRequest::xmp_merge_standard_lang_alt` is a false-by-default,

@@ -23,6 +23,7 @@
 #include "openmeta/interop_export.h"
 #include "openmeta/jumbf_decode.h"
 #include "openmeta/mapped_file.h"
+#include "openmeta/metadata_reconcile.h"
 #include "openmeta/validate.h"
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
@@ -42,6 +43,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -72,6 +74,30 @@
 #endif
 
 namespace openmeta {
+
+struct DcCollectionMergeScope final {
+    size_t begin = 0U;
+    size_t end   = 0U;
+};
+
+static MetadataReconcileResult
+prepare_descriptive_sync_store(const MetaStore& source,
+                               const PrepareTransferRequest& request,
+                               std::span<const DcCollectionMergeScope> scopes,
+                               MetaStore* out_store,
+                               bool* out_exif_replacement_required) noexcept;
+
+static TransferStatus
+descriptive_sync_transfer_status(MetadataReconcileStatus status) noexcept;
+
+static void
+set_descriptive_sync_failure(const MetadataReconcileResult& reconcile,
+                             PrepareTransferResult* result) noexcept;
+
+static bool
+validate_descriptive_sync_exif_replacement(
+    TransferTargetFormat target, bool exif_replacement_required,
+    PreparedTransferBundle* bundle, PrepareTransferResult* result) noexcept;
 
 enum class JxlRewriteFamily : uint8_t {
     Unknown,
@@ -1416,7 +1442,9 @@ namespace {
                || transfer_target_is_tiff_family(target)
                || target == TransferTargetFormat::Png
                || target == TransferTargetFormat::Webp
-               || target == TransferTargetFormat::Jp2;
+               || target == TransferTargetFormat::Jp2
+               || target == TransferTargetFormat::Heif
+               || target == TransferTargetFormat::Avif;
     }
 
     static bool prepared_carrier_removal_intents_are_valid(
@@ -11544,6 +11572,8 @@ namespace {
     };
 
     static constexpr uint32_t kMaxPrimaryIccScanItems = 4096U;
+    static constexpr uint32_t kMaxBmffPrimaryIccPlanChunks = 4096U;
+    static constexpr uint32_t kMaxBmffPrimaryIccBrands     = 64U;
 
     static constexpr std::array<uint16_t, 85U> kTiffExifRemovalTags = {
         0x829AU, 0x829DU, 0x8822U, 0x8827U, 0x8828U, 0x8830U, 0x8831U, 0x8832U,
@@ -11615,7 +11645,8 @@ namespace {
                     || block.route == "tiff:tag-34675-icc"
                     || block.route == "png:chunk-iccp"
                     || block.route == "webp:chunk-iccp"
-                    || block.route == "jp2:box-jp2h-colr")) {
+                    || block.route == "jp2:box-jp2h-colr"
+                    || block.route == "bmff:property-colr-icc")) {
                 return false;
             }
         }
@@ -13848,7 +13879,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
         r.errors = 1U;
         r.message
-            = "primary ICC removal requires a JPEG, TIFF/DNG, PNG, WebP or JP2/JPH edit";
+            = "primary ICC removal requires a JPEG, TIFF/DNG, PNG, WebP, JP2/JPH, HEIF or AVIF edit";
         *out_bundle = std::move(bundle);
         return r;
     }
@@ -15340,7 +15371,35 @@ prepare_metadata_for_target(const MetaStore& store,
                             PreparedTransferBundle* out_bundle) noexcept
 {
     const TransferPrepareCapabilities caps {};
-    return prepare_metadata_for_target_impl(store, request, caps, out_bundle);
+    if (!request.xmp_sync_descriptive_to_native || !out_bundle) {
+        return prepare_metadata_for_target_impl(store, request, caps,
+                                                out_bundle);
+    }
+
+    const std::array<DcCollectionMergeScope, 1U> scopes = {
+        DcCollectionMergeScope { 0U, store.entries().size() },
+    };
+    MetaStore synchronized_store;
+    bool exif_replacement_required          = false;
+    const MetadataReconcileResult reconcile = prepare_descriptive_sync_store(
+        store, request,
+        std::span<const DcCollectionMergeScope>(scopes.data(), scopes.size()),
+        &synchronized_store, &exif_replacement_required);
+    if (reconcile.status != MetadataReconcileStatus::Ok) {
+        PrepareTransferResult result;
+        set_descriptive_sync_failure(reconcile, &result);
+        return result;
+    }
+
+    PrepareTransferRequest effective_request         = request;
+    effective_request.xmp_sync_descriptive_to_native = false;
+    PrepareTransferResult result
+        = prepare_metadata_for_target_impl(synchronized_store,
+                                           effective_request, caps, out_bundle);
+    (void)validate_descriptive_sync_exif_replacement(request.target_format,
+                                                     exif_replacement_required,
+                                                     out_bundle, &result);
+    return result;
 }
 
 static bool
@@ -15605,8 +15664,34 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
 
     MetaStore store = snapshot.store;
     store.finalize();
+    bool exif_replacement_required = false;
+    if (request.xmp_sync_descriptive_to_native) {
+        const std::array<DcCollectionMergeScope, 1U> scopes = {
+            DcCollectionMergeScope { 0U, store.entries().size() },
+        };
+        MetaStore synchronized_store;
+        const MetadataReconcileResult reconcile = prepare_descriptive_sync_store(
+            store, request,
+            std::span<const DcCollectionMergeScope>(scopes.data(),
+                                                    scopes.size()),
+            &synchronized_store, &exif_replacement_required);
+        if (reconcile.status != MetadataReconcileStatus::Ok) {
+            PrepareTransferResult failure;
+            set_descriptive_sync_failure(reconcile, &failure);
+            return failure;
+        }
+        store = std::move(synchronized_store);
+    }
+    PrepareTransferRequest effective_request         = request;
+    effective_request.xmp_sync_descriptive_to_native = false;
     PrepareTransferResult result
-        = prepare_metadata_for_target_impl(store, request, caps, out_bundle);
+        = prepare_metadata_for_target_impl(store, effective_request, caps,
+                                           out_bundle);
+    if (!validate_descriptive_sync_exif_replacement(request.target_format,
+                                                    exif_replacement_required,
+                                                    out_bundle, &result)) {
+        return result;
+    }
     if (snapshot_raw_passthrough_mode_enabled(request) && out_bundle
         && result.status != TransferStatus::InvalidArgument
         && result.status != TransferStatus::Malformed
@@ -24170,11 +24255,6 @@ replay_prepared_transfer_package_batch(
     return result;
 }
 
-struct DcCollectionMergeScope final {
-    size_t begin = 0U;
-    size_t end   = 0U;
-};
-
 static bool
 record_dc_collection_scope(size_t begin, size_t end,
                            std::array<DcCollectionMergeScope, 3U>* scopes,
@@ -25470,6 +25550,554 @@ standard_xmp_provider_selection_requested(const PrepareTransferRequest& request,
            && request.include_xmp_app1 && request.xmp_portable;
 }
 
+namespace {
+
+    struct DescriptiveXmpAuthority final {
+        size_t scope_index           = std::numeric_limits<size_t>::max();
+        EntryId default_delete_entry = kInvalidEntryId;
+        EntryId root_delete_entry    = kInvalidEntryId;
+        bool selected                = false;
+        bool deleted                 = false;
+    };
+
+    static constexpr std::string_view kTransferDcNamespace
+        = "http://purl.org/dc/elements/1.1/";
+
+    static std::string_view descriptive_xmp_root(uint8_t field_index) noexcept
+    {
+        switch (field_index) {
+        case 0U: return "title";
+        case 1U: return "description";
+        case 2U: return "rights";
+        default: return {};
+        }
+    }
+
+    static bool descriptive_xmp_path(const MetaStore& store, const Entry& entry,
+                                     uint8_t* field_index, bool* direct_default,
+                                     bool* root_path) noexcept
+    {
+        if (!field_index || !direct_default || !root_path
+            || entry.key.kind != MetaKeyKind::XmpProperty) {
+            return false;
+        }
+        std::string_view schema_ns;
+        std::string_view path;
+        if (!xmp_property_key_views(store, entry, &schema_ns, &path)
+            || schema_ns != kTransferDcNamespace) {
+            return false;
+        }
+        detail::XmpStructurePath parsed;
+        if (!detail::xmp_structure_parse_path(
+                path, static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
+                65535U, &parsed)
+            || parsed.depth != 1U) {
+            return false;
+        }
+        const uint8_t found_field
+            = standard_dc_lang_alt_root_index(schema_ns, parsed.root);
+        if (found_field == UINT8_MAX) {
+            return false;
+        }
+        const detail::XmpStructurePathSegment& segment = parsed.segments[0U];
+        *field_index                                   = found_field;
+        *direct_default = segment.selector_count == 1U
+                          && segment.selectors[0U].kind
+                                 == detail::XmpStructureSelectorKind::Language
+                          && detail::xmp_structure_language_is_default(
+                              segment.selectors[0U].language);
+        *root_path = segment.selector_count == 0U && path == parsed.root;
+        return true;
+    }
+
+    static EntryFlags clean_deleted_flags(EntryFlags flags) noexcept
+    {
+        const uint8_t bits  = static_cast<uint8_t>(flags);
+        const uint8_t clean = static_cast<uint8_t>(
+            (bits | static_cast<uint8_t>(EntryFlags::Deleted))
+            & ~static_cast<uint8_t>(EntryFlags::Dirty));
+        return static_cast<EntryFlags>(clean);
+    }
+
+    static bool resolve_descriptive_xmp_authorities(
+        const MetaStore& source, std::span<const DcCollectionMergeScope> scopes,
+        std::array<DescriptiveXmpAuthority, 3U>* authorities) noexcept
+    {
+        if (!authorities || scopes.size() > 3U) {
+            return false;
+        }
+        for (size_t scope_index = 0U; scope_index < scopes.size();
+             ++scope_index) {
+            if (scopes[scope_index].begin > scopes[scope_index].end
+                || scopes[scope_index].end > source.entries().size()) {
+                return false;
+            }
+            std::array<bool, 3U> live_default {};
+            std::array<EntryId, 3U> default_delete
+                = { kInvalidEntryId, kInvalidEntryId, kInvalidEntryId };
+            std::array<EntryId, 3U> root_delete
+                = { kInvalidEntryId, kInvalidEntryId, kInvalidEntryId };
+            for (size_t id = scopes[scope_index].begin;
+                 id < scopes[scope_index].end; ++id) {
+                const Entry& entry  = source.entry(static_cast<EntryId>(id));
+                uint8_t field_index = UINT8_MAX;
+                bool direct_default = false;
+                bool root_path      = false;
+                if (!descriptive_xmp_path(source, entry, &field_index,
+                                          &direct_default, &root_path)) {
+                    continue;
+                }
+                const bool deleted = any(entry.flags, EntryFlags::Deleted);
+                const bool dirty   = any(entry.flags, EntryFlags::Dirty);
+                if (direct_default) {
+                    if (!deleted) {
+                        live_default[field_index] = true;
+                    } else if (dirty
+                               && default_delete[field_index]
+                                      == kInvalidEntryId) {
+                        default_delete[field_index] = static_cast<EntryId>(id);
+                    }
+                } else if (root_path && deleted && dirty
+                           && root_delete[field_index] == kInvalidEntryId) {
+                    root_delete[field_index] = static_cast<EntryId>(id);
+                }
+            }
+            for (size_t field_index = 0U; field_index < authorities->size();
+                 ++field_index) {
+                DescriptiveXmpAuthority& authority = (*authorities)[field_index];
+                if (authority.selected) {
+                    continue;
+                }
+                if (live_default[field_index]) {
+                    authority.selected    = true;
+                    authority.deleted     = false;
+                    authority.scope_index = scope_index;
+                    continue;
+                }
+                if (default_delete[field_index] != kInvalidEntryId
+                    || root_delete[field_index] != kInvalidEntryId) {
+                    authority.selected    = true;
+                    authority.deleted     = true;
+                    authority.scope_index = scope_index;
+                    authority.default_delete_entry = default_delete[field_index];
+                    authority.root_delete_entry = root_delete[field_index];
+                }
+            }
+        }
+        return true;
+    }
+
+    static bool earlier_standard_dc_provider_has_incompatible_shape(
+        const MetaStore& source, std::span<const DcCollectionMergeScope> scopes,
+        size_t winning_scope, uint8_t field_index) noexcept
+    {
+        for (size_t scope_index = 0U; scope_index < winning_scope;
+             ++scope_index) {
+            for (size_t id = scopes[scope_index].begin;
+                 id < scopes[scope_index].end; ++id) {
+                const Entry& entry = source.entry(static_cast<EntryId>(id));
+                std::string_view schema_ns;
+                std::string_view path;
+                if (!xmp_property_key_views(source, entry, &schema_ns, &path)
+                    || standard_dc_entry_root_index(schema_ns, path)
+                           != field_index) {
+                    continue;
+                }
+                const bool deleted = any(entry.flags, EntryFlags::Deleted);
+                if (deleted && !any(entry.flags, EntryFlags::Dirty)) {
+                    continue;
+                }
+                detail::XmpStructurePath parsed;
+                if (!detail::xmp_structure_parse_path(
+                        path,
+                        static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
+                        65535U, &parsed)) {
+                    return true;
+                }
+                const bool direct_language
+                    = parsed.depth == 1U
+                      && parsed.segments[0U].selector_count == 1U
+                      && parsed.segments[0U].selectors[0U].kind
+                             == detail::XmpStructureSelectorKind::Language;
+                if (!direct_language
+                    || detail::xmp_structure_is_declaration(entry)
+                    || (!deleted && entry.value.kind != MetaValueKind::Text)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool descriptive_sync_xmp_output_requested(
+        const PrepareTransferRequest& request) noexcept
+    {
+        return request.include_xmp_app1 && request.xmp_portable
+               && transfer_target_supports_xmp_blocks(request.target_format);
+    }
+
+    static size_t descriptive_entry_scope(
+        size_t entry_id,
+        std::span<const DcCollectionMergeScope> scopes) noexcept
+    {
+        for (size_t scope_index = 0U; scope_index < scopes.size();
+             ++scope_index) {
+            if (entry_id >= scopes[scope_index].begin
+                && entry_id < scopes[scope_index].end) {
+                return scope_index;
+            }
+        }
+        return std::numeric_limits<size_t>::max();
+    }
+
+    static bool
+    descriptive_sync_has_dirty_exif_removal(const MetaStore& store) noexcept
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || !any(entry.flags, EntryFlags::Deleted)
+                || !any(entry.flags, EntryFlags::Dirty)) {
+                continue;
+            }
+            const std::string_view ifd
+                = arena_string(store.arena(), entry.key.data.exif_tag.ifd);
+            if (ifd == "ifd0"
+                && (entry.key.data.exif_tag.tag == 0x010EU
+                    || entry.key.data.exif_tag.tag == 0x8298U)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool clone_store_for_descriptive_sync(
+        const MetaStore& source, std::span<const DcCollectionMergeScope> scopes,
+        const std::array<DescriptiveXmpAuthority, 3U>& authorities,
+        MetaStore* out_store) noexcept
+    {
+        if (!out_store) {
+            return false;
+        }
+        MetaStore candidate;
+        MetaStoreResourceAccess::inherit(source, candidate);
+        std::vector<BlockId> block_map(source.block_count(), kInvalidBlockId);
+        for (uint32_t block_index = 0U; block_index < source.block_count();
+             ++block_index) {
+            block_map[block_index] = candidate.add_block(
+                source.block_info(block_index));
+            if (block_map[block_index] == kInvalidBlockId) {
+                return false;
+            }
+        }
+
+        const std::span<const Entry> entries = source.entries();
+        for (size_t id = 0U; id < entries.size(); ++id) {
+            const Entry& entry = entries[id];
+            Entry copied;
+            copied.key    = copy_meta_key_for_store(entry.key, source.arena(),
+                                                    candidate.arena());
+            copied.value  = copy_meta_value_for_store(entry.value,
+                                                      source.arena(),
+                                                      candidate.arena());
+            copied.origin = entry.origin;
+            if (entry.origin.block != kInvalidBlockId
+                && entry.origin.block < block_map.size()) {
+                copied.origin.block = block_map[entry.origin.block];
+            }
+            if (entry.origin.wire_type_name.size > 0U) {
+                copied.origin.wire_type_name = candidate.arena().append(
+                    source.arena().span(entry.origin.wire_type_name));
+            }
+            copied.flags = entry.flags;
+
+            uint8_t field_index = UINT8_MAX;
+            bool direct_default = false;
+            bool root_path      = false;
+            const bool dc_path
+                = descriptive_xmp_path(source, entry, &field_index,
+                                       &direct_default, &root_path);
+            if (dc_path) {
+                const DescriptiveXmpAuthority& authority
+                    = authorities[field_index];
+                const size_t entry_scope = descriptive_entry_scope(id, scopes);
+                const bool dirty_root_delete
+                    = root_path && any(entry.flags, EntryFlags::Deleted)
+                      && any(entry.flags, EntryFlags::Dirty);
+                if (authority.selected && entry_scope != authority.scope_index
+                    && (direct_default || dirty_root_delete)) {
+                    copied.flags = clean_deleted_flags(copied.flags);
+                } else if (authority.selected && authority.deleted
+                           && authority.root_delete_entry != kInvalidEntryId
+                           && entry_scope == authority.scope_index
+                           && !dirty_root_delete) {
+                    const std::string_view path = arena_string(
+                        source.arena(),
+                        entry.key.data.xmp_property.property_path);
+                    detail::XmpStructurePath parsed;
+                    if (detail::xmp_structure_parse_path(
+                            path,
+                            static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
+                            65535U, &parsed)
+                        && parsed.root == descriptive_xmp_root(field_index)
+                        && !(direct_default
+                             && any(entry.flags, EntryFlags::Deleted)
+                             && any(entry.flags, EntryFlags::Dirty)
+                             && static_cast<EntryId>(id)
+                                    == authority.default_delete_entry)) {
+                        copied.flags = clean_deleted_flags(copied.flags);
+                    }
+                }
+                if (authority.selected && entry_scope == authority.scope_index
+                    && direct_default) {
+                    copied.key = make_xmp_property_key(
+                        candidate.arena(), kTransferDcNamespace,
+                        std::string(descriptive_xmp_root(field_index))
+                            + "[@xml:lang=x-default]");
+                }
+            }
+
+            if (candidate.add_entry(copied) == kInvalidEntryId
+                || candidate.resource_limit_exceeded()) {
+                return false;
+            }
+        }
+
+        for (size_t field_index = 0U; field_index < authorities.size();
+             ++field_index) {
+            const DescriptiveXmpAuthority& authority = authorities[field_index];
+            if (!authority.selected || !authority.deleted
+                || authority.root_delete_entry == kInvalidEntryId
+                || authority.default_delete_entry != kInvalidEntryId) {
+                continue;
+            }
+            const Entry& root_delete = source.entry(
+                authority.root_delete_entry);
+            Entry default_delete;
+            default_delete.key
+                = make_xmp_property_key(candidate.arena(), kTransferDcNamespace,
+                                        std::string(descriptive_xmp_root(
+                                            static_cast<uint8_t>(field_index)))
+                                            + "[@xml:lang=x-default]");
+            default_delete.origin = root_delete.origin;
+            if (root_delete.origin.block != kInvalidBlockId
+                && root_delete.origin.block < block_map.size()) {
+                default_delete.origin.block
+                    = block_map[root_delete.origin.block];
+            }
+            default_delete.origin.wire_type_name = {};
+            default_delete.flags = EntryFlags::Dirty | EntryFlags::Deleted;
+            if (default_delete.key.kind != MetaKeyKind::XmpProperty
+                || candidate.add_entry(default_delete) == kInvalidEntryId
+                || candidate.resource_limit_exceeded()) {
+                return false;
+            }
+        }
+
+        candidate.finalize();
+        if (candidate.resource_limit_exceeded()) {
+            return false;
+        }
+        *out_store = std::move(candidate);
+        return true;
+    }
+
+}  // namespace
+
+static TransferStatus
+descriptive_sync_transfer_status(MetadataReconcileStatus status) noexcept
+{
+    switch (status) {
+    case MetadataReconcileStatus::Ok: return TransferStatus::Ok;
+    case MetadataReconcileStatus::SourceLimitExceeded:
+    case MetadataReconcileStatus::ValueTooLong:
+    case MetadataReconcileStatus::EntryLimitExceeded:
+    case MetadataReconcileStatus::OperationLimitExceeded:
+        return TransferStatus::LimitExceeded;
+    case MetadataReconcileStatus::InvalidOptions:
+    case MetadataReconcileStatus::NullOutput:
+        return TransferStatus::InvalidArgument;
+    case MetadataReconcileStatus::ProjectionFailure:
+    case MetadataReconcileStatus::UnsupportedPrecision:
+        return TransferStatus::Unsupported;
+    case MetadataReconcileStatus::SourceNotFinalized:
+    case MetadataReconcileStatus::InvalidSourceValue:
+    case MetadataReconcileStatus::UnsupportedSourceShape:
+    case MetadataReconcileStatus::AmbiguousSource:
+    case MetadataReconcileStatus::Conflict:
+    case MetadataReconcileStatus::SourceEncodingConflict:
+    case MetadataReconcileStatus::InternalError:
+        return TransferStatus::Malformed;
+    }
+    return TransferStatus::InternalError;
+}
+
+static void
+set_descriptive_sync_failure(const MetadataReconcileResult& reconcile,
+                             PrepareTransferResult* result) noexcept
+{
+    if (!result) {
+        return;
+    }
+    result->status  = descriptive_sync_transfer_status(reconcile.status);
+    result->code    = PrepareTransferCode::RequestedMetadataNotSerializable;
+    result->errors  = 1U;
+    result->message = "descriptive XMP synchronization failed: ";
+    result->message.append(metadata_reconcile_status_name(reconcile.status));
+}
+
+static MetadataReconcileResult
+prepare_descriptive_sync_store(const MetaStore& source,
+                               const PrepareTransferRequest& request,
+                               std::span<const DcCollectionMergeScope> scopes,
+                               MetaStore* out_store,
+                               bool* out_exif_replacement_required) noexcept
+{
+    if (out_exif_replacement_required) {
+        *out_exif_replacement_required = false;
+    }
+    if (!out_store) {
+        MetadataReconcileResult invalid;
+        invalid.status = MetadataReconcileStatus::NullOutput;
+        return invalid;
+    }
+    if (scopes.size() > 3U) {
+        MetadataReconcileResult invalid;
+        invalid.status = MetadataReconcileStatus::InvalidOptions;
+        return invalid;
+    }
+
+    const bool native_iptc = request.include_iptc_app13
+                             && transfer_target_has_native_iptc_carrier(
+                                 request.target_format);
+    const bool native_exif = request.include_exif_app1
+                             && request.target_format
+                                    != TransferTargetFormat::Exr;
+    if (!native_iptc && !native_exif) {
+        *out_store = source;
+        return {};
+    }
+    if (source.resource_limit_exceeded()
+        || source.entries().size() > kMetadataReconcileMaxSourceEntries
+        || source.block_count() > kMetadataReconcileMaxSourceEntries
+        || source.arena().bytes().size()
+               > kMetadataReconcileMaxSourceArenaBytes) {
+        MetadataReconcileResult limited;
+        limited.status       = MetadataReconcileStatus::SourceLimitExceeded;
+        limited.failed_stage = MetadataReconcileStage::Preflight;
+        return limited;
+    }
+
+    std::array<DcCollectionMergeScope, 1U> default_scope {};
+    if (scopes.empty()) {
+        default_scope[0U] = { 0U, source.entries().size() };
+        scopes = std::span<const DcCollectionMergeScope>(default_scope.data(),
+                                                         default_scope.size());
+    }
+
+    std::array<DescriptiveXmpAuthority, 3U> authorities {};
+    if (!resolve_descriptive_xmp_authorities(source, scopes, &authorities)) {
+        MetadataReconcileResult invalid;
+        invalid.status = MetadataReconcileStatus::InvalidOptions;
+        return invalid;
+    }
+    bool any_authority = false;
+    for (size_t field_index = 0U; field_index < authorities.size();
+         ++field_index) {
+        const DescriptiveXmpAuthority& authority = authorities[field_index];
+        any_authority = any_authority || authority.selected;
+        if (descriptive_sync_xmp_output_requested(request) && authority.selected
+            && authority.scope_index > 0U
+            && earlier_standard_dc_provider_has_incompatible_shape(
+                source, scopes, authority.scope_index,
+                static_cast<uint8_t>(field_index))) {
+            MetadataReconcileResult incompatible;
+            incompatible.status
+                = MetadataReconcileStatus::UnsupportedSourceShape;
+            incompatible.failed_stage = MetadataReconcileStage::Preflight;
+            incompatible.failed_entry = kInvalidEntryId;
+            return incompatible;
+        }
+    }
+    if (!any_authority) {
+        *out_store = source;
+        return {};
+    }
+
+    MetaStore selected_store;
+    if (!clone_store_for_descriptive_sync(source, scopes, authorities,
+                                          &selected_store)) {
+        MetadataReconcileResult limited;
+        limited.status       = MetadataReconcileStatus::SourceLimitExceeded;
+        limited.failed_stage = MetadataReconcileStage::Preflight;
+        return limited;
+    }
+
+    MetadataReconcileOptions reconcile_options;
+    reconcile_options.participate_iptc   = native_iptc;
+    reconcile_options.enable_exif_bridge = native_exif;
+    reconcile_options.title              = authorities[0U].selected;
+    reconcile_options.description        = authorities[1U].selected;
+    reconcile_options.copyright          = authorities[2U].selected;
+    reconcile_options.creators           = false;
+    reconcile_options.keywords           = false;
+    reconcile_options.family_priority    = {
+        MetadataReconcileFamily::Xmp,
+        MetadataReconcileFamily::Iptc,
+        MetadataReconcileFamily::Exif,
+    };
+    reconcile_options.conflict_policy
+        = MetadataReconcileConflictPolicy::PreferSourceOrder;
+    reconcile_options.deletion_policy
+        = MetadataReconcileDeletionPolicy::PropagateDirty;
+
+    MetaStore reconciled_store;
+    MetadataReconcileResult reconcile
+        = reconcile_descriptive_metadata(selected_store, reconcile_options,
+                                         &reconciled_store);
+    if (reconcile.status != MetadataReconcileStatus::Ok) {
+        return reconcile;
+    }
+
+    const bool exif_deletion_authority
+        = native_exif
+          && ((authorities[1U].selected && authorities[1U].deleted)
+              || (authorities[2U].selected && authorities[2U].deleted));
+    if (out_exif_replacement_required) {
+        *out_exif_replacement_required
+            = exif_deletion_authority
+              && descriptive_sync_has_dirty_exif_removal(reconciled_store);
+    }
+
+    *out_store = std::move(reconciled_store);
+    return reconcile;
+}
+
+static bool
+validate_descriptive_sync_exif_replacement(
+    TransferTargetFormat target, bool exif_replacement_required,
+    PreparedTransferBundle* bundle, PrepareTransferResult* result) noexcept
+{
+    if (!exif_replacement_required || !bundle || !result
+        || transfer_target_is_tiff_family(target)) {
+        return true;
+    }
+    for (const PreparedTransferBlock& block : bundle->blocks) {
+        if (block.kind == TransferBlockKind::Exif && !block.payload.empty()) {
+            return true;
+        }
+    }
+
+    *bundle = PreparedTransferBundle {};
+    if (result->status == TransferStatus::Ok) {
+        result->status = TransferStatus::Unsupported;
+        result->code   = PrepareTransferCode::RequestedMetadataNotSerializable;
+        result->errors = 1U;
+        result->message
+            = "descriptive XMP deletion requires a generated EXIF replacement";
+    }
+    return false;
+}
+
 static PrepareTransferFileResult
 prepare_metadata_for_target_file_impl(const char* path,
                                       const PrepareTransferFileOptions& options,
@@ -25477,6 +26105,7 @@ prepare_metadata_for_target_file_impl(const char* path,
                                           existing_destination_embedded) noexcept
 {
     PrepareTransferFileResult out;
+    bool descriptive_exif_replacement_required = false;
 
     if (!path || !*path) {
         out.file_status      = TransferFileStatus::InvalidArgument;
@@ -25750,6 +26379,21 @@ prepare_metadata_for_target_file_impl(const char* path,
         out.prepare.message = "XMP collection precedence preparation failed";
         return out;
     }
+    if (options.prepare.xmp_sync_descriptive_to_native) {
+        MetaStore synchronized_store;
+        const MetadataReconcileResult reconcile = prepare_descriptive_sync_store(
+            store, options.prepare,
+            std::span<const DcCollectionMergeScope>(collection_scopes.data(),
+                                                    collection_scope_count),
+            &synchronized_store, &descriptive_exif_replacement_required);
+        if (reconcile.status != MetadataReconcileStatus::Ok) {
+            out.file_status = TransferFileStatus::ReadFailed;
+            out.code        = PrepareTransferFileCode::DecodeFailed;
+            set_descriptive_sync_failure(reconcile, &out.prepare);
+            return out;
+        }
+        store = std::move(synchronized_store);
+    }
     const bool standard_lang_alt_requested
         = standard_xmp_provider_selection_requested(
             options.prepare,
@@ -25765,7 +26409,8 @@ prepare_metadata_for_target_file_impl(const char* path,
                                                         collection_scope_count),
                 options.prepare.xmp_structures,
                 options.prepare.xmp_merge_custom_lang_alt,
-                standard_lang_alt_requested);
+                standard_lang_alt_requested
+                    || options.prepare.xmp_sync_descriptive_to_native);
         if (!selected_custom_roots.ok()) {
             out.prepare.status
                 = selected_custom_roots.status
@@ -25839,6 +26484,7 @@ prepare_metadata_for_target_file_impl(const char* path,
     }
 
     PrepareTransferRequest prepare_request = options.prepare;
+    prepare_request.xmp_sync_descriptive_to_native = false;
     if (options.xmp_existing_sidecar_mode
             == XmpExistingSidecarMode::MergeIfPresent
         || destination_embedded_merge_requested) {
@@ -25846,6 +26492,13 @@ prepare_metadata_for_target_file_impl(const char* path,
     }
     out.prepare = prepare_metadata_for_target_impl(store, prepare_request, caps,
                                                    &out.bundle);
+    if (!validate_descriptive_sync_exif_replacement(
+            options.prepare.target_format,
+            descriptive_exif_replacement_required, &out.bundle, &out.prepare)) {
+        out.file_status = TransferFileStatus::ReadFailed;
+        out.code        = PrepareTransferFileCode::DecodeFailed;
+        return out;
+    }
     if (options.xmp_existing_sidecar_mode
             == XmpExistingSidecarMode::MergeIfPresent
         && !out.xmp_existing_sidecar_message.empty()
@@ -30209,9 +30862,9 @@ namespace {
         return "Item";
     }
 
-    static bool
-    bmff_meta_has_openmeta_transfer_marker(std::span<const std::byte> bytes,
-                                           const TransferBmffBox& meta) noexcept
+    static bool bmff_meta_has_openmeta_transfer_marker(
+        std::span<const std::byte> bytes, const TransferBmffBox& meta,
+        uint32_t max_children = UINT32_MAX) noexcept
     {
         if (meta.type != fourcc('m', 'e', 't', 'a')
             || meta.offset + meta.header_size > bytes.size()
@@ -30222,7 +30875,11 @@ namespace {
         const uint64_t payload_begin = meta.offset + meta.header_size + 4U;
         const uint64_t payload_end   = meta.offset + meta.size;
         uint64_t off                 = payload_begin;
+        uint32_t scanned             = 0U;
         while (off + 8U <= payload_end) {
+            if (max_children != UINT32_MAX && ++scanned > max_children) {
+                return false;
+            }
             TransferBmffBox child;
             if (!parse_transfer_bmff_box(bytes, off, payload_end, &child)) {
                 return false;
@@ -31232,7 +31889,8 @@ namespace {
 
     static bool bmff_collect_foreign_meta_context(
         std::span<const std::byte> bytes, const TransferBmffBox& meta,
-        BmffForeignMetaContext* ctx, EmitTransferResult* out) noexcept
+        BmffForeignMetaContext* ctx, EmitTransferResult* out,
+        uint32_t max_children = UINT32_MAX) noexcept
     {
         if (!ctx || meta.type != fourcc('m', 'e', 't', 'a')
             || meta.offset + meta.header_size + 4U > bytes.size()
@@ -31246,7 +31904,14 @@ namespace {
         const uint64_t payload_begin = meta.offset + meta.header_size + 4U;
         const uint64_t payload_end   = meta.offset + meta.size;
         uint64_t off                 = payload_begin;
+        uint32_t scanned             = 0U;
         while (off + 8U <= payload_end) {
+            if (max_children != UINT32_MAX && ++scanned > max_children) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "meta child count exceeds ICC removal limit");
+            }
             TransferBmffBox child;
             if (!parse_transfer_bmff_box(bytes, off, payload_end, &child)) {
                 return fail_bmff_foreign_meta_merge(
@@ -33667,6 +34332,273 @@ namespace {
         return true;
     }
 
+    struct BmffForeignIccLayout final {
+        std::vector<TransferBmffBox> properties;
+        std::vector<TransferBmffBox> ipma_boxes;
+        std::vector<BmffForeignIpmaEntry> entries;
+        uint8_t ipma_version                = 0U;
+        uint32_t ipma_flags                 = 0U;
+        uint32_t primary_icc_property_index = 0U;
+        bool has_primary_icc                = false;
+    };
+
+    static bool bmff_collect_foreign_icc_layout(
+        std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
+        BmffForeignIccLayout* layout, EmitTransferResult* out) noexcept
+    {
+        if (!layout) {
+            return false;
+        }
+        *layout = BmffForeignIccLayout {};
+        if (!ctx.has_iprp) {
+            return true;
+        }
+
+        bool has_ipco                     = false;
+        const uint64_t iprp_payload_begin = ctx.iprp.offset
+                                            + ctx.iprp.header_size;
+        const uint64_t iprp_payload_end = ctx.iprp.offset + ctx.iprp.size;
+        if (iprp_payload_begin > iprp_payload_end
+            || iprp_payload_end > bytes.size()) {
+            return fail_bmff_foreign_meta_merge(out, TransferStatus::Malformed,
+                                                EmitTransferCode::InvalidPayload,
+                                                "iprp box is malformed");
+        }
+
+        uint64_t off              = iprp_payload_begin;
+        uint32_t iprp_child_count = 0U;
+        while (off + 8U <= iprp_payload_end) {
+            if (++iprp_child_count > kMaxPrimaryIccScanItems) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "iprp child count exceeds ICC removal limit");
+            }
+            TransferBmffBox child;
+            if (!parse_transfer_bmff_box(bytes, off, iprp_payload_end, &child)) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "failed to parse iprp child box");
+            }
+            if (child.type == fourcc('i', 'p', 'c', 'o')) {
+                if (has_ipco) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidArgument,
+                        "multiple ipco boxes are not supported for ICC removal");
+                }
+                has_ipco                      = true;
+                const uint64_t property_begin = child.offset
+                                                + child.header_size;
+                const uint64_t property_end = child.offset + child.size;
+                uint64_t property_off       = property_begin;
+                uint32_t property_count     = 0U;
+                while (property_off + 8U <= property_end) {
+                    TransferBmffBox property;
+                    if (!parse_transfer_bmff_box(bytes, property_off,
+                                                 property_end, &property)) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "failed to parse ipco property box");
+                    }
+                    if (layout->properties.size() >= 0x7FFFU) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::LimitExceeded,
+                            EmitTransferCode::InvalidPayload,
+                            "ipco property count exceeds ipma index range");
+                    }
+                    if (++property_count > 0x7FFFU) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::LimitExceeded,
+                            EmitTransferCode::InvalidPayload,
+                            "ipco property table exceeds ICC removal limit");
+                    }
+                    layout->properties.push_back(property);
+                    if (property.size == 0U) {
+                        break;
+                    }
+                    property_off += property.size;
+                }
+                if (property_off != property_end) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "ipco property table has trailing bytes");
+                }
+            } else if (child.type == fourcc('i', 'p', 'm', 'a')) {
+                if (layout->ipma_boxes.size() >= kMaxBmffForeignIpmaBoxes) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "ipma box count is too large");
+                }
+                layout->ipma_boxes.push_back(child);
+            }
+            if (child.size == 0U) {
+                break;
+            }
+            off += child.size;
+        }
+        if (off != iprp_payload_end) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Malformed,
+                EmitTransferCode::InvalidPayload,
+                "iprp child table has trailing bytes");
+        }
+        if (!layout->ipma_boxes.empty() && !has_ipco) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Malformed,
+                EmitTransferCode::InvalidPayload,
+                "ipma associations have no ipco property table");
+        }
+
+        size_t source_entry_count       = 0U;
+        size_t source_association_count = 0U;
+        std::unordered_map<uint32_t, size_t> positions;
+        for (size_t i = 0U; i < layout->ipma_boxes.size(); ++i) {
+            uint8_t version = 0U;
+            uint32_t flags  = 0U;
+            std::vector<BmffForeignIpmaEntry> input_entries;
+            if (!bmff_parse_ipma_entries(bytes, layout->ipma_boxes[i], &version,
+                                         &flags, &input_entries, out)) {
+                return false;
+            }
+            if ((flags & ~1U) != 0U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Unsupported,
+                    EmitTransferCode::InvalidArgument,
+                    "ipma flags are not supported for ICC removal");
+            }
+            if (input_entries.size()
+                > kMaxBmffForeignIpmaEntries - source_entry_count) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "combined source ipma entry count is too large");
+            }
+            source_entry_count += input_entries.size();
+            for (size_t j = 0U; j < input_entries.size(); ++j) {
+                if (input_entries[j].item_id == 0U) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "ipma item id zero is invalid");
+                }
+                if (input_entries[j].associations.size()
+                    > kMaxBmffForeignIpmaAssociations
+                          - source_association_count) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "combined source ipma association count is too large");
+                }
+                source_association_count += input_entries[j].associations.size();
+                for (size_t k = 0U; k < input_entries[j].associations.size();
+                     ++k) {
+                    const uint16_t property_index = static_cast<uint16_t>(
+                        input_entries[j].associations[k] & 0x7FFFU);
+                    if (property_index > layout->properties.size()) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "ipma property index exceeds ipco property count");
+                    }
+                }
+            }
+            if (!bmff_merge_ipma_entries(
+                    std::span<const BmffForeignIpmaEntry>(input_entries.data(),
+                                                          input_entries.size()),
+                    &layout->entries, &positions, out)) {
+                return false;
+            }
+            layout->ipma_version = std::max(layout->ipma_version, version);
+            layout->ipma_flags |= flags;
+        }
+
+        size_t primary_nclx_index = 0U;
+        for (size_t i = 0U; i < layout->entries.size(); ++i) {
+            const BmffForeignIpmaEntry& entry = layout->entries[i];
+            for (size_t j = 0U; j < entry.associations.size(); ++j) {
+                const uint16_t property_index = static_cast<uint16_t>(
+                    entry.associations[j] & 0x7FFFU);
+                if (property_index == 0U) {
+                    continue;
+                }
+                const TransferBmffBox& property
+                    = layout->properties[property_index - 1U];
+                if (property.type != fourcc('c', 'o', 'l', 'r')) {
+                    continue;
+                }
+                const uint64_t property_payload = property.offset
+                                                  + property.header_size;
+                const uint64_t property_end = property.offset + property.size;
+                uint32_t subtype            = 0U;
+                if (property_payload + 4U > property_end
+                    || property_end > bytes.size()
+                    || !read_u32be(bytes, property_payload, &subtype)) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "primary colr property is truncated");
+                }
+                if (subtype == fourcc('p', 'r', 'o', 'f')
+                    || subtype == fourcc('r', 'I', 'C', 'C')) {
+                    if (property_end - property_payload < 8U) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "associated ICC colr property is truncated");
+                    }
+                    if (entry.item_id == ctx.primary_item_id
+                        && layout->has_primary_icc
+                        && layout->primary_icc_property_index
+                               != property_index) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Unsupported,
+                            EmitTransferCode::InvalidArgument,
+                            "primary item has competing ICC colr properties");
+                    }
+                    if (entry.item_id == ctx.primary_item_id) {
+                        layout->has_primary_icc            = true;
+                        layout->primary_icc_property_index = property_index;
+                    }
+                } else if (subtype == fourcc('n', 'c', 'l', 'x')) {
+                    if (property_end - property_payload != 11U) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "primary nclx colr property has an invalid size");
+                    }
+                    const uint8_t range = std::to_integer<uint8_t>(
+                        bytes[property_payload + 10U]);
+                    if ((range & 0x7FU) != 0U) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "primary nclx colr property has nonzero reserved bits");
+                    }
+                    if (entry.item_id == ctx.primary_item_id
+                        && primary_nclx_index != 0U
+                        && primary_nclx_index != property_index) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Unsupported,
+                            EmitTransferCode::InvalidArgument,
+                            "primary item has competing nclx colr properties");
+                    }
+                    if (entry.item_id == ctx.primary_item_id) {
+                        primary_nclx_index = property_index;
+                    }
+                }
+            }
+        }
+        if (ctx.primary_item_id > 0xFFFFU) {
+            layout->ipma_version = 1U;
+        }
+        return true;
+    }
+
     static void bmff_remap_ipma_entries(
         const std::vector<uint32_t>& removed_item_ids,
         const std::vector<BmffForeignManagedItemReplacement>& replacements,
@@ -34204,6 +35136,288 @@ namespace {
         return true;
     }
 
+    static bool build_bmff_foreign_remove_primary_icc_iprp_box(
+        std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
+        const BmffForeignIccLayout& layout,
+        const std::vector<uint32_t>& removed_item_ids,
+        const std::vector<BmffForeignManagedItemReplacement>& replacements,
+        std::vector<std::byte>* out_box, EmitTransferResult* out) noexcept
+    {
+        if (!out_box || !ctx.has_iprp || !layout.has_primary_icc
+            || layout.properties.empty() || layout.ipma_boxes.empty()
+            || bmff_removed_item_id(removed_item_ids, ctx.primary_item_id)) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "primary ICC removal requires an unchanged primary item association table");
+        }
+
+        std::vector<BmffForeignIpmaEntry> entries = layout.entries;
+        bmff_remap_ipma_entries(removed_item_ids, replacements, &entries);
+
+        size_t primary_entry_index = entries.size();
+        for (size_t i = 0U; i < entries.size(); ++i) {
+            if (entries[i].item_id == ctx.primary_item_id) {
+                primary_entry_index = i;
+                break;
+            }
+        }
+        if (primary_entry_index == entries.size()) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "primary item has no ipma entry for ICC removal");
+        }
+
+        std::vector<uint32_t> reference_counts(layout.properties.size() + 1U,
+                                               0U);
+        for (size_t i = 0U; i < entries.size(); ++i) {
+            for (size_t j = 0U; j < entries[i].associations.size(); ++j) {
+                const uint16_t index = static_cast<uint16_t>(
+                    entries[i].associations[j] & 0x7FFFU);
+                if (index > layout.properties.size()) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "ipma property index exceeds ipco property count");
+                }
+                if (index != 0U) {
+                    reference_counts[index] += 1U;
+                }
+            }
+        }
+
+        uint32_t primary_icc_references     = 0U;
+        const BmffForeignIpmaEntry& primary = entries[primary_entry_index];
+        for (size_t i = 0U; i < primary.associations.size(); ++i) {
+            if ((primary.associations[i] & 0x7FFFU)
+                == layout.primary_icc_property_index) {
+                primary_icc_references += 1U;
+            }
+        }
+        if (primary_icc_references == 0U
+            || reference_counts[layout.primary_icc_property_index]
+                   < primary_icc_references) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Malformed,
+                EmitTransferCode::InvalidPayload,
+                "primary ICC association disappeared during item remapping");
+        }
+
+        std::vector<uint32_t> old_to_new(layout.properties.size() + 1U, 0U);
+        uint32_t output_property_count = 0U;
+        for (size_t i = 1U; i < old_to_new.size(); ++i) {
+            const bool remove_unshared_primary_icc
+                = i == layout.primary_icc_property_index
+                  && reference_counts[i] == primary_icc_references;
+            if (remove_unshared_primary_icc) {
+                continue;
+            }
+            if (output_property_count >= 0x7FFFU) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "ipco property index exceeds ipma range");
+            }
+            ++output_property_count;
+            old_to_new[i] = output_property_count;
+        }
+
+        uint32_t flags                  = layout.ipma_flags;
+        bool needs_large_indices        = (flags & 1U) != 0U;
+        size_t output_association_count = 0U;
+        for (size_t i = 0U; i < entries.size(); ++i) {
+            std::vector<uint16_t> remapped;
+            remapped.reserve(entries[i].associations.size());
+            for (size_t j = 0U; j < entries[i].associations.size(); ++j) {
+                const uint16_t raw_index = static_cast<uint16_t>(
+                    entries[i].associations[j] & 0x7FFFU);
+                const bool essential = (entries[i].associations[j] & 0x8000U)
+                                       != 0U;
+                if (entries[i].item_id == ctx.primary_item_id
+                    && raw_index == layout.primary_icc_property_index) {
+                    continue;
+                }
+                if (raw_index == 0U) {
+                    remapped.push_back(entries[i].associations[j]);
+                    continue;
+                }
+                const uint32_t mapped = old_to_new[raw_index];
+                if (mapped == 0U || mapped > 0x7FFFU) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "non-primary ipma property mapping is invalid");
+                }
+                uint16_t association = static_cast<uint16_t>(mapped);
+                if (essential) {
+                    association = static_cast<uint16_t>(association | 0x8000U);
+                }
+                remapped.push_back(association);
+                if (mapped > 0x7FU) {
+                    needs_large_indices = true;
+                }
+            }
+            if (remapped.size() > 0xFFU
+                || remapped.size() > kMaxBmffForeignIpmaAssociations
+                                         - output_association_count) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "output ipma association count exceeds supported range");
+            }
+            output_association_count += remapped.size();
+            entries[i].associations = std::move(remapped);
+        }
+        if (needs_large_indices) {
+            flags |= 1U;
+        }
+
+        uint8_t version = layout.ipma_version;
+        for (size_t i = 0U; i < entries.size(); ++i) {
+            if (entries[i].item_id > 0xFFFFU) {
+                version = 1U;
+            }
+        }
+        std::vector<std::byte> ipma_payload;
+        append_bmff_fullbox_fields(&ipma_payload, version, flags);
+        append_u32be(&ipma_payload, static_cast<uint32_t>(entries.size()));
+        for (size_t i = 0U; i < entries.size(); ++i) {
+            if (version == 0U) {
+                if (entries[i].item_id > 0xFFFFU) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "ipma item id does not fit version");
+                }
+                append_u16be(&ipma_payload,
+                             static_cast<uint16_t>(entries[i].item_id));
+            } else {
+                append_u32be(&ipma_payload, entries[i].item_id);
+            }
+            ipma_payload.push_back(
+                static_cast<std::byte>(entries[i].associations.size()));
+            for (size_t j = 0U; j < entries[i].associations.size(); ++j) {
+                const uint16_t association = entries[i].associations[j];
+                const uint16_t index       = static_cast<uint16_t>(association
+                                                                   & 0x7FFFU);
+                const bool essential       = (association & 0x8000U) != 0U;
+                if ((flags & 1U) != 0U) {
+                    uint16_t encoded = index;
+                    if (essential) {
+                        encoded = static_cast<uint16_t>(encoded | 0x8000U);
+                    }
+                    append_u16be(&ipma_payload, encoded);
+                } else {
+                    if (index > 0x7FU) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::LimitExceeded,
+                            EmitTransferCode::InvalidPayload,
+                            "ipma property index exceeds 7-bit range");
+                    }
+                    uint8_t encoded = static_cast<uint8_t>(index);
+                    if (essential) {
+                        encoded = static_cast<uint8_t>(encoded | 0x80U);
+                    }
+                    ipma_payload.push_back(static_cast<std::byte>(encoded));
+                }
+            }
+        }
+
+        std::vector<std::byte> ipma_box;
+        if (!append_bmff_box_bytes_checked(
+                &ipma_box, fourcc('i', 'p', 'm', 'a'),
+                std::span<const std::byte>(ipma_payload.data(),
+                                           ipma_payload.size()))) {
+            return fail_bmff_foreign_meta_merge(out,
+                                                TransferStatus::LimitExceeded,
+                                                EmitTransferCode::InvalidPayload,
+                                                "ipma box exceeds 32-bit size");
+        }
+
+        std::vector<std::byte> ipco_payload;
+        for (size_t i = 0U; i < layout.properties.size(); ++i) {
+            const uint32_t old_index = static_cast<uint32_t>(i + 1U);
+            if (old_to_new[old_index] == 0U) {
+                continue;
+            }
+            const TransferBmffBox& property = layout.properties[i];
+            ipco_payload.insert(
+                ipco_payload.end(),
+                bytes.begin() + static_cast<std::ptrdiff_t>(property.offset),
+                bytes.begin()
+                    + static_cast<std::ptrdiff_t>(property.offset
+                                                  + property.size));
+        }
+        std::vector<std::byte> ipco_box;
+        if (!append_bmff_box_bytes_checked(
+                &ipco_box, fourcc('i', 'p', 'c', 'o'),
+                std::span<const std::byte>(ipco_payload.data(),
+                                           ipco_payload.size()))) {
+            return fail_bmff_foreign_meta_merge(out,
+                                                TransferStatus::LimitExceeded,
+                                                EmitTransferCode::InvalidPayload,
+                                                "ipco box exceeds 32-bit size");
+        }
+
+        std::vector<std::byte> iprp_payload;
+        bool wrote_ipco                   = false;
+        bool wrote_ipma                   = false;
+        const uint64_t iprp_payload_begin = ctx.iprp.offset
+                                            + ctx.iprp.header_size;
+        const uint64_t iprp_payload_end = ctx.iprp.offset + ctx.iprp.size;
+        uint64_t off                    = iprp_payload_begin;
+        while (off + 8U <= iprp_payload_end) {
+            TransferBmffBox child;
+            if (!parse_transfer_bmff_box(bytes, off, iprp_payload_end, &child)) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "failed to rebuild iprp child sequence");
+            }
+            if (child.type == fourcc('i', 'p', 'c', 'o')) {
+                iprp_payload.insert(iprp_payload.end(), ipco_box.begin(),
+                                    ipco_box.end());
+                wrote_ipco = true;
+            } else if (child.type == fourcc('i', 'p', 'm', 'a')) {
+                if (!wrote_ipma) {
+                    iprp_payload.insert(iprp_payload.end(), ipma_box.begin(),
+                                        ipma_box.end());
+                    wrote_ipma = true;
+                }
+            } else {
+                iprp_payload.insert(
+                    iprp_payload.end(),
+                    bytes.begin() + static_cast<std::ptrdiff_t>(child.offset),
+                    bytes.begin()
+                        + static_cast<std::ptrdiff_t>(child.offset
+                                                      + child.size));
+            }
+            if (child.size == 0U) {
+                break;
+            }
+            off += child.size;
+        }
+        if (off != iprp_payload_end || !wrote_ipco || !wrote_ipma) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Malformed,
+                EmitTransferCode::InvalidPayload,
+                "iprp is missing the property or association table");
+        }
+
+        out_box->clear();
+        if (!append_bmff_box_bytes_checked(
+                out_box, fourcc('i', 'p', 'r', 'p'),
+                std::span<const std::byte>(iprp_payload.data(),
+                                           iprp_payload.size()))) {
+            return fail_bmff_foreign_meta_merge(out,
+                                                TransferStatus::LimitExceeded,
+                                                EmitTransferCode::InvalidPayload,
+                                                "iprp box exceeds 32-bit size");
+        }
+        return true;
+    }
+
     static bool build_bmff_foreign_meta_merged_box(
         std::span<const std::byte> bytes, const TransferBmffBox& meta,
         const PreparedTransferBundle& bundle, bool strip_existing_xmp,
@@ -34217,7 +35431,8 @@ namespace {
         std::vector<BmffRewriteItemSource> items;
         std::vector<BmffRewritePropertySource> props;
         if (!collect_bmff_rewrite_sources(bundle, &items, &props, out,
-                                          strip_existing_xmp)) {
+                                          strip_existing_xmp
+                                              || bundle.remove_existing_icc)) {
             return false;
         }
 
@@ -34229,6 +35444,25 @@ namespace {
         std::vector<BmffForeignIinfEntry> entries;
         if (!bmff_collect_foreign_iinf_entries(bytes, &ctx, &entries, out)) {
             return false;
+        }
+
+        BmffForeignIccLayout icc_layout;
+        if (bundle.remove_existing_icc) {
+            size_t primary_item_matches = 0U;
+            for (size_t i = 0U; i < entries.size(); ++i) {
+                if (entries[i].item_id == ctx.primary_item_id) {
+                    primary_item_matches += 1U;
+                }
+            }
+            if (primary_item_matches != 1U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Unsupported,
+                    EmitTransferCode::InvalidArgument,
+                    "ICC removal requires one existing primary iinf item");
+            }
+            if (!bmff_collect_foreign_icc_layout(bytes, ctx, &icc_layout, out)) {
+                return false;
+            }
         }
 
         std::vector<BmffForeignIlocRecord> records;
@@ -34275,7 +35509,8 @@ namespace {
         const bool write_iref_box = ctx.has_iref || !items.empty();
         const bool write_grpl_box = ctx.has_grpl && !removed_item_ids.empty();
         const bool write_iprp_box
-            = !props.empty() || (ctx.has_iprp && !removed_item_ids.empty());
+            = !props.empty() || (ctx.has_iprp && !removed_item_ids.empty())
+              || (bundle.remove_existing_icc && icc_layout.has_primary_icc);
 
         const size_t input_offset_size = static_cast<size_t>(
             (ctx.iloc_sizes0 >> 4U) & 0x0FU);
@@ -34331,10 +35566,17 @@ namespace {
 
         std::vector<std::byte> iprp_box;
         if (write_iprp_box) {
-            if (!build_bmff_foreign_merge_iprp_box(bytes, ctx, bundle, props,
-                                                   removed_item_ids,
-                                                   replacements, &iprp_box,
-                                                   out)) {
+            const bool iprp_built
+                = bundle.remove_existing_icc && icc_layout.has_primary_icc
+                      ? build_bmff_foreign_remove_primary_icc_iprp_box(
+                            bytes, ctx, icc_layout, removed_item_ids,
+                            replacements, &iprp_box, out)
+                      : build_bmff_foreign_merge_iprp_box(bytes, ctx, bundle,
+                                                          props,
+                                                          removed_item_ids,
+                                                          replacements,
+                                                          &iprp_box, out);
+            if (!iprp_built) {
                 return false;
             }
         }
@@ -34544,6 +35786,390 @@ namespace {
                 EmitTransferCode::InvalidPayload,
                 "merged meta box exceeds 32-bit size");
         }
+        return true;
+    }
+
+    struct BmffTransferBrandFlags final {
+        bool heif           = false;
+        bool avif           = false;
+        bool cr3            = false;
+        bool image_sequence = false;
+    };
+
+    static void bmff_transfer_note_brand(uint32_t brand,
+                                         BmffTransferBrandFlags* flags) noexcept
+    {
+        if (!flags) {
+            return;
+        }
+        if (brand == fourcc('c', 'r', 'x', ' ')
+            || brand == fourcc('C', 'R', '3', ' ')) {
+            flags->cr3 = true;
+        }
+        if (brand == fourcc('a', 'v', 'i', 'f')
+            || brand == fourcc('a', 'v', 'i', 's')
+            || brand == fourcc('a', 'v', 'i', 'o')) {
+            flags->avif = true;
+        }
+        if (brand == fourcc('a', 'v', 'i', 's')
+            || brand == fourcc('a', 'v', 'i', 'o')
+            || brand == fourcc('m', 's', 'f', '1')
+            || brand == fourcc('h', 'e', 'v', 'c')
+            || brand == fourcc('h', 'e', 'v', 'x')
+            || brand == fourcc('h', 'e', 'v', 'm')
+            || brand == fourcc('h', 'e', 'v', 's')) {
+            flags->image_sequence = true;
+        }
+        if (brand == fourcc('m', 'i', 'f', '1')
+            || brand == fourcc('h', 'e', 'i', 'c')
+            || brand == fourcc('h', 'e', 'i', 'x')
+            || brand == fourcc('h', 'e', 'v', 'c')
+            || brand == fourcc('h', 'e', 'v', 'x')) {
+            flags->heif = true;
+        }
+    }
+
+    static bool
+    bmff_transfer_brand_matches_target(const BmffTransferBrandFlags& flags,
+                                       TransferTargetFormat target) noexcept
+    {
+        if (flags.cr3 || flags.image_sequence) {
+            return false;
+        }
+        if (target == TransferTargetFormat::Heif) {
+            return flags.heif && !flags.avif;
+        }
+        if (target == TransferTargetFormat::Avif) {
+            return flags.avif;
+        }
+        return false;
+    }
+
+    static bool bmff_validate_primary_icc_removal_input(
+        std::span<const std::byte> bytes, TransferTargetFormat target,
+        bool* out_has_primary_icc, EmitTransferResult* out) noexcept
+    {
+        if (!out_has_primary_icc || !out
+            || (target != TransferTargetFormat::Heif
+                && target != TransferTargetFormat::Avif)) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "primary ICC removal supports only HEIF and AVIF targets");
+        }
+
+        *out_has_primary_icc        = false;
+        bool found_ftyp             = false;
+        uint32_t meta_count         = 0U;
+        uint32_t foreign_meta_count = 0U;
+        TransferBmffBox foreign_meta {};
+        BmffTransferBrandFlags brands;
+        uint32_t scanned = 0U;
+        uint64_t offset  = 0U;
+        while (offset < bytes.size()) {
+            if (++scanned > kMaxPrimaryIccScanItems) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "BMFF input exceeds ICC removal box limit");
+            }
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(bytes, offset, bytes.size(), &box)
+                || box.size == 0U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "BMFF input has a malformed top-level box");
+            }
+            if (box.type == fourcc('m', 'o', 'o', 'v')
+                || box.type == fourcc('m', 'o', 'o', 'f')
+                || box.type == fourcc('m', 'f', 'r', 'a')
+                || box.type == fourcc('m', 'v', 'e', 'x')
+                || box.type == fourcc('s', 'i', 'd', 'x')
+                || box.type == fourcc('s', 's', 'i', 'x')) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Unsupported,
+                    EmitTransferCode::InvalidArgument,
+                    "still-image ICC removal does not support timed BMFF boxes");
+            }
+            if (box.type == fourcc('f', 't', 'y', 'p')) {
+                if (found_ftyp) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidArgument,
+                        "multiple ftyp boxes are not supported for ICC removal");
+                }
+                found_ftyp                      = true;
+                const uint64_t payload_begin    = box.offset + box.header_size;
+                const uint64_t payload_size     = box.size - box.header_size;
+                const uint64_t compatible_count = payload_size >= 8U
+                                                      ? (payload_size - 8U) / 4U
+                                                      : 0U;
+                if (payload_size < 8U || ((payload_size - 8U) & 3U) != 0U
+                    || compatible_count + 1U > kMaxBmffPrimaryIccBrands) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "BMFF ftyp brand table is malformed");
+                }
+                uint32_t brand = 0U;
+                if (!read_u32be(bytes, payload_begin, &brand)) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "BMFF ftyp major brand is unreadable");
+                }
+                bmff_transfer_note_brand(brand, &brands);
+                for (uint64_t brand_offset = payload_begin + 8U;
+                     brand_offset < payload_begin + payload_size;
+                     brand_offset += 4U) {
+                    if (!read_u32be(bytes, brand_offset, &brand)) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "BMFF ftyp compatible brand is unreadable");
+                    }
+                    bmff_transfer_note_brand(brand, &brands);
+                }
+            } else if (box.type == fourcc('m', 'e', 't', 'a')) {
+                meta_count += 1U;
+                if (!bmff_meta_has_openmeta_transfer_marker(
+                        bytes, box, kMaxPrimaryIccScanItems)) {
+                    foreign_meta_count += 1U;
+                    foreign_meta = box;
+                }
+            }
+            offset += box.size;
+        }
+        if (!found_ftyp
+            || !bmff_transfer_brand_matches_target(brands, target)) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "input BMFF brands do not match the requested HEIF or AVIF target");
+        }
+        if (meta_count != 1U || foreign_meta_count != 1U) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "ICC removal requires one foreign meta box and no additional meta boxes");
+        }
+
+        BmffForeignMetaContext ctx;
+        if (!bmff_collect_foreign_meta_context(bytes, foreign_meta, &ctx, out,
+                                               kMaxPrimaryIccScanItems)) {
+            return false;
+        }
+        std::vector<BmffForeignIinfEntry> iinf_entries;
+        if (!bmff_collect_foreign_iinf_entries(bytes, &ctx, &iinf_entries,
+                                               out)) {
+            return false;
+        }
+        size_t primary_matches = 0U;
+        for (size_t i = 0U; i < iinf_entries.size(); ++i) {
+            primary_matches += iinf_entries[i].item_id == ctx.primary_item_id;
+        }
+        if (primary_matches != 1U) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "ICC removal requires one existing primary iinf item");
+        }
+        BmffForeignIccLayout layout;
+        if (!bmff_collect_foreign_icc_layout(bytes, ctx, &layout, out)) {
+            return false;
+        }
+        *out_has_primary_icc = layout.has_primary_icc;
+        return true;
+    }
+
+    static void set_package_validation_error(EmitTransferResult* result,
+                                             TransferStatus status,
+                                             std::string_view message) noexcept;
+
+    static bool bmff_input_primary_identity_for_icc_plan(
+        std::span<const std::byte> bytes, TransferTargetFormat target,
+        uint32_t* out_primary_item_id, EmitTransferResult* out) noexcept
+    {
+        if (!out_primary_item_id || !out
+            || (target != TransferTargetFormat::Heif
+                && target != TransferTargetFormat::Avif)) {
+            return false;
+        }
+        *out_primary_item_id = 0U;
+        bool found_ftyp      = false;
+        uint32_t meta_count  = 0U;
+        TransferBmffBox meta {};
+        BmffTransferBrandFlags brands;
+        uint32_t scanned = 0U;
+        uint64_t offset  = 0U;
+        while (offset < bytes.size()) {
+            if (++scanned > kMaxPrimaryIccScanItems) {
+                set_package_validation_error(
+                    out, TransferStatus::LimitExceeded,
+                    "input BMFF exceeds ICC identity box limit");
+                return false;
+            }
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(bytes, offset, bytes.size(), &box)
+                || box.size == 0U) {
+                set_package_validation_error(
+                    out, TransferStatus::Malformed,
+                    "input BMFF has a malformed top-level box");
+                return false;
+            }
+            if (box.type == fourcc('m', 'o', 'o', 'v')
+                || box.type == fourcc('m', 'o', 'o', 'f')
+                || box.type == fourcc('m', 'f', 'r', 'a')
+                || box.type == fourcc('m', 'v', 'e', 'x')
+                || box.type == fourcc('s', 'i', 'd', 'x')
+                || box.type == fourcc('s', 's', 'i', 'x')) {
+                set_package_validation_error(
+                    out, TransferStatus::Unsupported,
+                    "input still-image BMFF contains timed media boxes");
+                return false;
+            }
+            if (box.type == fourcc('f', 't', 'y', 'p')) {
+                if (found_ftyp) {
+                    set_package_validation_error(
+                        out, TransferStatus::Unsupported,
+                        "input BMFF has multiple ftyp boxes");
+                    return false;
+                }
+                found_ftyp                      = true;
+                const uint64_t payload_begin    = box.offset + box.header_size;
+                const uint64_t payload_size     = box.size - box.header_size;
+                const uint64_t compatible_count = payload_size >= 8U
+                                                      ? (payload_size - 8U) / 4U
+                                                      : 0U;
+                if (payload_size < 8U || ((payload_size - 8U) & 3U) != 0U
+                    || compatible_count + 1U > kMaxBmffPrimaryIccBrands) {
+                    set_package_validation_error(
+                        out, TransferStatus::Malformed,
+                        "input BMFF ftyp brand table is malformed or too large");
+                    return false;
+                }
+                uint32_t brand = 0U;
+                if (!read_u32be(bytes, payload_begin, &brand)) {
+                    set_package_validation_error(
+                        out, TransferStatus::Malformed,
+                        "input BMFF ftyp major brand is unreadable");
+                    return false;
+                }
+                bmff_transfer_note_brand(brand, &brands);
+                for (uint64_t brand_offset = payload_begin + 8U;
+                     brand_offset < payload_begin + payload_size;
+                     brand_offset += 4U) {
+                    if (!read_u32be(bytes, brand_offset, &brand)) {
+                        set_package_validation_error(
+                            out, TransferStatus::Malformed,
+                            "input BMFF ftyp compatible brand is unreadable");
+                        return false;
+                    }
+                    bmff_transfer_note_brand(brand, &brands);
+                }
+            } else if (box.type == fourcc('m', 'e', 't', 'a')) {
+                meta_count += 1U;
+                meta = box;
+            }
+            offset += box.size;
+        }
+        if (!found_ftyp
+            || !bmff_transfer_brand_matches_target(brands, target)) {
+            set_package_validation_error(
+                out, TransferStatus::Unsupported,
+                "input BMFF brands do not match the requested still target");
+            return false;
+        }
+        if (meta_count != 1U
+            || bmff_meta_has_openmeta_transfer_marker(bytes, meta,
+                                                      kMaxPrimaryIccScanItems)) {
+            set_package_validation_error(
+                out, TransferStatus::Unsupported,
+                "input BMFF must contain one unmarked foreign meta box");
+            return false;
+        }
+        const uint64_t meta_payload = meta.offset + meta.header_size;
+        const uint64_t meta_end     = meta.offset + meta.size;
+        if (meta_end - meta_payload < 4U
+            || std::to_integer<uint8_t>(bytes[meta_payload]) != 0U
+            || bytes[meta_payload + 1U] != std::byte { 0U }
+            || bytes[meta_payload + 2U] != std::byte { 0U }
+            || bytes[meta_payload + 3U] != std::byte { 0U }) {
+            set_package_validation_error(
+                out, TransferStatus::Unsupported,
+                "input BMFF meta fullbox version or flags are not supported");
+            return false;
+        }
+        uint64_t child_offset = meta_payload + 4U;
+        uint32_t child_count  = 0U;
+        while (child_offset < meta_end) {
+            if (++child_count > kMaxPrimaryIccScanItems) {
+                set_package_validation_error(
+                    out, TransferStatus::LimitExceeded,
+                    "input BMFF meta child count exceeds ICC limit");
+                return false;
+            }
+            TransferBmffBox child;
+            if (!parse_transfer_bmff_box(bytes, child_offset, meta_end,
+                                         &child)) {
+                set_package_validation_error(
+                    out, TransferStatus::Malformed,
+                    "input BMFF meta child is malformed");
+                return false;
+            }
+            child_offset += child.size;
+        }
+        if (child_offset != meta_end) {
+            set_package_validation_error(
+                out, TransferStatus::Malformed,
+                "input BMFF meta child table has trailing bytes");
+            return false;
+        }
+
+        BmffForeignMetaContext ctx;
+        if (!bmff_collect_foreign_meta_context(bytes, meta, &ctx, out)) {
+            return false;
+        }
+        uint64_t first_entry = 0U;
+        uint64_t entry_end   = 0U;
+        uint64_t entry_count = 0U;
+        if (!bmff_iinf_entry_region(bytes, ctx.iinf, &first_entry, &entry_end,
+                                    &entry_count)
+            || entry_count > (1ULL << 20U)) {
+            set_package_validation_error(
+                out, TransferStatus::Malformed,
+                "input BMFF iinf entry table is malformed");
+            return false;
+        }
+        uint64_t infe_offset     = first_entry;
+        uint32_t primary_matches = 0U;
+        for (uint64_t i = 0U; i < entry_count; ++i) {
+            TransferBmffBox infe;
+            BmffForeignIinfEntry entry;
+            if (!parse_transfer_bmff_box(bytes, infe_offset, entry_end, &infe)
+                || !bmff_parse_infe_metadata_info(bytes, infe, &entry)) {
+                set_package_validation_error(
+                    out, TransferStatus::Malformed,
+                    "input BMFF iinf entry is malformed");
+                return false;
+            }
+            if (entry.item_id == ctx.primary_item_id) {
+                primary_matches += 1U;
+            }
+            infe_offset += infe.size;
+        }
+        if (infe_offset != entry_end || primary_matches != 1U) {
+            set_package_validation_error(
+                out,
+                primary_matches > 1U ? TransferStatus::Unsupported
+                                     : TransferStatus::Malformed,
+                primary_matches > 1U
+                    ? "input BMFF primary item id is ambiguous"
+                    : "input BMFF primary item is missing from iinf");
+            return false;
+        }
+        *out_primary_item_id = ctx.primary_item_id;
         return true;
     }
 
@@ -34787,7 +36413,7 @@ namespace {
         plan.input_size       = static_cast<uint64_t>(input_bmff.size());
 
         PreparedTransferBundle meta_bundle = bundle;
-        if (!strip_existing_xmp) {
+        if (!strip_existing_xmp && !bundle.remove_existing_icc) {
             bool has_prepared_xmp = false;
             for (size_t i = 0; i < meta_bundle.blocks.size(); ++i) {
                 if (meta_bundle.blocks[i].route == "bmff:item-xmp"
@@ -34810,6 +36436,33 @@ namespace {
                     meta_bundle.blocks.push_back(std::move(block));
                 }
             }
+        }
+
+        bool source_has_primary_icc = false;
+        if (bundle.remove_existing_icc
+            && !bmff_validate_primary_icc_removal_input(input_bmff,
+                                                        bundle.target_format,
+                                                        &source_has_primary_icc,
+                                                        &out)) {
+            return out;
+        }
+        if (bundle.remove_existing_icc && !source_has_primary_icc
+            && meta_bundle.blocks.empty() && !strip_existing_xmp) {
+            append_package_source_chunk(&plan, 0U,
+                                        static_cast<uint64_t>(
+                                            input_bmff.size()));
+            plan.output_size = package_plan_next_output_offset(plan);
+            const EmitTransferResult validation
+                = validate_prepared_transfer_package_plan(input_bmff, bundle,
+                                                          plan);
+            if (validation.status != TransferStatus::Ok) {
+                return validation;
+            }
+            *out_plan   = std::move(plan);
+            out.status  = TransferStatus::Ok;
+            out.code    = EmitTransferCode::None;
+            out.message = "primary BMFF ICC carrier is absent; input preserved";
+            return out;
         }
 
         bool preserve_source_offsets = bundle.target_format
@@ -34939,6 +36592,14 @@ namespace {
             return out;
         }
         plan.output_size = package_plan_next_output_offset(plan);
+        if (bundle.remove_existing_icc) {
+            const EmitTransferResult validation
+                = validate_prepared_transfer_package_plan(input_bmff, bundle,
+                                                          plan);
+            if (validation.status != TransferStatus::Ok) {
+                return validation;
+            }
+        }
         *out_plan        = std::move(plan);
 
         if (out_removed_meta_boxes) {
@@ -34977,8 +36638,8 @@ namespace {
         uint32_t* out_removed_meta_boxes) noexcept
     {
         return build_prepared_bundle_bmff_package_impl_ex(
-            input_bmff, bundle, strip_existing_xmp, false, out_plan,
-            out_removed_meta_boxes);
+            input_bmff, bundle, strip_existing_xmp, bundle.remove_existing_icc,
+            out_plan, out_removed_meta_boxes);
     }
 
     static void set_package_validation_error(EmitTransferResult* result,
@@ -35596,6 +37257,648 @@ namespace {
         return true;
     }
 
+    static bool package_plan_bmff_count_ipco_properties(
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const PreparedTransferPackagePlan& plan, const TransferBmffBox& ipco,
+        uint32_t* out_count, EmitTransferResult* error) noexcept
+    {
+        if (!out_count || !error || ipco.type != fourcc('i', 'p', 'c', 'o')) {
+            return false;
+        }
+        *out_count                   = 0U;
+        const uint64_t payload_begin = ipco.offset + ipco.header_size;
+        const uint64_t payload_end   = ipco.offset + ipco.size;
+        uint64_t offset              = payload_begin;
+        while (offset < payload_end) {
+            TransferBmffBox property;
+            if (!package_plan_read_bmff_box(input, bundle, plan, offset,
+                                            payload_end, &property)) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF ipco property table is malformed");
+                return false;
+            }
+            if (*out_count >= 0x7FFFU) {
+                set_package_validation_error(
+                    error, TransferStatus::LimitExceeded,
+                    "prepared BMFF ipco property count exceeds ipma range");
+                return false;
+            }
+            ++(*out_count);
+            offset += property.size;
+        }
+        return offset == payload_end;
+    }
+
+    static bool package_plan_bmff_scan_primary_color(
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const PreparedTransferPackagePlan& plan, const TransferBmffBox& ipco,
+        const std::bitset<0x8000U>& primary_properties, bool* found,
+        EmitTransferResult* error) noexcept
+    {
+        const uint64_t end = ipco.offset + ipco.size;
+        uint64_t offset    = ipco.offset + ipco.header_size;
+        uint32_t index     = 0U;
+        bool has_nclx      = false;
+        while (offset < end) {
+            TransferBmffBox property;
+            if (!package_plan_read_bmff_box(input, bundle, plan, offset, end,
+                                            &property)) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF ipco property table is malformed");
+                return false;
+            }
+            offset += property.size;
+            ++index;
+            if (!primary_properties[index]
+                || property.type != fourcc('c', 'o', 'l', 'r')) {
+                continue;
+            }
+            const uint64_t payload = property.offset + property.header_size;
+            const uint64_t payload_size = property.size - property.header_size;
+            uint64_t subtype            = 0U;
+            if (payload_size < 4U
+                || !package_plan_read_uint(input, bundle, plan, payload, 4U,
+                                           true, &subtype)) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared primary colr property is truncated");
+                return false;
+            }
+            if (subtype == fourcc('p', 'r', 'o', 'f')
+                || subtype == fourcc('r', 'I', 'C', 'C')) {
+                if (*found) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF primary has competing ICC properties");
+                    return false;
+                }
+                *found = true;
+            } else if (subtype == fourcc('n', 'c', 'l', 'x')) {
+                uint64_t range = 0U;
+                if (payload_size != 11U
+                    || !package_plan_read_uint(input, bundle, plan,
+                                               payload + 10U, 1U, true, &range)
+                    || (range & 0x7FU) != 0U || has_nclx) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF primary has invalid or competing nclx properties");
+                    return false;
+                }
+                has_nclx = true;
+            }
+        }
+        return true;
+    }
+
+    static bool package_plan_bmff_primary_item_exists(
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const PreparedTransferPackagePlan& plan, const TransferBmffBox& iinf,
+        uint32_t primary_item_id, EmitTransferResult* error) noexcept
+    {
+        if (!error || iinf.type != fourcc('i', 'i', 'n', 'f')) {
+            return false;
+        }
+        const uint64_t payload_begin = iinf.offset + iinf.header_size;
+        const uint64_t payload_end   = iinf.offset + iinf.size;
+        if (payload_end - payload_begin < 6U) {
+            set_package_validation_error(error, TransferStatus::Malformed,
+                                         "prepared BMFF iinf box is truncated");
+            return false;
+        }
+        uint64_t version = 0U;
+        uint64_t count   = 0U;
+        if (!package_plan_read_uint(input, bundle, plan, payload_begin, 1U,
+                                    true, &version)
+            || version > 2U) {
+            set_package_validation_error(
+                error, TransferStatus::Unsupported,
+                "prepared BMFF iinf version is not supported");
+            return false;
+        }
+        const uint64_t count_width = version == 0U ? 2U : 4U;
+        if (!package_plan_read_uint(input, bundle, plan, payload_begin + 4U,
+                                    static_cast<uint32_t>(count_width), true,
+                                    &count)) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared BMFF iinf entry count is unreadable");
+            return false;
+        }
+        if (count > (1ULL << 20U)) {
+            set_package_validation_error(
+                error, TransferStatus::LimitExceeded,
+                "prepared BMFF iinf entry count is too large");
+            return false;
+        }
+
+        uint64_t offset          = payload_begin + 4U + count_width;
+        uint32_t primary_matches = 0U;
+        for (uint64_t i = 0U; i < count; ++i) {
+            TransferBmffBox infe;
+            if (!package_plan_read_bmff_box(input, bundle, plan, offset,
+                                            payload_end, &infe)
+                || infe.type != fourcc('i', 'n', 'f', 'e')
+                || infe.offset + infe.header_size + 8U
+                       > infe.offset + infe.size) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF iinf contains a malformed infe entry");
+                return false;
+            }
+            const uint64_t infe_payload = infe.offset + infe.header_size;
+            uint64_t infe_version       = 0U;
+            if (!package_plan_read_uint(input, bundle, plan, infe_payload, 1U,
+                                        true, &infe_version)
+                || infe_version > 3U) {
+                set_package_validation_error(
+                    error, TransferStatus::Unsupported,
+                    "prepared BMFF infe version is not supported");
+                return false;
+            }
+            const uint64_t item_id_width = infe_version == 3U ? 4U : 2U;
+            uint64_t item_id             = 0U;
+            if (!package_plan_read_uint(input, bundle, plan, infe_payload + 4U,
+                                        static_cast<uint32_t>(item_id_width),
+                                        true, &item_id)
+                || item_id == 0U || item_id > UINT32_MAX) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF infe item id is invalid");
+                return false;
+            }
+            if (item_id == primary_item_id) {
+                primary_matches += 1U;
+            }
+            offset += infe.size;
+        }
+        if (offset != payload_end || primary_matches != 1U) {
+            set_package_validation_error(
+                error,
+                primary_matches > 1U ? TransferStatus::Unsupported
+                                     : TransferStatus::Malformed,
+                primary_matches > 1U
+                    ? "prepared BMFF primary item id is ambiguous"
+                    : "prepared BMFF primary item is missing from iinf");
+            return false;
+        }
+        return true;
+    }
+
+    static bool package_plan_bmff_primary_icc_state(
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const PreparedTransferPackagePlan& plan, const TransferBmffBox& iprp,
+        uint32_t primary_item_id, bool* found,
+        EmitTransferResult* error) noexcept
+    {
+        if (!found || !error || iprp.type != fourcc('i', 'p', 'r', 'p')) {
+            return false;
+        }
+        const uint64_t payload_begin = iprp.offset + iprp.header_size;
+        const uint64_t payload_end   = iprp.offset + iprp.size;
+        bool has_ipco                = false;
+        TransferBmffBox ipco {};
+        uint32_t ipma_count = 0U;
+        uint64_t offset     = payload_begin;
+        uint32_t scanned    = 0U;
+        while (offset < payload_end) {
+            if (++scanned > kMaxPrimaryIccScanItems) {
+                set_package_validation_error(
+                    error, TransferStatus::LimitExceeded,
+                    "prepared BMFF iprp exceeds the ICC validation box limit");
+                return false;
+            }
+            TransferBmffBox child;
+            if (!package_plan_read_bmff_box(input, bundle, plan, offset,
+                                            payload_end, &child)) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF iprp child is malformed");
+                return false;
+            }
+            if (child.type == fourcc('i', 'p', 'c', 'o')) {
+                if (has_ipco) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF has multiple ipco boxes");
+                    return false;
+                }
+                has_ipco = true;
+                ipco     = child;
+            } else if (child.type == fourcc('i', 'p', 'm', 'a')) {
+                if (ipma_count >= kMaxBmffForeignIpmaBoxes) {
+                    set_package_validation_error(
+                        error, TransferStatus::LimitExceeded,
+                        "prepared BMFF ipma box count is too large");
+                    return false;
+                }
+                ipma_count += 1U;
+            }
+            offset += child.size;
+        }
+        if (offset != payload_end) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared BMFF iprp child table has trailing bytes");
+            return false;
+        }
+        if (ipma_count == 0U) {
+            if (has_ipco) {
+                uint32_t property_count = 0U;
+                return package_plan_bmff_count_ipco_properties(input, bundle,
+                                                               plan, ipco,
+                                                               &property_count,
+                                                               error);
+            }
+            return true;
+        }
+        if (!has_ipco) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared BMFF ipma has no ipco property table");
+            return false;
+        }
+        uint32_t property_count = 0U;
+        if (!package_plan_bmff_count_ipco_properties(input, bundle, plan, ipco,
+                                                     &property_count, error)) {
+            return false;
+        }
+
+        size_t total_entries      = 0U;
+        size_t total_associations = 0U;
+        // Property indices are 15 bits. A fixed set lets us visit the
+        // property table once after collecting the primary associations.
+        std::bitset<0x8000U> primary_properties;
+        offset  = payload_begin;
+        scanned = 0U;
+        while (offset < payload_end) {
+            if (++scanned > kMaxPrimaryIccScanItems) {
+                set_package_validation_error(
+                    error, TransferStatus::LimitExceeded,
+                    "prepared BMFF iprp exceeds the ICC validation box limit");
+                return false;
+            }
+            TransferBmffBox ipma;
+            if (!package_plan_read_bmff_box(input, bundle, plan, offset,
+                                            payload_end, &ipma)) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF iprp child is malformed");
+                return false;
+            }
+            if (ipma.type != fourcc('i', 'p', 'm', 'a')) {
+                offset += ipma.size;
+                continue;
+            }
+            const uint64_t ipma_begin = ipma.offset + ipma.header_size;
+            const uint64_t ipma_end   = ipma.offset + ipma.size;
+            if (ipma_end - ipma_begin < 8U) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF ipma fullbox header is truncated");
+                return false;
+            }
+            uint64_t version     = 0U;
+            uint64_t flags       = 0U;
+            uint64_t entry_count = 0U;
+            if (!package_plan_read_uint(input, bundle, plan, ipma_begin, 1U,
+                                        true, &version)
+                || version > 1U
+                || !package_plan_read_uint(input, bundle, plan, ipma_begin + 1U,
+                                           3U, true, &flags)
+                || (flags & ~1ULL) != 0U
+                || !package_plan_read_uint(input, bundle, plan, ipma_begin + 4U,
+                                           4U, true, &entry_count)) {
+                set_package_validation_error(
+                    error, TransferStatus::Unsupported,
+                    "prepared BMFF ipma version or flags are not supported");
+                return false;
+            }
+            if (entry_count > kMaxBmffForeignIpmaEntries
+                || entry_count > kMaxBmffForeignIpmaEntries - total_entries) {
+                set_package_validation_error(
+                    error, TransferStatus::LimitExceeded,
+                    "prepared BMFF ipma entry count is too large");
+                return false;
+            }
+            total_entries += static_cast<size_t>(entry_count);
+            const uint32_t item_id_width     = version == 0U ? 2U : 4U;
+            const uint32_t association_width = (flags & 1U) != 0U ? 2U : 1U;
+            uint64_t cursor                  = ipma_begin + 8U;
+            for (uint64_t entry_index = 0U; entry_index < entry_count;
+                 ++entry_index) {
+                uint64_t item_id           = 0U;
+                uint64_t association_count = 0U;
+                if (ipma_end - cursor < item_id_width + 1U
+                    || !package_plan_read_uint(input, bundle, plan, cursor,
+                                               item_id_width, true, &item_id)
+                    || item_id == 0U || item_id > UINT32_MAX
+                    || !package_plan_read_uint(input, bundle, plan,
+                                               cursor + item_id_width, 1U, true,
+                                               &association_count)) {
+                    set_package_validation_error(
+                        error, TransferStatus::Malformed,
+                        "prepared BMFF ipma entry is malformed");
+                    return false;
+                }
+                cursor += item_id_width + 1U;
+                if (association_count
+                    > (ipma_end - cursor) / association_width) {
+                    set_package_validation_error(
+                        error, TransferStatus::Malformed,
+                        "prepared BMFF ipma associations are truncated");
+                    return false;
+                }
+                if (association_count
+                    > kMaxBmffForeignIpmaAssociations - total_associations) {
+                    set_package_validation_error(
+                        error, TransferStatus::LimitExceeded,
+                        "prepared BMFF ipma association count is too large");
+                    return false;
+                }
+                total_associations += static_cast<size_t>(association_count);
+                for (uint64_t association_index = 0U;
+                     association_index < association_count;
+                     ++association_index) {
+                    uint64_t raw_property = 0U;
+                    if (!package_plan_read_uint(input, bundle, plan, cursor,
+                                                association_width, true,
+                                                &raw_property)) {
+                        set_package_validation_error(
+                            error, TransferStatus::Malformed,
+                            "prepared BMFF ipma association is truncated");
+                        return false;
+                    }
+                    cursor += association_width;
+                    const uint32_t property_index
+                        = association_width == 2U
+                              ? static_cast<uint32_t>(raw_property & 0x7FFFU)
+                              : static_cast<uint32_t>(raw_property & 0x7FU);
+                    if (property_index > property_count) {
+                        set_package_validation_error(
+                            error, TransferStatus::Malformed,
+                            "prepared BMFF ipma property index exceeds ipco property count");
+                        return false;
+                    }
+                    if (item_id == primary_item_id && property_index != 0U) {
+                        primary_properties[property_index] = true;
+                    }
+                }
+            }
+            if (cursor != ipma_end) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF ipma has trailing bytes");
+                return false;
+            }
+            offset += ipma.size;
+        }
+        return primary_properties.none()
+               || package_plan_bmff_scan_primary_color(input, bundle, plan,
+                                                       ipco, primary_properties,
+                                                       found, error);
+    }
+
+    static bool package_plan_has_primary_bmff_icc(
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const PreparedTransferPackagePlan& plan, bool* found,
+        uint32_t* out_primary_item_id, EmitTransferResult* error) noexcept
+    {
+        if (!found || !out_primary_item_id || !error) {
+            return false;
+        }
+        *found               = false;
+        *out_primary_item_id = 0U;
+        bool found_ftyp      = false;
+        uint32_t meta_count  = 0U;
+        TransferBmffBox meta {};
+        BmffTransferBrandFlags brands;
+        uint64_t offset  = 0U;
+        uint32_t scanned = 0U;
+        while (offset < plan.output_size) {
+            if (++scanned > kMaxPrimaryIccScanItems) {
+                set_package_validation_error(
+                    error, TransferStatus::LimitExceeded,
+                    "prepared BMFF exceeds ICC validation box limit");
+                return false;
+            }
+            TransferBmffBox box;
+            if (!package_plan_read_bmff_box(input, bundle, plan, offset,
+                                            plan.output_size, &box)
+                || box.size == 0U) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF has a malformed top-level box");
+                return false;
+            }
+            if (box.type == fourcc('m', 'o', 'o', 'v')
+                || box.type == fourcc('m', 'o', 'o', 'f')
+                || box.type == fourcc('m', 'f', 'r', 'a')
+                || box.type == fourcc('m', 'v', 'e', 'x')
+                || box.type == fourcc('s', 'i', 'd', 'x')
+                || box.type == fourcc('s', 's', 'i', 'x')) {
+                set_package_validation_error(
+                    error, TransferStatus::Unsupported,
+                    "prepared still-image BMFF contains timed media boxes");
+                return false;
+            }
+            if (box.type == fourcc('f', 't', 'y', 'p')) {
+                if (found_ftyp) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF has multiple ftyp boxes");
+                    return false;
+                }
+                found_ftyp                      = true;
+                const uint64_t payload_begin    = box.offset + box.header_size;
+                const uint64_t payload_size     = box.size - box.header_size;
+                const uint64_t compatible_count = payload_size >= 8U
+                                                      ? (payload_size - 8U) / 4U
+                                                      : 0U;
+                if (payload_size < 8U || ((payload_size - 8U) & 3U) != 0U
+                    || compatible_count + 1U > kMaxBmffPrimaryIccBrands) {
+                    set_package_validation_error(
+                        error, TransferStatus::Malformed,
+                        "prepared BMFF ftyp brand table is malformed");
+                    return false;
+                }
+                uint64_t brand = 0U;
+                if (!package_plan_read_uint(input, bundle, plan, payload_begin,
+                                            4U, true, &brand)) {
+                    set_package_validation_error(
+                        error, TransferStatus::Malformed,
+                        "prepared BMFF ftyp major brand is unreadable");
+                    return false;
+                }
+                bmff_transfer_note_brand(static_cast<uint32_t>(brand), &brands);
+                for (uint64_t brand_offset = payload_begin + 8U;
+                     brand_offset < payload_begin + payload_size;
+                     brand_offset += 4U) {
+                    if (!package_plan_read_uint(input, bundle, plan,
+                                                brand_offset, 4U, true,
+                                                &brand)) {
+                        set_package_validation_error(
+                            error, TransferStatus::Malformed,
+                            "prepared BMFF ftyp compatible brand is unreadable");
+                        return false;
+                    }
+                    bmff_transfer_note_brand(static_cast<uint32_t>(brand),
+                                             &brands);
+                }
+            } else if (box.type == fourcc('m', 'e', 't', 'a')) {
+                meta_count += 1U;
+                meta = box;
+            }
+            offset += box.size;
+        }
+        if (!found_ftyp
+            || !bmff_transfer_brand_matches_target(brands,
+                                                   bundle.target_format)) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared BMFF brands do not match the requested target");
+            return false;
+        }
+        if (meta_count != 1U) {
+            set_package_validation_error(
+                error, TransferStatus::Unsupported,
+                "prepared BMFF must have one unambiguous meta box");
+            return false;
+        }
+
+        const uint64_t meta_payload = meta.offset + meta.header_size;
+        const uint64_t meta_end     = meta.offset + meta.size;
+        uint64_t meta_version       = 0U;
+        uint64_t meta_flags         = 0U;
+        if (meta_end - meta_payload < 4U
+            || !package_plan_read_uint(input, bundle, plan, meta_payload, 1U,
+                                       true, &meta_version)
+            || meta_version != 0U
+            || !package_plan_read_uint(input, bundle, plan, meta_payload + 1U,
+                                       3U, true, &meta_flags)
+            || meta_flags != 0U) {
+            set_package_validation_error(
+                error, TransferStatus::Unsupported,
+                "prepared BMFF meta fullbox version or flags are not supported");
+            return false;
+        }
+
+        TransferBmffBox pitm {};
+        TransferBmffBox iinf {};
+        TransferBmffBox iloc {};
+        TransferBmffBox iprp {};
+        bool has_pitm         = false;
+        bool has_iinf         = false;
+        bool has_iloc         = false;
+        bool has_iprp         = false;
+        uint64_t child_offset = meta_payload + 4U;
+        uint32_t child_count  = 0U;
+        while (child_offset < meta_end) {
+            if (++child_count > kMaxPrimaryIccScanItems) {
+                set_package_validation_error(
+                    error, TransferStatus::LimitExceeded,
+                    "prepared BMFF meta exceeds ICC validation child limit");
+                return false;
+            }
+            TransferBmffBox child;
+            if (!package_plan_read_bmff_box(input, bundle, plan, child_offset,
+                                            meta_end, &child)) {
+                set_package_validation_error(
+                    error, TransferStatus::Malformed,
+                    "prepared BMFF meta child is malformed");
+                return false;
+            }
+            if (child.type == fourcc('p', 'i', 't', 'm')) {
+                if (has_pitm) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF has multiple pitm boxes");
+                    return false;
+                }
+                has_pitm = true;
+                pitm     = child;
+            } else if (child.type == fourcc('i', 'i', 'n', 'f')) {
+                if (has_iinf) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF has multiple iinf boxes");
+                    return false;
+                }
+                has_iinf = true;
+                iinf     = child;
+            } else if (child.type == fourcc('i', 'l', 'o', 'c')) {
+                if (has_iloc) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF has multiple iloc boxes");
+                    return false;
+                }
+                has_iloc = true;
+                iloc     = child;
+            } else if (child.type == fourcc('i', 'p', 'r', 'p')) {
+                if (has_iprp) {
+                    set_package_validation_error(
+                        error, TransferStatus::Unsupported,
+                        "prepared BMFF has multiple iprp boxes");
+                    return false;
+                }
+                has_iprp = true;
+                iprp     = child;
+            }
+            child_offset += child.size;
+        }
+        if (child_offset != meta_end || !has_pitm || !has_iinf || !has_iloc) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared BMFF meta lacks pitm, iinf or iloc");
+            return false;
+        }
+
+        const uint64_t pitm_payload  = pitm.offset + pitm.header_size;
+        const uint64_t pitm_end      = pitm.offset + pitm.size;
+        uint64_t pitm_version        = 0U;
+        uint64_t pitm_flags          = 0U;
+        const uint32_t item_id_width = 2U;
+        if (pitm_end - pitm_payload < 6U
+            || !package_plan_read_uint(input, bundle, plan, pitm_payload, 1U,
+                                       true, &pitm_version)
+            || pitm_version > 1U
+            || !package_plan_read_uint(input, bundle, plan, pitm_payload + 1U,
+                                       3U, true, &pitm_flags)
+            || pitm_flags != 0U) {
+            set_package_validation_error(
+                error, TransferStatus::Unsupported,
+                "prepared BMFF pitm version or flags are not supported");
+            return false;
+        }
+        const uint32_t primary_width = pitm_version == 0U ? item_id_width : 4U;
+        uint64_t primary_item_id     = 0U;
+        if (pitm_end - pitm_payload != 4U + primary_width
+            || !package_plan_read_uint(input, bundle, plan, pitm_payload + 4U,
+                                       primary_width, true, &primary_item_id)
+            || primary_item_id == 0U || primary_item_id > UINT32_MAX) {
+            set_package_validation_error(
+                error, TransferStatus::Malformed,
+                "prepared BMFF pitm primary item id is invalid");
+            return false;
+        }
+        if (!package_plan_bmff_primary_item_exists(input, bundle, plan, iinf,
+                                                   static_cast<uint32_t>(
+                                                       primary_item_id),
+                                                   error)) {
+            return false;
+        }
+        *out_primary_item_id = static_cast<uint32_t>(primary_item_id);
+        if (!has_iprp) {
+            return true;
+        }
+        return package_plan_bmff_primary_icc_state(input, bundle, plan, iprp,
+                                                   static_cast<uint32_t>(
+                                                       primary_item_id),
+                                                   found, error);
+    }
+
     static bool package_plan_has_primary_jp2_icc(
         std::span<const std::byte> input, const PreparedTransferBundle& bundle,
         const PreparedTransferPackagePlan& plan, bool* found,
@@ -35742,21 +38045,39 @@ namespace {
             return out;
         }
         bool found = false;
-        const bool valid
-            = bundle.target_format == TransferTargetFormat::Jpeg
-                  ? package_plan_has_primary_jpeg_icc(input, bundle, plan,
-                                                      &found, &out)
-              : transfer_target_is_tiff_family(bundle.target_format)
-                  ? package_plan_has_primary_tiff_icc(input, bundle, plan,
-                                                      &found, &out)
-              : (bundle.target_format == TransferTargetFormat::Png
-                 || bundle.target_format == TransferTargetFormat::Webp)
-                  ? package_plan_has_primary_chunk_icc(input, bundle, plan,
-                                                       &found, &out)
-              : bundle.target_format == TransferTargetFormat::Jp2
-                  ? package_plan_has_primary_jp2_icc(input, bundle, plan,
-                                                     &found, &out)
-                  : false;
+        bool valid = false;
+        if (bundle.target_format == TransferTargetFormat::Jpeg) {
+            valid = package_plan_has_primary_jpeg_icc(input, bundle, plan,
+                                                      &found, &out);
+        } else if (transfer_target_is_tiff_family(bundle.target_format)) {
+            valid = package_plan_has_primary_tiff_icc(input, bundle, plan,
+                                                      &found, &out);
+        } else if (bundle.target_format == TransferTargetFormat::Png
+                   || bundle.target_format == TransferTargetFormat::Webp) {
+            valid = package_plan_has_primary_chunk_icc(input, bundle, plan,
+                                                       &found, &out);
+        } else if (bundle.target_format == TransferTargetFormat::Jp2) {
+            valid = package_plan_has_primary_jp2_icc(input, bundle, plan,
+                                                     &found, &out);
+        } else if (bundle.target_format == TransferTargetFormat::Heif
+                   || bundle.target_format == TransferTargetFormat::Avif) {
+            uint32_t input_primary_item_id  = 0U;
+            uint32_t output_primary_item_id = 0U;
+            valid
+                = bmff_input_primary_identity_for_icc_plan(
+                      input, bundle.target_format, &input_primary_item_id, &out)
+                  && package_plan_has_primary_bmff_icc(input, bundle, plan,
+                                                       &found,
+                                                       &output_primary_item_id,
+                                                       &out);
+            if (valid && input_primary_item_id != output_primary_item_id) {
+                set_package_validation_error(
+                    &out, TransferStatus::InvalidArgument,
+                    "prepared BMFF primary item id changed during ICC removal");
+                out.code = EmitTransferCode::PlanMismatch;
+                valid    = false;
+            }
+        }
         if (!valid) {
             if (out.status == TransferStatus::Ok) {
                 out.status = TransferStatus::Unsupported;
@@ -35830,6 +38151,17 @@ namespace {
             out.code    = EmitTransferCode::PlanMismatch;
             out.errors  = 1U;
             out.message = "prepared transfer package target_format mismatch";
+            return out;
+        }
+        if (bundle.remove_existing_icc
+            && (bundle.target_format == TransferTargetFormat::Heif
+                || bundle.target_format == TransferTargetFormat::Avif)
+            && plan.chunks.size() > kMaxBmffPrimaryIccPlanChunks) {
+            out.status = TransferStatus::LimitExceeded;
+            out.code   = EmitTransferCode::InvalidPayload;
+            out.errors = 1U;
+            out.message
+                = "prepared BMFF ICC plan exceeds chunk validation limit";
             return out;
         }
         if (plan.input_size != static_cast<uint64_t>(input.size())) {
@@ -40334,6 +42666,7 @@ namespace {
 
         std::vector<std::byte> existing_xmp_sidecar_bytes;
         MetaStore store;
+        bool descriptive_exif_replacement_required = false;
         std::array<DcCollectionMergeScope, 3U> collection_scopes {};
         size_t collection_scope_count = 0U;
         bool collection_scopes_valid  = true;
@@ -40552,6 +42885,24 @@ namespace {
                     = "XMP collection precedence preparation failed";
                 return out;
             }
+            if (options.prepare.xmp_sync_descriptive_to_native) {
+                MetaStore synchronized_store;
+                const MetadataReconcileResult reconcile
+                    = prepare_descriptive_sync_store(
+                        store, options.prepare,
+                        std::span<const DcCollectionMergeScope>(
+                            collection_scopes.data(), collection_scope_count),
+                        &synchronized_store,
+                        &descriptive_exif_replacement_required);
+                if (reconcile.status != MetadataReconcileStatus::Ok) {
+                    out.prepared.file_status = TransferFileStatus::ReadFailed;
+                    out.prepared.code = PrepareTransferFileCode::DecodeFailed;
+                    set_descriptive_sync_failure(reconcile,
+                                                 &out.prepared.prepare);
+                    return out;
+                }
+                store = std::move(synchronized_store);
+            }
             const bool standard_lang_alt_requested
                 = standard_xmp_provider_selection_requested(
                     options.prepare, options.prepare.xmp_include_existing
@@ -40565,7 +42916,8 @@ namespace {
                             collection_scopes.data(), collection_scope_count),
                         options.prepare.xmp_structures,
                         options.prepare.xmp_merge_custom_lang_alt,
-                        standard_lang_alt_requested);
+                        standard_lang_alt_requested
+                            || options.prepare.xmp_sync_descriptive_to_native);
                 if (!selected_custom_roots.ok()) {
                     out.prepared.prepare.status
                         = selected_custom_roots.status
@@ -40605,12 +42957,21 @@ namespace {
             out.prepared.entry_count = static_cast<uint32_t>(
                 store.entries().size());
             PrepareTransferRequest request = options.prepare;
+            request.xmp_sync_descriptive_to_native = false;
             if (merge_existing_sidecar || merge_destination_embedded) {
                 request.xmp_include_existing = true;
             }
             out.prepared.prepare
                 = prepare_metadata_for_target(store, request,
                                               &out.prepared.bundle);
+            if (!validate_descriptive_sync_exif_replacement(
+                    options.prepare.target_format,
+                    descriptive_exif_replacement_required, &out.prepared.bundle,
+                    &out.prepared.prepare)) {
+                out.prepared.file_status = TransferFileStatus::ReadFailed;
+                out.prepared.code = PrepareTransferFileCode::DecodeFailed;
+                return out;
+            }
             if (merge_existing_sidecar
                 && !out.prepared.xmp_existing_sidecar_message.empty()
                 && out.prepared.xmp_existing_sidecar_status

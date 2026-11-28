@@ -15,6 +15,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -226,6 +227,61 @@ namespace {
                                    bytes.size()),
                   expected)
             << path;
+    }
+
+    static bool has_text_value(const MetaStore& store, MetaKeyView key,
+                               std::string_view expected)
+    {
+        const std::span<const EntryId> ids = store.find_all(key);
+        for (const EntryId id : ids) {
+            const Entry& entry = store.entry(id);
+            if (entry.value.kind != MetaValueKind::Text
+                && (key.kind != MetaKeyKind::IptcDataset
+                    || entry.value.kind != MetaValueKind::Bytes))
+                continue;
+            const std::span<const std::byte> bytes = store.arena().span(
+                entry.value.data.span);
+            const std::string_view value(reinterpret_cast<const char*>(
+                                             bytes.data()),
+                                         bytes.size());
+            if (value == expected)
+                return true;
+        }
+        return false;
+    }
+
+    static void expect_descriptive_native_values(const MetaStore& store,
+                                                 std::string_view title,
+                                                 std::string_view description,
+                                                 std::string_view rights)
+    {
+        EXPECT_TRUE(
+            has_text_value(store, make_iptc_dataset_key_view(2U, 5U), title));
+        EXPECT_TRUE(has_text_value(store, make_iptc_dataset_key_view(2U, 120U),
+                                   description));
+        EXPECT_TRUE(has_text_value(store, make_iptc_dataset_key_view(2U, 116U),
+                                   rights));
+        EXPECT_TRUE(has_text_value(store,
+                                   make_exif_tag_key_view("ifd0", 0x010EU),
+                                   description));
+        EXPECT_TRUE(has_text_value(store,
+                                   make_exif_tag_key_view("ifd0", 0x8298U),
+                                   rights));
+    }
+
+    static bool read_transfer_output(std::span<const std::byte> bytes,
+                                     MetaStore* store)
+    {
+        if (!store)
+            return false;
+        ReadTransferSourceSnapshotOptions options;
+        options.preserve_custom_xmp_structures = true;
+        const ReadTransferSourceSnapshotBytesResult read
+            = read_transfer_source_snapshot_bytes(bytes, options);
+        if (read.status != TransferStatus::Ok)
+            return false;
+        *store = read.snapshot.store;
+        return true;
     }
 
     static void expect_container(const MetaStore& store,
@@ -756,6 +812,304 @@ namespace {
                                                bounded_options);
         EXPECT_EQ(bounded_result.prepare.status, TransferStatus::LimitExceeded)
             << bounded_result.prepare.message;
+    }
+
+    TEST(XmpProviderPrecedence,
+         DescriptiveSyncUsesWinningDefaultForFileAndSnapshotTransfers)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::string source_packet = make_packet(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">source-title</rdf:li>"
+            "<rdf:li xml:lang=\"en-US\">source-title-en</rdf:li>"
+            "</rdf:Alt></dc:title>"
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">source-description</rdf:li>"
+            "</rdf:Alt></dc:description>"
+            "<dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">source-rights</rdf:li>"
+            "</rdf:Alt></dc:rights>");
+        const std::string sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">sidecar-title</rdf:li>"
+            "<rdf:li xml:lang=\"fr-FR\">sidecar-title-fr</rdf:li>"
+            "</rdf:Alt></dc:title>"
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">sidecar-description</rdf:li>"
+            "</rdf:Alt></dc:description>"
+            "<dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">sidecar-rights</rdf:li>"
+            "</rdf:Alt></dc:rights>");
+
+        const std::filesystem::path source_path = directory.file(
+            "descriptive-sync.png");
+        const std::filesystem::path sidecar_path = directory.file(
+            "descriptive-sync.xmp");
+        const std::filesystem::path target_path = directory.file(
+            "descriptive-sync.jpg");
+        ASSERT_TRUE(
+            write_bytes_file(source_path, make_png_with_xmp(source_packet)));
+        ASSERT_TRUE(write_text_file(sidecar_path, sidecar_packet));
+        const container_test::JpegFixture target_fixture
+            = container_test::make_jpeg_fixture();
+        ASSERT_TRUE(write_bytes_file(target_path, target_fixture.bytes));
+
+        ExecutePreparedTransferFileOptions file_options;
+        file_options.prepare = ::openmeta::PrepareTransferFileOptions {};
+        file_options.prepare.prepare.target_format = TransferTargetFormat::Jpeg;
+        file_options.prepare.prepare.include_exif_app1              = true;
+        file_options.prepare.prepare.include_iptc_app13             = true;
+        file_options.prepare.prepare.xmp_sync_descriptive_to_native = true;
+        file_options.prepare.prepare.xmp_project_exif               = true;
+        file_options.prepare.prepare.xmp_project_iptc               = true;
+        file_options.prepare.prepare.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        file_options.prepare.preserve_custom_xmp_structures = true;
+        file_options.prepare.xmp_existing_sidecar_mode
+            = XmpExistingSidecarMode::MergeIfPresent;
+        file_options.prepare.xmp_existing_sidecar_precedence
+            = XmpExistingSidecarPrecedence::SidecarWins;
+        file_options.prepare.xmp_existing_sidecar_base_path
+            = source_path.string();
+        file_options.edit_target_path       = target_path.string();
+        file_options.execute.edit_requested = true;
+        file_options.execute.edit_apply     = true;
+
+        const ExecutePreparedTransferFileResult file_result
+            = execute_prepared_transfer_file(source_path.string().c_str(),
+                                             file_options);
+        ASSERT_EQ(file_result.prepared.file_status, TransferFileStatus::Ok)
+            << file_result.prepared.prepare.message;
+        ASSERT_EQ(file_result.prepared.prepare.status, TransferStatus::Ok)
+            << file_result.prepared.prepare.message;
+        ASSERT_EQ(file_result.execute.edit_apply.status, TransferStatus::Ok)
+            << file_result.execute.edit_apply.message;
+        MetaStore file_readback;
+        ASSERT_TRUE(read_transfer_output(file_result.execute.edited_output,
+                                         &file_readback));
+        expect_text(file_readback, kDcSchema, "title[@xml:lang=x-default]",
+                    "sidecar-title");
+        expect_text(file_readback, kDcSchema,
+                    "description[@xml:lang=x-default]", "sidecar-description");
+        expect_text(file_readback, kDcSchema, "rights[@xml:lang=x-default]",
+                    "sidecar-rights");
+        EXPECT_TRUE(
+            has_text_value(file_readback,
+                           make_xmp_property_key_view(kDcSchema,
+                                                      "title[@xml:lang=en-US]"),
+                           "source-title-en"));
+        EXPECT_TRUE(
+            has_text_value(file_readback,
+                           make_xmp_property_key_view(kDcSchema,
+                                                      "title[@xml:lang=fr-FR]"),
+                           "sidecar-title-fr"));
+        expect_descriptive_native_values(file_readback, "sidecar-title",
+                                         "sidecar-description",
+                                         "sidecar-rights");
+
+        ExecutePreparedTransferFileOptions default_options = file_options;
+        default_options.prepare.prepare.xmp_sync_descriptive_to_native = false;
+        const ExecutePreparedTransferFileResult default_result
+            = execute_prepared_transfer_file(source_path.string().c_str(),
+                                             default_options);
+        ASSERT_EQ(default_result.execute.edit_apply.status, TransferStatus::Ok)
+            << default_result.execute.edit_apply.message;
+        MetaStore default_readback;
+        ASSERT_TRUE(read_transfer_output(default_result.execute.edited_output,
+                                         &default_readback));
+        expect_text(default_readback, kDcSchema,
+                    "description[@xml:lang=x-default]", "sidecar-description");
+        EXPECT_FALSE(has_text_value(default_readback,
+                                    make_exif_tag_key_view("ifd0", 0x010EU),
+                                    "sidecar-description"));
+
+        PrepareTransferFileOptions explicit_merge_options = file_options.prepare;
+        explicit_merge_options.prepare.xmp_merge_standard_lang_alt = true;
+        const PrepareTransferFileResult explicit_merge_result
+            = prepare_metadata_for_target_file(source_path.string().c_str(),
+                                               explicit_merge_options);
+        ASSERT_EQ(explicit_merge_result.prepare.status, TransferStatus::Ok)
+            << explicit_merge_result.prepare.message;
+        MetaStore explicit_merge_output;
+        ASSERT_TRUE(decode_bundle_xmp(explicit_merge_result.bundle,
+                                      &explicit_merge_output));
+        expect_text(explicit_merge_output, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-title-en");
+        expect_text(explicit_merge_output, kDcSchema, "title[@xml:lang=fr-FR]",
+                    "sidecar-title-fr");
+
+        MetaStore snapshot_store;
+        ASSERT_TRUE(decode_packet_to_store(source_packet, &snapshot_store));
+        TransferSourceSnapshot snapshot;
+        snapshot.store                            = std::move(snapshot_store);
+        const std::filesystem::path snapshot_base = directory.file(
+            "descriptive-snapshot.jpg");
+        const std::filesystem::path snapshot_sidecar = directory.file(
+            "descriptive-snapshot.xmp");
+        ASSERT_TRUE(write_text_file(snapshot_sidecar, sidecar_packet));
+        ExecutePreparedTransferSnapshotOptions snapshot_options
+            = ::openmeta::ExecutePreparedTransferSnapshotOptions {};
+        snapshot_options.prepare.target_format     = TransferTargetFormat::Jpeg;
+        snapshot_options.prepare.include_exif_app1 = true;
+        snapshot_options.prepare.include_iptc_app13             = true;
+        snapshot_options.prepare.xmp_sync_descriptive_to_native = true;
+        snapshot_options.prepare.xmp_project_exif               = true;
+        snapshot_options.prepare.xmp_project_iptc               = true;
+        snapshot_options.prepare.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        snapshot_options.preserve_custom_xmp_structures = true;
+        snapshot_options.xmp_existing_sidecar_mode
+            = XmpExistingSidecarMode::MergeIfPresent;
+        snapshot_options.xmp_existing_sidecar_precedence
+            = XmpExistingSidecarPrecedence::SidecarWins;
+        snapshot_options.xmp_existing_sidecar_base_path = snapshot_base.string();
+        snapshot_options.execute.edit_requested = true;
+        snapshot_options.execute.edit_apply     = true;
+        const ExecutePreparedTransferFileResult snapshot_result
+            = execute_prepared_transfer_snapshot(snapshot, target_fixture.bytes,
+                                                 snapshot_options);
+        ASSERT_EQ(snapshot_result.prepared.file_status, TransferFileStatus::Ok)
+            << snapshot_result.prepared.prepare.message;
+        ASSERT_EQ(snapshot_result.prepared.prepare.status, TransferStatus::Ok)
+            << snapshot_result.prepared.prepare.message;
+        ASSERT_EQ(snapshot_result.execute.edit_apply.status, TransferStatus::Ok)
+            << snapshot_result.execute.edit_apply.message;
+        MetaStore snapshot_readback;
+        ASSERT_TRUE(read_transfer_output(snapshot_result.execute.edited_output,
+                                         &snapshot_readback));
+        expect_text(snapshot_readback, kDcSchema, "title[@xml:lang=x-default]",
+                    "sidecar-title");
+        expect_descriptive_native_values(snapshot_readback, "sidecar-title",
+                                         "sidecar-description",
+                                         "sidecar-rights");
+
+        const std::string conflict_sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">"
+            "sidecar-title</rdf:li></rdf:Alt></dc:title>");
+        const std::filesystem::path conflict_source_path = directory.file(
+            "descriptive-conflict.jpg");
+        const std::filesystem::path conflict_sidecar_path = directory.file(
+            "descriptive-conflict.xmp");
+        ASSERT_TRUE(
+            write_text_file(conflict_sidecar_path, conflict_sidecar_packet));
+        MetaStore conflict_store;
+        Entry scalar_title;
+        scalar_title.key   = make_xmp_property_key(conflict_store.arena(),
+                                                   kDcSchema, "title");
+        scalar_title.value = make_text(conflict_store.arena(), "scalar-title",
+                                       TextEncoding::Utf8);
+        ASSERT_NE(conflict_store.add_entry(scalar_title), kInvalidEntryId);
+        conflict_store.finalize();
+        TransferSourceSnapshot conflict_snapshot;
+        conflict_snapshot.store                     = std::move(conflict_store);
+        PrepareTransferFileOptions conflict_options = file_options.prepare;
+        conflict_options.prepare.xmp_merge_standard_lang_alt = true;
+        conflict_options.xmp_existing_sidecar_precedence
+            = XmpExistingSidecarPrecedence::SourceWins;
+        conflict_options.xmp_existing_sidecar_base_path
+            = conflict_source_path.string();
+        ExecutePreparedTransferSnapshotOptions conflict_snapshot_options;
+        conflict_snapshot_options.prepare = conflict_options.prepare;
+        conflict_snapshot_options.prepare.target_format
+            = TransferTargetFormat::Jpeg;
+        conflict_snapshot_options.prepare.include_exif_app1              = true;
+        conflict_snapshot_options.prepare.xmp_sync_descriptive_to_native = true;
+        conflict_snapshot_options.prepare.include_iptc_app13             = true;
+        conflict_snapshot_options.prepare.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        conflict_snapshot_options.preserve_custom_xmp_structures = true;
+        conflict_snapshot_options.xmp_existing_sidecar_mode
+            = XmpExistingSidecarMode::MergeIfPresent;
+        conflict_snapshot_options.xmp_existing_sidecar_precedence
+            = XmpExistingSidecarPrecedence::SourceWins;
+        conflict_snapshot_options.xmp_existing_sidecar_base_path
+            = conflict_source_path.string();
+        const ExecutePreparedTransferFileResult conflict_result
+            = execute_prepared_transfer_snapshot(conflict_snapshot,
+                                                 target_fixture.bytes,
+                                                 conflict_snapshot_options);
+        EXPECT_EQ(conflict_result.prepared.file_status,
+                  TransferFileStatus::ReadFailed);
+        EXPECT_EQ(conflict_result.prepared.prepare.status,
+                  TransferStatus::Malformed)
+            << conflict_result.prepared.prepare.message;
+        EXPECT_TRUE(conflict_result.prepared.bundle.blocks.empty());
+
+        MetaStore deleted_store;
+        Entry deletion;
+        deletion.key   = make_xmp_property_key(deleted_store.arena(), kDcSchema,
+                                               "description[@xml:lang=X-DEFAULT]");
+        deletion.flags = EntryFlags::Dirty | EntryFlags::Deleted;
+        ASSERT_NE(deleted_store.add_entry(deletion), kInvalidEntryId);
+        Entry stale_native;
+        stale_native.key   = make_exif_tag_key(deleted_store.arena(), "ifd0",
+                                               0x010EU);
+        stale_native.value = make_text(deleted_store.arena(),
+                                       "stale native description",
+                                       TextEncoding::Utf8);
+        ASSERT_NE(deleted_store.add_entry(stale_native), kInvalidEntryId);
+        deleted_store.finalize();
+        TransferSourceSnapshot deleted_snapshot;
+        deleted_snapshot.store = std::move(deleted_store);
+
+        PrepareTransferRequest jpeg_delete_request;
+        jpeg_delete_request.target_format      = TransferTargetFormat::Jpeg;
+        jpeg_delete_request.include_exif_app1  = true;
+        jpeg_delete_request.include_xmp_app1   = false;
+        jpeg_delete_request.include_icc_app2   = false;
+        jpeg_delete_request.include_iptc_app13 = false;
+        jpeg_delete_request.xmp_sync_descriptive_to_native = true;
+        PreparedTransferBundle jpeg_delete_bundle;
+        const PrepareTransferResult jpeg_delete
+            = prepare_metadata_for_target_snapshot(deleted_snapshot,
+                                                   jpeg_delete_request,
+                                                   &jpeg_delete_bundle);
+        EXPECT_EQ(jpeg_delete.status, TransferStatus::Unsupported)
+            << jpeg_delete.message;
+        EXPECT_TRUE(jpeg_delete_bundle.blocks.empty());
+
+        PrepareTransferRequest tiff_delete_request = jpeg_delete_request;
+        tiff_delete_request.target_format          = TransferTargetFormat::Tiff;
+        PreparedTransferBundle tiff_delete_bundle;
+        const PrepareTransferResult tiff_delete
+            = prepare_metadata_for_target_snapshot(deleted_snapshot,
+                                                   tiff_delete_request,
+                                                   &tiff_delete_bundle);
+        ASSERT_EQ(tiff_delete.status, TransferStatus::Ok)
+            << tiff_delete.message;
+        EXPECT_NE(std::find(tiff_delete_bundle.tiff_ifd0_removals.begin(),
+                            tiff_delete_bundle.tiff_ifd0_removals.end(),
+                            0x010EU),
+                  tiff_delete_bundle.tiff_ifd0_removals.end());
+
+        MetaStore no_xmp_authority_store;
+        Entry native_only_deletion;
+        native_only_deletion.key
+            = make_exif_tag_key(no_xmp_authority_store.arena(), "ifd0",
+                                0x010EU);
+        native_only_deletion.flags = EntryFlags::Dirty | EntryFlags::Deleted;
+        ASSERT_NE(no_xmp_authority_store.add_entry(native_only_deletion),
+                  kInvalidEntryId);
+        no_xmp_authority_store.finalize();
+        TransferSourceSnapshot no_xmp_authority_snapshot;
+        no_xmp_authority_snapshot.store = std::move(no_xmp_authority_store);
+        PrepareTransferRequest no_authority_request = jpeg_delete_request;
+        no_authority_request.xmp_sync_descriptive_to_native = false;
+        PreparedTransferBundle no_authority_baseline_bundle;
+        const PrepareTransferResult no_authority_baseline
+            = prepare_metadata_for_target_snapshot(
+                no_xmp_authority_snapshot, no_authority_request,
+                &no_authority_baseline_bundle);
+        no_authority_request.xmp_sync_descriptive_to_native = true;
+        PreparedTransferBundle no_authority_sync_bundle;
+        const PrepareTransferResult no_authority_sync
+            = prepare_metadata_for_target_snapshot(no_xmp_authority_snapshot,
+                                                   no_authority_request,
+                                                   &no_authority_sync_bundle);
+        EXPECT_EQ(no_authority_sync.status, no_authority_baseline.status);
+        EXPECT_EQ(no_authority_sync.message.find(
+                      "descriptive XMP deletion requires"),
+                  std::string::npos);
+        EXPECT_EQ(no_authority_sync_bundle.blocks.empty(),
+                  no_authority_baseline_bundle.blocks.empty());
     }
 
     TEST(XmpProviderPrecedence, LangAltMergeScalesAcrossManyBoundedRoots)

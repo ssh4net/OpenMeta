@@ -402,6 +402,12 @@ the transferred ICC association keeps that bit. Arbitrary non-ICC property
 replacement and broader BMFF scene/property graph rewriting remain out of
 scope.
 
+For explicit primary ICC removal in supported still HEIF and AVIF files,
+OpenMeta detaches the primary item's ICC associations. It preserves profiles
+still associated with other items and keeps non-ICC color properties. Exact
+package validation checks the primary item's associations before publishing
+the output. See [ICC removal](icc_removal.md) for the edit contract.
+
 If sidecar-only writeback asks to strip embedded XMP, OpenMeta can remove XMP
 from its own OpenMeta-authored metadata `meta` box and from parseable foreign
 top-level `meta` item graphs that satisfy the same bounded primary-item

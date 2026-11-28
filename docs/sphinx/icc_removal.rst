@@ -35,6 +35,17 @@ bytes may remain. An absent carrier can be a no-op: TIFF callers allow it with
 ``PlanTiffEditOptions::require_updates=false``. Other edits and existing C2PA
 invalidation policies may still alter output.
 
+Version 0.8.35 adds primary ICC removal for bounded still HEIF and AVIF item
+graphs. The edit removes the primary item's associations to ICC ``colr/prof``
+and ``colr/rICC`` properties and retains profiles still referenced by other
+items. Other color properties and media bytes are preserved. Read back the
+primary item associations to verify removal because a container-level ICC
+inventory can still report a retained shared profile. A file that relied on
+the removed ICC profile can render differently under the decoder's remaining
+color information. This edit supports one top-level image metadata graph in a
+still image file. Competing metadata graphs and timed tracks are outside its
+supported scope.
+
 Validation and consumers
 ------------------------
 
@@ -57,8 +68,9 @@ Hosts still own cryptographic signing, trust and color-rendering decisions.
 Compatibility
 -------------
 
-Use matching headers and binaries within unfrozen ABI 4. Versions 0.8.32 and 0.8.33
-changes target coverage without public layout changes; the flag dates to 0.8.28. Snapshot wire 1
+Use matching headers and binaries within unfrozen ABI 4. The removal extensions
+use the existing request and bundle fields. Snapshot wire 1
 and existing package, patch and ICC serialization contracts are unchanged.
-The new flag is C++ only; existing Python operations keep their defaults.
+Explicit ICC removal is exposed through the C++ request. Existing Python
+operations keep their defaults.
 See :doc:`icc_authoring`, :doc:`canonical_serialization` and :doc:`xmp_sync_policy`.

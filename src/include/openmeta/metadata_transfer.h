@@ -774,11 +774,12 @@ struct PreparedTransferBundle final {
     std::vector<TimePatchSlot> time_patch_map;
     std::vector<std::byte> generated_xmp_sidecar;
     /// Remove the primary ICC carrier (JPEG leading ICC_PROFILE APP2 chain,
-    /// TIFF/DNG IFD0 tag 34675, PNG iCCP, WebP ICCP, or JP2/JPH jp2h/colr
-    /// methods 2 and 3) during an edit. JP2/JPH removal requires another colr
-    /// box to remain. This is explicit whole-carrier intent; preparation does
-    /// not infer it from omitted ICC output or native ICC tombstones. Fresh
-    /// emit and non-edit consumers reject this intent.
+    /// TIFF/DNG IFD0 tag 34675, PNG iCCP, WebP ICCP, JP2/JPH jp2h/colr
+    /// methods 2 and 3, or a primary HEIF/AVIF item prof/rICC colr property)
+    /// during an edit. JP2/JPH removal requires another colr box to remain.
+    /// This is explicit whole-carrier intent; preparation does not infer it
+    /// from omitted ICC output or native ICC tombstones. Fresh emit and
+    /// non-edit consumers reject this intent.
     bool remove_existing_icc = false;
 };
 
@@ -988,7 +989,7 @@ struct PrepareTransferRequest final {
     /// Shared bounds for selected explicit custom-XMP structures.
     XmpStructureLimits xmp_structures;
     /// Explicitly remove the primary ICC carrier on JPEG, TIFF/DNG, PNG, WebP,
-    /// or JP2/JPH.
+    /// JP2/JPH, HEIF, or AVIF.
     /// This suppresses source ICC output even when include_icc_app2 is true.
     bool remove_existing_icc = false;
     /// In file and snapshot preparation with portable custom XMP preservation,
@@ -999,6 +1000,12 @@ struct PrepareTransferRequest final {
     /// direct dc:title, dc:description, and dc:rights language alternatives
     /// across providers. Non-default languages remain XMP-only.
     bool xmp_merge_standard_lang_alt = false;
+    /// Opt in to synchronizing the winning direct dc:title, dc:description,
+    /// and dc:rights x-default values into native EXIF/IPTC output. File and
+    /// snapshot helpers use their provider order; direct store preparation
+    /// treats the supplied store as one provider. Localized values do not
+    /// supply native text.
+    bool xmp_sync_descriptive_to_native = false;
 };
 
 /// Result details for preparation.

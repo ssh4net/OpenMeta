@@ -919,10 +919,11 @@ TEST(MetadataIccRemoval, EmptySourceStillPreparesExplicitRemovalForAllTargets)
 {
     MetaStore empty;
     empty.finalize();
-    static constexpr std::array<TransferTargetFormat, 6U> kTargets = {
+    static constexpr std::array<TransferTargetFormat, 8U> kTargets = {
         TransferTargetFormat::Jpeg, TransferTargetFormat::Tiff,
         TransferTargetFormat::Dng,  TransferTargetFormat::Png,
         TransferTargetFormat::Webp, TransferTargetFormat::Jp2,
+        TransferTargetFormat::Heif, TransferTargetFormat::Avif,
     };
     for (const TransferTargetFormat target : kTargets) {
         PrepareTransferRequest request;
