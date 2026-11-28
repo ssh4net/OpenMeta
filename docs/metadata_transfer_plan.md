@@ -1,5 +1,16 @@
 # Metadata Transfer Plan (Draft)
 
+## Bounded standard LangAlt provider merge (0.8.34)
+
+Direct languages under `dc:title`, `dc:description` and `dc:rights` can now be
+merged across the three ordered XMP providers with an explicit opt-in request.
+Per-language live values and dirty tombstones retain precedence without
+weakening root deletion or incompatible-root ownership. Custom and standard
+controls remain independent, defaults preserve 0.8.33 behavior, Python
+positional calls remain compatible, ABI 4 remains unfrozen and wire versions
+do not change. General RDF/MWG synchronization remains outside this bounded
+step.
+
 ## Bounded Canon parity and PNG/WebP ICC removal (0.8.32)
 
 CNCV/CMP1/CTBO positional interpretation and bounded AFInfo2 discovery share

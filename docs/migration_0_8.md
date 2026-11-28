@@ -10,6 +10,22 @@ Package selection does not guarantee unchanged experimental APIs or binary
 compatibility. ABI label 4 alone does not establish compatibility with older
 binaries.
 
+## Bounded standard LangAlt provider merge (0.8.34)
+
+`PrepareTransferRequest::xmp_merge_standard_lang_alt` is a false-by-default,
+bounded merge for direct languages under `dc:title`, `dc:description` and
+`dc:rights`. It is independent of `xmp_merge_custom_lang_alt`. Higher-priority
+live values and dirty language deletions own case-insensitive language keys;
+root deletion, incompatible shapes and nested collections retain whole-root
+precedence. Non-default languages stay XMP-only, and no `x-default` or native
+EXIF/IPTC value is inferred.
+
+The C++ and Python `metatransfer` CLIs and the eight Python transfer entry
+points expose both controls. Existing Python positional arguments keep their
+meaning because the new false-by-default parameters are appended. This public
+request-layout addition remains in unfrozen ABI 4, so rebuild consumers with
+matching 0.8.34 headers and binaries. Existing wire versions are unchanged.
+
 ## Creation-time reconciliation and bounded merge/removal (0.8.33)
 
 `reconcile_creation_timestamp(...)` adds one transactional C++ operation for

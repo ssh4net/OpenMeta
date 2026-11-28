@@ -856,6 +856,12 @@ metatransfer --target-jpeg target.jpg -o output.jpg \
   source.jpg
 ```
 
+Both wrappers also expose the bounded provider merge controls
+`--xmp-merge-standard-lang-alt` and `--xmp-merge-custom-lang-alt`. In Python,
+the corresponding `xmp_merge_standard_lang_alt=False` and
+`xmp_merge_custom_lang_alt=False` keyword arguments are available on the safe
+and unsafe file/snapshot probe and write functions.
+
 ## 9. Query Phase One RAW Processing Metadata
 
 After decoding MakerNotes, hosts can query Phase One/Leaf RAW processing data

@@ -1,5 +1,19 @@
 # OpenMeta Changes
 
+## 0.8.34 - 2026-11-28
+
+- Add an opt-in bounded provider merge for direct language alternatives under
+  `dc:title`, `dc:description` and `dc:rights`. Higher-priority live values and
+  dirty language deletions own case-insensitive language keys; incompatible
+  roots retain whole-root precedence.
+- Keep standard and custom LangAlt controls independent and false by default.
+  Expose both through the C++ and Python `metatransfer` CLIs and all eight safe
+  and unsafe Python file/snapshot transfer entry points without shifting older
+  positional arguments.
+- Retain unfrozen ABI 4 and existing wire versions. Rebuild consumers against
+  matching headers and binaries because `PrepareTransferRequest` grows by one
+  option field.
+
 ## 0.8.19 - 2026-10-16
 
 - Preserve year and year-month precision in XMP creation-date translation to

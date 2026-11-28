@@ -79,7 +79,12 @@ unsafe_packet, unsafe_result = openmeta.read(str(p_array)).dump_xmp_portable()
 assert unsafe_result.status == openmeta.XmpDumpStatus.Ok
 assert unsafe_result.text_sanitized is True
 assert bytes([92, 120, 48, 49]) in unsafe_packet
-unsafe_transfer = openmeta.transfer_probe(str(p_array), format=openmeta.XmpSidecarFormat.Portable)
+unsafe_transfer = openmeta.transfer_probe(
+    str(p_array),
+    format=openmeta.XmpSidecarFormat.Portable,
+    xmp_merge_standard_lang_alt=True,
+    xmp_merge_custom_lang_alt=True,
+)
 assert unsafe_transfer['prepare_status'] == openmeta.TransferStatus.Ok, unsafe_transfer
 assert unsafe_transfer['prepare_xmp_text_sanitized'] is True, unsafe_transfer
 assert 'xmp/text_sanitized' in unsafe_transfer['prepare_message'], unsafe_transfer
@@ -260,6 +265,8 @@ r_snapshot = openmeta.transfer_snapshot_probe(
     snapshot_file['snapshot'],
     format=openmeta.XmpSidecarFormat.Portable,
     time_patches={'DateTime': '2024:12:31 23:59:59'},
+    xmp_merge_standard_lang_alt=True,
+    xmp_merge_custom_lang_alt=True,
 )
 assert r_snapshot['overall_status'] == openmeta.TransferStatus.Ok, r_snapshot
 assert r_snapshot['prepare_status'] == openmeta.TransferStatus.Ok, r_snapshot

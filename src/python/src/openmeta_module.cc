@@ -4477,6 +4477,7 @@ namespace {
         bool include_iptc_app13, bool xmp_include_existing,
         XmpExistingNamespacePolicy xmp_existing_namespace_policy,
         XmpExistingStandardNamespacePolicy xmp_existing_standard_namespace_policy,
+        bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
         bool xmp_exiftool_gpsdatetime_alias, bool xmp_project_exif,
         bool xmp_project_iptc, TransferPolicyAction makernote_policy,
         TransferPolicyAction jumbf_policy, TransferPolicyAction c2pa_policy,
@@ -4540,6 +4541,10 @@ namespace {
             = xmp_existing_namespace_policy;
         prepare_options.prepare.xmp_existing_standard_namespace_policy
             = xmp_existing_standard_namespace_policy;
+        prepare_options.prepare.xmp_merge_standard_lang_alt
+            = xmp_merge_standard_lang_alt;
+        prepare_options.prepare.xmp_merge_custom_lang_alt
+            = xmp_merge_custom_lang_alt;
         prepare_options.prepare.xmp_conflict_policy = xmp_conflict_policy;
         prepare_options.prepare.xmp_exiftool_gpsdatetime_alias
             = xmp_exiftool_gpsdatetime_alias;
@@ -5925,6 +5930,7 @@ namespace {
         bool xmp_include_existing,
         XmpExistingNamespacePolicy xmp_existing_namespace_policy,
         XmpExistingStandardNamespacePolicy xmp_existing_standard_namespace_policy,
+        bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
         XmpConflictPolicy xmp_conflict_policy,
         bool xmp_exiftool_gpsdatetime_alias, bool xmp_project_exif,
         bool xmp_project_iptc, TransferPolicyAction makernote_policy,
@@ -5969,6 +5975,9 @@ namespace {
             = xmp_existing_namespace_policy;
         options.prepare.xmp_existing_standard_namespace_policy
             = xmp_existing_standard_namespace_policy;
+        options.prepare.xmp_merge_standard_lang_alt
+            = xmp_merge_standard_lang_alt;
+        options.prepare.xmp_merge_custom_lang_alt = xmp_merge_custom_lang_alt;
         options.prepare.xmp_conflict_policy = xmp_conflict_policy;
         options.prepare.xmp_exiftool_gpsdatetime_alias
             = xmp_exiftool_gpsdatetime_alias;
@@ -13229,7 +13238,8 @@ NB_MODULE(_openmeta, m)
            XmpDestinationEmbeddedMode xmp_destination_embedded_mode,
            XmpDestinationSidecarMode xmp_destination_sidecar_mode,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
-           TransferSafetyMode transfer_safety) {
+           TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
+           bool xmp_merge_custom_lang_alt) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13237,6 +13247,7 @@ NB_MODULE(_openmeta, m)
                 include_xmp_app1, include_icc_app2, include_iptc_app13,
                 xmp_include_existing, xmp_existing_namespace_policy,
                 xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
                 xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
                 xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
                 max_file_bytes, policy_obj, c2pa_signed_package,
@@ -13316,9 +13327,11 @@ NB_MODULE(_openmeta, m)
         = XmpDestinationEmbeddedMode::PreserveExisting,
         "xmp_destination_sidecar_mode"_a
         = XmpDestinationSidecarMode::PreserveExisting,
-        "target_image_spec"_a          = nb::none(),
-        "source_raw_data_descriptor"_a = nb::none(),
-        "transfer_safety"_a            = TransferSafetyMode::CompatibleFile);
+        "target_image_spec"_a           = nb::none(),
+        "source_raw_data_descriptor"_a  = nb::none(),
+        "transfer_safety"_a             = TransferSafetyMode::CompatibleFile,
+        "xmp_merge_standard_lang_alt"_a = false,
+        "xmp_merge_custom_lang_alt"_a   = false);
 
     m.def(
         "unsafe_transfer_probe",
@@ -13368,7 +13381,8 @@ NB_MODULE(_openmeta, m)
            XmpDestinationEmbeddedMode xmp_destination_embedded_mode,
            XmpDestinationSidecarMode xmp_destination_sidecar_mode,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
-           TransferSafetyMode transfer_safety) {
+           TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
+           bool xmp_merge_custom_lang_alt) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13376,6 +13390,7 @@ NB_MODULE(_openmeta, m)
                 include_xmp_app1, include_icc_app2, include_iptc_app13,
                 xmp_include_existing, xmp_existing_namespace_policy,
                 xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
                 xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
                 xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
                 max_file_bytes, policy_obj, c2pa_signed_package,
@@ -13454,9 +13469,11 @@ NB_MODULE(_openmeta, m)
         = XmpDestinationEmbeddedMode::PreserveExisting,
         "xmp_destination_sidecar_mode"_a
         = XmpDestinationSidecarMode::PreserveExisting,
-        "target_image_spec"_a          = nb::none(),
-        "source_raw_data_descriptor"_a = nb::none(),
-        "transfer_safety"_a            = TransferSafetyMode::CompatibleFile);
+        "target_image_spec"_a           = nb::none(),
+        "source_raw_data_descriptor"_a  = nb::none(),
+        "transfer_safety"_a             = TransferSafetyMode::CompatibleFile,
+        "xmp_merge_standard_lang_alt"_a = false,
+        "xmp_merge_custom_lang_alt"_a   = false);
 
     m.def(
         "transfer_file",
@@ -13508,7 +13525,8 @@ NB_MODULE(_openmeta, m)
            const std::string& output_path, bool overwrite_output,
            bool overwrite_xmp_sidecar, bool remove_destination_xmp_sidecar,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
-           TransferSafetyMode transfer_safety) {
+           TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
+           bool xmp_merge_custom_lang_alt) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13516,6 +13534,7 @@ NB_MODULE(_openmeta, m)
                 include_xmp_app1, include_icc_app2, include_iptc_app13,
                 xmp_include_existing, xmp_existing_namespace_policy,
                 xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
                 xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
                 xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
                 max_file_bytes, policy_obj, c2pa_signed_package,
@@ -13602,7 +13621,9 @@ NB_MODULE(_openmeta, m)
         "remove_destination_xmp_sidecar"_a = true,
         "target_image_spec"_a              = nb::none(),
         "source_raw_data_descriptor"_a     = nb::none(),
-        "transfer_safety"_a = TransferSafetyMode::CompatibleFile);
+        "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
+        "xmp_merge_standard_lang_alt"_a    = false,
+        "xmp_merge_custom_lang_alt"_a      = false);
 
     m.def(
         "unsafe_transfer_file",
@@ -13654,7 +13675,8 @@ NB_MODULE(_openmeta, m)
            const std::string& output_path, bool overwrite_output,
            bool overwrite_xmp_sidecar, bool remove_destination_xmp_sidecar,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
-           TransferSafetyMode transfer_safety) {
+           TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
+           bool xmp_merge_custom_lang_alt) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13662,6 +13684,7 @@ NB_MODULE(_openmeta, m)
                 include_xmp_app1, include_icc_app2, include_iptc_app13,
                 xmp_include_existing, xmp_existing_namespace_policy,
                 xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
                 xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
                 xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
                 max_file_bytes, policy_obj, c2pa_signed_package,
@@ -13748,7 +13771,9 @@ NB_MODULE(_openmeta, m)
         "remove_destination_xmp_sidecar"_a = true,
         "target_image_spec"_a              = nb::none(),
         "source_raw_data_descriptor"_a     = nb::none(),
-        "transfer_safety"_a = TransferSafetyMode::CompatibleFile);
+        "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
+        "xmp_merge_standard_lang_alt"_a    = false,
+        "xmp_merge_custom_lang_alt"_a      = false);
 
     m.def(
         "transfer_snapshot_probe",
@@ -13787,17 +13812,19 @@ NB_MODULE(_openmeta, m)
            XmpDestinationSidecarMode xmp_destination_sidecar_mode,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
-           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode) {
+           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
                 include_iptc_app13, xmp_include_existing,
                 xmp_existing_namespace_policy,
-                xmp_existing_standard_namespace_policy, xmp_conflict_policy,
-                xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
-                xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
-                max_file_bytes, policy_obj, time_patches,
-                time_patch_strict_width, time_patch_require_slot,
+                xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
+                xmp_conflict_policy, xmp_exiftool_gpsdatetime_alias,
+                xmp_project_exif, xmp_project_iptc, makernote_policy,
+                jumbf_policy, c2pa_policy, max_file_bytes, policy_obj,
+                time_patches, time_patch_strict_width, time_patch_require_slot,
                 time_patch_auto_nul, edit_target_path, target_bytes,
                 xmp_existing_sidecar_base_path, xmp_sidecar_base_path,
                 xmp_existing_sidecar_mode, xmp_existing_sidecar_precedence,
@@ -13855,7 +13882,9 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a = nb::none(),
         "transfer_safety"_a            = TransferSafetyMode::CompatibleFile,
         "raw_carrier_passthrough_mode"_a
-        = TransferRawCarrierPassthroughMode::Disabled);
+        = TransferRawCarrierPassthroughMode::Disabled,
+        "xmp_merge_standard_lang_alt"_a = false,
+        "xmp_merge_custom_lang_alt"_a   = false);
 
     m.def(
         "unsafe_transfer_snapshot_probe",
@@ -13894,17 +13923,19 @@ NB_MODULE(_openmeta, m)
            XmpDestinationSidecarMode xmp_destination_sidecar_mode,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
-           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode) {
+           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
                 include_iptc_app13, xmp_include_existing,
                 xmp_existing_namespace_policy,
-                xmp_existing_standard_namespace_policy, xmp_conflict_policy,
-                xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
-                xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
-                max_file_bytes, policy_obj, time_patches,
-                time_patch_strict_width, time_patch_require_slot,
+                xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
+                xmp_conflict_policy, xmp_exiftool_gpsdatetime_alias,
+                xmp_project_exif, xmp_project_iptc, makernote_policy,
+                jumbf_policy, c2pa_policy, max_file_bytes, policy_obj,
+                time_patches, time_patch_strict_width, time_patch_require_slot,
                 time_patch_auto_nul, edit_target_path, target_bytes,
                 xmp_existing_sidecar_base_path, xmp_sidecar_base_path,
                 xmp_existing_sidecar_mode, xmp_existing_sidecar_precedence,
@@ -13962,7 +13993,9 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a = nb::none(),
         "transfer_safety"_a            = TransferSafetyMode::CompatibleFile,
         "raw_carrier_passthrough_mode"_a
-        = TransferRawCarrierPassthroughMode::Disabled);
+        = TransferRawCarrierPassthroughMode::Disabled,
+        "xmp_merge_standard_lang_alt"_a = false,
+        "xmp_merge_custom_lang_alt"_a   = false);
 
     m.def(
         "transfer_snapshot_file",
@@ -14003,17 +14036,19 @@ NB_MODULE(_openmeta, m)
            bool overwrite_xmp_sidecar, bool remove_destination_xmp_sidecar,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
-           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode) {
+           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
                 include_iptc_app13, xmp_include_existing,
                 xmp_existing_namespace_policy,
-                xmp_existing_standard_namespace_policy, xmp_conflict_policy,
-                xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
-                xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
-                max_file_bytes, policy_obj, time_patches,
-                time_patch_strict_width, time_patch_require_slot,
+                xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
+                xmp_conflict_policy, xmp_exiftool_gpsdatetime_alias,
+                xmp_project_exif, xmp_project_iptc, makernote_policy,
+                jumbf_policy, c2pa_policy, max_file_bytes, policy_obj,
+                time_patches, time_patch_strict_width, time_patch_require_slot,
                 time_patch_auto_nul, edit_target_path, target_bytes,
                 xmp_existing_sidecar_base_path, xmp_sidecar_base_path,
                 xmp_existing_sidecar_mode, xmp_existing_sidecar_precedence,
@@ -14076,7 +14111,9 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a     = nb::none(),
         "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
         "raw_carrier_passthrough_mode"_a
-        = TransferRawCarrierPassthroughMode::Disabled);
+        = TransferRawCarrierPassthroughMode::Disabled,
+        "xmp_merge_standard_lang_alt"_a = false,
+        "xmp_merge_custom_lang_alt"_a   = false);
 
     m.def(
         "unsafe_transfer_snapshot_file",
@@ -14117,17 +14154,19 @@ NB_MODULE(_openmeta, m)
            bool overwrite_xmp_sidecar, bool remove_destination_xmp_sidecar,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
-           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode) {
+           TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
                 include_iptc_app13, xmp_include_existing,
                 xmp_existing_namespace_policy,
-                xmp_existing_standard_namespace_policy, xmp_conflict_policy,
-                xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
-                xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
-                max_file_bytes, policy_obj, time_patches,
-                time_patch_strict_width, time_patch_require_slot,
+                xmp_existing_standard_namespace_policy,
+                xmp_merge_standard_lang_alt, xmp_merge_custom_lang_alt,
+                xmp_conflict_policy, xmp_exiftool_gpsdatetime_alias,
+                xmp_project_exif, xmp_project_iptc, makernote_policy,
+                jumbf_policy, c2pa_policy, max_file_bytes, policy_obj,
+                time_patches, time_patch_strict_width, time_patch_require_slot,
                 time_patch_auto_nul, edit_target_path, target_bytes,
                 xmp_existing_sidecar_base_path, xmp_sidecar_base_path,
                 xmp_existing_sidecar_mode, xmp_existing_sidecar_precedence,
@@ -14190,7 +14229,9 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a     = nb::none(),
         "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
         "raw_carrier_passthrough_mode"_a
-        = TransferRawCarrierPassthroughMode::Disabled);
+        = TransferRawCarrierPassthroughMode::Disabled,
+        "xmp_merge_standard_lang_alt"_a = false,
+        "xmp_merge_custom_lang_alt"_a   = false);
 
     m.def("dng_sdk_adapter_available",
           []() { return dng_sdk_adapter_available(); });

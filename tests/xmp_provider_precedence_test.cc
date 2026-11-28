@@ -35,6 +35,8 @@ namespace {
         = "urn:openmeta:test:xmp-provider:1";
     static constexpr std::string_view kOtherSchema
         = "urn:openmeta:test:xmp-provider:2";
+    static constexpr std::string_view kDcSchema
+        = "http://purl.org/dc/elements/1.1/";
 
     class TestDirectory final {
     public:
@@ -90,6 +92,8 @@ namespace {
         packet.append(kSchema);
         packet.append("\" xmlns:b=\"");
         packet.append(kOtherSchema);
+        packet.append("\" xmlns:dc=\"");
+        packet.append(kDcSchema);
         packet.append("\">");
         packet.append(properties);
         packet.append("</rdf:Description></rdf:RDF></x:xmpmeta>");
@@ -190,6 +194,24 @@ namespace {
         return false;
     }
 
+    static const std::vector<std::byte>*
+    find_xmp_payload(const PreparedTransferBundle& bundle) noexcept
+    {
+        for (const PreparedTransferBlock& block : bundle.blocks) {
+            if (block.kind == TransferBlockKind::Xmp)
+                return &block.payload;
+        }
+        return nullptr;
+    }
+
+    static bool same_xmp_payload(const PreparedTransferBundle& a,
+                                 const PreparedTransferBundle& b) noexcept
+    {
+        const std::vector<std::byte>* payload_a = find_xmp_payload(a);
+        const std::vector<std::byte>* payload_b = find_xmp_payload(b);
+        return payload_a && payload_b && *payload_a == *payload_b;
+    }
+
     static void expect_text(const MetaStore& store, std::string_view schema,
                             std::string_view path, std::string_view expected)
     {
@@ -266,12 +288,13 @@ namespace {
     }
 
     static bool decode_packet_to_store(std::string_view packet,
-                                       MetaStore* output)
+                                       MetaStore* output,
+                                       bool preserve_custom_structures = true)
     {
         if (!output)
             return false;
         XmpDecodeOptions options;
-        options.preserve_custom_structures = true;
+        options.preserve_custom_structures = preserve_custom_structures;
         const std::span<const std::byte> bytes(
             reinterpret_cast<const std::byte*>(packet.data()), packet.size());
         if (decode_xmp_packet(bytes, *output, EntryFlags::None, options).status
@@ -279,6 +302,141 @@ namespace {
             return false;
         }
         output->finalize();
+        return true;
+    }
+
+    static bool make_dirty_standard_dc_language_snapshot(
+        std::string_view tombstone_language, bool tombstone_live_language,
+        TransferSourceSnapshot* snapshot)
+    {
+        if (!snapshot)
+            return false;
+        const std::string packet = make_packet(
+            "<dc:title><rdf:Alt>"
+            "<rdf:li xml:lang=\"en-US\">source-en</rdf:li>"
+            "<rdf:li xml:lang=\"ja-JP\">source-ja</rdf:li>"
+            "</rdf:Alt></dc:title>");
+        MetaStore store;
+        XmpDecodeOptions options;
+        options.preserve_custom_structures = false;
+        const std::span<const std::byte> packet_bytes(
+            reinterpret_cast<const std::byte*>(packet.data()), packet.size());
+        if (decode_xmp_packet(packet_bytes, store, EntryFlags::None, options)
+                .status
+            != XmpDecodeStatus::Ok) {
+            return false;
+        }
+
+        Entry tombstone;
+        bool found_template = false;
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::XmpProperty
+                || any(entry.flags, EntryFlags::Deleted)) {
+                continue;
+            }
+            const std::span<const std::byte> schema_bytes = store.arena().span(
+                entry.key.data.xmp_property.schema_ns);
+            const std::span<const std::byte> path_bytes = store.arena().span(
+                entry.key.data.xmp_property.property_path);
+            const std::string_view schema_ns(reinterpret_cast<const char*>(
+                                                 schema_bytes.data()),
+                                             schema_bytes.size());
+            const std::string_view path(reinterpret_cast<const char*>(
+                                            path_bytes.data()),
+                                        path_bytes.size());
+            if (schema_ns != kDcSchema || path != "title[@xml:lang=en-US]") {
+                continue;
+            }
+            tombstone      = entry;
+            found_template = true;
+            break;
+        }
+        if (!found_template)
+            return false;
+
+        const std::string tombstone_path
+            = "title[@xml:lang=" + std::string(tombstone_language) + "]";
+        tombstone.key = make_xmp_property_key(store.arena(), kDcSchema,
+                                              tombstone_path);
+        if (tombstone.key.kind != MetaKeyKind::XmpProperty)
+            return false;
+        tombstone.flags = EntryFlags::Deleted | EntryFlags::Dirty;
+        if (tombstone_live_language) {
+            tombstone.key = make_xmp_property_key(store.arena(), kDcSchema,
+                                                  "title[@xml:lang=en-US]");
+        }
+        if (store.add_entry(tombstone) == kInvalidEntryId)
+            return false;
+        store.finalize();
+        snapshot->store = std::move(store);
+        return true;
+    }
+
+    static bool make_dirty_standard_dc_root_deletion_snapshot(
+        TransferSourceSnapshot* snapshot)
+    {
+        if (!snapshot)
+            return false;
+        MetaStore deleted;
+        Entry root_tombstone;
+        root_tombstone.key   = make_xmp_property_key(deleted.arena(), kDcSchema,
+                                                     "title");
+        root_tombstone.flags = EntryFlags::Deleted | EntryFlags::Dirty;
+        if (root_tombstone.key.kind != MetaKeyKind::XmpProperty
+            || deleted.add_entry(root_tombstone) == kInvalidEntryId) {
+            return false;
+        }
+        deleted.finalize();
+        snapshot->store = std::move(deleted);
+        return true;
+    }
+
+    static MetadataAuthoringEntry
+    standard_dc_text_authoring(std::string_view path, std::string_view value)
+    {
+        MetaKeyView key;
+        key.kind                            = MetaKeyKind::XmpProperty;
+        key.data.xmp_property.schema_ns     = kDcSchema;
+        key.data.xmp_property.property_path = path;
+        return MetadataAuthoringEntry {
+            key,
+            make_value_view_text(value, TextEncoding::Utf8),
+            WireType {},
+            0U,
+        };
+    }
+
+    static bool append_raw_standard_dc_text(MetaStore* store,
+                                            std::string_view path,
+                                            std::string_view text)
+    {
+        if (!store || path.empty() || text.size() > UINT32_MAX)
+            return false;
+        Entry entry;
+        entry.key = make_xmp_property_key(store->arena(), kDcSchema, path);
+        if (entry.key.kind != MetaKeyKind::XmpProperty)
+            return false;
+        entry.value.kind          = MetaValueKind::Text;
+        entry.value.elem_type     = MetaElementType::U8;
+        entry.value.text_encoding = TextEncoding::Utf8;
+        entry.value.count         = static_cast<uint32_t>(text.size());
+        entry.value.data.span     = store->arena().append_string(text);
+        return (text.empty() || entry.value.data.span.size != 0U)
+               && store->add_entry(entry) != kInvalidEntryId;
+    }
+
+    static bool
+    make_standard_dc_language_snapshot(TransferSourceSnapshot* snapshot)
+    {
+        if (!snapshot)
+            return false;
+        const std::array<MetadataAuthoringEntry, 1U> entries = {
+            standard_dc_text_authoring("title[@xml:lang=en-US]", "source-en"),
+        };
+        MetaStore store;
+        if (!create_metadata_store(entries, &store).ok())
+            return false;
+        snapshot->store = std::move(store);
         return true;
     }
 
@@ -1106,6 +1264,552 @@ namespace {
         EXPECT_EQ(union_result.file_status, TransferFileStatus::Ok);
         EXPECT_EQ(union_result.read.xmp.status, XmpDecodeStatus::Ok);
         EXPECT_EQ(union_result.prepare.status, TransferStatus::LimitExceeded);
+    }
+
+    TEST(XmpProviderPrecedence,
+         StandardLangAltIsOptInAndIndependentFromCustomMerge)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::filesystem::path base_path = directory.file("standard.jpg");
+        const std::filesystem::path sidecar_path = directory.file(
+            "standard.xmp");
+        const std::string sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt>"
+            "<rdf:li xml:lang=\"fr-FR\">sidecar-fr</rdf:li>"
+            "<rdf:li xml:lang=\"de-DE\">sidecar-de</rdf:li>"
+            "</rdf:Alt></dc:title>");
+        ASSERT_TRUE(write_text_file(sidecar_path, sidecar_packet));
+
+        TransferSourceSnapshot snapshot;
+        ASSERT_TRUE(make_dirty_standard_dc_language_snapshot("fr-FR", false,
+                                                             &snapshot));
+        ExecutePreparedTransferSnapshotOptions default_options
+            = snapshot_options(base_path,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        EXPECT_FALSE(default_options.prepare.xmp_merge_standard_lang_alt);
+        const ExecutePreparedTransferFileResult default_result
+            = execute_prepared_transfer_snapshot(snapshot, default_options);
+        ASSERT_EQ(default_result.prepared.prepare.status, TransferStatus::Ok)
+            << default_result.prepared.prepare.message;
+        MetaStore default_output;
+        ASSERT_TRUE(
+            decode_bundle_xmp(default_result.prepared.bundle, &default_output));
+        expect_text(default_output, kDcSchema, "title[@xml:lang=fr-FR]",
+                    "sidecar-fr");
+
+        ExecutePreparedTransferSnapshotOptions custom_only_options
+            = default_options;
+        custom_only_options.prepare.xmp_merge_custom_lang_alt = true;
+        const ExecutePreparedTransferFileResult custom_only_result
+            = execute_prepared_transfer_snapshot(snapshot, custom_only_options);
+        ASSERT_EQ(custom_only_result.prepared.prepare.status, TransferStatus::Ok)
+            << custom_only_result.prepared.prepare.message;
+        MetaStore custom_only_output;
+        ASSERT_TRUE(decode_bundle_xmp(custom_only_result.prepared.bundle,
+                                      &custom_only_output));
+        expect_text(custom_only_output, kDcSchema, "title[@xml:lang=fr-FR]",
+                    "sidecar-fr");
+
+        ExecutePreparedTransferSnapshotOptions standard_only_options
+            = default_options;
+        standard_only_options.prepare.xmp_merge_standard_lang_alt = true;
+        const ExecutePreparedTransferFileResult standard_only_result
+            = execute_prepared_transfer_snapshot(snapshot,
+                                                 standard_only_options);
+        ASSERT_EQ(standard_only_result.prepared.prepare.status,
+                  TransferStatus::Ok)
+            << standard_only_result.prepared.prepare.message;
+        MetaStore standard_only_output;
+        ASSERT_TRUE(decode_bundle_xmp(standard_only_result.prepared.bundle,
+                                      &standard_only_output));
+        expect_text(standard_only_output, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-en");
+        expect_missing(standard_only_output, kDcSchema,
+                       "title[@xml:lang=fr-FR]");
+        expect_text(standard_only_output, kDcSchema, "title[@xml:lang=de-DE]",
+                    "sidecar-de");
+
+        const std::filesystem::path source_path = directory.file(
+            "independent.png");
+        const std::filesystem::path file_sidecar_path = directory.file(
+            "independent.xmp");
+        const std::string source_packet = make_packet(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"en-US\">source-title</rdf:li>"
+            "</rdf:Alt></dc:title>"
+            "<a:Caption><rdf:Alt><rdf:li xml:lang=\"en-US\">source-caption</rdf:li>"
+            "</rdf:Alt></a:Caption>");
+        const std::string file_sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"fr-FR\">sidecar-title</rdf:li>"
+            "</rdf:Alt></dc:title>"
+            "<a:Caption><rdf:Alt><rdf:li xml:lang=\"fr-FR\">sidecar-caption</rdf:li>"
+            "</rdf:Alt></a:Caption>");
+        ASSERT_TRUE(
+            write_bytes_file(source_path, make_png_with_xmp(source_packet)));
+        ASSERT_TRUE(write_text_file(file_sidecar_path, file_sidecar_packet));
+        PrepareTransferFileOptions file_options_value
+            = file_options(source_path,
+                           XmpExistingSidecarPrecedence::SourceWins);
+        file_options_value.prepare.xmp_merge_standard_lang_alt = true;
+        const PrepareTransferFileResult file_result
+            = prepare_metadata_for_target_file(source_path.string().c_str(),
+                                               file_options_value);
+        ASSERT_EQ(file_result.prepare.status, TransferStatus::Ok)
+            << file_result.prepare.message;
+        MetaStore file_output;
+        ASSERT_TRUE(decode_bundle_xmp(file_result.bundle, &file_output));
+        expect_text(file_output, kDcSchema, "title[@xml:lang=fr-FR]",
+                    "sidecar-title");
+        expect_missing(file_output, kSchema, "Caption[@xml:lang=fr-FR]");
+    }
+
+    TEST(XmpProviderPrecedence,
+         StandardLangAltMergesAllDirectDcRootsInProviderOrder)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::filesystem::path source_path = directory.file(
+            "all-dc-roots.png");
+        const std::filesystem::path sidecar_path = directory.file(
+            "all-dc-roots.xmp");
+        const std::string source_packet = make_packet(
+            "<dc:title><rdf:Alt>"
+            "<rdf:li xml:lang=\"x-default\">source-title-default</rdf:li>"
+            "<rdf:li xml:lang=\"en-US\">source-title-en</rdf:li>"
+            "</rdf:Alt></dc:title>"
+            "<dc:description><rdf:Alt>"
+            "<rdf:li xml:lang=\"x-default\">source-description-default</rdf:li>"
+            "<rdf:li xml:lang=\"de-DE\">source-description-de</rdf:li>"
+            "</rdf:Alt></dc:description>"
+            "<dc:rights><rdf:Alt>"
+            "<rdf:li xml:lang=\"x-default\">source-rights-default</rdf:li>"
+            "</rdf:Alt></dc:rights>");
+        const std::string sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt>"
+            "<rdf:li xml:lang=\"EN-us\">sidecar-title-en</rdf:li>"
+            "<rdf:li xml:lang=\"fr-FR\">sidecar-title-fr</rdf:li>"
+            "</rdf:Alt></dc:title>"
+            "<dc:description><rdf:Alt>"
+            "<rdf:li xml:lang=\"x-default\">sidecar-description-default</rdf:li>"
+            "<rdf:li xml:lang=\"it-IT\">sidecar-description-it</rdf:li>"
+            "</rdf:Alt></dc:description>"
+            "<dc:rights><rdf:Alt>"
+            "<rdf:li xml:lang=\"x-default\">sidecar-rights-default</rdf:li>"
+            "<rdf:li xml:lang=\"fr-FR\">sidecar-rights-fr</rdf:li>"
+            "</rdf:Alt></dc:rights>");
+        ASSERT_TRUE(
+            write_bytes_file(source_path, make_png_with_xmp(source_packet)));
+        ASSERT_TRUE(write_text_file(sidecar_path, sidecar_packet));
+
+        PrepareTransferFileOptions sidecar_wins_options
+            = file_options(source_path,
+                           XmpExistingSidecarPrecedence::SidecarWins);
+        sidecar_wins_options.prepare.xmp_merge_standard_lang_alt = true;
+        const PrepareTransferFileResult sidecar_wins
+            = prepare_metadata_for_target_file(source_path.string().c_str(),
+                                               sidecar_wins_options);
+        ASSERT_EQ(sidecar_wins.prepare.status, TransferStatus::Ok)
+            << sidecar_wins.prepare.message;
+        MetaStore sidecar_output;
+        ASSERT_TRUE(decode_bundle_xmp(sidecar_wins.bundle, &sidecar_output));
+        expect_text(sidecar_output, kDcSchema, "title[@xml:lang=EN-us]",
+                    "sidecar-title-en");
+        expect_text(sidecar_output, kDcSchema, "title[@xml:lang=fr-FR]",
+                    "sidecar-title-fr");
+        expect_text(sidecar_output, kDcSchema,
+                    "description[@xml:lang=x-default]",
+                    "sidecar-description-default");
+        expect_text(sidecar_output, kDcSchema, "description[@xml:lang=de-DE]",
+                    "source-description-de");
+        expect_text(sidecar_output, kDcSchema, "rights[@xml:lang=x-default]",
+                    "sidecar-rights-default");
+        expect_text(sidecar_output, kDcSchema, "rights[@xml:lang=fr-FR]",
+                    "sidecar-rights-fr");
+
+        PrepareTransferFileOptions source_wins_options
+            = file_options(source_path,
+                           XmpExistingSidecarPrecedence::SourceWins);
+        source_wins_options.prepare.xmp_merge_standard_lang_alt = true;
+        const PrepareTransferFileResult source_wins
+            = prepare_metadata_for_target_file(source_path.string().c_str(),
+                                               source_wins_options);
+        ASSERT_EQ(source_wins.prepare.status, TransferStatus::Ok)
+            << source_wins.prepare.message;
+        MetaStore source_output;
+        ASSERT_TRUE(decode_bundle_xmp(source_wins.bundle, &source_output));
+        expect_text(source_output, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-title-en");
+        expect_text(source_output, kDcSchema, "title[@xml:lang=fr-FR]",
+                    "sidecar-title-fr");
+        expect_text(source_output, kDcSchema,
+                    "description[@xml:lang=x-default]",
+                    "source-description-default");
+        expect_text(source_output, kDcSchema, "description[@xml:lang=it-IT]",
+                    "sidecar-description-it");
+        expect_text(source_output, kDcSchema, "rights[@xml:lang=x-default]",
+                    "source-rights-default");
+        expect_text(source_output, kDcSchema, "rights[@xml:lang=fr-FR]",
+                    "sidecar-rights-fr");
+        const PrepareTransferFileResult source_repeat
+            = prepare_metadata_for_target_file(source_path.string().c_str(),
+                                               source_wins_options);
+        ASSERT_EQ(source_repeat.prepare.status, TransferStatus::Ok)
+            << source_repeat.prepare.message;
+        EXPECT_TRUE(same_xmp_payload(source_wins.bundle, source_repeat.bundle));
+    }
+
+    TEST(XmpProviderPrecedence,
+         StandardLangAltSnapshotTombstonesBoundsAndDeterminism)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::filesystem::path base_path = directory.file(
+            "dc-snapshot.jpg");
+        const std::filesystem::path sidecar_path = directory.file(
+            "dc-snapshot.xmp");
+        ASSERT_TRUE(
+            write_text_file(sidecar_path,
+                            make_packet(
+                                "<dc:title><rdf:Alt>"
+                                "<rdf:li xml:lang=\"fr-FR\">sidecar-fr</rdf:li>"
+                                "<rdf:li xml:lang=\"de-DE\">sidecar-de</rdf:li>"
+                                "</rdf:Alt></dc:title>")));
+
+        TransferSourceSnapshot snapshot;
+        ASSERT_TRUE(make_dirty_standard_dc_language_snapshot("fr-FR", false,
+                                                             &snapshot));
+        const size_t original_entries = snapshot.store.entries().size();
+        ExecutePreparedTransferSnapshotOptions options
+            = snapshot_options(base_path,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        options.prepare.xmp_merge_standard_lang_alt = true;
+        const ExecutePreparedTransferFileResult result
+            = execute_prepared_transfer_snapshot(snapshot, options);
+        ASSERT_EQ(result.prepared.prepare.status, TransferStatus::Ok)
+            << result.prepared.prepare.message;
+        MetaStore output;
+        ASSERT_TRUE(decode_bundle_xmp(result.prepared.bundle, &output));
+        expect_text(output, kDcSchema, "title[@xml:lang=en-US]", "source-en");
+        expect_text(output, kDcSchema, "title[@xml:lang=ja-JP]", "source-ja");
+        expect_missing(output, kDcSchema, "title[@xml:lang=fr-FR]");
+        expect_text(output, kDcSchema, "title[@xml:lang=de-DE]", "sidecar-de");
+
+        const ExecutePreparedTransferFileResult repeated
+            = execute_prepared_transfer_snapshot(snapshot, options);
+        ASSERT_EQ(repeated.prepared.prepare.status, TransferStatus::Ok)
+            << repeated.prepared.prepare.message;
+        EXPECT_TRUE(
+            same_xmp_payload(result.prepared.bundle, repeated.prepared.bundle));
+
+        ExecutePreparedTransferSnapshotOptions bounded_options = options;
+        bounded_options.prepare.xmp_structures.max_nodes       = 1U;
+        const ExecutePreparedTransferFileResult bounded
+            = execute_prepared_transfer_snapshot(snapshot, bounded_options);
+        EXPECT_EQ(bounded.prepared.prepare.status, TransferStatus::LimitExceeded)
+            << bounded.prepared.prepare.message;
+        EXPECT_TRUE(bounded.prepared.bundle.blocks.empty());
+        EXPECT_EQ(snapshot.store.entries().size(), original_entries);
+        expect_text(snapshot.store, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-en");
+
+        TransferSourceSnapshot same_provider_snapshot;
+        ASSERT_TRUE(
+            make_dirty_standard_dc_language_snapshot("en-US", true,
+                                                     &same_provider_snapshot));
+        const std::filesystem::path same_provider_sidecar = directory.file(
+            "dc-live-tombstone.xmp");
+        const std::filesystem::path same_provider_base = directory.file(
+            "dc-live-tombstone.jpg");
+        ASSERT_TRUE(
+            write_text_file(same_provider_sidecar,
+                            make_packet(
+                                "<dc:title><rdf:Alt>"
+                                "<rdf:li xml:lang=\"en-US\">sidecar-en</rdf:li>"
+                                "<rdf:li xml:lang=\"fr-FR\">sidecar-fr</rdf:li>"
+                                "</rdf:Alt></dc:title>")));
+        ExecutePreparedTransferSnapshotOptions same_provider_options
+            = snapshot_options(same_provider_base,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        same_provider_options.prepare.xmp_merge_standard_lang_alt = true;
+        const ExecutePreparedTransferFileResult same_provider_result
+            = execute_prepared_transfer_snapshot(same_provider_snapshot,
+                                                 same_provider_options);
+        ASSERT_EQ(same_provider_result.prepared.prepare.status,
+                  TransferStatus::Ok)
+            << same_provider_result.prepared.prepare.message;
+        MetaStore same_provider_output;
+        ASSERT_TRUE(decode_bundle_xmp(same_provider_result.prepared.bundle,
+                                      &same_provider_output));
+        expect_text(same_provider_output, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-en");
+        expect_text(same_provider_output, kDcSchema, "title[@xml:lang=fr-FR]",
+                    "sidecar-fr");
+    }
+
+    TEST(XmpProviderPrecedence,
+         StandardLangAltEnforcesProviderAndMergedOutputLimits)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+
+        const std::string over_limit_source_packet = make_packet(
+            "<dc:title><rdf:Alt>"
+            "<rdf:li xml:lang=\"x-default\">source-default</rdf:li>"
+            "<rdf:li xml:lang=\"en-US\">source-en</rdf:li>"
+            "<rdf:li xml:lang=\"de-DE\">source-de</rdf:li>"
+            "<rdf:li xml:lang=\"fr-FR\">source-fr</rdf:li>"
+            "<rdf:li xml:lang=\"ja-JP\">source-ja</rdf:li>"
+            "<rdf:li xml:lang=\"it-IT\">source-it</rdf:li>"
+            "</rdf:Alt></dc:title>");
+        const std::string one_leaf_sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">sidecar-default</rdf:li>"
+            "</rdf:Alt></dc:title>");
+        MetaStore over_limit_source_store;
+        MetaStore one_leaf_sidecar_store;
+        ASSERT_TRUE(decode_packet_to_store(over_limit_source_packet,
+                                           &over_limit_source_store));
+        ASSERT_TRUE(decode_packet_to_store(one_leaf_sidecar_packet,
+                                           &one_leaf_sidecar_store));
+        const size_t old_global_node_cap = 5U * 2U;
+        ASSERT_GT(over_limit_source_store.entries().size(), 5U);
+        ASSERT_LT(over_limit_source_store.entries().size()
+                      + one_leaf_sidecar_store.entries().size(),
+                  old_global_node_cap);
+
+        TransferSourceSnapshot over_limit_source;
+        over_limit_source.store = std::move(over_limit_source_store);
+        const size_t original_source_entries
+            = over_limit_source.store.entries().size();
+        const std::filesystem::path provider_base = directory.file(
+            "dc-provider-limit.jpg");
+        const std::filesystem::path provider_sidecar = directory.file(
+            "dc-provider-limit.xmp");
+        ASSERT_TRUE(write_text_file(provider_sidecar, one_leaf_sidecar_packet));
+        ExecutePreparedTransferSnapshotOptions provider_options
+            = snapshot_options(provider_base,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        provider_options.prepare.xmp_merge_standard_lang_alt = true;
+        provider_options.prepare.xmp_structures.max_nodes    = 5U;
+        const ExecutePreparedTransferFileResult provider_result
+            = execute_prepared_transfer_snapshot(over_limit_source,
+                                                 provider_options);
+        EXPECT_EQ(provider_result.prepared.prepare.status,
+                  TransferStatus::LimitExceeded)
+            << provider_result.prepared.prepare.message;
+        EXPECT_TRUE(provider_result.prepared.bundle.blocks.empty());
+        EXPECT_EQ(over_limit_source.store.entries().size(),
+                  original_source_entries);
+        expect_text(over_limit_source.store, kDcSchema,
+                    "title[@xml:lang=en-US]", "source-en");
+
+        const std::string merged_source_packet = make_packet(
+            "<dc:title><rdf:Alt>"
+            "<rdf:li xml:lang=\"x-default\">source-default</rdf:li>"
+            "<rdf:li xml:lang=\"en-US\">source-en</rdf:li>"
+            "</rdf:Alt></dc:title>");
+        const std::string merged_sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt>"
+            "<rdf:li xml:lang=\"fr-FR\">sidecar-fr</rdf:li>"
+            "<rdf:li xml:lang=\"de-DE\">sidecar-de</rdf:li>"
+            "</rdf:Alt></dc:title>");
+        MetaStore merged_source_store;
+        MetaStore merged_sidecar_store;
+        ASSERT_TRUE(
+            decode_packet_to_store(merged_source_packet, &merged_source_store));
+        ASSERT_TRUE(decode_packet_to_store(merged_sidecar_packet,
+                                           &merged_sidecar_store));
+        ASSERT_LE(merged_source_store.entries().size(), 3U);
+        ASSERT_LE(merged_sidecar_store.entries().size(), 3U);
+        TransferSourceSnapshot merged_source;
+        merged_source.store = std::move(merged_source_store);
+        const size_t original_merged_entries
+            = merged_source.store.entries().size();
+        const std::filesystem::path merged_base = directory.file(
+            "dc-final-limit.jpg");
+        const std::filesystem::path merged_sidecar = directory.file(
+            "dc-final-limit.xmp");
+        ASSERT_TRUE(write_text_file(merged_sidecar, merged_sidecar_packet));
+        ExecutePreparedTransferSnapshotOptions merged_options
+            = snapshot_options(merged_base,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        merged_options.prepare.xmp_merge_standard_lang_alt = true;
+        merged_options.prepare.xmp_structures.max_nodes    = 3U;
+        const ExecutePreparedTransferFileResult merged_result
+            = execute_prepared_transfer_snapshot(merged_source, merged_options);
+        EXPECT_EQ(merged_result.prepared.prepare.status,
+                  TransferStatus::LimitExceeded)
+            << merged_result.prepared.prepare.message;
+        EXPECT_TRUE(merged_result.prepared.bundle.blocks.empty());
+        EXPECT_EQ(merged_source.store.entries().size(),
+                  original_merged_entries);
+        expect_text(merged_source.store, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-en");
+
+        TransferSourceSnapshot request_bytes_source;
+        ASSERT_TRUE(make_standard_dc_language_snapshot(&request_bytes_source));
+        const size_t original_request_entries
+            = request_bytes_source.store.entries().size();
+        const std::filesystem::path request_base = directory.file(
+            "dc-request-limit.jpg");
+        const std::filesystem::path request_sidecar = directory.file(
+            "dc-request-limit.xmp");
+        ASSERT_TRUE(write_text_file(request_sidecar, merged_sidecar_packet));
+        ExecutePreparedTransferSnapshotOptions request_options
+            = snapshot_options(request_base,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        request_options.prepare.xmp_merge_standard_lang_alt      = true;
+        request_options.prepare.xmp_structures.max_request_bytes = 1U;
+        const ExecutePreparedTransferFileResult request_result
+            = execute_prepared_transfer_snapshot(request_bytes_source,
+                                                 request_options);
+        EXPECT_EQ(request_result.prepared.prepare.status,
+                  TransferStatus::LimitExceeded)
+            << request_result.prepared.prepare.message;
+        EXPECT_TRUE(request_result.prepared.bundle.blocks.empty());
+        EXPECT_EQ(request_bytes_source.store.entries().size(),
+                  original_request_entries);
+        expect_text(request_bytes_source.store, kDcSchema,
+                    "title[@xml:lang=en-US]", "source-en");
+    }
+
+    TEST(XmpProviderPrecedence,
+         StandardLangAltUsesWholeRootPrecedenceForDeletionAndOtherShapes)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+
+        const std::filesystem::path deleted_base = directory.file(
+            "dc-deleted.jpg");
+        const std::filesystem::path deleted_sidecar = directory.file(
+            "dc-deleted.xmp");
+        ASSERT_TRUE(write_text_file(
+            deleted_sidecar,
+            make_packet("<dc:title><rdf:Alt>"
+                        "<rdf:li xml:lang=\"x-default\">sidecar-default</rdf:li>"
+                        "<rdf:li xml:lang=\"fr-FR\">sidecar-fr</rdf:li>"
+                        "</rdf:Alt></dc:title>")));
+        TransferSourceSnapshot deleted_snapshot;
+        ASSERT_TRUE(
+            make_dirty_standard_dc_root_deletion_snapshot(&deleted_snapshot));
+        ExecutePreparedTransferSnapshotOptions deleted_options
+            = snapshot_options(deleted_base,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        deleted_options.prepare.xmp_merge_standard_lang_alt = true;
+        const ExecutePreparedTransferFileResult deleted_result
+            = execute_prepared_transfer_snapshot(deleted_snapshot,
+                                                 deleted_options);
+        ASSERT_EQ(deleted_result.prepared.prepare.status, TransferStatus::Ok)
+            << deleted_result.prepared.prepare.message;
+        MetaStore deleted_output;
+        ASSERT_TRUE(
+            decode_bundle_xmp(deleted_result.prepared.bundle, &deleted_output));
+        expect_missing(deleted_output, kDcSchema, "title");
+        expect_missing(deleted_output, kDcSchema, "title[@xml:lang=x-default]");
+        expect_missing(deleted_output, kDcSchema, "title[@xml:lang=fr-FR]");
+
+        const std::filesystem::path fallback_base = directory.file(
+            "dc-fallback.jpg");
+        const std::filesystem::path sidecar_path = directory.file(
+            "dc-fallback.xmp");
+        MetaStore source_store;
+        ASSERT_TRUE(append_raw_standard_dc_text(&source_store, "title",
+                                                "source-scalar"));
+        ASSERT_TRUE(append_raw_standard_dc_text(&source_store, "description[1]",
+                                                "source-indexed"));
+        ASSERT_TRUE(append_raw_standard_dc_text(&source_store, "rights/creator",
+                                                "source-nested"));
+        source_store.finalize();
+        TransferSourceSnapshot fallback_snapshot;
+        fallback_snapshot.store          = std::move(source_store);
+        const std::string sidecar_packet = make_packet(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"fr-FR\">sidecar-title-fr</rdf:li>"
+            "</rdf:Alt></dc:title>"
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"fr-FR\">sidecar-description-fr</rdf:li>"
+            "</rdf:Alt></dc:description>"
+            "<dc:rights><rdf:Alt><rdf:li xml:lang=\"fr-FR\">sidecar-rights-fr</rdf:li>"
+            "</rdf:Alt></dc:rights>");
+        ASSERT_TRUE(write_text_file(sidecar_path, sidecar_packet));
+        ExecutePreparedTransferSnapshotOptions options
+            = snapshot_options(fallback_base,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        options.prepare.xmp_merge_standard_lang_alt = true;
+        const ExecutePreparedTransferFileResult result
+            = execute_prepared_transfer_snapshot(fallback_snapshot, options);
+        ASSERT_EQ(result.prepared.prepare.status, TransferStatus::Ok)
+            << result.prepared.prepare.message;
+        MetaStore output;
+        ASSERT_TRUE(decode_bundle_xmp(result.prepared.bundle, &output));
+        expect_text(output, kDcSchema, "title[@xml:lang=x-default]",
+                    "source-scalar");
+        expect_missing(output, kDcSchema, "title[@xml:lang=fr-FR]");
+        expect_missing(output, kDcSchema, "description[@xml:lang=fr-FR]");
+        expect_missing(output, kDcSchema, "rights[@xml:lang=fr-FR]");
+    }
+
+    TEST(XmpProviderPrecedence, StandardLangAltMergesThreeProviderLocalRoots)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::filesystem::path base_path = directory.file(
+            "dc-three-provider.jpg");
+        const std::filesystem::path sidecar_path = directory.file(
+            "dc-three-provider.xmp");
+        const std::filesystem::path embedded_path = directory.file(
+            "dc-three-provider.png");
+        ASSERT_TRUE(
+            write_text_file(sidecar_path,
+                            make_packet(
+                                "<dc:title><rdf:Alt>"
+                                "<rdf:li xml:lang=\"fr-FR\">sidecar-fr</rdf:li>"
+                                "</rdf:Alt></dc:title>")));
+        ASSERT_TRUE(write_bytes_file(
+            embedded_path, make_png_with_xmp(make_packet(
+                               "<dc:title><rdf:Alt>"
+                               "<rdf:li xml:lang=\"de-DE\">embedded-de</rdf:li>"
+                               "</rdf:Alt></dc:title>"))));
+
+        TransferSourceSnapshot snapshot;
+        ASSERT_TRUE(make_standard_dc_language_snapshot(&snapshot));
+        ExecutePreparedTransferSnapshotOptions options
+            = snapshot_options(base_path,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        options.xmp_existing_destination_embedded_mode
+            = XmpExistingDestinationEmbeddedMode::MergeIfPresent;
+        options.xmp_existing_destination_embedded_precedence
+            = XmpExistingDestinationEmbeddedPrecedence::DestinationWins;
+        options.xmp_existing_destination_embedded_path = embedded_path.string();
+        options.prepare.xmp_merge_standard_lang_alt    = true;
+        const ExecutePreparedTransferFileResult result
+            = execute_prepared_transfer_snapshot(snapshot, options);
+        ASSERT_EQ(result.prepared.prepare.status, TransferStatus::Ok)
+            << result.prepared.prepare.message;
+        ASSERT_EQ(result.prepared.xmp_existing_sidecar_status,
+                  TransferStatus::Ok);
+        ASSERT_EQ(result.xmp_existing_destination_embedded_status,
+                  TransferStatus::Ok);
+        MetaStore output;
+        ASSERT_TRUE(decode_bundle_xmp(result.prepared.bundle, &output));
+        expect_text(output, kDcSchema, "title[@xml:lang=en-US]", "source-en");
+        expect_text(output, kDcSchema, "title[@xml:lang=fr-FR]", "sidecar-fr");
+        expect_text(output, kDcSchema, "title[@xml:lang=de-DE]", "embedded-de");
     }
 
     TEST(XmpProviderPrecedence, ProviderStoreResourceCapsRemainCumulative)

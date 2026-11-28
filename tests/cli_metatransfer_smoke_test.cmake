@@ -867,6 +867,8 @@ expect(exififd, 0xA001, [1], "exififd")
 
 execute_process(
   COMMAND "${METATRANSFER_BIN}" --no-build-info
+          --xmp-merge-standard-lang-alt
+          --xmp-merge-custom-lang-alt
           --time-patch "DateTime=2024:12:31 23:59:59"
           "${_jpg}"
   RESULT_VARIABLE _rv_probe

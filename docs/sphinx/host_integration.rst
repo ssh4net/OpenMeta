@@ -810,6 +810,12 @@ For smoke testing the file-helper path, ``metatransfer`` and
      --target-photometric 2 --target-exif-color-space 1 \
      source.jpg
 
+Both wrappers also expose the bounded provider merge controls
+``--xmp-merge-standard-lang-alt`` and ``--xmp-merge-custom-lang-alt``. In
+Python, the corresponding ``xmp_merge_standard_lang_alt=False`` and
+``xmp_merge_custom_lang_alt=False`` keyword arguments are available on the safe
+and unsafe file/snapshot probe and write functions.
+
 Phase One RAW Processing Metadata
 ---------------------------------
 

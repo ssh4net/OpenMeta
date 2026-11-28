@@ -74,6 +74,12 @@ namespace {
             "  --xmp-existing-standard-namespace-policy <preserve_all|canonicalize_managed>\n"
             "                         Reconcile existing managed standard portable\n"
             "                         XMP properties against canonical EXIF/IPTC mappings\n"
+            "  --xmp-merge-standard-lang-alt\n"
+            "                         Merge missing dc:title, dc:description and dc:rights\n"
+            "                         languages across existing XMP providers\n"
+            "  --xmp-merge-custom-lang-alt\n"
+            "                         Merge missing languages in compatible custom\n"
+            "                         top-level LangAlt providers\n"
             "  --xmp-include-existing-sidecar\n"
             "                         Include an existing sibling .xmp sidecar from\n"
             "                         the output/edit target path in generated XMP\n"
@@ -2061,6 +2067,14 @@ main(int argc, char** argv)
             }
             options.prepare.xmp_existing_standard_namespace_policy = policy;
             i += 1;
+            continue;
+        }
+        if (std::strcmp(arg, "--xmp-merge-standard-lang-alt") == 0) {
+            options.prepare.xmp_merge_standard_lang_alt = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--xmp-merge-custom-lang-alt") == 0) {
+            options.prepare.xmp_merge_custom_lang_alt = true;
             continue;
         }
         if (std::strcmp(arg, "--xmp-include-existing-sidecar") == 0) {

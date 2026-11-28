@@ -470,6 +470,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--xmp-include-existing", action="store_true", help="include existing decoded XMP in generated transfer XMP")
     ap.add_argument("--xmp-existing-namespace-policy", choices=["known_portable_only", "preserve_custom"], default="known_portable_only", help="existing XMP namespace writeback policy for generated portable XMP")
     ap.add_argument("--xmp-existing-standard-namespace-policy", choices=["preserve_all", "canonicalize_managed"], default="preserve_all", help="reconcile existing managed standard portable XMP properties against canonical EXIF/IPTC mappings")
+    ap.add_argument("--xmp-merge-standard-lang-alt", action="store_true", help="merge direct dc:title, dc:description, and dc:rights language alternatives across XMP providers")
+    ap.add_argument("--xmp-merge-custom-lang-alt", action="store_true", help="merge direct custom XMP language alternatives across providers")
     ap.add_argument("--xmp-include-existing-sidecar", action="store_true", help="include an existing sibling .xmp sidecar from the output/edit target path in generated transfer XMP")
     ap.add_argument("--xmp-existing-sidecar-precedence", choices=["sidecar_wins", "source_wins"], default="sidecar_wins", help="conflict precedence between an existing output-side .xmp and source-embedded existing XMP")
     ap.add_argument("--xmp-include-existing-destination-embedded", action="store_true", help="include existing embedded XMP from the edit target in generated transfer XMP")
@@ -1183,6 +1185,8 @@ def main(argv: list[str]) -> int:
             xmp_include_existing=bool(args.xmp_include_existing),
             xmp_existing_namespace_policy=xmp_existing_namespace_policy,
             xmp_existing_standard_namespace_policy=xmp_existing_standard_namespace_policy,
+            xmp_merge_standard_lang_alt=bool(args.xmp_merge_standard_lang_alt),
+            xmp_merge_custom_lang_alt=bool(args.xmp_merge_custom_lang_alt),
             xmp_conflict_policy=xmp_conflict_policy,
             xmp_exiftool_gpsdatetime_alias=bool(args.xmp_exiftool_gpsdatetime_alias),
             makernote_policy=makernote_policy,

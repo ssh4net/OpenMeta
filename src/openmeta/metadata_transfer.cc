@@ -24336,10 +24336,41 @@ xmp_property_key_views(const MetaStore& store, const Entry& entry,
     return true;
 }
 
+static uint8_t
+standard_dc_lang_alt_root_index(std::string_view schema_ns,
+                                std::string_view root) noexcept
+{
+    static constexpr std::string_view kDcNamespace
+        = "http://purl.org/dc/elements/1.1/";
+    if (schema_ns != kDcNamespace)
+        return UINT8_MAX;
+    if (root == "title")
+        return 0U;
+    if (root == "description")
+        return 1U;
+    if (root == "rights")
+        return 2U;
+    return UINT8_MAX;
+}
+
+static std::string_view
+xmp_provider_root_prefix(std::string_view path) noexcept
+{
+    const size_t end = path.find_first_of("/[");
+    return path.substr(0U, end);
+}
+
+static uint8_t
+standard_dc_entry_root_index(std::string_view schema_ns,
+                             std::string_view path) noexcept
+{
+    return standard_dc_lang_alt_root_index(schema_ns,
+                                           xmp_provider_root_prefix(path));
+}
+
 static uint32_t
 find_custom_xmp_root(const std::vector<CustomXmpRootMergeRef>& roots,
-                     std::string_view schema_ns,
-                     std::string_view root) noexcept
+                     std::string_view schema_ns, std::string_view root) noexcept
 {
     size_t low  = 0U;
     size_t high = roots.size();
@@ -24469,7 +24500,8 @@ static detail::XmpStructureBuildResult
 select_first_custom_xmp_roots(MetaStore* store,
                               std::span<const DcCollectionMergeScope> scopes,
                               const XmpStructureLimits& limits,
-                              bool merge_custom_lang_alt)
+                              bool merge_custom_lang_alt,
+                              bool exclude_standard_dc_roots)
 {
     using detail::XmpStructureBuildResult;
     using detail::XmpStructureStatus;
@@ -24531,6 +24563,11 @@ select_first_custom_xmp_roots(MetaStore* store,
                 invalid.failed_entry = static_cast<EntryId>(id);
                 return invalid;
             }
+            if (exclude_standard_dc_roots
+                && standard_dc_lang_alt_root_index(schema_ns, parsed.root)
+                       != UINT8_MAX) {
+                continue;
+            }
             roots.push_back(CustomXmpRootMergeRef { schema_ns,
                                                     parsed.root,
                                                     scope_index,
@@ -24571,8 +24608,12 @@ select_first_custom_xmp_roots(MetaStore* store,
             std::string_view path;
             if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                 continue;
-            const uint32_t root_index
-                = find_custom_xmp_root(roots, schema_ns, path);
+            if (exclude_standard_dc_roots
+                && standard_dc_entry_root_index(schema_ns, path) != UINT8_MAX) {
+                continue;
+            }
+            const uint32_t root_index = find_custom_xmp_root(roots, schema_ns,
+                                                             path);
             if (root_index == detail::kInvalidXmpStructureNode
                 || roots[root_index].owner_scope != invalid_scope) {
                 continue;
@@ -24597,6 +24638,11 @@ select_first_custom_xmp_roots(MetaStore* store,
                 if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                     continue;
                 const std::string_view root = custom_xmp_root_prefix(path);
+                if (exclude_standard_dc_roots
+                    && standard_dc_lang_alt_root_index(schema_ns, root)
+                           != UINT8_MAX) {
+                    continue;
+                }
                 const uint32_t root_index
                     = find_custom_xmp_root(roots, schema_ns, root);
                 if (root_index == detail::kInvalidXmpStructureNode)
@@ -24653,7 +24699,10 @@ select_first_custom_xmp_roots(MetaStore* store,
                       || (ref.active_root_members[scope_index]
                           && !ref.active_root_markers[scope_index]);
             }
-            ref.merge_lang_alt = !missing_provider_root;
+            ref.merge_lang_alt
+                = !missing_provider_root
+                  && standard_dc_lang_alt_root_index(ref.schema_ns, ref.root)
+                         == UINT8_MAX;
         }
 
         std::sort(language_refs.begin(), language_refs.end(),
@@ -24691,6 +24740,10 @@ select_first_custom_xmp_roots(MetaStore* store,
             std::string_view path;
             if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                 continue;
+            if (exclude_standard_dc_roots
+                && standard_dc_entry_root_index(schema_ns, path) != UINT8_MAX) {
+                continue;
+            }
             const std::string_view root = custom_xmp_root_prefix(path);
             if (root.empty())
                 continue;
@@ -24738,6 +24791,11 @@ select_first_custom_xmp_roots(MetaStore* store,
                 std::string_view path;
                 if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                     continue;
+                if (exclude_standard_dc_roots
+                    && standard_dc_entry_root_index(schema_ns, path)
+                           != UINT8_MAX) {
+                    continue;
+                }
                 const std::string_view root = custom_xmp_root_prefix(path);
                 if (root.empty())
                     continue;
@@ -24791,6 +24849,607 @@ select_first_custom_xmp_roots(MetaStore* store,
     return detail::prepare_xmp_structure_tree(*store, limits, &selected_tree);
 }
 
+struct StandardDcRootMergeRef final {
+    size_t owner_scope  = std::numeric_limits<size_t>::max();
+    bool shape_conflict = false;
+    bool merge_lang_alt = false;
+};
+
+struct StandardDcLangAltMergeRef final {
+    uint8_t root_index = UINT8_MAX;
+    size_t scope_index = 0U;
+    EntryId entry      = kInvalidEntryId;
+    std::string_view language;
+    bool active     = false;
+    bool suppressed = false;
+};
+
+struct StandardDcLimitAccounting final {
+    uint32_t node_count    = 0U;
+    uint64_t request_bytes = 0U;
+    std::array<detail::XmpStructureNamespaceRef,
+               detail::kXmpStructureMaxNamespaces>
+        namespaces {};
+    size_t namespace_count = 0U;
+};
+
+static bool
+standard_dc_namespace_is_syntax(std::string_view uri) noexcept
+{
+    constexpr std::array<std::string_view, 4U> kSyntaxNamespaces = {
+        "http://www.w3.org/XML/1998/namespace",
+        "http://www.w3.org/2000/xmlns/",
+        "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+        "adobe:ns:meta/",
+    };
+    for (const std::string_view syntax_uri : kSyntaxNamespaces)
+        if (uri == syntax_uri)
+            return true;
+    return false;
+}
+
+static detail::XmpStructureBuildResult
+standard_dc_account_namespace(detail::XmpStructureNamespaceRef ref,
+                              const XmpStructureLimits& limits,
+                              StandardDcLimitAccounting* accounting,
+                              EntryId entry_id) noexcept
+{
+    using detail::XmpStructureBuildResult;
+    using detail::XmpStructureStatus;
+    XmpStructureBuildResult result;
+    if (!accounting) {
+        result.status = XmpStructureStatus::InvalidOptions;
+        return result;
+    }
+
+    std::array<char, detail::kXmpStructureMaxUriBytes> uri_storage {};
+    std::string_view uri;
+    if (!detail::xmp_structure_namespace_uri(ref, uri_storage.data(),
+                                             uri_storage.size(), &uri)) {
+        result.status       = XmpStructureStatus::InvalidMetadata;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    if (uri.size() > limits.max_namespace_bytes) {
+        result.status       = XmpStructureStatus::LimitExceeded;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    if (!detail::xmp_structure_is_standard_namespace(uri)
+        && !detail::xmp_structure_namespace_is_custom(uri)) {
+        result.status       = XmpStructureStatus::InvalidMetadata;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    if (standard_dc_namespace_is_syntax(uri)) {
+        result.status       = XmpStructureStatus::InvalidMetadata;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    for (size_t i = 0U; i < accounting->namespace_count; ++i) {
+        if (detail::xmp_structure_namespace_equal(accounting->namespaces[i],
+                                                  ref)) {
+            return result;
+        }
+    }
+    if (accounting->namespace_count >= limits.max_namespaces
+        || accounting->namespace_count >= accounting->namespaces.size()) {
+        result.status       = XmpStructureStatus::LimitExceeded;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    accounting->namespaces[accounting->namespace_count++] = ref;
+    return result;
+}
+
+static bool
+standard_dc_text_leaf_valid(const MetaStore& store, const Entry& entry) noexcept
+{
+    if (entry.value.kind != MetaValueKind::Text
+        || entry.value.elem_type != MetaElementType::U8
+        || (entry.value.text_encoding != TextEncoding::Ascii
+            && entry.value.text_encoding != TextEncoding::Utf8)
+        || entry.value.count != entry.value.data.span.size) {
+        return false;
+    }
+    const std::span<const std::byte> raw = store.arena().span(
+        entry.value.data.span);
+    if (raw.size() != entry.value.count)
+        return false;
+    const char* data = raw.empty() ? ""
+                                   : reinterpret_cast<const char*>(raw.data());
+    const std::string_view text(data, raw.size());
+    if (entry.value.text_encoding == TextEncoding::Ascii) {
+        for (const char value : text)
+            if (static_cast<uint8_t>(value) > 0x7fU)
+                return false;
+    }
+    return detail::metadata_logical_text_is_valid(text);
+}
+
+static detail::XmpStructureBuildResult
+standard_dc_account_entry(const MetaStore& store, const Entry& entry,
+                          EntryId entry_id, std::string_view schema_ns,
+                          std::string_view path,
+                          const XmpStructureLimits& limits,
+                          StandardDcLimitAccounting* accounting,
+                          uint32_t* retained_ref_count,
+                          bool retain_dirty_tombstones) noexcept
+{
+    using detail::XmpStructureBuildResult;
+    using detail::XmpStructureStatus;
+    XmpStructureBuildResult result;
+    if (!accounting) {
+        result.status = XmpStructureStatus::InvalidOptions;
+        return result;
+    }
+    if (path.size() > limits.max_path_bytes) {
+        result.status       = XmpStructureStatus::LimitExceeded;
+        result.failed_entry = entry_id;
+        return result;
+    }
+
+    detail::XmpStructurePath parsed;
+    if (!detail::xmp_structure_parse_path(
+            path, static_cast<uint8_t>(detail::kXmpStructureMaxDepth), 65535U,
+            &parsed)) {
+        result.status       = XmpStructureStatus::InvalidMetadata;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    if (parsed.expanded_depth > limits.max_depth) {
+        result.status       = XmpStructureStatus::LimitExceeded;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    for (uint8_t segment_index = 0U; segment_index < parsed.depth;
+         ++segment_index) {
+        const detail::XmpStructurePathSegment& segment
+            = parsed.segments[segment_index];
+        for (uint8_t selector_index = 0U;
+             selector_index < segment.selector_count; ++selector_index) {
+            const detail::XmpStructureSelector& selector
+                = segment.selectors[selector_index];
+            if (selector.kind == detail::XmpStructureSelectorKind::Index
+                && selector.index > limits.max_array_index) {
+                result.status       = XmpStructureStatus::LimitExceeded;
+                result.failed_entry = entry_id;
+                return result;
+            }
+        }
+    }
+
+    const bool deleted     = any(entry.flags, EntryFlags::Deleted);
+    const bool dirty       = any(entry.flags, EntryFlags::Dirty);
+    const bool declaration = detail::xmp_structure_is_declaration(entry);
+    if (declaration && !detail::xmp_container_entry_shape_is_valid(entry)) {
+        result.status       = XmpStructureStatus::InvalidMetadata;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    if (!deleted
+        && any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable)) {
+        result.status       = XmpStructureStatus::InvalidMetadata;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    if (!deleted && !declaration
+        && !standard_dc_text_leaf_valid(store, entry)) {
+        result.status       = XmpStructureStatus::InvalidMetadata;
+        result.failed_entry = entry_id;
+        return result;
+    }
+
+    const bool count_node = declaration || !deleted;
+    if (count_node) {
+        if (accounting->node_count >= limits.max_nodes) {
+            result.status       = XmpStructureStatus::LimitExceeded;
+            result.failed_entry = entry_id;
+            return result;
+        }
+        ++accounting->node_count;
+    }
+    const bool retain_entry = declaration || !deleted
+                              || (retain_dirty_tombstones && dirty);
+    if (!retain_entry)
+        return result;
+    if (retained_ref_count) {
+        if (*retained_ref_count >= limits.max_nodes) {
+            result.status       = XmpStructureStatus::LimitExceeded;
+            result.failed_entry = entry_id;
+            return result;
+        }
+        ++(*retained_ref_count);
+    }
+
+    detail::XmpStructureNamespaceRef schema_ref { schema_ns, false };
+    result = standard_dc_account_namespace(schema_ref, limits, accounting,
+                                           entry_id);
+    if (!result.ok())
+        return result;
+    for (uint8_t segment_index = 0U; segment_index < parsed.depth;
+         ++segment_index) {
+        detail::XmpStructureNamespaceRef field_ref
+            = parsed.segments[segment_index].name_space;
+        if (field_ref.uri.empty())
+            field_ref = schema_ref;
+        result = standard_dc_account_namespace(field_ref, limits, accounting,
+                                               entry_id);
+        if (!result.ok())
+            return result;
+    }
+
+    uint64_t added_bytes      = static_cast<uint64_t>(schema_ns.size());
+    const uint64_t path_bytes = static_cast<uint64_t>(path.size());
+    if (path_bytes > std::numeric_limits<uint64_t>::max() - added_bytes) {
+        result.status       = XmpStructureStatus::LimitExceeded;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    added_bytes += path_bytes;
+    if (!deleted && !declaration) {
+        const uint64_t text_bytes = entry.value.count;
+        if (text_bytes > std::numeric_limits<uint64_t>::max() - added_bytes) {
+            result.status       = XmpStructureStatus::LimitExceeded;
+            result.failed_entry = entry_id;
+            return result;
+        }
+        added_bytes += text_bytes;
+    }
+    if (accounting->request_bytes > limits.max_request_bytes
+        || added_bytes > std::numeric_limits<uint64_t>::max()
+                             - accounting->request_bytes
+        || added_bytes > limits.max_request_bytes - accounting->request_bytes) {
+        result.status       = XmpStructureStatus::LimitExceeded;
+        result.failed_entry = entry_id;
+        return result;
+    }
+    accounting->request_bytes += added_bytes;
+    return result;
+}
+
+static detail::XmpStructureBuildResult
+validate_standard_dc_selected_set(const MetaStore& store,
+                                  const XmpStructureLimits& limits) noexcept
+{
+    using detail::XmpStructureBuildResult;
+    using detail::XmpStructureStatus;
+    static constexpr std::string_view kDcNamespace
+        = "http://purl.org/dc/elements/1.1/";
+    StandardDcLimitAccounting accounting;
+    const std::span<const Entry> entries = store.entries();
+    for (size_t id = 0U; id < entries.size(); ++id) {
+        std::string_view schema_ns;
+        std::string_view path;
+        if (!xmp_property_key_views(store, entries[id], &schema_ns, &path)
+            || standard_dc_entry_root_index(schema_ns, path) == UINT8_MAX) {
+            continue;
+        }
+        if (schema_ns != kDcNamespace) {
+            XmpStructureBuildResult invalid;
+            invalid.status       = XmpStructureStatus::InvalidMetadata;
+            invalid.failed_entry = static_cast<EntryId>(id);
+            return invalid;
+        }
+        const XmpStructureBuildResult checked = standard_dc_account_entry(
+            store, entries[id], static_cast<EntryId>(id), schema_ns, path,
+            limits, &accounting, nullptr, false);
+        if (!checked.ok())
+            return checked;
+    }
+    return {};
+}
+
+static bool
+standard_dc_lang_alt_merge_ref_less(const StandardDcLangAltMergeRef& a,
+                                    const StandardDcLangAltMergeRef& b) noexcept
+{
+    if (a.root_index != b.root_index)
+        return a.root_index < b.root_index;
+    const int language_order = custom_xmp_language_compare_folded(a.language,
+                                                                  b.language);
+    if (language_order != 0)
+        return language_order < 0;
+    if (a.scope_index != b.scope_index)
+        return a.scope_index < b.scope_index;
+    if (a.active != b.active)
+        return a.active;
+    return a.entry < b.entry;
+}
+
+static bool
+standard_dc_lang_alt_entry_ref_less(const StandardDcLangAltMergeRef& a,
+                                    const StandardDcLangAltMergeRef& b) noexcept
+{
+    return a.entry < b.entry;
+}
+
+static const StandardDcLangAltMergeRef*
+find_standard_dc_lang_alt_entry(
+    const std::vector<StandardDcLangAltMergeRef>& language_refs,
+    EntryId entry) noexcept
+{
+    size_t low  = 0U;
+    size_t high = language_refs.size();
+    while (low < high) {
+        const size_t middle = low + (high - low) / 2U;
+        if (language_refs[middle].entry < entry)
+            low = middle + 1U;
+        else
+            high = middle;
+    }
+    if (low >= language_refs.size() || language_refs[low].entry != entry)
+        return nullptr;
+    return &language_refs[low];
+}
+
+static detail::XmpStructureBuildResult
+select_first_standard_dc_lang_alt_roots(
+    MetaStore* store, std::span<const DcCollectionMergeScope> scopes,
+    const XmpStructureLimits& limits)
+{
+    using detail::XmpStructureBuildResult;
+    using detail::XmpStructureStatus;
+    const size_t invalid_scope = std::numeric_limits<size_t>::max();
+    if (!store || scopes.size() > 3U
+        || !detail::xmp_structure_limits_valid(limits)) {
+        XmpStructureBuildResult invalid;
+        invalid.status = XmpStructureStatus::InvalidOptions;
+        return invalid;
+    }
+
+    const std::span<const Entry> entries = store->entries();
+    for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
+        if (scopes[scope_index].begin > scopes[scope_index].end
+            || scopes[scope_index].end > entries.size()) {
+            XmpStructureBuildResult invalid;
+            invalid.status = XmpStructureStatus::InvalidOptions;
+            return invalid;
+        }
+    }
+
+    static constexpr std::string_view kDcNamespace
+        = "http://purl.org/dc/elements/1.1/";
+    const size_t max_nodes = static_cast<size_t>(limits.max_nodes);
+    if (max_nodes != 0U
+        && scopes.size() > std::numeric_limits<size_t>::max() / max_nodes) {
+        XmpStructureBuildResult limited;
+        limited.status = XmpStructureStatus::LimitExceeded;
+        return limited;
+    }
+    const size_t max_language_refs = std::min(entries.size(),
+                                              max_nodes * scopes.size());
+    std::array<StandardDcRootMergeRef, 3U> roots {};
+    std::vector<StandardDcLangAltMergeRef> language_refs;
+    language_refs.reserve(max_language_refs);
+    std::array<StandardDcLimitAccounting, 3U> provider_accounting {};
+    std::array<uint32_t, 3U> provider_ref_counts {};
+    size_t targeted_entry_count = 0U;
+
+    for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
+        for (size_t id = scopes[scope_index].begin;
+             id < scopes[scope_index].end; ++id) {
+            const Entry& entry = entries[id];
+            std::string_view schema_ns;
+            std::string_view path;
+            if (!xmp_property_key_views(*store, entry, &schema_ns, &path)
+                || schema_ns != kDcNamespace) {
+                continue;
+            }
+            const uint8_t root_index = standard_dc_entry_root_index(schema_ns,
+                                                                    path);
+            if (root_index == UINT8_MAX)
+                continue;
+            if (targeted_entry_count == std::numeric_limits<size_t>::max()) {
+                XmpStructureBuildResult limited;
+                limited.status       = XmpStructureStatus::LimitExceeded;
+                limited.failed_entry = static_cast<EntryId>(id);
+                return limited;
+            }
+            ++targeted_entry_count;
+
+            const XmpStructureBuildResult provider_checked
+                = standard_dc_account_entry(*store, entry,
+                                            static_cast<EntryId>(id), schema_ns,
+                                            path, limits,
+                                            &provider_accounting[scope_index],
+                                            &provider_ref_counts[scope_index],
+                                            true);
+            if (!provider_checked.ok())
+                return provider_checked;
+
+            detail::XmpStructurePath parsed;
+            if (!detail::xmp_structure_parse_path(
+                    path, static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
+                    65535U, &parsed)) {
+                XmpStructureBuildResult invalid;
+                invalid.status       = XmpStructureStatus::InvalidMetadata;
+                invalid.failed_entry = static_cast<EntryId>(id);
+                return invalid;
+            }
+            if (standard_dc_lang_alt_root_index(schema_ns, parsed.root)
+                != root_index) {
+                XmpStructureBuildResult invalid;
+                invalid.status       = XmpStructureStatus::InvalidMetadata;
+                invalid.failed_entry = static_cast<EntryId>(id);
+                return invalid;
+            }
+
+            const bool deleted = any(entry.flags, EntryFlags::Deleted);
+            const bool dirty   = any(entry.flags, EntryFlags::Dirty);
+            if (deleted && !dirty)
+                continue;
+
+            StandardDcRootMergeRef& root = roots[root_index];
+            if (root.owner_scope == invalid_scope)
+                root.owner_scope = scope_index;
+
+            if (parsed.depth == 0U) {
+                if (deleted) {
+                    root.shape_conflict = true;
+                } else if (!detail::xmp_structure_is_declaration(entry)
+                           || xmp_container_kind(entry)
+                                  != XmpContainerKind::LangAlt) {
+                    root.shape_conflict = true;
+                }
+                continue;
+            }
+
+            const bool direct_language
+                = parsed.depth == 1U && parsed.segments[0].selector_count == 1U
+                  && parsed.segments[0].selectors[0].kind
+                         == detail::XmpStructureSelectorKind::Language;
+            if (!direct_language) {
+                root.shape_conflict = true;
+                continue;
+            }
+            if (detail::xmp_structure_is_declaration(entry)
+                || (!deleted && entry.value.kind != MetaValueKind::Text)) {
+                root.shape_conflict = true;
+            }
+            if (detail::xmp_structure_is_declaration(entry))
+                continue;
+            if (language_refs.size() >= max_language_refs) {
+                XmpStructureBuildResult limited;
+                limited.status       = XmpStructureStatus::LimitExceeded;
+                limited.failed_entry = static_cast<EntryId>(id);
+                return limited;
+            }
+            language_refs.push_back(StandardDcLangAltMergeRef {
+                root_index, scope_index, static_cast<EntryId>(id),
+                parsed.segments[0].selectors[0].language, !deleted, false });
+        }
+    }
+
+    for (StandardDcRootMergeRef& root : roots) {
+        root.merge_lang_alt = root.owner_scope != invalid_scope
+                              && !root.shape_conflict;
+    }
+    std::sort(language_refs.begin(), language_refs.end(),
+              standard_dc_lang_alt_merge_ref_less);
+    size_t group_begin = 0U;
+    while (group_begin < language_refs.size()) {
+        size_t group_end = group_begin + 1U;
+        while (group_end < language_refs.size()
+               && language_refs[group_end].root_index
+                      == language_refs[group_begin].root_index
+               && detail::xmp_structure_language_equal(
+                   language_refs[group_end].language,
+                   language_refs[group_begin].language)) {
+            ++group_end;
+        }
+        const size_t winning_scope = language_refs[group_begin].scope_index;
+        for (size_t i = group_begin; i < group_end; ++i) {
+            if (language_refs[i].active
+                && language_refs[i].scope_index != winning_scope) {
+                language_refs[i].suppressed = true;
+            }
+        }
+        group_begin = group_end;
+    }
+    std::sort(language_refs.begin(), language_refs.end(),
+              standard_dc_lang_alt_entry_ref_less);
+
+    if (targeted_entry_count > std::numeric_limits<size_t>::max() / 2U) {
+        XmpStructureBuildResult limited;
+        limited.status = XmpStructureStatus::LimitExceeded;
+        return limited;
+    }
+    const size_t operation_limit = targeted_entry_count * 2U;
+    size_t operation_count       = 0U;
+    for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
+        for (size_t id = scopes[scope_index].begin;
+             id < scopes[scope_index].end; ++id) {
+            const Entry& entry = entries[id];
+            std::string_view schema_ns;
+            std::string_view path;
+            if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
+                continue;
+            const uint8_t root_index = standard_dc_entry_root_index(schema_ns,
+                                                                    path);
+            if (root_index == UINT8_MAX)
+                continue;
+            const StandardDcRootMergeRef& root = roots[root_index];
+            if (root.owner_scope == invalid_scope
+                || scope_index == root.owner_scope) {
+                continue;
+            }
+            const bool active = !any(entry.flags, EntryFlags::Deleted);
+            if (root.merge_lang_alt && active) {
+                const StandardDcLangAltMergeRef* language_ref
+                    = find_standard_dc_lang_alt_entry(language_refs,
+                                                      static_cast<EntryId>(id));
+                if (language_ref && !language_ref->suppressed)
+                    continue;
+            }
+            const size_t added = detail::xmp_structure_is_declaration(entry)
+                                     ? 2U
+                                     : (active ? 1U : 0U);
+            if (added > operation_limit - operation_count) {
+                XmpStructureBuildResult limited;
+                limited.status = XmpStructureStatus::LimitExceeded;
+                return limited;
+            }
+            operation_count += added;
+        }
+    }
+
+    if (operation_count == 0U)
+        return validate_standard_dc_selected_set(*store, limits);
+
+    MetaEdit edit;
+    edit.reserve_ops(operation_count);
+    const MetaValue empty_value;
+    for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
+        for (size_t id = scopes[scope_index].begin;
+             id < scopes[scope_index].end; ++id) {
+            const Entry& entry = entries[id];
+            std::string_view schema_ns;
+            std::string_view path;
+            if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
+                continue;
+            const uint8_t root_index = standard_dc_entry_root_index(schema_ns,
+                                                                    path);
+            if (root_index == UINT8_MAX)
+                continue;
+            const StandardDcRootMergeRef& root = roots[root_index];
+            if (root.owner_scope == invalid_scope
+                || scope_index == root.owner_scope) {
+                continue;
+            }
+            const bool active = !any(entry.flags, EntryFlags::Deleted);
+            if (root.merge_lang_alt && active) {
+                const StandardDcLangAltMergeRef* language_ref
+                    = find_standard_dc_lang_alt_entry(language_refs,
+                                                      static_cast<EntryId>(id));
+                if (language_ref && !language_ref->suppressed)
+                    continue;
+            }
+            if (detail::xmp_structure_is_declaration(entry)) {
+                edit.set_value(static_cast<EntryId>(id), empty_value,
+                               WireType {}, 0U);
+                edit.tombstone(static_cast<EntryId>(id));
+            } else if (active) {
+                edit.tombstone(static_cast<EntryId>(id));
+            }
+        }
+    }
+
+    store->finalize();
+    MetaStore selected = commit(*store, std::span<const MetaEdit>(&edit, 1U));
+    if (selected.resource_limit_exceeded()) {
+        XmpStructureBuildResult limited;
+        limited.status = XmpStructureStatus::LimitExceeded;
+        return limited;
+    }
+    const XmpStructureBuildResult selected_check
+        = validate_standard_dc_selected_set(selected, limits);
+    if (!selected_check.ok())
+        return selected_check;
+    *store = std::move(selected);
+    return {};
+}
+
 static bool
 custom_xmp_provider_selection_requested(
     const PrepareTransferRequest& request) noexcept
@@ -24800,6 +25459,15 @@ custom_xmp_provider_selection_requested(
            && request.xmp_include_existing
            && request.xmp_existing_namespace_policy
                   == XmpExistingNamespacePolicy::PreserveCustom;
+}
+
+static bool
+standard_xmp_provider_selection_requested(const PrepareTransferRequest& request,
+                                          bool existing_xmp_enabled) noexcept
+{
+    return request.xmp_merge_standard_lang_alt && existing_xmp_enabled
+           && transfer_target_supports_xmp_blocks(request.target_format)
+           && request.include_xmp_app1 && request.xmp_portable;
 }
 
 static PrepareTransferFileResult
@@ -25082,6 +25750,13 @@ prepare_metadata_for_target_file_impl(const char* path,
         out.prepare.message = "XMP collection precedence preparation failed";
         return out;
     }
+    const bool standard_lang_alt_requested
+        = standard_xmp_provider_selection_requested(
+            options.prepare,
+            options.prepare.xmp_include_existing
+                || options.xmp_existing_sidecar_mode
+                       == XmpExistingSidecarMode::MergeIfPresent
+                || destination_embedded_merge_requested);
     if (custom_xmp_provider_selection_requested(options.prepare)) {
         const detail::XmpStructureBuildResult selected_custom_roots
             = select_first_custom_xmp_roots(
@@ -25089,7 +25764,8 @@ prepare_metadata_for_target_file_impl(const char* path,
                 std::span<const DcCollectionMergeScope>(collection_scopes.data(),
                                                         collection_scope_count),
                 options.prepare.xmp_structures,
-                options.prepare.xmp_merge_custom_lang_alt);
+                options.prepare.xmp_merge_custom_lang_alt,
+                standard_lang_alt_requested);
         if (!selected_custom_roots.ok()) {
             out.prepare.status
                 = selected_custom_roots.status
@@ -25099,6 +25775,25 @@ prepare_metadata_for_target_file_impl(const char* path,
             out.prepare.code    = PrepareTransferCode::XmpPackFailed;
             out.prepare.errors  = 1U;
             out.prepare.message = "custom XMP structure preflight failed";
+            return out;
+        }
+    }
+    if (standard_lang_alt_requested) {
+        const detail::XmpStructureBuildResult selected_standard_roots
+            = select_first_standard_dc_lang_alt_roots(
+                &store,
+                std::span<const DcCollectionMergeScope>(collection_scopes.data(),
+                                                        collection_scope_count),
+                options.prepare.xmp_structures);
+        if (!selected_standard_roots.ok()) {
+            out.prepare.status
+                = selected_standard_roots.status
+                          == detail::XmpStructureStatus::LimitExceeded
+                      ? TransferStatus::LimitExceeded
+                      : TransferStatus::InvalidArgument;
+            out.prepare.code    = PrepareTransferCode::XmpPackFailed;
+            out.prepare.errors  = 1U;
+            out.prepare.message = "standard XMP LangAlt preflight failed";
             return out;
         }
     }
@@ -39857,6 +40552,11 @@ namespace {
                     = "XMP collection precedence preparation failed";
                 return out;
             }
+            const bool standard_lang_alt_requested
+                = standard_xmp_provider_selection_requested(
+                    options.prepare, options.prepare.xmp_include_existing
+                                         || merge_existing_sidecar
+                                         || merge_destination_embedded);
             if (custom_xmp_provider_selection_requested(options.prepare)) {
                 const detail::XmpStructureBuildResult selected_custom_roots
                     = select_first_custom_xmp_roots(
@@ -39864,7 +40564,8 @@ namespace {
                         std::span<const DcCollectionMergeScope>(
                             collection_scopes.data(), collection_scope_count),
                         options.prepare.xmp_structures,
-                        options.prepare.xmp_merge_custom_lang_alt);
+                        options.prepare.xmp_merge_custom_lang_alt,
+                        standard_lang_alt_requested);
                 if (!selected_custom_roots.ok()) {
                     out.prepared.prepare.status
                         = selected_custom_roots.status
@@ -39876,6 +40577,27 @@ namespace {
                     out.prepared.prepare.errors = 1U;
                     out.prepared.prepare.message
                         = "custom XMP structure preflight failed";
+                    return out;
+                }
+            }
+            if (standard_lang_alt_requested) {
+                const detail::XmpStructureBuildResult selected_standard_roots
+                    = select_first_standard_dc_lang_alt_roots(
+                        &store,
+                        std::span<const DcCollectionMergeScope>(
+                            collection_scopes.data(), collection_scope_count),
+                        options.prepare.xmp_structures);
+                if (!selected_standard_roots.ok()) {
+                    out.prepared.prepare.status
+                        = selected_standard_roots.status
+                                  == detail::XmpStructureStatus::LimitExceeded
+                              ? TransferStatus::LimitExceeded
+                              : TransferStatus::InvalidArgument;
+                    out.prepared.prepare.code
+                        = PrepareTransferCode::XmpPackFailed;
+                    out.prepared.prepare.errors = 1U;
+                    out.prepared.prepare.message
+                        = "standard XMP LangAlt preflight failed";
                     return out;
                 }
             }

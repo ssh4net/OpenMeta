@@ -995,6 +995,10 @@ struct PrepareTransferRequest final {
     /// fill missing languages in a live top-level custom LangAlt from other
     /// live LangAlt providers. Existing provider precedence chooses conflicts.
     bool xmp_merge_custom_lang_alt = false;
+    /// In file and snapshot preparation with portable XMP preservation, merge
+    /// direct dc:title, dc:description, and dc:rights language alternatives
+    /// across providers. Non-default languages remain XMP-only.
+    bool xmp_merge_standard_lang_alt = false;
 };
 
 /// Result details for preparation.

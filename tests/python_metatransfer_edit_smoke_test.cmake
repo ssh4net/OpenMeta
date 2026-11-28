@@ -805,6 +805,8 @@ execute_process(
           --no-build-info
           --target-jpeg "${_target_jpg_xmp}"
           --xmp-include-existing
+          --xmp-merge-standard-lang-alt
+          --xmp-merge-custom-lang-alt
           --xmp-conflict-policy existing_wins
           --xmp-include-existing-destination-embedded
           --xmp-existing-destination-embedded-precedence source_wins

@@ -52,6 +52,27 @@ same provider supersedes its older tombstone. Root deletion retains precedence,
 and incompatible root kinds and nested collections use the existing whole-root
 policy.
 
+## Merge standard DC languages (0.8.34)
+
+Set `PrepareTransferRequest::xmp_merge_standard_lang_alt` to merge missing
+direct languages for `dc:title`, `dc:description` and `dc:rights` across the
+ordered source, destination-embedded and destination-sidecar providers. The
+option defaults to `false` and is independent of
+`xmp_merge_custom_lang_alt`; enabling either option does not enable the other.
+
+A live language or dirty language deletion in a higher-priority provider owns
+that language, using ASCII case-insensitive language identity. A live value in
+the same provider supersedes its older tombstone. A higher-priority root
+deletion, scalar, incompatible container or nested collection retains the
+existing whole-root precedence instead of becoming a partial merge.
+
+Non-`x-default` alternatives remain XMP-only. `x-default` follows the existing
+native projection and reconciliation policy; this option does not infer a new
+default or create native EXIF/IPTC values. The C++ and Python command-line
+wrappers expose `--xmp-merge-standard-lang-alt` and
+`--xmp-merge-custom-lang-alt`. The eight Python transfer file/snapshot probe
+and write functions expose matching false-by-default keyword arguments.
+
 ## Validation and bounds
 
 Each provider's explicit graph is checked before precedence removes competing
@@ -67,9 +88,11 @@ whole store for each graph check. File and sidecar decoding can use isolated
 cold scratch before ordered append so decoder validation sees one provider at
 a time. Preparation may allocate; package replay retains its existing contract.
 
-The opt-in merge adds a C++ preparation option. The default remains whole-root
-selection and the wire formats retain their existing versions. ABI 4 remains
-unfrozen. Hosts synchronize shared objects and use matching headers and binaries.
+The opt-in merges add C++ preparation options. Their defaults preserve the
+existing behavior: whole-root selection for declared custom roots and the
+pre-0.8.34 per-property path for standard DC alternatives. The wire formats
+retain their existing versions. ABI 4 remains unfrozen. Hosts synchronize
+shared objects and use matching headers and binaries.
 
 See [XMP synchronization policy](xmp_sync_policy.md),
 [descriptive reconciliation](descriptive_reconciliation.md), and

@@ -94,6 +94,13 @@ namespace-scoped root, including nested containers and qualified children.
 Empty containers claim their roots; unrelated roots remain independent. Each
 provider is validated before competing scopes are discarded. See :doc:`custom XMP provider precedence <xmp_provider_precedence>`.
 
+In 0.8.34, ``xmp_merge_standard_lang_alt`` can opt the direct ``dc:title``,
+``dc:description`` and ``dc:rights`` language alternatives into bounded
+per-language provider selection, including dirty language tombstones. The false
+default retains the pre-0.8.34 per-property path. The standard and custom
+LangAlt controls are independent; when the standard option is enabled, root
+deletion, incompatible shapes and nested collections select the complete root.
+
 Native EXIF and IPTC carrier emission is independent from XMP projection.
 Turning off ``xmp_project_exif`` or ``xmp_project_iptc`` suppresses only the
 generated XMP projection, not native EXIF/IPTC transfer.
