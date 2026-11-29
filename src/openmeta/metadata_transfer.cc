@@ -3,6 +3,7 @@
 #include "bmff_fields_decode_internal.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
+#include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
 
 #include "openmeta/metadata_transfer.h"
@@ -9509,6 +9510,724 @@ namespace {
         return true;
     }
 
+    struct EncodedJpegRasterFacts final {
+        uint32_t width             = 0U;
+        uint32_t height            = 0U;
+        uint16_t samples_per_pixel = 0U;
+        uint16_t bits_per_sample   = 0U;
+    };
+
+    struct EncodedTiffRasterFacts final {
+        uint64_t width             = 0U;
+        uint64_t height            = 0U;
+        uint16_t samples_per_pixel = 1U;
+        std::array<uint16_t, kTransferTargetImageSpecMaxSamples>
+            bits_per_sample {};
+        std::array<uint16_t, kTransferTargetImageSpecMaxSamples> sample_format {};
+        uint16_t bits_per_sample_count      = 0U;
+        uint16_t sample_format_count        = 0U;
+        uint16_t photometric_interpretation = 0U;
+        uint16_t planar_configuration       = 1U;
+        uint16_t compression                = 1U;
+        bool has_width                      = false;
+        bool has_height                     = false;
+        bool has_photometric_interpretation = false;
+    };
+
+    struct EncodedTiffFactEntry final {
+        uint64_t count = 0U;
+        std::array<uint64_t, kTransferTargetImageSpecMaxSamples> values {};
+        bool present = false;
+    };
+
+    static bool jpeg_sof_marker(uint8_t marker) noexcept
+    {
+        return marker == 0xC0U || marker == 0xC1U || marker == 0xC2U
+               || marker == 0xC3U || marker == 0xC5U || marker == 0xC6U
+               || marker == 0xC7U || marker == 0xC9U || marker == 0xCAU
+               || marker == 0xCBU || marker == 0xCDU || marker == 0xCEU
+               || marker == 0xCFU;
+    }
+
+    static TransferStatus
+    parse_encoded_jpeg_raster_facts(std::span<const std::byte> input,
+                                    EncodedJpegRasterFacts* out,
+                                    std::string* out_message) noexcept
+    {
+        if (!out) {
+            if (out_message) {
+                *out_message = "encoded JPEG fact output is null";
+            }
+            return TransferStatus::InvalidArgument;
+        }
+        *out = EncodedJpegRasterFacts {};
+        if (input.size() < 4U || input[0] != std::byte { 0xFF }
+            || input[1] != std::byte { 0xD8 }) {
+            if (out_message) {
+                *out_message = "existing target is not a JPEG stream";
+            }
+            return TransferStatus::Malformed;
+        }
+
+        size_t pos       = 2U;
+        bool frame_found = false;
+        while (pos < input.size()) {
+            if (input[pos] != std::byte { 0xFF }) {
+                if (out_message) {
+                    *out_message = "JPEG marker prefix is missing before scan";
+                }
+                return TransferStatus::Malformed;
+            }
+            while (pos < input.size() && input[pos] == std::byte { 0xFF }) {
+                pos += 1U;
+            }
+            if (pos >= input.size()) {
+                break;
+            }
+
+            const uint8_t marker = std::to_integer<uint8_t>(input[pos]);
+            pos += 1U;
+            if (marker == 0xD9U) {
+                if (frame_found) {
+                    return TransferStatus::Ok;
+                }
+                if (out_message) {
+                    *out_message = "existing JPEG has no primary frame header";
+                }
+                return TransferStatus::Unsupported;
+            }
+            if (marker == 0xDAU) {
+                if (pos + 2U > input.size()) {
+                    if (out_message) {
+                        *out_message = "JPEG scan header is truncated";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                const uint16_t length = read_u16be(input, pos);
+                if (length < 2U
+                    || static_cast<size_t>(length) > input.size() - pos) {
+                    if (out_message) {
+                        *out_message = "JPEG scan header length is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                if (frame_found) {
+                    return TransferStatus::Ok;
+                }
+                if (out_message) {
+                    *out_message = "existing JPEG has no primary frame header";
+                }
+                return TransferStatus::Unsupported;
+            }
+            if (marker == 0xD8U || (marker >= 0xD0U && marker <= 0xD7U)) {
+                if (out_message) {
+                    *out_message
+                        = "unexpected standalone JPEG marker before scan";
+                }
+                return TransferStatus::Malformed;
+            }
+            if (marker == 0x01U) {
+                continue;
+            }
+            if (pos + 2U > input.size()) {
+                if (out_message) {
+                    *out_message = "JPEG marker length is truncated";
+                }
+                return TransferStatus::Malformed;
+            }
+
+            const uint16_t length = read_u16be(input, pos);
+            if (length < 2U
+                || static_cast<size_t>(length) > input.size() - pos) {
+                if (out_message) {
+                    *out_message = "JPEG marker length is invalid";
+                }
+                return TransferStatus::Malformed;
+            }
+            const size_t payload_offset = pos + 2U;
+            const size_t payload_size   = static_cast<size_t>(length) - 2U;
+            const size_t next_pos       = pos + static_cast<size_t>(length);
+            if (jpeg_sof_marker(marker)) {
+                if (frame_found) {
+                    if (out_message) {
+                        *out_message
+                            = "multiple JPEG frame headers are unsupported";
+                    }
+                    return TransferStatus::Unsupported;
+                }
+                if (payload_size < 6U) {
+                    if (out_message) {
+                        *out_message = "JPEG frame header is too short";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                const uint16_t precision = std::to_integer<uint8_t>(
+                    input[payload_offset]);
+                const uint16_t height = read_u16be(input, payload_offset + 1U);
+                const uint16_t width  = read_u16be(input, payload_offset + 3U);
+                const uint16_t components = std::to_integer<uint8_t>(
+                    input[payload_offset + 5U]);
+                if (precision == 0U || width == 0U || height == 0U
+                    || components == 0U
+                    || payload_size != 6U + 3U * components) {
+                    if (out_message) {
+                        *out_message = "JPEG frame header fields are invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                for (uint16_t i = 0U; i < components; ++i) {
+                    const size_t component_offset = payload_offset + 6U
+                                                    + 3U * i;
+                    const uint8_t sampling = std::to_integer<uint8_t>(
+                        input[component_offset + 1U]);
+                    if ((sampling >> 4U) == 0U || (sampling & 0x0FU) == 0U) {
+                        if (out_message) {
+                            *out_message
+                                = "JPEG component sampling factors are invalid";
+                        }
+                        return TransferStatus::Malformed;
+                    }
+                }
+                out->width             = width;
+                out->height            = height;
+                out->samples_per_pixel = components;
+                out->bits_per_sample   = precision;
+                frame_found            = true;
+            }
+            pos = next_pos;
+        }
+
+        if (out_message) {
+            *out_message = frame_found
+                               ? "existing JPEG ends before a scan header"
+                               : "existing JPEG has no primary frame header";
+        }
+        return TransferStatus::Unsupported;
+    }
+
+    static bool tiff_target_fact_entry_requested(
+        uint16_t tag, const TransferTargetImageSpec& spec) noexcept
+    {
+        switch (tag) {
+        case 0x0100U:
+        case 0x0101U: return spec.has_dimensions;
+        case 0x0102U: return spec.bits_per_sample_count > 0U;
+        case 0x0103U: return spec.has_compression;
+        case 0x0106U: return spec.has_photometric_interpretation;
+        case 0x0115U:
+            return spec.has_samples_per_pixel || spec.bits_per_sample_count > 0U
+                   || spec.sample_format_count > 0U;
+        case 0x011CU: return spec.has_planar_configuration;
+        case 0x0153U: return spec.sample_format_count > 0U;
+        default: return false;
+        }
+    }
+
+    static size_t tiff_fact_type_size(uint16_t type) noexcept
+    {
+        if (type == 3U) {
+            return 2U;
+        }
+        if (type == 4U) {
+            return 4U;
+        }
+        if (type == 16U) {
+            return 8U;
+        }
+        return 0U;
+    }
+
+    static bool
+    parse_encoded_tiff_fact_entry(std::span<const std::byte> input,
+                                  size_t entry_offset, uint16_t tag,
+                                  TiffEndian endian, const TiffLayout& layout,
+                                  EncodedTiffFactEntry* out) noexcept
+    {
+        if (!out) {
+            return false;
+        }
+        *out                = EncodedTiffFactEntry {};
+        const uint16_t type = read_u16_tiff(input, entry_offset + 2U, endian);
+        uint64_t count      = 0U;
+        if (layout.bigtiff) {
+            count = read_u64_tiff(input, entry_offset + 4U, endian);
+        } else {
+            count = read_u32_tiff(input, entry_offset + 4U, endian);
+        }
+
+        const size_t type_size = tiff_fact_type_size(type);
+        if (type_size == 0U || count == 0U
+            || count > kTransferTargetImageSpecMaxSamples) {
+            return false;
+        }
+        const bool scalar_dimension = tag == 0x0100U || tag == 0x0101U;
+        const bool sample_array     = tag == 0x0102U || tag == 0x0153U;
+        if (scalar_dimension) {
+            if (count != 1U || (type != 3U && type != 4U && type != 16U)
+                || (!layout.bigtiff && type == 16U)) {
+                return false;
+            }
+        } else if (sample_array) {
+            if (type != 3U) {
+                return false;
+            }
+        } else if (type != 3U || count != 1U) {
+            return false;
+        }
+
+        if (count > static_cast<uint64_t>(SIZE_MAX / type_size)) {
+            return false;
+        }
+        const size_t payload_size  = static_cast<size_t>(count) * type_size;
+        const size_t inline_offset = entry_offset + (layout.bigtiff ? 12U : 8U);
+        size_t payload_offset      = inline_offset;
+        if (payload_size > layout.inline_value_bytes) {
+            uint64_t payload_offset_u64 = 0U;
+            if (layout.bigtiff) {
+                payload_offset_u64 = read_u64_tiff(input, entry_offset + 12U,
+                                                   endian);
+            } else {
+                payload_offset_u64 = static_cast<uint64_t>(
+                    read_u32_tiff(input, entry_offset + 8U, endian));
+            }
+            if (payload_offset_u64 > static_cast<uint64_t>(input.size())
+                || payload_size > static_cast<uint64_t>(input.size())
+                                      - payload_offset_u64) {
+                return false;
+            }
+            payload_offset = static_cast<size_t>(payload_offset_u64);
+        }
+
+        out->count = count;
+        for (size_t i = 0U; i < static_cast<size_t>(count); ++i) {
+            const size_t value_offset = payload_offset + i * type_size;
+            if (type_size == 2U) {
+                out->values[i] = read_u16_tiff(input, value_offset, endian);
+            } else if (type_size == 4U) {
+                out->values[i] = read_u32_tiff(input, value_offset, endian);
+            } else {
+                out->values[i] = read_u64_tiff(input, value_offset, endian);
+            }
+        }
+        out->present = true;
+        return true;
+    }
+
+    static TransferStatus parse_encoded_tiff_raster_facts(
+        std::span<const std::byte> input, const TransferTargetImageSpec& spec,
+        EncodedTiffRasterFacts* out, std::string* out_message) noexcept
+    {
+        if (!out) {
+            if (out_message) {
+                *out_message = "encoded TIFF fact output is null";
+            }
+            return TransferStatus::InvalidArgument;
+        }
+        *out = EncodedTiffRasterFacts {};
+
+        TiffEndian endian = TiffEndian::Little;
+        TiffLayout layout;
+        uint64_t ifd0_offset = 0U;
+        if (!parse_tiff_layout(input, &endian, &layout, &ifd0_offset,
+                               out_message)) {
+            return TransferStatus::Malformed;
+        }
+        if (ifd0_offset < layout.header_size
+            || ifd0_offset > static_cast<uint64_t>(input.size())
+            || layout.ifd_count_size
+                   > static_cast<uint64_t>(input.size()) - ifd0_offset) {
+            if (out_message) {
+                *out_message = "TIFF primary IFD offset is out of range";
+            }
+            return TransferStatus::Malformed;
+        }
+
+        uint64_t entry_count = 0U;
+        if (layout.bigtiff) {
+            entry_count = read_u64_tiff(input, static_cast<size_t>(ifd0_offset),
+                                        endian);
+        } else {
+            entry_count = read_u16_tiff(input, static_cast<size_t>(ifd0_offset),
+                                        endian);
+        }
+        const uint64_t entries_offset = ifd0_offset + layout.ifd_count_size;
+        if (entries_offset > static_cast<uint64_t>(input.size())
+            || layout.ifd_next_offset_size
+                   > static_cast<uint64_t>(input.size()) - entries_offset) {
+            if (out_message) {
+                *out_message = "TIFF primary IFD is truncated";
+            }
+            return TransferStatus::Malformed;
+        }
+        const uint64_t available_entries = (static_cast<uint64_t>(input.size())
+                                            - entries_offset
+                                            - layout.ifd_next_offset_size)
+                                           / layout.ifd_entry_size;
+        if (entry_count > available_entries) {
+            if (out_message) {
+                *out_message = "TIFF primary IFD entries are truncated";
+            }
+            return TransferStatus::Malformed;
+        }
+        if (entry_count > UINT16_MAX) {
+            if (out_message) {
+                *out_message
+                    = "TIFF primary IFD exceeds the raster-fact scan limit";
+            }
+            return TransferStatus::LimitExceeded;
+        }
+
+        EncodedTiffFactEntry width;
+        EncodedTiffFactEntry height;
+        EncodedTiffFactEntry bits_per_sample;
+        EncodedTiffFactEntry compression;
+        EncodedTiffFactEntry photometric;
+        EncodedTiffFactEntry samples_per_pixel;
+        EncodedTiffFactEntry planar_configuration;
+        EncodedTiffFactEntry sample_format;
+        for (uint64_t i = 0U; i < entry_count; ++i) {
+            const uint64_t entry_offset_u64 = entries_offset
+                                              + i * layout.ifd_entry_size;
+            const size_t entry_offset = static_cast<size_t>(entry_offset_u64);
+            const uint16_t tag = read_u16_tiff(input, entry_offset, endian);
+            if (!tiff_target_fact_entry_requested(tag, spec)) {
+                continue;
+            }
+            EncodedTiffFactEntry* destination = nullptr;
+            switch (tag) {
+            case 0x0100U: destination = &width; break;
+            case 0x0101U: destination = &height; break;
+            case 0x0102U: destination = &bits_per_sample; break;
+            case 0x0103U: destination = &compression; break;
+            case 0x0106U: destination = &photometric; break;
+            case 0x0115U: destination = &samples_per_pixel; break;
+            case 0x011CU: destination = &planar_configuration; break;
+            case 0x0153U: destination = &sample_format; break;
+            default: break;
+            }
+            if (!destination || destination->present
+                || !parse_encoded_tiff_fact_entry(input, entry_offset, tag,
+                                                  endian, layout,
+                                                  destination)) {
+                if (out_message) {
+                    *out_message
+                        = "TIFF primary IFD contains an invalid raster fact";
+                }
+                return TransferStatus::Malformed;
+            }
+        }
+
+        if (spec.has_dimensions && (!width.present || !height.present)) {
+            if (out_message) {
+                *out_message
+                    = "requested TIFF dimensions are missing from primary IFD";
+            }
+            return TransferStatus::Malformed;
+        }
+        if (width.present) {
+            out->width     = width.values[0U];
+            out->has_width = true;
+        }
+        if (height.present) {
+            out->height     = height.values[0U];
+            out->has_height = true;
+        }
+        if (samples_per_pixel.present) {
+            if (samples_per_pixel.values[0U] == 0U
+                || samples_per_pixel.values[0U] > UINT16_MAX) {
+                if (out_message) {
+                    *out_message = "TIFF SamplesPerPixel value is invalid";
+                }
+                return TransferStatus::Malformed;
+            }
+            out->samples_per_pixel = static_cast<uint16_t>(
+                samples_per_pixel.values[0U]);
+        }
+        if (bits_per_sample.present) {
+            out->bits_per_sample_count = static_cast<uint16_t>(
+                bits_per_sample.count);
+            for (uint16_t i = 0U; i < out->bits_per_sample_count; ++i) {
+                if (bits_per_sample.values[i] == 0U
+                    || bits_per_sample.values[i] > UINT16_MAX) {
+                    if (out_message) {
+                        *out_message = "TIFF BitsPerSample value is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                out->bits_per_sample[i] = static_cast<uint16_t>(
+                    bits_per_sample.values[i]);
+            }
+        }
+        if (sample_format.present) {
+            out->sample_format_count = static_cast<uint16_t>(
+                sample_format.count);
+            for (uint16_t i = 0U; i < out->sample_format_count; ++i) {
+                if (sample_format.values[i] == 0U
+                    || sample_format.values[i] > UINT16_MAX) {
+                    if (out_message) {
+                        *out_message = "TIFF SampleFormat value is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                out->sample_format[i] = static_cast<uint16_t>(
+                    sample_format.values[i]);
+            }
+        }
+        if (photometric.present) {
+            out->photometric_interpretation = static_cast<uint16_t>(
+                photometric.values[0U]);
+            out->has_photometric_interpretation = true;
+        }
+        if (planar_configuration.present) {
+            out->planar_configuration = static_cast<uint16_t>(
+                planar_configuration.values[0U]);
+        }
+        if (compression.present) {
+            out->compression = static_cast<uint16_t>(compression.values[0U]);
+        }
+
+        if (out->bits_per_sample_count != 0U
+            && out->bits_per_sample_count != out->samples_per_pixel) {
+            if (out_message) {
+                *out_message
+                    = "TIFF BitsPerSample count disagrees with SamplesPerPixel";
+            }
+            return TransferStatus::Malformed;
+        }
+        if (out->sample_format_count != 0U
+            && out->sample_format_count != out->samples_per_pixel) {
+            if (out_message) {
+                *out_message
+                    = "TIFF SampleFormat count disagrees with SamplesPerPixel";
+            }
+            return TransferStatus::Malformed;
+        }
+        return TransferStatus::Ok;
+    }
+
+    static bool encoded_sample_values_match(
+        const std::array<uint16_t, kTransferTargetImageSpecMaxSamples>& actual,
+        uint16_t actual_count,
+        const std::array<uint16_t, kTransferTargetImageSpecMaxSamples>& expected,
+        uint16_t expected_count, uint16_t samples_per_pixel,
+        bool repeat_single_expected) noexcept
+    {
+        if (expected_count == 1U && !repeat_single_expected
+            && samples_per_pixel > 1U) {
+            return false;
+        }
+        if (expected_count != 1U && expected_count != samples_per_pixel) {
+            return false;
+        }
+        if (actual_count == 0U) {
+            for (uint16_t i = 0U; i < samples_per_pixel; ++i) {
+                if (expected_count == 1U) {
+                    if (expected[0U] != 1U) {
+                        return false;
+                    }
+                } else if (i >= expected_count || expected[i] != 1U) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        for (uint16_t i = 0U; i < samples_per_pixel; ++i) {
+            const uint16_t actual_value = actual[actual_count == 1U ? 0U : i];
+            const uint16_t expected_value
+                = expected[expected_count == 1U ? 0U : i];
+            if (actual_value != expected_value) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool encoded_target_spec_has_raster_facts(
+        TransferTargetFormat target,
+        const TransferTargetImageSpec& spec) noexcept
+    {
+        if (target == TransferTargetFormat::Jpeg) {
+            return spec.has_dimensions || spec.has_samples_per_pixel
+                   || spec.bits_per_sample_count > 0U
+                   || spec.sample_format_count > 0U;
+        }
+        if (target == TransferTargetFormat::Tiff) {
+            return spec.has_dimensions || spec.has_samples_per_pixel
+                   || spec.bits_per_sample_count > 0U
+                   || spec.sample_format_count > 0U
+                   || spec.has_photometric_interpretation
+                   || spec.has_planar_configuration || spec.has_compression;
+        }
+        return false;
+    }
+
+    static TransferStatus validate_encoded_target_raster_facts(
+        TransferTargetFormat target, std::span<const std::byte> input,
+        const TransferTargetImageSpec& spec, std::string* out_message) noexcept
+    {
+        if (!encoded_target_spec_has_raster_facts(target, spec)) {
+            return TransferStatus::Ok;
+        }
+        if (target == TransferTargetFormat::Jpeg) {
+            EncodedJpegRasterFacts actual;
+            const TransferStatus parsed
+                = parse_encoded_jpeg_raster_facts(input, &actual, out_message);
+            if (parsed != TransferStatus::Ok) {
+                return parsed;
+            }
+            if (spec.has_dimensions
+                && (actual.width != spec.width
+                    || actual.height != spec.height)) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec width/height conflicts with encoded JPEG SOF dimensions";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+            if (spec.has_samples_per_pixel) {
+                if (actual.samples_per_pixel != spec.samples_per_pixel) {
+                    if (out_message) {
+                        *out_message
+                            = "target image spec samples-per-pixel conflicts with encoded JPEG SOF component count";
+                    }
+                    return TransferStatus::InvalidArgument;
+                }
+            }
+            if (spec.bits_per_sample_count > 0U) {
+                bool matches = true;
+                if (spec.bits_per_sample_count == 1U) {
+                    matches = matches
+                              && (spec.has_samples_per_pixel
+                                  || actual.samples_per_pixel <= 1U)
+                              && spec.bits_per_sample[0U]
+                                     == actual.bits_per_sample;
+                } else {
+                    matches = matches
+                              && spec.bits_per_sample_count
+                                     == actual.samples_per_pixel;
+                    for (uint16_t i = 0U; i < spec.bits_per_sample_count; ++i) {
+                        matches = matches
+                                  && spec.bits_per_sample[i]
+                                         == actual.bits_per_sample;
+                    }
+                }
+                if (!matches) {
+                    if (out_message) {
+                        *out_message
+                            = "target image spec BitsPerSample conflicts with encoded JPEG SOF precision or component count";
+                    }
+                    return TransferStatus::InvalidArgument;
+                }
+            }
+            if (spec.sample_format_count > 0U) {
+                bool matches = true;
+                if (spec.sample_format_count == 1U) {
+                    matches = matches
+                              && (spec.has_samples_per_pixel
+                                  || actual.samples_per_pixel <= 1U)
+                              && spec.sample_format[0U] == 1U;
+                } else {
+                    matches = matches
+                              && spec.sample_format_count
+                                     == actual.samples_per_pixel;
+                    for (uint16_t i = 0U; i < spec.sample_format_count; ++i) {
+                        matches = matches && spec.sample_format[i] == 1U;
+                    }
+                }
+                if (!matches) {
+                    if (out_message) {
+                        *out_message
+                            = "target image spec SampleFormat conflicts with JPEG's unsigned integer samples";
+                    }
+                    return TransferStatus::InvalidArgument;
+                }
+            }
+            return TransferStatus::Ok;
+        }
+
+        EncodedTiffRasterFacts actual;
+        const TransferStatus parsed
+            = parse_encoded_tiff_raster_facts(input, spec, &actual,
+                                              out_message);
+        if (parsed != TransferStatus::Ok) {
+            return parsed;
+        }
+
+        if (spec.has_dimensions) {
+            if (!actual.has_width || !actual.has_height
+                || actual.width != spec.width || actual.height != spec.height) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec width/height conflicts with TIFF primary IFD dimensions";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+        }
+        if (spec.has_samples_per_pixel) {
+            if (actual.samples_per_pixel != spec.samples_per_pixel) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec SamplesPerPixel conflicts with TIFF primary IFD";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+        }
+        if (spec.bits_per_sample_count > 0U) {
+            if (!encoded_sample_values_match(
+                    actual.bits_per_sample, actual.bits_per_sample_count,
+                    spec.bits_per_sample, spec.bits_per_sample_count,
+                    actual.samples_per_pixel, spec.has_samples_per_pixel)) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec BitsPerSample conflicts with TIFF primary IFD or serialized sample count";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+        }
+        if (spec.sample_format_count > 0U) {
+            if (!encoded_sample_values_match(
+                    actual.sample_format, actual.sample_format_count,
+                    spec.sample_format, spec.sample_format_count,
+                    actual.samples_per_pixel, spec.has_samples_per_pixel)) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec SampleFormat conflicts with TIFF primary IFD or serialized sample count";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+        }
+        if (spec.has_photometric_interpretation) {
+            if (!actual.has_photometric_interpretation
+                || actual.photometric_interpretation
+                       != spec.photometric_interpretation) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec PhotometricInterpretation conflicts with TIFF primary IFD";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+        }
+        if (spec.has_planar_configuration) {
+            if (actual.planar_configuration != spec.planar_configuration) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec PlanarConfiguration conflicts with TIFF primary IFD";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+        }
+        if (spec.has_compression) {
+            if (actual.compression != spec.compression) {
+                if (out_message) {
+                    *out_message
+                        = "target image spec compression conflicts with TIFF primary IFD Compression tag";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+        }
+        return TransferStatus::Ok;
+    }
+
     static bool write_tiff_count_field(std::vector<std::byte>* out, size_t off,
                                        uint64_t value, const TiffLayout& layout,
                                        TiffEndian endian,
@@ -10054,69 +10773,6 @@ namespace {
                || tag == 0xA005U;
     }
 
-    static bool is_target_local_tiff_storage_tag(uint16_t tag) noexcept
-    {
-        switch (tag) {
-        case 0x0111U:  // StripOffsets
-        case 0x0117U:  // StripByteCounts
-        case 0x0120U:  // FreeOffsets
-        case 0x0121U:  // FreeByteCounts
-        case 0x0144U:  // TileOffsets
-        case 0x0145U:  // TileByteCounts
-        case 0x0201U:  // JPEGInterchangeFormat
-        case 0x0202U:  // JPEGInterchangeFormatLength
-            return true;
-        default: break;
-        }
-        return false;
-    }
-
-    static bool is_root_tiff_image_layout_tag(uint16_t tag) noexcept
-    {
-        if (is_target_local_tiff_storage_tag(tag)) {
-            return true;
-        }
-
-        switch (tag) {
-        case 0x0100U:  // ImageWidth
-        case 0x0101U:  // ImageLength
-        case 0x0102U:  // BitsPerSample
-        case 0x0103U:  // Compression
-        case 0x0106U:  // PhotometricInterpretation
-        case 0x0112U:  // Orientation
-        case 0x0115U:  // SamplesPerPixel
-        case 0x0116U:  // RowsPerStrip
-        case 0x011CU:  // PlanarConfiguration
-        case 0x013DU:  // Predictor
-        case 0x0142U:  // TileWidth
-        case 0x0143U:  // TileLength
-        case 0x0152U:  // ExtraSamples
-        case 0x0153U:  // SampleFormat
-        case 0x0211U:  // YCbCrCoefficients
-        case 0x0212U:  // YCbCrSubSampling
-        case 0x0213U:  // YCbCrPositioning
-        case 0x0214U:  // ReferenceBlackWhite
-            return true;
-        default: break;
-        }
-        return false;
-    }
-
-    static bool is_exif_ifd_image_layout_tag_for_transfer(uint16_t tag) noexcept
-    {
-        switch (tag) {
-        case 0x9101U:  // ComponentsConfiguration
-        case 0x9102U:  // CompressedBitsPerPixel
-        case 0xA001U:  // ColorSpace
-        case 0xA002U:  // PixelXDimension
-        case 0xA003U:  // PixelYDimension
-        case 0xA500U:  // Gamma
-            return true;
-        default: break;
-        }
-        return false;
-    }
-
     static bool
     transfer_safety_mode_is_rendered(TransferSafetyMode mode) noexcept
     {
@@ -10167,18 +10823,21 @@ namespace {
         return out;
     }
 
-    static bool
-    is_exif_image_dependent_transfer_tag(const TransferExifIfdRef& ifd_ref,
-                                         uint16_t tag) noexcept
+    static bool is_exif_image_dependent_transfer_tag(std::string_view ifd,
+                                                     uint16_t tag,
+                                                     bool rendered) noexcept
     {
+        const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd);
         if (ifd_ref.slot == ExifIfdSlot::Ifd0) {
-            return is_root_tiff_image_layout_tag(tag);
+            return detail::is_tiff_image_layout_tag(tag);
         }
         if (ifd_ref.is_page || ifd_ref.is_subifd) {
-            return is_target_local_tiff_storage_tag(tag);
+            return rendered ? detail::is_tiff_image_layout_tag(tag)
+                            : detail::is_target_local_tiff_storage_tag(tag);
         }
-        if (ifd_ref.slot == ExifIfdSlot::ExifIfd) {
-            return is_exif_ifd_image_layout_tag_for_transfer(tag);
+        if (ifd_ref.slot == ExifIfdSlot::ExifIfd
+            || (rendered && ifd.ends_with("_exififd"))) {
+            return detail::is_exif_ifd_image_layout_tag(tag);
         }
         return false;
     }
@@ -10467,9 +11126,8 @@ namespace {
         return false;
     }
 
-    static bool
-    entry_is_image_dependent_for_target_transfer(const MetaStore& store,
-                                                 const Entry& entry) noexcept
+    static bool entry_is_image_dependent_for_target_transfer(
+        const MetaStore& store, const Entry& entry, bool rendered) noexcept
     {
         if (any(entry.flags, EntryFlags::Deleted)) {
             return false;
@@ -10480,9 +11138,8 @@ namespace {
             if (!ifd_name_for_entry(store, entry, &ifd_name)) {
                 return false;
             }
-            const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd_name);
             return is_exif_image_dependent_transfer_tag(
-                ifd_ref, entry.key.data.exif_tag.tag);
+                ifd_name, entry.key.data.exif_tag.tag, rendered);
         }
 
         if (entry.key.kind == MetaKeyKind::XmpProperty) {
@@ -10610,7 +11267,8 @@ namespace {
             if (any(entry.flags, EntryFlags::Deleted)) {
                 continue;
             }
-            if (entry_is_image_dependent_for_target_transfer(store, entry)) {
+            if (entry_is_image_dependent_for_target_transfer(store, entry,
+                                                             filter_raw)) {
                 out_counts->image_properties += 1U;
                 continue;
             }
@@ -10660,7 +11318,8 @@ namespace {
             if (any(entry.flags, EntryFlags::Deleted)) {
                 continue;
             }
-            if (entry_is_image_dependent_for_target_transfer(src, entry)) {
+            if (entry_is_image_dependent_for_target_transfer(src, entry,
+                                                             filter_raw)) {
                 if (out_counts) {
                     out_counts->image_properties += 1U;
                 }
@@ -11019,7 +11678,7 @@ namespace {
         }
         size_t write = 0U;
         for (size_t read = 0U; read < updates->size(); ++read) {
-            if (is_target_local_tiff_storage_tag((*updates)[read].tag)) {
+            if (detail::is_target_local_tiff_storage_tag((*updates)[read].tag)) {
                 continue;
             }
             if (write != read) {
@@ -11039,7 +11698,8 @@ namespace {
         bool removed = false;
         size_t write = 0U;
         for (size_t read = 0U; read < ifd->entries.size(); ++read) {
-            if (is_target_local_tiff_storage_tag(ifd->entries[read].tag)) {
+            if (detail::is_target_local_tiff_storage_tag(
+                    ifd->entries[read].tag)) {
                 removed = true;
                 continue;
             }
@@ -11070,7 +11730,7 @@ namespace {
 
         for (size_t i = 0; i < src.entries.size(); ++i) {
             const ParsedTiffIfdEntry& e = src.entries[i];
-            if (!is_target_local_tiff_storage_tag(e.tag)
+            if (!detail::is_target_local_tiff_storage_tag(e.tag)
                 || has_ifd_entry_tag(*dst, e.tag)) {
                 continue;
             }
@@ -16986,7 +17646,8 @@ namespace {
                 return true;
             }
             const Entry& entry = entries[id];
-            if (entry_is_image_dependent_for_target_transfer(store, entry)) {
+            if (entry_is_image_dependent_for_target_transfer(
+                    store, entry, transfer_safety_mode_is_rendered(safety))) {
                 return true;
             }
             if (!transfer_safety_mode_is_rendered(safety)) {
@@ -42171,12 +42832,47 @@ emit_prepared_transfer_compiled(PreparedTransferBundle* bundle,
 
 namespace {
 
+    static void fail_encoded_target_fact_preflight(
+        ExecutePreparedTransferFileResult* out, TransferTargetFormat target,
+        TransferStatus status, std::string_view message,
+        bool xmp_sidecar_requested) noexcept
+    {
+        if (!out) {
+            return;
+        }
+
+        out->prepared.bundle               = PreparedTransferBundle {};
+        out->prepared.bundle.target_format = target;
+        out->prepared.prepare.status       = status;
+        out->prepared.prepare.code         = PrepareTransferCode::None;
+        out->prepared.prepare.errors       = 1U;
+        out->prepared.prepare.message.assign(message.data(), message.size());
+
+        out->execute.compile.status = status;
+        out->execute.compile.code   = EmitTransferCode::InvalidArgument;
+        out->execute.compile.errors = 1U;
+        out->execute.compile.message.assign(message.data(), message.size());
+        out->execute.emit              = out->execute.compile;
+        out->execute.edit_requested    = true;
+        out->execute.edit_plan_status  = status;
+        out->execute.edit_plan_message = out->execute.compile.message;
+        out->execute.edit_apply        = out->execute.compile;
+
+        if (xmp_sidecar_requested) {
+            out->xmp_sidecar_requested = true;
+            out->xmp_sidecar_status    = status;
+            out->xmp_sidecar_message.assign(message.data(), message.size());
+            out->xmp_sidecar_output.clear();
+        }
+    }
+
     struct ExecutePreparedTransferPreparedOptions final {
         ExecutePreparedTransferOptions execute;
         OpenMetaResourcePolicy policy;
         std::string edit_target_path;
         std::string xmp_sidecar_base_path;
         std::span<const std::byte> edit_target_bytes;
+        TransferTargetImageSpec target_image_spec;
         XmpExistingDestinationSidecarState xmp_existing_destination_sidecar_state
             = XmpExistingDestinationSidecarState::Unknown;
         XmpWritebackMode xmp_writeback_mode = XmpWritebackMode::EmbeddedOnly;
@@ -42201,6 +42897,62 @@ namespace {
         const bool has_edit_target_path  = !options.edit_target_path.empty();
         const bool has_existing_target_input = has_edit_target_bytes
                                                || has_edit_target_path;
+        const TransferTargetFormat target_format
+            = out.prepared.bundle.target_format;
+        const bool validate_encoded_target_facts
+            = has_existing_target_input
+              && encoded_target_spec_has_raster_facts(target_format,
+                                                      options.target_image_spec);
+
+        MappedFile edit_target_file;
+        bool edit_target_file_open_attempted     = false;
+        MappedFileStatus edit_target_file_status = MappedFileStatus::Ok;
+        std::span<const std::byte> target_fact_bytes = options.edit_target_bytes;
+        if (validate_encoded_target_facts
+            && out.prepared.file_status == TransferFileStatus::Ok
+            && out.prepared.prepare.status == TransferStatus::Ok) {
+            if (!has_edit_target_bytes) {
+                edit_target_file_open_attempted = true;
+                edit_target_file_status
+                    = edit_target_file.open(options.edit_target_path.c_str(),
+                                            policy.max_file_bytes);
+                if (edit_target_file_status == MappedFileStatus::Ok) {
+                    target_fact_bytes = edit_target_file.bytes();
+                } else {
+                    const bool sidecar_requested
+                        = options.xmp_writeback_mode
+                          != XmpWritebackMode::EmbeddedOnly;
+                    fail_encoded_target_fact_preflight(
+                        &out, target_format,
+                        map_mapped_file_status_to_transfer(
+                            edit_target_file_status),
+                        edit_target_file_error(edit_target_file_status),
+                        sidecar_requested);
+                    return out;
+                }
+            }
+            const bool target_fact_bytes_available
+                = has_edit_target_bytes
+                  || (edit_target_file_open_attempted
+                      && edit_target_file_status == MappedFileStatus::Ok);
+            if (target_fact_bytes_available) {
+                std::string target_fact_message;
+                const TransferStatus target_fact_status
+                    = validate_transfer_target_image_spec_for_edit(
+                        target_format, target_fact_bytes,
+                        options.target_image_spec, &target_fact_message);
+                if (target_fact_status != TransferStatus::Ok) {
+                    const bool sidecar_requested
+                        = options.xmp_writeback_mode
+                          != XmpWritebackMode::EmbeddedOnly;
+                    fail_encoded_target_fact_preflight(&out, target_format,
+                                                       target_fact_status,
+                                                       target_fact_message,
+                                                       sidecar_requested);
+                    return out;
+                }
+            }
+        }
 
         const bool strip_destination_embedded_xmp
             = options.xmp_destination_embedded_mode
@@ -42379,8 +43131,6 @@ namespace {
         }
 
         if (strip_destination_embedded_xmp && has_existing_target_input) {
-            const TransferTargetFormat target_format
-                = out.prepared.bundle.target_format;
             const bool supported_strip_mode
                 = options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly
                   && (target_format == TransferTargetFormat::Jpeg
@@ -42524,11 +43274,13 @@ namespace {
         }
 
         if (has_edit_target_path) {
-            MappedFile edit_file;
-            const MappedFileStatus edit_status
-                = edit_file.open(options.edit_target_path.c_str(),
-                                 policy.max_file_bytes);
-            if (edit_status != MappedFileStatus::Ok) {
+            if (!edit_target_file_open_attempted) {
+                edit_target_file_open_attempted = true;
+                edit_target_file_status
+                    = edit_target_file.open(options.edit_target_path.c_str(),
+                                            policy.max_file_bytes);
+            }
+            if (edit_target_file_status != MappedFileStatus::Ok) {
                 ExecutePreparedTransferOptions execute_options = options.execute;
                 execute_options.edit_requested = false;
                 ExecutePreparedTransferResult execute
@@ -42541,9 +43293,10 @@ namespace {
                 out.execute                = std::move(execute);
                 out.execute.edit_requested = true;
                 out.execute.edit_plan_status
-                    = map_mapped_file_status_to_transfer(edit_status);
+                    = map_mapped_file_status_to_transfer(
+                        edit_target_file_status);
                 out.execute.edit_plan_message = edit_target_file_error(
-                    edit_status);
+                    edit_target_file_status);
                 out.execute.edit_apply.status = out.execute.edit_plan_status;
                 out.execute.edit_apply.code = EmitTransferCode::InvalidArgument;
                 out.execute.edit_apply.errors  = 1U;
@@ -42568,7 +43321,8 @@ namespace {
             }
             ExecutePreparedTransferResult execute
                 = execute_prepared_transfer(&out.prepared.bundle,
-                                            edit_file.bytes(), execute_options);
+                                            edit_target_file.bytes(),
+                                            execute_options);
             execute.c2pa_stage_requested  = out.execute.c2pa_stage_requested;
             execute.c2pa_stage            = out.execute.c2pa_stage;
             execute.c2pa_stage_validation = out.execute.c2pa_stage_validation;
@@ -42587,6 +43341,33 @@ namespace {
     }
 
 }  // namespace
+
+TransferStatus
+validate_transfer_target_image_spec_for_edit(
+    TransferTargetFormat target, std::span<const std::byte> encoded_target,
+    const TransferTargetImageSpec& spec, std::string* out_message) noexcept
+{
+    if (out_message) {
+        out_message->clear();
+    }
+    std::string shape_error;
+    if (!validate_transfer_target_image_spec(spec, &shape_error)) {
+        if (out_message) {
+            *out_message = shape_error;
+        }
+        return TransferStatus::InvalidArgument;
+    }
+    if (target != TransferTargetFormat::Jpeg
+        && target != TransferTargetFormat::Tiff) {
+        if (out_message) {
+            *out_message
+                = "encoded target fact validation supports JPEG and TIFF";
+        }
+        return TransferStatus::Unsupported;
+    }
+    return validate_encoded_target_raster_facts(target, encoded_target, spec,
+                                                out_message);
+}
 
 ExecutePreparedTransferFileResult
 execute_prepared_transfer_file(
@@ -42621,6 +43402,8 @@ execute_prepared_transfer_file(
     execute_options.policy                = options.prepare.policy;
     execute_options.edit_target_path      = options.edit_target_path;
     execute_options.xmp_sidecar_base_path = options.xmp_sidecar_base_path;
+    execute_options.target_image_spec
+        = options.prepare.prepare.target_image_spec;
     execute_options.xmp_writeback_mode    = options.xmp_writeback_mode;
     execute_options.xmp_existing_destination_sidecar_state
         = options.xmp_existing_destination_sidecar_state;
@@ -43010,6 +43793,7 @@ execute_prepared_transfer_snapshot(
     execute_options.edit_target_path      = options.edit_target_path;
     execute_options.xmp_sidecar_base_path = options.xmp_sidecar_base_path;
     execute_options.edit_target_bytes     = {};
+    execute_options.target_image_spec     = options.prepare.target_image_spec;
     execute_options.xmp_writeback_mode    = options.xmp_writeback_mode;
     execute_options.xmp_existing_destination_sidecar_state
         = options.xmp_existing_destination_sidecar_state;
@@ -43042,6 +43826,7 @@ execute_prepared_transfer_snapshot(
     execute_options.edit_target_path      = options.edit_target_path;
     execute_options.xmp_sidecar_base_path = options.xmp_sidecar_base_path;
     execute_options.edit_target_bytes     = target_bytes;
+    execute_options.target_image_spec     = options.prepare.target_image_spec;
     execute_options.xmp_writeback_mode    = options.xmp_writeback_mode;
     execute_options.xmp_existing_destination_sidecar_state
         = options.xmp_existing_destination_sidecar_state;

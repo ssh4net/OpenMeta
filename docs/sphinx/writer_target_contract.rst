@@ -70,6 +70,23 @@ inject the target profile. The Python binding exposes the same structure as
 command wrappers expose matching ``--target-*`` flags for smoke tests and
 file-helper integration checks.
 
+Portable XMP derives primary raster assertions from the primary TIFF and
+ExifIFD entries. Auxiliary raster properties retain their own IFD scope
+and cannot supply primary aliases. Rendered transfers also drop the source
+auxiliary layout before packing native EXIF. The bounded native page and
+SubIFD operations remain available for compatible TIFF edits.
+
+When file or snapshot transfer edits an existing JPEG or TIFF destination,
+OpenMeta checks supplied raster facts against the input before exposing edit,
+emit, or sidecar output. JPEG checks stored dimensions, component count,
+sample precision, and unsigned sample type. TIFF uses the primary IFD in
+classic TIFF or BigTIFF to check dimensions, sample count, sample precision
+and format, compression, photometric interpretation, and planar organization.
+Orientation and output color remain explicit host metadata decisions. The
+CLI uses the same check before preparation. Hosts that apply prepared bundles
+directly can call ``validate_transfer_target_image_spec_for_edit(...)`` with
+the original request and the destination bytes before invoking a writer.
+
 When a host edits portable XMP orientation or dimensions before direct native
 writing, ``translate_xmp_image_geometry(...)`` can project those values into
 canonical TIFF/EXIF tags. It still requires the same target image spec and

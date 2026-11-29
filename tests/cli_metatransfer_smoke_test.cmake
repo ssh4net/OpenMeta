@@ -1636,10 +1636,19 @@ if(_edited_size LESS 10)
     "metatransfer wrote suspiciously small edited output (${_edited_size})\nstdout:\n${_out_edit}\nstderr:\n${_err_edit}")
 endif()
 
+set(_raster_jpg "${WORK_DIR}/raster_target.jpg")
+set(_raster_tif "${WORK_DIR}/raster_target.tif")
+execute_process(
+  COMMAND "${_openmeta_test_python}"
+          "${CMAKE_CURRENT_LIST_DIR}/transfer_raster_fixture.py"
+          "${_raster_jpg}" "${_raster_tif}"
+  COMMAND_ERROR_IS_FATAL ANY
+)
+
 execute_process(
   COMMAND "${METATRANSFER_BIN}" --no-build-info
           --source-meta "${_jpg}"
-          --target-jpeg "${_target_jpg}"
+          --target-jpeg "${_raster_jpg}"
           --target-width 320
           --target-height 240
           --target-orientation 1
@@ -1673,10 +1682,29 @@ if(NOT _rv_target_spec_check EQUAL 0)
     "metatransfer target-spec jpeg read-back check failed (${_rv_target_spec_check})\nstdout:\n${_out_target_spec}\nstderr:\n${_err_target_spec}\ncheck_stdout:\n${_out_target_spec_check}\ncheck_stderr:\n${_err_target_spec_check}")
 endif()
 
+set(_protected_output "${WORK_DIR}/protected_raster_output.jpg")
+file(WRITE "${_protected_output}" "existing output")
 execute_process(
   COMMAND "${METATRANSFER_BIN}" --no-build-info
           --source-meta "${_jpg}"
-          --target-tiff "${_target_tif}"
+          --target-jpeg "${_raster_jpg}"
+          --target-width 321 --target-height 240
+          --output "${_protected_output}" --force
+  RESULT_VARIABLE _rv_raster_mismatch
+  ERROR_VARIABLE _err_raster_mismatch
+  OUTPUT_QUIET
+)
+file(READ "${_protected_output}" _protected_bytes)
+if(_rv_raster_mismatch EQUAL 0 OR NOT _protected_bytes STREQUAL "existing output"
+    OR NOT _err_raster_mismatch MATCHES "dimensions")
+  message(FATAL_ERROR
+    "metatransfer accepted mismatching target width or changed existing output\n${_err_raster_mismatch}")
+endif()
+
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --no-build-info
+          --source-meta "${_jpg}"
+          --target-tiff "${_raster_tif}"
           --target-width 320
           --target-height 240
           --target-orientation 1

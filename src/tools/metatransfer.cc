@@ -3627,6 +3627,44 @@ main(int argc, char** argv)
             any_failed = true;
             continue;
         }
+        const TransferTargetImageSpec& image_spec
+            = options.prepare.target_image_spec;
+        const bool has_raster_claim
+            = image_spec.has_dimensions || image_spec.has_samples_per_pixel
+              || image_spec.bits_per_sample_count > 0U
+              || image_spec.sample_format_count > 0U
+              || image_spec.has_photometric_interpretation
+              || image_spec.has_planar_configuration
+              || image_spec.has_compression;
+        const bool preflight_edit_target
+            = has_raster_claim
+              && (need_jpeg_edit
+                  || (need_tiff_edit
+                      && options.prepare.target_format
+                             == TransferTargetFormat::Tiff));
+        MappedFile mapped_edit_file;
+        if (preflight_edit_target) {
+            const MappedFileStatus map_status
+                = mapped_edit_file.open(target_path.c_str(),
+                                        options.policy.max_file_bytes);
+            if (map_status != MappedFileStatus::Ok) {
+                std::fprintf(stderr, "  edit_input: map_failed: %s\n",
+                             display_target.c_str());
+                any_failed = true;
+                continue;
+            }
+            std::string target_fact_message;
+            const TransferStatus status
+                = validate_transfer_target_image_spec_for_edit(
+                    options.prepare.target_format, mapped_edit_file.bytes(),
+                    image_spec, &target_fact_message);
+            if (status != TransferStatus::Ok) {
+                std::fprintf(stderr, "  edit_input: %s\n",
+                             target_fact_message.c_str());
+                any_failed = true;
+                continue;
+            }
+        }
         FileByteWriter output_writer(output_path, force);
         const bool use_output_writer = !output_path.empty() && !dry_run
                                        && (!output_exists || force);
@@ -4111,7 +4149,6 @@ main(int argc, char** argv)
         }
 
         ExecutePreparedTransferResult exec;
-        MappedFile mapped_edit_file;
         bool did_execute = false;
         if (prepared.file_status == TransferFileStatus::Ok
             && (prepared.prepare.status == TransferStatus::Ok
@@ -4121,14 +4158,16 @@ main(int argc, char** argv)
                 || append_jumbf_result.status == TransferStatus::Ok)) {
             std::span<const std::byte> edit_input;
             if (exec_options.edit_requested) {
-                const MappedFileStatus map_status
-                    = mapped_edit_file.open(target_path.c_str(),
-                                            options.policy.max_file_bytes);
-                if (map_status != MappedFileStatus::Ok) {
-                    std::fprintf(stderr, "  edit_input: map_failed: %s\n",
-                                 display_target.c_str());
-                    any_failed = true;
-                    continue;
+                if (!preflight_edit_target) {
+                    const MappedFileStatus map_status
+                        = mapped_edit_file.open(target_path.c_str(),
+                                                options.policy.max_file_bytes);
+                    if (map_status != MappedFileStatus::Ok) {
+                        std::fprintf(stderr, "  edit_input: map_failed: %s\n",
+                                     display_target.c_str());
+                        any_failed = true;
+                        continue;
+                    }
                 }
                 edit_input = mapped_edit_file.bytes();
             }

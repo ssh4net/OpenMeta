@@ -4,6 +4,7 @@
 #include "metadata_development_fields_internal.h"
 #include "metadata_gps_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
+#include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "metadata_translation_iptc_xmp_mapping_internal.h"
 
@@ -1549,7 +1550,7 @@ namespace {
     }
 
 
-    static bool ifd_to_portable_prefix(std::string_view ifd,
+    static bool ifd_to_portable_prefix(std::string_view ifd, uint16_t tag,
                                        std::string_view* out_prefix) noexcept
     {
         if (!out_prefix) {
@@ -1561,6 +1562,9 @@ namespace {
             return false;
         }
         if (ifd == "exififd" || ifd.ends_with("_exififd")) {
+            if (ifd != "exififd" && detail::is_exif_ifd_image_layout_tag(tag)) {
+                return false;
+            }
             *out_prefix = "exif";
             return true;
         }
@@ -1574,6 +1578,9 @@ namespace {
         }
         if (ifd.starts_with("ifd") || ifd.starts_with("subifd")
             || ifd.starts_with("mkifd") || ifd.starts_with("mk_subifd")) {
+            if (ifd != "ifd0" && detail::is_tiff_image_layout_tag(tag)) {
+                return false;
+            }
             *out_prefix = "tiff";
             return true;
         }
@@ -10836,12 +10843,12 @@ namespace {
 
         const std::string_view ifd = arena_string(arena,
                                                   e.key.data.exif_tag.ifd);
+        const uint16_t tag         = e.key.data.exif_tag.tag;
         std::string_view prefix;
-        if (!ifd_to_portable_prefix(ifd, &prefix)) {
+        if (!ifd_to_portable_prefix(ifd, tag, &prefix)) {
             return false;
         }
 
-        const uint16_t tag = e.key.data.exif_tag.tag;
         if (ifd == "exififd"
             && (portable_exif_ex_identity_tag(tag)
                 || detail::environment_tag(tag) || tag == 0xa500U
@@ -11374,12 +11381,12 @@ namespace {
             if (options.include_exif && e.key.kind == MetaKeyKind::ExifTag) {
                 const std::string_view ifd
                     = arena_string(arena, e.key.data.exif_tag.ifd);
+                const uint16_t tag = e.key.data.exif_tag.tag;
                 std::string_view prefix;
-                if (!ifd_to_portable_prefix(ifd, &prefix)) {
+                if (!ifd_to_portable_prefix(ifd, tag, &prefix)) {
                     continue;
                 }
 
-                const uint16_t tag = e.key.data.exif_tag.tag;
                 if (ifd == "exififd"
                     && (portable_exif_ex_identity_tag(tag)
                         || detail::environment_tag(tag) || tag == 0xa500U

@@ -963,6 +963,13 @@ TEST(XmpDump, PortableDeduplicatesSamePropertyName)
     width1.origin.order_in_block = 1;
     (void)store.add_entry(width1);
 
+    Entry preview_compression;
+    preview_compression.key = make_exif_tag_key(store.arena(), "ifd1", 0x0103);
+    preview_compression.value                 = make_u16(6U);
+    preview_compression.origin.block          = block;
+    preview_compression.origin.order_in_block = 2;
+    (void)store.add_entry(preview_compression);
+
     store.finalize();
 
     XmpPortableOptions opts;
@@ -981,6 +988,7 @@ TEST(XmpDump, PortableDeduplicatesSamePropertyName)
     EXPECT_EQ(count_substring(s, "<tiff:ImageWidth>"), 1U);
     EXPECT_NE(s.find("<tiff:ImageWidth>5184</tiff:ImageWidth>"),
               std::string_view::npos);
+    EXPECT_EQ(s.find("<tiff:Compression>"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortableUsesCanonicalXmpPropertyNames)

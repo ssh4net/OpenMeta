@@ -557,12 +557,21 @@ if(NOT _out_rendered_safety MATCHES "policy\\[jumbf\\]: requested=keep effective
     "python metatransfer rendered safety missing JUMBF policy\nstdout:\n${_out_rendered_safety}\nstderr:\n${_err_rendered_safety}")
 endif()
 
+set(_raster_jpg "${WORK_DIR}/raster_target.jpg")
+set(_raster_tif "${WORK_DIR}/raster_target.tif")
+execute_process(
+  COMMAND "${OPENMETA_PYTHON_EXECUTABLE}"
+          "${CMAKE_CURRENT_LIST_DIR}/transfer_raster_fixture.py"
+          "${_raster_jpg}" "${_raster_tif}"
+  COMMAND_ERROR_IS_FATAL ANY
+)
+
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env
           "PYTHONPATH=${OPENMETA_PYTHONPATH}"
           "${OPENMETA_PYTHON_EXECUTABLE}" -m openmeta.python.metatransfer
           --no-build-info
-          --target-jpeg "${_target_jpg}"
+          --target-jpeg "${_raster_jpg}"
           --target-width 320
           --target-height 240
           --target-orientation 1
@@ -592,7 +601,7 @@ execute_process(
           "${OPENMETA_PYTHON_EXECUTABLE}" -m openmeta.python.metatransfer
           --no-build-info
           --source-meta "${_src_jpg}"
-          --target-tiff "${_target_tif}"
+          --target-tiff "${_raster_tif}"
           --target-width 320
           --target-height 240
           --target-orientation 1
@@ -603,7 +612,7 @@ execute_process(
           --target-planar-configuration 1
           --target-exif-color-space 1
           -o "${_target_spec_tif}" --force
-          "${_target_tif}"
+          "${_raster_tif}"
   RESULT_VARIABLE _rv_target_spec_tif
   OUTPUT_VARIABLE _out_target_spec_tif
   ERROR_VARIABLE _err_target_spec_tif

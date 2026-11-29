@@ -1,5 +1,14 @@
 # OpenMeta Changes
 
+## 0.8.36 - 2026-11-29
+
+- Keep auxiliary IFD raster facts out of generated primary XMP and filter
+  source auxiliary raster layout during rendered metadata transfers.
+- Check explicit raster facts against existing JPEG and TIFF destinations
+  before file, snapshot, and CLI metadata edits can publish output.
+- Add a C++ target fact validator for hosts that apply prepared bundles
+  directly.
+
 ## 0.8.35 - 2026-11-29
 
 - Add opt-in C++ transfer synchronization for the selected XMP default title,

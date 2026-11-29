@@ -8428,6 +8428,177 @@ build_minimal_transfer_target_for_format(openmeta::TransferTargetFormat format,
     return false;
 }
 
+static std::vector<std::byte>
+make_test_jpeg_with_primary_frame(uint16_t width, uint16_t height,
+                                  uint8_t components, uint8_t precision)
+{
+    std::vector<std::byte> out = { std::byte { 0xFF }, std::byte { 0xD8 } };
+    std::vector<std::byte> frame;
+    frame.push_back(static_cast<std::byte>(precision));
+    append_u16be(&frame, height);
+    append_u16be(&frame, width);
+    frame.push_back(static_cast<std::byte>(components));
+    for (uint8_t i = 0U; i < components; ++i) {
+        frame.push_back(static_cast<std::byte>(i + 1U));
+        frame.push_back(std::byte { 0x11 });
+        frame.push_back(std::byte { 0x00 });
+    }
+    append_test_jpeg_segment(&out, 0xC0U,
+                             std::span<const std::byte>(frame.data(),
+                                                        frame.size()));
+    out.push_back(std::byte { 0xFF });
+    out.push_back(std::byte { 0xD9 });
+    return out;
+}
+
+static void
+append_test_tiff_uint(std::vector<std::byte>* out, size_t width, uint64_t value,
+                      bool big_endian)
+{
+    if (big_endian) {
+        append_test_u_nbe(out, width, value);
+        return;
+    }
+    for (size_t i = 0U; i < width; ++i) {
+        out->push_back(static_cast<std::byte>((value >> (i * 8U)) & 0xFFULL));
+    }
+}
+
+static void
+append_test_tiff_fact_entry_prefix(std::vector<std::byte>* out, bool big_tiff,
+                                   bool big_endian, uint16_t tag, uint16_t type,
+                                   uint64_t count)
+{
+    const size_t count_width = big_tiff ? 8U : 4U;
+    append_test_tiff_uint(out, 2U, tag, big_endian);
+    append_test_tiff_uint(out, 2U, type, big_endian);
+    append_test_tiff_uint(out, count_width, count, big_endian);
+}
+
+static void
+append_test_tiff_dimension_entry(std::vector<std::byte>* out, bool big_tiff,
+                                 bool big_endian, uint16_t tag, uint32_t value)
+{
+    const uint16_t type      = big_tiff ? 16U : 4U;
+    const size_t field_width = big_tiff ? 8U : 4U;
+    append_test_tiff_fact_entry_prefix(out, big_tiff, big_endian, tag, type,
+                                       1U);
+    append_test_tiff_uint(out, field_width, value, big_endian);
+}
+
+static void
+append_test_tiff_short_scalar_entry(std::vector<std::byte>* out, bool big_tiff,
+                                    bool big_endian, uint16_t tag,
+                                    uint16_t value)
+{
+    const size_t field_width = big_tiff ? 8U : 4U;
+    append_test_tiff_fact_entry_prefix(out, big_tiff, big_endian, tag, 3U, 1U);
+    append_test_tiff_uint(out, 2U, value, big_endian);
+    for (size_t i = 2U; i < field_width; ++i) {
+        out->push_back(std::byte { 0U });
+    }
+}
+
+static void
+append_test_tiff_sample_array_entry(std::vector<std::byte>* out, bool big_tiff,
+                                    bool big_endian, uint16_t tag,
+                                    uint16_t value, uint32_t classic_offset)
+{
+    const size_t field_width = big_tiff ? 8U : 4U;
+    append_test_tiff_fact_entry_prefix(out, big_tiff, big_endian, tag, 3U, 3U);
+    if (!big_tiff) {
+        append_test_tiff_uint(out, field_width, classic_offset, big_endian);
+        return;
+    }
+    for (uint16_t i = 0U; i < 3U; ++i) {
+        append_test_tiff_uint(out, 2U, value, big_endian);
+    }
+    out->push_back(std::byte { 0U });
+    out->push_back(std::byte { 0U });
+}
+
+static void
+append_test_tiff_long_scalar_entry(std::vector<std::byte>* out, bool big_tiff,
+                                   bool big_endian, uint16_t tag,
+                                   uint64_t value)
+{
+    const uint16_t type      = big_tiff ? 16U : 4U;
+    const size_t field_width = big_tiff ? 8U : 4U;
+    append_test_tiff_fact_entry_prefix(out, big_tiff, big_endian, tag, type,
+                                       1U);
+    append_test_tiff_uint(out, field_width, value, big_endian);
+}
+
+static std::vector<std::byte>
+make_test_tiff_with_primary_raster_facts(bool big_tiff, bool big_endian,
+                                         uint32_t width, uint32_t height,
+                                         uint16_t bits_per_sample,
+                                         uint16_t compression = 1U)
+{
+    constexpr uint64_t kIfdEntryCount = 11U;
+    const uint64_t ifd_offset         = big_tiff ? 16U : 8U;
+    const uint64_t ifd_count_bytes    = big_tiff ? 8U : 2U;
+    const uint64_t ifd_entry_bytes    = big_tiff ? 20U : 12U;
+    const uint64_t ifd_next_bytes     = big_tiff ? 8U : 4U;
+    const uint64_t ifd_end            = ifd_offset + ifd_count_bytes
+                             + kIfdEntryCount * ifd_entry_bytes
+                             + ifd_next_bytes;
+    const uint64_t bits_offset   = ifd_end;
+    const uint64_t format_offset = bits_offset + 6U;
+    const uint64_t pixel_offset  = big_tiff ? ifd_end : format_offset + 6U;
+    const uint64_t pixel_bytes   = static_cast<uint64_t>(width) * height * 3U;
+
+    std::vector<std::byte> out;
+    append_bytes(&out, big_endian ? "MM" : "II");
+    append_test_tiff_uint(&out, 2U, big_tiff ? 43U : 42U, big_endian);
+    if (big_tiff) {
+        append_test_tiff_uint(&out, 2U, 8U, big_endian);
+        append_test_tiff_uint(&out, 2U, 0U, big_endian);
+        append_test_tiff_uint(&out, 8U, ifd_offset, big_endian);
+        append_test_tiff_uint(&out, 8U, kIfdEntryCount, big_endian);
+    } else {
+        append_test_tiff_uint(&out, 4U, ifd_offset, big_endian);
+        append_test_tiff_uint(&out, 2U, kIfdEntryCount, big_endian);
+    }
+
+    append_test_tiff_dimension_entry(&out, big_tiff, big_endian, 0x0100U,
+                                     width);
+    append_test_tiff_dimension_entry(&out, big_tiff, big_endian, 0x0101U,
+                                     height);
+    append_test_tiff_sample_array_entry(&out, big_tiff, big_endian, 0x0102U,
+                                        bits_per_sample,
+                                        static_cast<uint32_t>(bits_offset));
+    append_test_tiff_short_scalar_entry(&out, big_tiff, big_endian, 0x0103U,
+                                        compression);
+    append_test_tiff_short_scalar_entry(&out, big_tiff, big_endian, 0x0106U,
+                                        2U);
+    append_test_tiff_long_scalar_entry(&out, big_tiff, big_endian, 0x0111U,
+                                       pixel_offset);
+    append_test_tiff_short_scalar_entry(&out, big_tiff, big_endian, 0x0115U,
+                                        3U);
+    append_test_tiff_long_scalar_entry(&out, big_tiff, big_endian, 0x0116U,
+                                       height);
+    append_test_tiff_long_scalar_entry(&out, big_tiff, big_endian, 0x0117U,
+                                       pixel_bytes);
+    append_test_tiff_short_scalar_entry(&out, big_tiff, big_endian, 0x011CU,
+                                        1U);
+    append_test_tiff_sample_array_entry(&out, big_tiff, big_endian, 0x0153U, 1U,
+                                        static_cast<uint32_t>(format_offset));
+    append_test_tiff_uint(&out, big_tiff ? 8U : 4U, 0U, big_endian);
+
+    if (!big_tiff) {
+        for (uint16_t i = 0U; i < 3U; ++i) {
+            append_test_tiff_uint(&out, 2U, bits_per_sample, big_endian);
+        }
+        for (uint16_t i = 0U; i < 3U; ++i) {
+            append_test_tiff_uint(&out, 2U, 1U, big_endian);
+        }
+    }
+    out.resize(static_cast<size_t>(pixel_offset + pixel_bytes),
+               std::byte { 0U });
+    return out;
+}
+
 static bool
 build_minimal_bmff_transfer_target_with_unrelated_box_for_format(
     openmeta::TransferTargetFormat format, std::string_view token,
@@ -50374,8 +50545,18 @@ TEST(MetadataTransferApi,
                                                         source_jpeg.size())));
 
         std::vector<std::byte> target_bytes;
-        ASSERT_TRUE(build_minimal_transfer_target_for_format(kCases[i].format,
-                                                             &target_bytes));
+        if (kCases[i].format == openmeta::TransferTargetFormat::Jpeg) {
+            target_bytes = make_test_jpeg_with_primary_frame(320U, 240U, 3U,
+                                                             8U);
+        } else if (kCases[i].format == openmeta::TransferTargetFormat::Tiff) {
+            target_bytes = make_test_tiff_with_primary_raster_facts(false,
+                                                                    false, 320U,
+                                                                    240U, 8U);
+        } else {
+            ASSERT_TRUE(
+                build_minimal_transfer_target_for_format(kCases[i].format,
+                                                         &target_bytes));
+        }
         const std::string target_path = unique_temp_path(kCases[i].extension);
         ASSERT_TRUE(
             write_bytes_file(target_path,
@@ -50428,6 +50609,168 @@ TEST(MetadataTransferApi,
         EXPECT_TRUE(decoded_transfer_roundtrip_has_target_image_spec_fields(
             std::span<const std::byte>(result.execute.edited_output.data(),
                                        result.execute.edited_output.size())));
+    }
+}
+
+TEST(MetadataTransferApi,
+     ExistingJpegAndTiffEditsValidateEncodedTargetFactsBeforeWriting)
+{
+    openmeta::MetaStore empty_source;
+    empty_source.finalize();
+    const openmeta::TransferSourceSnapshot empty_snapshot
+        = openmeta::build_transfer_source_snapshot(empty_source);
+
+    const std::vector<std::byte> jpeg
+        = make_test_jpeg_with_primary_frame(12U, 8U, 3U, 8U);
+    openmeta::ExecutePreparedTransferSnapshotOptions jpeg_mismatch;
+    jpeg_mismatch.prepare.target_format = openmeta::TransferTargetFormat::Jpeg;
+    jpeg_mismatch.prepare.target_image_spec.has_dimensions = true;
+    jpeg_mismatch.prepare.target_image_spec.width          = 13U;
+    jpeg_mismatch.prepare.target_image_spec.height         = 8U;
+    jpeg_mismatch.execute.edit_requested                   = true;
+    jpeg_mismatch.execute.edit_apply                       = true;
+    BufferByteWriter jpeg_writer;
+    jpeg_mismatch.execute.edit_output_writer = &jpeg_writer;
+
+    const openmeta::ExecutePreparedTransferFileResult jpeg_result
+        = openmeta::execute_prepared_transfer_snapshot(
+            empty_snapshot,
+            std::span<const std::byte>(jpeg.data(), jpeg.size()),
+            jpeg_mismatch);
+    EXPECT_EQ(jpeg_result.prepared.file_status,
+              openmeta::TransferFileStatus::Ok);
+    EXPECT_EQ(jpeg_result.prepared.prepare.status,
+              openmeta::TransferStatus::InvalidArgument);
+    EXPECT_TRUE(jpeg_result.prepared.bundle.blocks.empty());
+    EXPECT_EQ(jpeg_result.execute.edit_plan_status,
+              openmeta::TransferStatus::InvalidArgument);
+    EXPECT_EQ(jpeg_result.execute.edit_apply.status,
+              openmeta::TransferStatus::InvalidArgument);
+    EXPECT_NE(jpeg_result.execute.edit_apply.message.find("width/height"),
+              std::string::npos);
+    EXPECT_TRUE(jpeg_result.execute.edited_output.empty());
+    EXPECT_EQ(jpeg_writer.writes, 0U);
+    EXPECT_EQ(jpeg, make_test_jpeg_with_primary_frame(12U, 8U, 3U, 8U));
+
+    openmeta::TransferTargetImageSpec invalid_spec;
+    invalid_spec.bits_per_sample_count = static_cast<uint16_t>(
+        openmeta::kTransferTargetImageSpecMaxSamples + 1U);
+    std::string invalid_spec_message;
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jpeg, {}, invalid_spec,
+                  &invalid_spec_message),
+              openmeta::TransferStatus::InvalidArgument);
+    EXPECT_NE(invalid_spec_message.find("bits-per-sample"), std::string::npos);
+
+    std::vector<std::byte> source_jpeg;
+    ASSERT_TRUE(build_test_transfer_source_jpeg_bytes(&source_jpeg));
+    const std::string source_path = unique_temp_path(".jpg");
+    ASSERT_TRUE(
+        write_bytes_file(source_path,
+                         std::span<const std::byte>(source_jpeg.data(),
+                                                    source_jpeg.size())));
+    const std::vector<std::byte> tiff
+        = make_test_tiff_with_primary_raster_facts(false, false, 12U, 8U, 8U,
+                                                   1U);
+    const std::string target_path = unique_temp_path(".tif");
+    ASSERT_TRUE(
+        write_bytes_file(target_path,
+                         std::span<const std::byte>(tiff.data(), tiff.size())));
+
+    openmeta::ExecutePreparedTransferFileOptions tiff_mismatch;
+    tiff_mismatch.prepare.prepare.target_format
+        = openmeta::TransferTargetFormat::Tiff;
+    tiff_mismatch.prepare.prepare.target_image_spec.has_dimensions = true;
+    tiff_mismatch.prepare.prepare.target_image_spec.width          = 12U;
+    tiff_mismatch.prepare.prepare.target_image_spec.height         = 8U;
+    tiff_mismatch.prepare.prepare.target_image_spec.has_samples_per_pixel = true;
+    tiff_mismatch.prepare.prepare.target_image_spec.samples_per_pixel     = 3U;
+    tiff_mismatch.prepare.prepare.target_image_spec.bits_per_sample_count = 1U;
+    tiff_mismatch.prepare.prepare.target_image_spec.bits_per_sample[0U]   = 8U;
+    tiff_mismatch.prepare.prepare.target_image_spec.sample_format_count   = 1U;
+    tiff_mismatch.prepare.prepare.target_image_spec.sample_format[0U]     = 1U;
+    tiff_mismatch.prepare.prepare.target_image_spec.has_photometric_interpretation
+        = true;
+    tiff_mismatch.prepare.prepare.target_image_spec.photometric_interpretation
+        = 2U;
+    tiff_mismatch.prepare.prepare.target_image_spec.has_planar_configuration
+        = true;
+    tiff_mismatch.prepare.prepare.target_image_spec.planar_configuration = 1U;
+    tiff_mismatch.prepare.prepare.target_image_spec.has_compression      = true;
+    tiff_mismatch.prepare.prepare.target_image_spec.compression          = 5U;
+    tiff_mismatch.edit_target_path       = target_path;
+    tiff_mismatch.execute.edit_requested = true;
+    tiff_mismatch.execute.edit_apply     = true;
+    BufferByteWriter tiff_writer;
+    tiff_mismatch.execute.edit_output_writer = &tiff_writer;
+
+    const openmeta::ExecutePreparedTransferFileResult tiff_result
+        = openmeta::execute_prepared_transfer_file(source_path.c_str(),
+                                                   tiff_mismatch);
+    std::vector<std::byte> target_after;
+    ASSERT_TRUE(read_bytes_file(target_path, &target_after));
+    std::remove(source_path.c_str());
+    std::remove(target_path.c_str());
+    EXPECT_EQ(tiff_result.prepared.file_status,
+              openmeta::TransferFileStatus::Ok);
+    EXPECT_EQ(tiff_result.prepared.prepare.status,
+              openmeta::TransferStatus::InvalidArgument);
+    EXPECT_TRUE(tiff_result.prepared.bundle.blocks.empty());
+    EXPECT_EQ(tiff_result.execute.edit_apply.status,
+              openmeta::TransferStatus::InvalidArgument);
+    EXPECT_NE(tiff_result.execute.edit_apply.message.find("Compression tag"),
+              std::string::npos);
+    EXPECT_TRUE(tiff_result.execute.edited_output.empty());
+    EXPECT_EQ(tiff_writer.writes, 0U);
+    EXPECT_EQ(target_after, tiff);
+
+    struct TiffVariant final {
+        bool big_tiff;
+        bool big_endian;
+    };
+    constexpr std::array<TiffVariant, 4U> variants = { {
+        { false, false },
+        { false, true },
+        { true, false },
+        { true, true },
+    } };
+    for (const TiffVariant& variant : variants) {
+        const std::vector<std::byte> matching_tiff
+            = make_test_tiff_with_primary_raster_facts(variant.big_tiff,
+                                                       variant.big_endian, 12U,
+                                                       8U, 8U, 1U);
+        openmeta::ExecutePreparedTransferSnapshotOptions matching;
+        matching.prepare.target_format = openmeta::TransferTargetFormat::Tiff;
+        matching.prepare.target_image_spec.has_dimensions        = true;
+        matching.prepare.target_image_spec.width                 = 12U;
+        matching.prepare.target_image_spec.height                = 8U;
+        matching.prepare.target_image_spec.has_samples_per_pixel = true;
+        matching.prepare.target_image_spec.samples_per_pixel     = 3U;
+        matching.prepare.target_image_spec.bits_per_sample_count = 1U;
+        matching.prepare.target_image_spec.bits_per_sample[0U]   = 8U;
+        matching.prepare.target_image_spec.sample_format_count   = 1U;
+        matching.prepare.target_image_spec.sample_format[0U]     = 1U;
+        matching.prepare.target_image_spec.has_photometric_interpretation = true;
+        matching.prepare.target_image_spec.photometric_interpretation = 2U;
+        matching.prepare.target_image_spec.has_planar_configuration   = true;
+        matching.prepare.target_image_spec.planar_configuration       = 1U;
+        matching.prepare.target_image_spec.has_compression            = true;
+        matching.prepare.target_image_spec.compression                = 1U;
+        matching.execute.edit_requested                               = true;
+        matching.execute.edit_apply                                   = true;
+
+        const openmeta::ExecutePreparedTransferFileResult matching_result
+            = openmeta::execute_prepared_transfer_snapshot(
+                empty_snapshot,
+                std::span<const std::byte>(matching_tiff.data(),
+                                           matching_tiff.size()),
+                matching);
+        EXPECT_EQ(matching_result.prepared.prepare.status,
+                  openmeta::TransferStatus::Ok);
+        EXPECT_EQ(matching_result.execute.edit_apply.status,
+                  openmeta::TransferStatus::Ok)
+            << matching_result.execute.edit_apply.message;
+        EXPECT_FALSE(matching_result.execute.edited_output.empty());
     }
 }
 

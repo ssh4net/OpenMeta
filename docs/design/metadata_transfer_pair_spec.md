@@ -1,8 +1,8 @@
 # Still-image metadata transfer by source and destination
 
-Draft product specification and coverage baseline for OpenMeta C++ 0.8.35,
-commit `1acd1c3`. The contract below defines acceptance for each pair. The
-coverage matrix scores the implementation at that revision.
+Draft product specification and coverage estimates for OpenMeta C++ 0.8.36.
+The contract below defines acceptance for each pair. Evidence also records
+the 0.8.35 baseline at commit `1acd1c3`.
 
 ## Scope
 
@@ -148,11 +148,11 @@ retention and independent profile qualification have their own checks below.
 
 | Destination | Camera RAW | TIFF | PSD | EXR | JPEG reference | Available destination route |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| JPEG | 70%† | 80% | 0% | 0% | 80% | Embedded edit and metadata emission |
+| JPEG | 80% | 80% | 0% | 0% | 80% | Embedded edit and metadata emission |
 | JP2 | 60% | 60% | 0% | 0% | 70% | Boxed file edit. Existing header for ICC. |
 | JPH | 60% | 60% | 0% | 0% | 70% | Shared boxed JP2 edit. Encoded 10-bit JPH spot check. |
 | PNG | 60% | 60% | 0% | 0% | 70% | Bounded chunk edit |
-| TIFF | 70%† | 80% | 0% | 0% | 80% | Classic TIFF and BigTIFF metadata edits |
+| TIFF | 80% | 80% | 0% | 0% | 80% | Classic TIFF and BigTIFF metadata edits |
 | EXR | 50% | 50% | 0% | 40% | 50% | Host emission through the EXR adapter |
 | PSD | 0% | 0% | 0% | 0% | 0% | Standalone PSD destination integration needed |
 | WebP | 60% | 60% | 0% | 0% | 70% | Bounded RIFF chunk edit |
@@ -163,10 +163,10 @@ retention and independent profile qualification have their own checks below.
 | AVIF | 60% | 60% | 0% | 0% | 60% | Bounded still-image item graph edit |
 | DNG | 70% | 70% | 0% | 0% | 80% | Bounded TIFF-family edit of an existing DNG |
 
-† Actual CR2-to-JPEG and CR2-to-TIFF transfers failed the primary XMP
-raster-fact check. Treat the tested RAW profiles as blocked for acceptance.
-JPEG also has a known gap in checking caller-supplied dimensions against the
-actual JPEG frame. Those failures are recorded below.
+The 0.8.36 CR2 and RAF checks raise the JPEG and TIFF Camera RAW estimates
+to 80%. The evidence is limited to the tested capture sources and output
+profiles. The JPEG and TIFF preflight protects their specified raster facts.
+Independent pair qualification covers the other mandatory checks below.
 
 ### How the estimates were assigned
 
@@ -179,7 +179,7 @@ file, one wrapper, or one group of fields earns partial credit.
 | --- | --- |
 | Source | 20 for the established RAW, TIFF, and JPEG read paths within the source profiles above. 10 for EXR native attributes feeding the EXR host path. RAW file support and metadata contents vary by camera family. |
 | Carriers | 20 for JPEG, TIFF, and DNG with native EXIF, IIM, XMP, and ICC routes. 10 for the other supported destinations, where the active set or the host delivery is narrower. |
-| Raster facts | 10 for source filtering and explicit target facts within supported routes. 0 for RAW to JPEG and TIFF due to the observed cross-scope XMP failures. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
+| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF and TIFF primary IFD validation in 0.8.36. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
 | Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The AVIF encoded evidence covers primary ICC removal. The DNG row covers the portable metadata edit path. |
 | Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
 
@@ -210,7 +210,7 @@ earn embedded coverage when a supported workflow writes metadata into the
 destinations themselves. For Netpbm, the selected profile intentionally uses
 sidecar delivery for portable photographic metadata.
 
-### Baseline evidence and failures
+### Baseline evidence and verification
 
 - Six rendered export probes used one original CR2, one original RAF, and
   one generated 16-bit ZIP-compressed TIFF as sources. OpenImageIO rendered
@@ -218,14 +218,16 @@ sidecar delivery for portable photographic metadata.
   transferred metadata into those fixtures. ExifTool confirmed selected
   capture values and stored image facts, and OpenImageIO decoded identical
   pixel hashes before and after the metadata edit in all six cases.
-- Both CR2 outputs declared `539 × 356` and `16, 16, 16` for the primary
-  image in XMP, matching an auxiliary source IFD. The RAF-to-TIFF output
-  declared old-style JPEG compression in primary XMP while its TIFF IFD
-  correctly identified the encoded output as uncompressed.
-- A contradictory caller width of 13 was written into JPEG metadata while
-  the encoded frame remained 12 pixels wide. A successful edit result and
-  a successful image decode therefore leave an output-correctness check
-  outstanding.
+- In 0.8.35, the CR2 outputs declared `539 × 356` and `16, 16, 16` for
+  the primary image in XMP, matching an auxiliary source IFD. The RAF-to-TIFF
+  output declared old-style JPEG compression in primary XMP despite its
+  uncompressed raster. A 12-pixel JPEG accepted a caller width of 13.
+- Repeating the six edits on 0.8.36 removed those stale assertions. ExifTool
+  verified the applicable EXIF and XMP aliases, capture Make and original
+  time, and the 8-bit, 12 × 8 primary outputs. JPEG scan bytes and TIFF pixel
+  strips matched before and after each edit, as did the decoded pixel hashes.
+  Contradictory JPEG dimensions and TIFF compression failed before replacing
+  the output files.
 - The 0.8.35 Linux external image-usability check used a JPEG metadata source
   and encoded targets for JPEG, TIFF, DNG, PNG, WebP, JP2, JPEG XL and HEIC.
   The AVIF CLI lane was skipped in that run. A separate encoded AVIF sample
@@ -267,10 +269,9 @@ the tested profile regardless of its metadata retention score.
 
 ### First qualification batches
 
-1. Fix and group-test primary versus auxiliary image scope in EXIF and XMP.
-   Verify that callers supplying contradictory dimensions or other raster
-   facts cannot publish them. Use the CR2 and RAF witnesses to qualify JPEG
-   and TIFF first, with TIFF and JPEG controls.
+1. Extend the verified JPEG and TIFF cases to additional camera families,
+   codecs and profile variations. Reuse the 0.8.36 regression checks for
+   primary versus auxiliary scope and contradictory output facts.
 2. Reuse the same field checks on PNG and WebP. Add JP2, JPH, JPEG XL, HEIC,
    and AVIF with format-specific independent decode and carrier readback.
    Qualify RAW-compatible DNG with decoded RAW-plane identity and checks

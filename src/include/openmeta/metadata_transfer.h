@@ -955,6 +955,24 @@ struct TransferTargetImageSpec final {
     uint16_t exif_color_space = 0U;
 };
 
+/**
+ * \brief Compare host-supplied raster facts with an existing JPEG or TIFF.
+ *
+ * JPEG checks the stored dimensions, frame component count, sample precision,
+ * and unsigned integer sample representation from SOF. TIFF checks the
+ * primary IFD dimensions, sample count and layout, bits and format per sample,
+ * photometric interpretation, planar configuration, and compression.
+ * Orientation and EXIF ColorSpace remain under their separate edit
+ * authorities. A fact left unset in \p spec is not checked.
+ *
+ * Unsupported target formats return \ref TransferStatus::Unsupported.
+ */
+TransferStatus
+validate_transfer_target_image_spec_for_edit(
+    TransferTargetFormat target, std::span<const std::byte> encoded_target,
+    const TransferTargetImageSpec& spec,
+    std::string* out_message = nullptr) noexcept;
+
 /// Request options for preparation.
 struct PrepareTransferRequest final {
     TransferTargetFormat target_format = TransferTargetFormat::Jpeg;
