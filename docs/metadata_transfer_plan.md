@@ -4,6 +4,16 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## Encoded still-image raster validation (0.8.37)
+
+File, snapshot, and CLI edits compare host raster claims with existing JPEG,
+TIFF, PNG, and WebP images before publishing results. The PNG and WebP checks
+cover still-image dimensions, stored sample count, depth, and unsigned sample
+type. Rendered JPEG keeps frame-owned raster facts in the encoded frame and
+uses the supplied values for portable XMP. This batch expands encoded pair
+evidence with original NEF, ARW, and DNG metadata and their rendered previews.
+ABI 4 and the existing transfer wire contracts are retained.
+
 ## Bounded standard LangAlt provider merge (0.8.34)
 
 Direct languages under `dc:title`, `dc:description` and `dc:rights` can now be

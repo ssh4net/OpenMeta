@@ -1,5 +1,16 @@
 # OpenMeta Changes
 
+## 0.8.37 - 2026-11-30
+
+- Compare supplied raster facts with existing still PNG and WebP output
+  before file, snapshot, and CLI metadata edits can publish results.
+- Keep frame-owned TIFF layout fields out of rendered JPEG EXIF and drop
+  identical IFD0 capture-date duplicates when the canonical ExifIFD value
+  is present.
+- Leave source page and SubIFD directories out of rendered output.
+- Emit the numeric TIFF Compression value in generated portable XMP.
+- Retain ABI 4 and the existing prepared transfer wire formats.
+
 ## 0.8.36 - 2026-11-29
 
 - Keep auxiliary IFD raster facts out of generated primary XMP and filter

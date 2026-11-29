@@ -1034,6 +1034,303 @@ build_minimal_webp_file(std::span<const std::byte> metadata_chunks,
     return webp;
 }
 
+static uint32_t
+update_test_png_crc32(uint32_t crc, std::byte value) noexcept
+{
+    crc ^= static_cast<uint8_t>(value);
+    for (uint8_t bit = 0U; bit < 8U; ++bit) {
+        const uint32_t mask = 0U - (crc & 1U);
+        crc = (crc >> 1U) ^ (0xEDB88320U & mask);
+    }
+    return crc;
+}
+
+static void
+append_test_png_chunk_with_crc(std::vector<std::byte>* out, uint32_t type,
+                               std::span<const std::byte> data)
+{
+    append_u32be(out, static_cast<uint32_t>(data.size()));
+    append_u32be(out, type);
+    out->insert(out->end(), data.begin(), data.end());
+
+    uint32_t crc = 0xFFFFFFFFU;
+    for (uint8_t byte = 0U; byte < 4U; ++byte) {
+        const uint32_t shift = static_cast<uint32_t>(3U - byte) * 8U;
+        crc = update_test_png_crc32(
+            crc, static_cast<std::byte>((type >> shift) & 0xFFU));
+    }
+    for (size_t i = 0U; i < data.size(); ++i) {
+        crc = update_test_png_crc32(crc, data[i]);
+    }
+    append_u32be(out, crc ^ 0xFFFFFFFFU);
+}
+
+static uint8_t
+test_png_channel_count(uint8_t color_type) noexcept
+{
+    switch (color_type) {
+    case 0U:
+    case 3U:
+        return 1U;
+    case 2U:
+        return 3U;
+    case 4U:
+        return 2U;
+    case 6U:
+        return 4U;
+    default:
+        return 0U;
+    }
+}
+
+static std::vector<std::byte>
+make_test_png_with_primary_raster_facts(uint32_t width, uint32_t height,
+                                        uint8_t bit_depth,
+                                        uint8_t color_type,
+                                        bool animated = false)
+{
+    const uint8_t channels = test_png_channel_count(color_type);
+    if (width == 0U || height == 0U || bit_depth != 8U || channels == 0U) {
+        return {};
+    }
+
+    std::vector<std::byte> png = {
+        std::byte { 0x89 }, std::byte { 'P' }, std::byte { 'N' },
+        std::byte { 'G' },  std::byte { 0x0D }, std::byte { 0x0A },
+        std::byte { 0x1A }, std::byte { 0x0A },
+    };
+    std::vector<std::byte> ihdr;
+    append_u32be(&ihdr, width);
+    append_u32be(&ihdr, height);
+    ihdr.push_back(static_cast<std::byte>(bit_depth));
+    ihdr.push_back(static_cast<std::byte>(color_type));
+    ihdr.push_back(std::byte { 0U });
+    ihdr.push_back(std::byte { 0U });
+    ihdr.push_back(std::byte { 0U });
+    append_test_png_chunk_with_crc(
+        &png, openmeta::fourcc('I', 'H', 'D', 'R'),
+        std::span<const std::byte>(ihdr.data(), ihdr.size()));
+
+    if (color_type == 3U) {
+        const std::array<std::byte, 3U> palette = {
+            std::byte { 0U }, std::byte { 0U }, std::byte { 0U },
+        };
+        append_test_png_chunk_with_crc(
+            &png, openmeta::fourcc('P', 'L', 'T', 'E'),
+            std::span<const std::byte>(palette.data(), palette.size()));
+    }
+    if (animated) {
+        std::vector<std::byte> animation_control;
+        append_u32be(&animation_control, 1U);
+        append_u32be(&animation_control, 0U);
+        append_test_png_chunk_with_crc(
+            &png, openmeta::fourcc('a', 'c', 'T', 'L'),
+            std::span<const std::byte>(animation_control.data(),
+                                       animation_control.size()));
+    }
+
+    std::vector<std::byte> scanlines;
+    const size_t row_bytes = static_cast<size_t>(width) * channels;
+    for (uint32_t y = 0U; y < height; ++y) {
+        scanlines.push_back(std::byte { 0U });
+        scanlines.resize(scanlines.size() + row_bytes, std::byte { 0U });
+    }
+
+    std::vector<std::byte> idat;
+    idat.push_back(std::byte { 0x78 });
+    idat.push_back(std::byte { 0x01 });
+    size_t offset = 0U;
+    while (offset < scanlines.size()) {
+        const size_t block_size
+            = std::min<size_t>(scanlines.size() - offset, 65535U);
+        const bool final_block = offset + block_size == scanlines.size();
+        idat.push_back(final_block ? std::byte { 0x01 } : std::byte { 0x00 });
+        append_u16le(&idat, static_cast<uint16_t>(block_size));
+        append_u16le(&idat,
+                     static_cast<uint16_t>(~static_cast<uint16_t>(block_size)));
+        idat.insert(idat.end(), scanlines.begin() + offset,
+                    scanlines.begin() + offset + block_size);
+        offset += block_size;
+    }
+
+    uint32_t adler_a = 1U;
+    uint32_t adler_b = 0U;
+    for (size_t i = 0U; i < scanlines.size(); ++i) {
+        adler_a = (adler_a + static_cast<uint8_t>(scanlines[i])) % 65521U;
+        adler_b = (adler_b + adler_a) % 65521U;
+    }
+    append_u32be(&idat, (adler_b << 16U) | adler_a);
+    append_test_png_chunk_with_crc(
+        &png, openmeta::fourcc('I', 'D', 'A', 'T'),
+        std::span<const std::byte>(idat.data(), idat.size()));
+    append_test_png_chunk_with_crc(&png, openmeta::fourcc('I', 'E', 'N', 'D'),
+                                   {});
+    return png;
+}
+
+static std::vector<std::byte>
+make_test_webp_vp8_frame(uint32_t width, uint32_t height)
+{
+    std::vector<std::byte> frame = {
+        std::byte { 0x10 }, std::byte { 0x00 }, std::byte { 0x00 },
+        std::byte { 0x9D }, std::byte { 0x01 }, std::byte { 0x2A },
+    };
+    append_u16le(&frame, static_cast<uint16_t>(width));
+    append_u16le(&frame, static_cast<uint16_t>(height));
+    return frame;
+}
+
+static std::vector<std::byte>
+make_test_webp_vp8l_frame(uint32_t width, uint32_t height,
+                          bool alpha_is_used = false)
+{
+    std::vector<std::byte> frame = { std::byte { 0x2F } };
+    const uint32_t packed = (width - 1U) | ((height - 1U) << 14U)
+                            | (alpha_is_used ? (1U << 28U) : 0U);
+    append_u32le(&frame, packed);
+    return frame;
+}
+
+static std::vector<std::byte>
+make_test_webp_alpha_payload(uint32_t width, uint32_t height)
+{
+    std::vector<std::byte> alpha = { std::byte { 0U } };
+    alpha.resize(1U + static_cast<size_t>(width) * height, std::byte { 0U });
+    return alpha;
+}
+
+static void
+append_test_webp_chunk(std::vector<std::byte>* out, uint32_t type,
+                       std::span<const std::byte> data)
+{
+    append_u32be(out, type);
+    append_u32le(out, static_cast<uint32_t>(data.size()));
+    out->insert(out->end(), data.begin(), data.end());
+    if ((data.size() & 1U) != 0U) {
+        out->push_back(std::byte { 0U });
+    }
+}
+
+static void
+append_test_u24le(std::vector<std::byte>* out, uint32_t value)
+{
+    out->push_back(static_cast<std::byte>(value & 0xFFU));
+    out->push_back(static_cast<std::byte>((value >> 8U) & 0xFFU));
+    out->push_back(static_cast<std::byte>((value >> 16U) & 0xFFU));
+}
+
+static void
+finalize_test_webp_riff(std::vector<std::byte>* webp)
+{
+    const uint32_t riff_size = static_cast<uint32_t>(webp->size() - 8U);
+    (*webp)[4U] = static_cast<std::byte>(riff_size & 0xFFU);
+    (*webp)[5U] = static_cast<std::byte>((riff_size >> 8U) & 0xFFU);
+    (*webp)[6U] = static_cast<std::byte>((riff_size >> 16U) & 0xFFU);
+    (*webp)[7U] = static_cast<std::byte>((riff_size >> 24U) & 0xFFU);
+}
+
+static std::vector<std::byte>
+make_test_webp_with_frame(uint32_t frame_type, uint32_t width, uint32_t height,
+                          bool with_vp8x, uint32_t canvas_width,
+                          uint32_t canvas_height, bool with_alpha = false,
+                          bool vp8l_alpha_hint = false)
+{
+    std::vector<std::byte> webp = {
+        std::byte { 'R' }, std::byte { 'I' }, std::byte { 'F' },
+        std::byte { 'F' }, std::byte { 0U }, std::byte { 0U },
+        std::byte { 0U }, std::byte { 0U }, std::byte { 'W' },
+        std::byte { 'E' }, std::byte { 'B' }, std::byte { 'P' },
+    };
+    if (with_vp8x) {
+        std::vector<std::byte> vp8x = {
+            static_cast<std::byte>(with_alpha ? 0x10U : 0U),
+            std::byte { 0U }, std::byte { 0U }, std::byte { 0U },
+        };
+        append_test_u24le(&vp8x, canvas_width - 1U);
+        append_test_u24le(&vp8x, canvas_height - 1U);
+        append_test_webp_chunk(
+            &webp, openmeta::fourcc('V', 'P', '8', 'X'),
+            std::span<const std::byte>(vp8x.data(), vp8x.size()));
+    }
+    if (with_alpha) {
+        const std::vector<std::byte> alpha
+            = make_test_webp_alpha_payload(width, height);
+        append_test_webp_chunk(
+            &webp, openmeta::fourcc('A', 'L', 'P', 'H'),
+            std::span<const std::byte>(alpha.data(), alpha.size()));
+    }
+
+    std::vector<std::byte> frame
+        = frame_type == openmeta::fourcc('V', 'P', '8', 'L')
+              ? make_test_webp_vp8l_frame(width, height, vp8l_alpha_hint)
+              : make_test_webp_vp8_frame(width, height);
+    append_test_webp_chunk(
+        &webp, frame_type,
+        std::span<const std::byte>(frame.data(), frame.size()));
+    finalize_test_webp_riff(&webp);
+    return webp;
+}
+
+static std::vector<std::byte>
+make_test_animated_webp_with_vp8_frame(uint32_t width, uint32_t height)
+{
+    std::vector<std::byte> webp = {
+        std::byte { 'R' }, std::byte { 'I' }, std::byte { 'F' },
+        std::byte { 'F' }, std::byte { 0U }, std::byte { 0U },
+        std::byte { 0U }, std::byte { 0U }, std::byte { 'W' },
+        std::byte { 'E' }, std::byte { 'B' }, std::byte { 'P' },
+    };
+    std::vector<std::byte> vp8x = {
+        std::byte { 0x02 }, std::byte { 0U }, std::byte { 0U },
+        std::byte { 0U },
+    };
+    append_test_u24le(&vp8x, width - 1U);
+    append_test_u24le(&vp8x, height - 1U);
+    append_test_webp_chunk(
+        &webp, openmeta::fourcc('V', 'P', '8', 'X'),
+        std::span<const std::byte>(vp8x.data(), vp8x.size()));
+
+    const std::array<std::byte, 6U> animation = {};
+    append_test_webp_chunk(
+        &webp, openmeta::fourcc('A', 'N', 'I', 'M'),
+        std::span<const std::byte>(animation.data(), animation.size()));
+
+    std::vector<std::byte> frame_data;
+    append_test_u24le(&frame_data, 0U);
+    append_test_u24le(&frame_data, 0U);
+    append_test_u24le(&frame_data, width - 1U);
+    append_test_u24le(&frame_data, height - 1U);
+    append_test_u24le(&frame_data, 100U);
+    frame_data.push_back(std::byte { 0U });
+    const std::vector<std::byte> frame = make_test_webp_vp8_frame(width, height);
+    append_test_webp_chunk(
+        &frame_data, openmeta::fourcc('V', 'P', '8', ' '),
+        std::span<const std::byte>(frame.data(), frame.size()));
+    append_test_webp_chunk(
+        &webp, openmeta::fourcc('A', 'N', 'M', 'F'),
+        std::span<const std::byte>(frame_data.data(), frame_data.size()));
+    finalize_test_webp_riff(&webp);
+    return webp;
+}
+
+static openmeta::TransferTargetImageSpec
+make_test_transfer_target_image_spec(uint32_t width, uint32_t height,
+                                     uint16_t samples_per_pixel,
+                                     uint16_t bits_per_sample)
+{
+    openmeta::TransferTargetImageSpec spec;
+    spec.has_dimensions        = true;
+    spec.width                 = width;
+    spec.height                = height;
+    spec.has_samples_per_pixel = true;
+    spec.samples_per_pixel     = samples_per_pixel;
+    spec.bits_per_sample_count = 1U;
+    spec.bits_per_sample[0U]   = bits_per_sample;
+    spec.sample_format_count   = 1U;
+    spec.sample_format[0U]     = 1U;
+    return spec;
+}
+
 static void
 append_jp2_box(std::vector<std::byte>* out, uint32_t type,
                std::span<const std::byte> data)
@@ -6853,7 +7150,7 @@ decoded_transfer_roundtrip_has_expected_fields(
 
 static bool
 decoded_transfer_roundtrip_has_target_image_spec_fields(
-    std::span<const std::byte> bytes) noexcept
+    std::span<const std::byte> bytes, bool has_tiff_layout_claims) noexcept
 {
     openmeta::MetaStore decoded;
     if (!decode_transfer_roundtrip_store(bytes, &decoded)) {
@@ -6862,8 +7159,17 @@ decoded_transfer_roundtrip_has_target_image_spec_fields(
 
     const std::array<uint16_t, 3> bits          = { 8U, 8U, 8U };
     const std::array<uint16_t, 3> sample_format = { 1U, 1U, 1U };
-    return store_has_u32_scalar_entry(decoded, exif_key_view("ifd0", 0x0100U),
-                                      320U)
+    const openmeta::MetaKeyView photometric = exif_key_view("ifd0", 0x0106U);
+    const openmeta::MetaKeyView planar      = exif_key_view("ifd0", 0x011CU);
+    const bool layout_matches
+        = has_tiff_layout_claims
+              ? store_has_u16_scalar_entry(decoded, photometric, 2U)
+                    && store_has_u16_scalar_entry(decoded, planar, 1U)
+              : decoded.find_all(photometric).empty()
+                    && decoded.find_all(planar).empty();
+    return layout_matches
+           && store_has_u32_scalar_entry(decoded,
+                                         exif_key_view("ifd0", 0x0100U), 320U)
            && store_has_u32_scalar_entry(decoded,
                                          exif_key_view("ifd0", 0x0101U), 240U)
            && store_has_u32_scalar_entry(decoded,
@@ -6879,10 +7185,6 @@ decoded_transfer_roundtrip_has_target_image_spec_fields(
            && store_has_u16_array_entry(decoded, exif_key_view("ifd0", 0x0102U),
                                         std::span<const uint16_t>(bits.data(),
                                                                   bits.size()))
-           && store_has_u16_scalar_entry(decoded,
-                                         exif_key_view("ifd0", 0x0106U), 2U)
-           && store_has_u16_scalar_entry(decoded,
-                                         exif_key_view("ifd0", 0x011CU), 1U)
            && store_has_u16_array_entry(
                decoded, exif_key_view("ifd0", 0x0153U),
                std::span<const uint16_t>(sample_format.data(),
@@ -35387,6 +35689,7 @@ TEST(MetadataTransferApi,
     ASSERT_TRUE(build_rendered_image_safety_source_store(&store));
 
     openmeta::PrepareTransferRequest request;
+    request.target_format       = openmeta::TransferTargetFormat::Tiff;
     request.include_iptc_app13   = false;
     request.xmp_include_existing = true;
     request.profile.safety       = openmeta::TransferSafetyMode::RenderedImage;
@@ -50544,6 +50847,9 @@ TEST(MetadataTransferApi,
                              std::span<const std::byte>(source_jpeg.data(),
                                                         source_jpeg.size())));
 
+        const bool has_tiff_layout_claims
+            = kCases[i].format != openmeta::TransferTargetFormat::Png
+              && kCases[i].format != openmeta::TransferTargetFormat::Webp;
         std::vector<std::byte> target_bytes;
         if (kCases[i].format == openmeta::TransferTargetFormat::Jpeg) {
             target_bytes = make_test_jpeg_with_primary_frame(320U, 240U, 3U,
@@ -50552,6 +50858,13 @@ TEST(MetadataTransferApi,
             target_bytes = make_test_tiff_with_primary_raster_facts(false,
                                                                     false, 320U,
                                                                     240U, 8U);
+        } else if (kCases[i].format == openmeta::TransferTargetFormat::Png) {
+            target_bytes = make_test_png_with_primary_raster_facts(
+                320U, 240U, 8U, 2U);
+        } else if (kCases[i].format == openmeta::TransferTargetFormat::Webp) {
+            target_bytes = make_test_webp_with_frame(
+                openmeta::fourcc('V', 'P', '8', ' '), 320U, 240U, true, 320U,
+                240U);
         } else {
             ASSERT_TRUE(
                 build_minimal_transfer_target_for_format(kCases[i].format,
@@ -50579,11 +50892,11 @@ TEST(MetadataTransferApi,
         options.prepare.prepare.target_image_spec.sample_format_count   = 1U;
         options.prepare.prepare.target_image_spec.sample_format[0]      = 1U;
         options.prepare.prepare.target_image_spec.has_photometric_interpretation
-            = true;
+            = has_tiff_layout_claims;
         options.prepare.prepare.target_image_spec.photometric_interpretation
             = 2U;
         options.prepare.prepare.target_image_spec.has_planar_configuration
-            = true;
+            = has_tiff_layout_claims;
         options.prepare.prepare.target_image_spec.planar_configuration = 1U;
         options.prepare.prepare.target_image_spec.has_exif_color_space = true;
         options.prepare.prepare.target_image_spec.exif_color_space     = 1U;
@@ -50598,7 +50911,8 @@ TEST(MetadataTransferApi,
 
         EXPECT_EQ(result.prepared.file_status,
                   openmeta::TransferFileStatus::Ok);
-        EXPECT_EQ(result.prepared.prepare.status, openmeta::TransferStatus::Ok);
+        ASSERT_EQ(result.prepared.prepare.status, openmeta::TransferStatus::Ok)
+            << result.prepared.prepare.message;
         EXPECT_EQ(result.execute.compile.status, openmeta::TransferStatus::Ok);
         EXPECT_EQ(result.execute.edit_plan_status,
                   openmeta::TransferStatus::Ok);
@@ -50608,7 +50922,8 @@ TEST(MetadataTransferApi,
 
         EXPECT_TRUE(decoded_transfer_roundtrip_has_target_image_spec_fields(
             std::span<const std::byte>(result.execute.edited_output.data(),
-                                       result.execute.edited_output.size())));
+                                       result.execute.edited_output.size()),
+            has_tiff_layout_claims));
     }
 }
 
@@ -50772,6 +51087,385 @@ TEST(MetadataTransferApi,
             << matching_result.execute.edit_apply.message;
         EXPECT_FALSE(matching_result.execute.edited_output.empty());
     }
+}
+
+TEST(MetadataTransferApi,
+     EncodedPngAndWebpRasterFactsMatchTheTargetImageSpec)
+{
+    const std::vector<std::byte> rgb_png
+        = make_test_png_with_primary_raster_facts(12U, 8U, 8U, 2U);
+    ASSERT_FALSE(rgb_png.empty());
+    const openmeta::TransferTargetImageSpec rgb_png_spec
+        = make_test_transfer_target_image_spec(12U, 8U, 3U, 8U);
+    std::string message;
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Png, rgb_png, rgb_png_spec,
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    const std::vector<std::byte> indexed_png
+        = make_test_png_with_primary_raster_facts(12U, 8U, 8U, 3U);
+    ASSERT_FALSE(indexed_png.empty());
+    const openmeta::TransferTargetImageSpec indexed_png_spec
+        = make_test_transfer_target_image_spec(12U, 8U, 1U, 8U);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Png, indexed_png,
+                  indexed_png_spec, &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    openmeta::TransferTargetImageSpec indexed_palette_claim = indexed_png_spec;
+    indexed_palette_claim.samples_per_pixel = 3U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Png, indexed_png,
+                  indexed_palette_claim, &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    openmeta::TransferTargetImageSpec png_depth_mismatch = rgb_png_spec;
+    png_depth_mismatch.bits_per_sample[0U] = 16U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Png, rgb_png,
+                  png_depth_mismatch, &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    openmeta::TransferTargetImageSpec png_signed_samples = rgb_png_spec;
+    png_signed_samples.sample_format[0U] = 2U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Png, rgb_png,
+                  png_signed_samples, &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    std::vector<std::byte> bad_png_crc = rgb_png;
+    ASSERT_GT(bad_png_crc.size(), 32U);
+    bad_png_crc[29U] ^= std::byte { 0x01 };
+    message.clear();
+    EXPECT_NE(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Png, bad_png_crc,
+                  rgb_png_spec, &message),
+              openmeta::TransferStatus::Ok);
+
+    const std::vector<std::byte> animated_png
+        = make_test_png_with_primary_raster_facts(12U, 8U, 8U, 2U, true);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Png, animated_png,
+                  rgb_png_spec, &message),
+              openmeta::TransferStatus::Unsupported);
+    EXPECT_NE(message.find("animated PNG"), std::string::npos);
+
+    const std::vector<std::byte> simple_vp8_webp = make_test_webp_with_frame(
+        openmeta::fourcc('V', 'P', '8', ' '), 12U, 8U, false, 12U, 8U);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp, simple_vp8_webp,
+                  make_test_transfer_target_image_spec(12U, 8U, 3U, 8U),
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    const std::vector<std::byte> vp8_webp = make_test_webp_with_frame(
+        openmeta::fourcc('V', 'P', '8', ' '), 12U, 8U, true, 12U, 8U);
+    const openmeta::TransferTargetImageSpec vp8_spec
+        = make_test_transfer_target_image_spec(12U, 8U, 3U, 8U);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp, vp8_webp, vp8_spec,
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    openmeta::TransferTargetImageSpec webp_depth_mismatch = vp8_spec;
+    webp_depth_mismatch.bits_per_sample[0U] = 16U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp, vp8_webp,
+                  webp_depth_mismatch, &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    openmeta::TransferTargetImageSpec webp_signed_samples = vp8_spec;
+    webp_signed_samples.sample_format[0U] = 2U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp, vp8_webp,
+                  webp_signed_samples, &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    const std::vector<std::byte> vp8_alpha_webp = make_test_webp_with_frame(
+        openmeta::fourcc('V', 'P', '8', ' '), 12U, 8U, true, 12U, 8U, true);
+    const openmeta::TransferTargetImageSpec vp8_alpha_spec
+        = make_test_transfer_target_image_spec(12U, 8U, 4U, 8U);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp, vp8_alpha_webp,
+                  vp8_alpha_spec, &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    const std::vector<std::byte> vp8l_webp = make_test_webp_with_frame(
+        openmeta::fourcc('V', 'P', '8', 'L'), 12U, 8U, true, 12U, 8U);
+    const openmeta::TransferTargetImageSpec vp8l_spec
+        = make_test_transfer_target_image_spec(12U, 8U, 4U, 8U);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp, vp8l_webp, vp8l_spec,
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    const std::vector<std::byte> vp8l_alpha_hint_webp
+        = make_test_webp_with_frame(openmeta::fourcc('V', 'P', '8', 'L'),
+                                    12U, 8U, true, 12U, 8U, false, true);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp,
+                  std::span<const std::byte>(vp8l_alpha_hint_webp.data(),
+                                             vp8l_alpha_hint_webp.size()),
+                  vp8l_spec, &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    const std::vector<std::byte> vp8x_dimension_mismatch
+        = make_test_webp_with_frame(openmeta::fourcc('V', 'P', '8', ' '),
+                                    12U, 8U, true, 13U, 8U);
+    message.clear();
+    EXPECT_NE(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp,
+                  vp8x_dimension_mismatch, vp8_spec, &message),
+              openmeta::TransferStatus::Ok);
+
+    const std::vector<std::byte> alpha_flag_mismatch
+        = make_test_webp_with_frame(openmeta::fourcc('V', 'P', '8', ' '),
+                                    12U, 8U, true, 12U, 8U, false);
+    const std::vector<std::byte> alpha_payload
+        = make_test_webp_alpha_payload(12U, 8U);
+    std::vector<std::byte> alpha_chunk;
+    append_test_webp_chunk(
+        &alpha_chunk, openmeta::fourcc('A', 'L', 'P', 'H'),
+        std::span<const std::byte>(alpha_payload.data(), alpha_payload.size()));
+    std::vector<std::byte> webp_with_unannounced_alpha = alpha_flag_mismatch;
+    ASSERT_GE(webp_with_unannounced_alpha.size(), 18U);
+    webp_with_unannounced_alpha.insert(
+        webp_with_unannounced_alpha.end() - 18,
+        alpha_chunk.begin(), alpha_chunk.end());
+    finalize_test_webp_riff(&webp_with_unannounced_alpha);
+    message.clear();
+    EXPECT_NE(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp,
+                  webp_with_unannounced_alpha,
+                  vp8_alpha_spec, &message),
+              openmeta::TransferStatus::Ok);
+
+    const std::vector<std::byte> animated_webp
+        = make_test_animated_webp_with_vp8_frame(12U, 8U);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Webp, animated_webp,
+                  vp8_spec, &message),
+              openmeta::TransferStatus::Unsupported);
+    EXPECT_NE(message.find("animated WebP"), std::string::npos);
+
+    struct TiffOnlyClaim final {
+        uint8_t field;
+        const char* name;
+    };
+    static constexpr TiffOnlyClaim kTiffOnlyClaims[] = {
+        { 0U, "photometric" },
+        { 1U, "planar configuration" },
+        { 2U, "compression" },
+    };
+    const openmeta::TransferTargetFormat raster_formats[] = {
+        openmeta::TransferTargetFormat::Png,
+        openmeta::TransferTargetFormat::Webp,
+    };
+    const std::vector<std::byte>* raster_bytes[] = { &rgb_png, &vp8_webp };
+    for (size_t format_index = 0U;
+         format_index < std::size(raster_formats); ++format_index) {
+        for (size_t claim_index = 0U;
+             claim_index < std::size(kTiffOnlyClaims); ++claim_index) {
+            openmeta::TransferTargetImageSpec unsupported_claim
+                = format_index == 0U ? rgb_png_spec : vp8_spec;
+            switch (kTiffOnlyClaims[claim_index].field) {
+            case 0U:
+                unsupported_claim.has_photometric_interpretation = true;
+                unsupported_claim.photometric_interpretation     = 2U;
+                break;
+            case 1U:
+                unsupported_claim.has_planar_configuration = true;
+                unsupported_claim.planar_configuration     = 1U;
+                break;
+            case 2U:
+                unsupported_claim.has_compression = true;
+                unsupported_claim.compression     = 1U;
+                break;
+            default:
+                FAIL() << "unknown TIFF-only raster claim";
+            }
+            message.clear();
+            EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                          raster_formats[format_index],
+                          std::span<const std::byte>(
+                              raster_bytes[format_index]->data(),
+                              raster_bytes[format_index]->size()),
+                          unsupported_claim, &message),
+                      openmeta::TransferStatus::Unsupported)
+                << kTiffOnlyClaims[claim_index].name << ": " << message;
+        }
+    }
+}
+
+TEST(MetadataTransferApi,
+     EncodedPngAndWebpRasterPreflightRollsBackSnapshotAndFileOutputs)
+{
+    openmeta::MetaStore source_store;
+    const openmeta::BlockId source_block
+        = source_store.add_block(openmeta::BlockInfo {});
+    ASSERT_NE(source_block, openmeta::kInvalidBlockId);
+    openmeta::Entry xmp;
+    xmp.key = openmeta::make_xmp_property_key(
+        source_store.arena(), "http://ns.adobe.com/xap/1.0/", "CreatorTool");
+    xmp.value = openmeta::make_text(source_store.arena(),
+                                    "OpenMeta transfer preflight rollback",
+                                    openmeta::TextEncoding::Utf8);
+    xmp.origin.block          = source_block;
+    xmp.origin.order_in_block = 0U;
+    ASSERT_NE(source_store.add_entry(xmp), openmeta::kInvalidEntryId);
+    source_store.finalize();
+    const openmeta::TransferSourceSnapshot source_snapshot
+        = openmeta::build_transfer_source_snapshot(source_store);
+
+    std::vector<std::byte> source_jpeg;
+    ASSERT_TRUE(build_test_transfer_source_jpeg_bytes(&source_jpeg));
+    const std::string source_path = unique_temp_path(".jpg");
+    ASSERT_TRUE(write_bytes_file(
+        source_path,
+        std::span<const std::byte>(source_jpeg.data(), source_jpeg.size())));
+
+    struct Case final {
+        openmeta::TransferTargetFormat format;
+        const char* extension;
+        uint16_t samples_per_pixel;
+    };
+    static constexpr Case kCases[] = {
+        { openmeta::TransferTargetFormat::Png, ".png", 3U },
+        { openmeta::TransferTargetFormat::Webp, ".webp", 3U },
+    };
+
+    for (size_t case_index = 0U; case_index < std::size(kCases);
+         ++case_index) {
+        SCOPED_TRACE(static_cast<int>(kCases[case_index].format));
+
+        const std::vector<std::byte> target_bytes
+            = kCases[case_index].format == openmeta::TransferTargetFormat::Png
+                  ? make_test_png_with_primary_raster_facts(12U, 8U, 8U, 2U)
+                  : make_test_webp_with_frame(
+                        openmeta::fourcc('V', 'P', '8', ' '), 12U, 8U, true,
+                        12U, 8U);
+        ASSERT_FALSE(target_bytes.empty());
+        const std::string target_path
+            = unique_temp_path(kCases[case_index].extension);
+        const std::string sidecar_path = derive_test_xmp_sidecar_path(target_path);
+        ASSERT_TRUE(write_bytes_file(
+            target_path,
+            std::span<const std::byte>(target_bytes.data(),
+                                       target_bytes.size())));
+        static constexpr char kSidecarSentinel[] = "existing sidecar sentinel";
+        const std::span<const std::byte> sidecar_sentinel(
+            reinterpret_cast<const std::byte*>(kSidecarSentinel),
+            sizeof(kSidecarSentinel) - 1U);
+        ASSERT_TRUE(write_bytes_file(sidecar_path, sidecar_sentinel));
+
+        const openmeta::TransferTargetImageSpec mismatch
+            = make_test_transfer_target_image_spec(
+                13U, 8U, kCases[case_index].samples_per_pixel, 8U);
+        openmeta::ExecutePreparedTransferSnapshotOptions snapshot_options;
+        snapshot_options.prepare.target_format = kCases[case_index].format;
+        snapshot_options.prepare.target_image_spec = mismatch;
+        snapshot_options.execute.edit_requested = true;
+        snapshot_options.execute.edit_apply     = true;
+        BufferByteWriter snapshot_writer;
+        BufferByteWriter snapshot_emit_writer;
+        snapshot_options.execute.edit_output_writer = &snapshot_writer;
+        snapshot_options.execute.emit_output_writer = &snapshot_emit_writer;
+        snapshot_options.edit_target_path          = target_path;
+        snapshot_options.xmp_sidecar_base_path     = target_path;
+        snapshot_options.xmp_writeback_mode
+            = openmeta::XmpWritebackMode::EmbeddedAndSidecar;
+
+        const openmeta::ExecutePreparedTransferFileResult snapshot_result
+            = openmeta::execute_prepared_transfer_snapshot(
+                source_snapshot,
+                std::span<const std::byte>(target_bytes.data(),
+                                           target_bytes.size()),
+                snapshot_options);
+        EXPECT_EQ(snapshot_result.prepared.prepare.status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_TRUE(snapshot_result.prepared.bundle.blocks.empty());
+        EXPECT_EQ(snapshot_result.execute.compile.status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_EQ(snapshot_result.execute.emit.emitted, 0U);
+        EXPECT_EQ(snapshot_result.execute.edit_apply.status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_TRUE(snapshot_result.execute.edited_output.empty());
+        EXPECT_EQ(snapshot_writer.writes, 0U);
+        EXPECT_EQ(snapshot_emit_writer.writes, 0U);
+        EXPECT_TRUE(snapshot_result.xmp_sidecar_requested);
+        EXPECT_EQ(snapshot_result.xmp_sidecar_status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_TRUE(snapshot_result.xmp_sidecar_output.empty());
+
+        openmeta::ExecutePreparedTransferFileOptions file_options;
+        file_options.prepare.prepare.target_format = kCases[case_index].format;
+        file_options.prepare.prepare.target_image_spec = mismatch;
+        file_options.prepare.prepare.include_icc_app2   = false;
+        file_options.prepare.prepare.include_iptc_app13 = false;
+        file_options.edit_target_path                   = target_path;
+        file_options.xmp_sidecar_base_path              = target_path;
+        file_options.xmp_writeback_mode
+            = openmeta::XmpWritebackMode::EmbeddedAndSidecar;
+        file_options.execute.edit_apply = true;
+        BufferByteWriter file_writer;
+        BufferByteWriter file_emit_writer;
+        file_options.execute.edit_output_writer = &file_writer;
+        file_options.execute.emit_output_writer = &file_emit_writer;
+
+        const openmeta::ExecutePreparedTransferFileResult file_result
+            = openmeta::execute_prepared_transfer_file(source_path.c_str(),
+                                                       file_options);
+        std::vector<std::byte> target_after;
+        std::vector<std::byte> sidecar_after;
+        ASSERT_TRUE(read_bytes_file(target_path, &target_after));
+        ASSERT_TRUE(read_bytes_file(sidecar_path, &sidecar_after));
+        EXPECT_EQ(file_result.prepared.file_status,
+                  openmeta::TransferFileStatus::Ok);
+        EXPECT_EQ(file_result.prepared.prepare.status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_TRUE(file_result.prepared.bundle.blocks.empty());
+        EXPECT_EQ(file_result.execute.compile.status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_EQ(file_result.execute.emit.emitted, 0U);
+        EXPECT_EQ(file_result.execute.edit_apply.status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_TRUE(file_result.execute.edited_output.empty());
+        EXPECT_EQ(file_writer.writes, 0U);
+        EXPECT_EQ(file_emit_writer.writes, 0U);
+        EXPECT_TRUE(file_result.xmp_sidecar_requested);
+        EXPECT_EQ(file_result.xmp_sidecar_status,
+                  openmeta::TransferStatus::InvalidArgument);
+        EXPECT_TRUE(file_result.xmp_sidecar_output.empty());
+        EXPECT_EQ(target_after, target_bytes);
+        EXPECT_EQ(sidecar_after,
+                  std::vector<std::byte>(sidecar_sentinel.begin(),
+                                         sidecar_sentinel.end()));
+
+        std::remove(target_path.c_str());
+        std::remove(sidecar_path.c_str());
+    }
+    std::remove(source_path.c_str());
 }
 
 TEST(MetadataTransferApi,

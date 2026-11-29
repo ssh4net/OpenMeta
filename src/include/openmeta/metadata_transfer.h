@@ -956,16 +956,22 @@ struct TransferTargetImageSpec final {
 };
 
 /**
- * \brief Compare host-supplied raster facts with an existing JPEG or TIFF.
+ * \brief Compare host-supplied raster facts with an existing encoded image.
  *
  * JPEG checks the stored dimensions, frame component count, sample precision,
  * and unsigned integer sample representation from SOF. TIFF checks the
  * primary IFD dimensions, sample count and layout, bits and format per sample,
  * photometric interpretation, planar configuration, and compression.
+ * PNG and WebP check still-image dimensions, stored sample count, unsigned
+ * sample format, and bit depth. PNG palette indices count as one sample;
+ * transparency outside the raster samples does not change that count. WebP
+ * checks VP8 or VP8L frame dimensions and the VP8X canvas when present. VP8L
+ * stores four samples per pixel regardless of the alpha hint.
  * Orientation and EXIF ColorSpace remain under their separate edit
  * authorities. A fact left unset in \p spec is not checked.
  *
- * Unsupported target formats return \ref TransferStatus::Unsupported.
+ * Unsupported target formats, animated raster checks, and TIFF-only layout
+ * claims on PNG and WebP return \ref TransferStatus::Unsupported.
  */
 TransferStatus
 validate_transfer_target_image_spec_for_edit(

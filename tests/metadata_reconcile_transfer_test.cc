@@ -516,7 +516,13 @@ make_source_scope_raster_store(openmeta::MetaStore* store)
                                             openmeta::make_value_view_u16(6U)));
     entries.push_back(make_exif_value_entry("ifd1", 0x0115U,
                                             openmeta::make_value_view_u16(3U)));
+    entries.push_back(
+        make_exif_text_entry("ifd1", 0x010EU, "Source preview"));
+    entries.push_back(
+        make_exif_text_entry("subifd0", 0x010EU, "Source auxiliary image"));
     entries.push_back(make_exif_text_entry("ifd0", 0x010FU, "Canon Synthetic"));
+    entries.push_back(
+        make_exif_text_entry("ifd0", 0x9003U, "2024:01:02 03:04:05"));
     entries.push_back(
         make_exif_text_entry("exififd", 0x9003U, "2024:01:02 03:04:05"));
 
@@ -527,7 +533,9 @@ make_source_scope_raster_store(openmeta::MetaStore* store)
         make_xmp_text_entry(kTiffNs, "Compression", "JPEG (old-style)"));
     entries.push_back(make_xmp_text_entry(kExifNs, "ExifImageWidth", "539"));
     entries.push_back(make_xmp_text_entry(kExifNs, "ExifImageHeight", "356"));
-    return openmeta::create_metadata_store(entries, store);
+    openmeta::MetadataAuthoringOptions options;
+    options.validate = false;  // Include the decoded TIFF/EP date alias in IFD0.
+    return openmeta::create_metadata_store(entries, store, options);
 }
 
 static Bytes
@@ -1458,7 +1466,7 @@ TEST(MetadataReconcileTransfer,
         CarrierCase carrier;
         uint32_t width;
         uint32_t height;
-        bool has_target_bits;
+        bool native_raster_tags;
     };
     static constexpr std::array<RasterTargetCase, 2U> kCases = {
         RasterTargetCase {
@@ -1498,12 +1506,10 @@ TEST(MetadataReconcileTransfer,
         options.prepare.target_image_spec.has_dimensions = true;
         options.prepare.target_image_spec.width          = test_case.width;
         options.prepare.target_image_spec.height         = test_case.height;
-        if (test_case.has_target_bits) {
-            options.prepare.target_image_spec.has_samples_per_pixel = true;
-            options.prepare.target_image_spec.samples_per_pixel     = 1U;
-            options.prepare.target_image_spec.bits_per_sample_count = 1U;
-            options.prepare.target_image_spec.bits_per_sample[0U]   = 8U;
-        }
+        options.prepare.target_image_spec.has_samples_per_pixel = true;
+        options.prepare.target_image_spec.samples_per_pixel     = 1U;
+        options.prepare.target_image_spec.bits_per_sample_count = 1U;
+        options.prepare.target_image_spec.bits_per_sample[0U]   = 8U;
         options.execute.edit_apply = true;
         const openmeta::ExecutePreparedTransferFileResult executed
             = openmeta::execute_prepared_transfer_snapshot(snapshot, target,
@@ -1525,8 +1531,6 @@ TEST(MetadataReconcileTransfer,
         const std::string width_text       = std::to_string(test_case.width);
         const std::string height_text      = std::to_string(test_case.height);
 
-        expect_unique_exif_scalar(decoded, "ifd0", 0x0100U, test_case.width);
-        expect_unique_exif_scalar(decoded, "ifd0", 0x0101U, test_case.height);
         expect_unique_exif_scalar(decoded, "exififd", 0xA002U, test_case.width);
         expect_unique_exif_scalar(decoded, "exififd", 0xA003U,
                                   test_case.height);
@@ -1538,6 +1542,15 @@ TEST(MetadataReconcileTransfer,
             has_text(decoded,
                      openmeta::make_exif_tag_key_view("exififd", 0x9003U),
                      "2024:01:02 03:04:05"));
+        EXPECT_TRUE(decoded.find_all(openmeta::make_exif_tag_key_view("ifd0",
+                                                                     0x9003U))
+                        .empty());
+        EXPECT_TRUE(decoded.find_all(openmeta::make_exif_tag_key_view("ifd1",
+                                                                     0x010EU))
+                        .empty());
+        EXPECT_TRUE(decoded.find_all(openmeta::make_exif_tag_key_view("subifd0",
+                                                                     0x010EU))
+                        .empty());
 
         struct XmpDimensionAlias final {
             std::string_view schema;
@@ -1566,12 +1579,18 @@ TEST(MetadataReconcileTransfer,
         EXPECT_FALSE(has_text(decoded, xmp_bits, "16"));
         EXPECT_FALSE(has_text(decoded, xmp_compression, "JPEG (old-style)"));
         EXPECT_FALSE(has_xmp_path(decoded, kTiffNs, "Compression"));
+        EXPECT_TRUE(has_text(decoded, xmp_bits, "8"));
 
-        if (test_case.has_target_bits) {
+        if (test_case.native_raster_tags) {
+            expect_unique_exif_scalar(decoded, "ifd0", 0x0100U, test_case.width);
+            expect_unique_exif_scalar(decoded, "ifd0", 0x0101U, test_case.height);
             expect_unique_exif_scalar(decoded, "ifd0", 0x0102U, 8U);
             expect_unique_exif_scalar(decoded, "ifd0", 0x0103U, 1U);
-            EXPECT_TRUE(has_text(decoded, xmp_bits, "8"));
         } else {
+            EXPECT_TRUE(
+                decoded
+                    .find_all(openmeta::make_exif_tag_key_view("ifd0", 0x0100U))
+                    .empty());
             EXPECT_TRUE(
                 decoded
                     .find_all(openmeta::make_exif_tag_key_view("ifd0", 0x0102U))
@@ -1580,7 +1599,6 @@ TEST(MetadataReconcileTransfer,
                 decoded
                     .find_all(openmeta::make_exif_tag_key_view("ifd0", 0x0103U))
                     .empty());
-            EXPECT_FALSE(has_xmp_path(decoded, kTiffNs, "BitsPerSample"));
         }
     }
 }

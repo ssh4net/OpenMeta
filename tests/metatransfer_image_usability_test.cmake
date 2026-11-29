@@ -695,11 +695,13 @@ function(_om_transfer_and_check format extension width height samples bits
     --target-samples-per-pixel "${samples}"
     --target-bits-per-sample "${bits}"
     --target-sample-format "${sample_format}"
-    --target-photometric "${photometric}"
-    --target-planar-configuration "${planar}"
     --target-exif-color-space "${color_space}"
     --output "${_output}"
     --force)
+  if(NOT "${format}" STREQUAL "png" AND NOT "${format}" STREQUAL "webp")
+    list(APPEND _common --target-photometric "${photometric}"
+      --target-planar-configuration "${planar}")
+  endif()
 
   if("${format}" STREQUAL "jpg")
     _om_run("metatransfer image usability ${format}"
@@ -760,11 +762,13 @@ function(_om_transfer_makernote_and_check format extension safety expect_present
     --target-samples-per-pixel "${samples}"
     --target-bits-per-sample "${bits}"
     --target-sample-format "${sample_format}"
-    --target-photometric "${photometric}"
-    --target-planar-configuration "${planar}"
     --target-exif-color-space "${color_space}"
     --output "${_output}"
     --force)
+  if(NOT "${format}" STREQUAL "png" AND NOT "${format}" STREQUAL "webp")
+    list(APPEND _common --target-photometric "${photometric}"
+      --target-planar-configuration "${planar}")
+  endif()
   if("${safety}" STREQUAL "rendered")
     list(APPEND _common --transfer-safety rendered)
   endif()

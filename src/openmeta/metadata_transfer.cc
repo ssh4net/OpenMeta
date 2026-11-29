@@ -580,6 +580,10 @@ namespace {
         uint32_t type        = 0U;
     };
 
+    static bool parse_transfer_png_chunk(std::span<const std::byte> bytes,
+                                         uint64_t offset,
+                                         TransferPngChunk* out) noexcept;
+
     static constexpr uint8_t kWebpVp8xIccBit  = 0x20U;
     static constexpr uint8_t kWebpVp8xExifBit = 0x08U;
     static constexpr uint8_t kWebpVp8xXmpBit  = 0x04U;
@@ -591,6 +595,10 @@ namespace {
         uint64_t data_size   = 0U;
         uint32_t type        = 0U;
     };
+
+    static bool parse_transfer_webp_chunk(std::span<const std::byte> bytes,
+                                          uint64_t offset, uint64_t file_end,
+                                          TransferWebpChunk* out) noexcept;
 
     struct TransferBmffBox;
 
@@ -7746,7 +7754,8 @@ namespace {
         bool explicit_empty_exif_ifd        = false,
         bool dirty_supported_gps_only       = false,
         bool include_gps_version_for_update = false,
-        bool skip_clean_dng_version         = false) noexcept
+        bool skip_clean_dng_version         = false,
+        const TransferTargetFormat* rendered_target = nullptr) noexcept
     {
         ExifPackBuild out;
 
@@ -7783,6 +7792,32 @@ namespace {
             }
 
             const uint16_t tag = e.key.data.exif_tag.tag;
+            if (rendered_target && (ifd_ref.is_page || ifd_ref.is_subifd)) {
+                out.source_count -= 1U;
+                continue;
+            }
+            if (rendered_target && ifd_ref.slot == ExifIfdSlot::Ifd0) {
+                if (*rendered_target == TransferTargetFormat::Jpeg
+                    && tag != 0x0112U && tag != 0x0213U
+                    && detail::is_tiff_image_layout_tag(tag)) {
+                    out.source_count -= 1U;
+                    continue;
+                }
+                if (tag == 0x9003U && e.value.kind == MetaValueKind::Text) {
+                    const std::span<const EntryId> canonical = store.find_all(
+                        make_exif_tag_key_view("exififd", tag));
+                    if (canonical.size() == 1U) {
+                        const MetaValue& value = store.entry(canonical[0]).value;
+                        if (value.kind == MetaValueKind::Text
+                            && arena_string(store.arena(), value.data.span)
+                                   == arena_string(store.arena(),
+                                                   e.value.data.span)) {
+                            out.source_count -= 1U;
+                            continue;
+                        }
+                    }
+                }
+            }
             if (dirty_supported_gps_only
                 && ifd_ref.slot == ExifIfdSlot::GpsIfd) {
                 if (tag == 0U) {
@@ -9517,6 +9552,14 @@ namespace {
         uint16_t bits_per_sample   = 0U;
     };
 
+    struct EncodedUniformRasterFacts final {
+        uint32_t width             = 0U;
+        uint32_t height            = 0U;
+        uint16_t samples_per_pixel = 0U;
+        uint16_t bits_per_sample   = 0U;
+        bool alpha_signals_disagree = false;
+    };
+
     struct EncodedTiffRasterFacts final {
         uint64_t width             = 0U;
         uint64_t height            = 0U;
@@ -10005,6 +10048,413 @@ namespace {
         return TransferStatus::Ok;
     }
 
+    static TransferStatus
+    parse_encoded_png_raster_facts(std::span<const std::byte> input,
+                                   EncodedUniformRasterFacts* out,
+                                   std::string* out_message) noexcept
+    {
+        if (!out) {
+            if (out_message) {
+                *out_message = "encoded PNG fact output is null";
+            }
+            return TransferStatus::InvalidArgument;
+        }
+        *out = EncodedUniformRasterFacts {};
+        if (input.size() < kPngSignature.size()) {
+            if (out_message) {
+                *out_message = "existing target is not a PNG stream";
+            }
+            return TransferStatus::Malformed;
+        }
+        for (size_t i = 0U; i < kPngSignature.size(); ++i) {
+            if (input[i] != kPngSignature[i]) {
+                if (out_message) {
+                    *out_message = "existing target is not a PNG stream";
+                }
+                return TransferStatus::Malformed;
+            }
+        }
+
+        TransferPngChunk ihdr;
+        if (!parse_transfer_png_chunk(input, kPngSignature.size(), &ihdr)
+            || ihdr.type != fourcc('I', 'H', 'D', 'R')
+            || ihdr.data_size != 13U) {
+            if (out_message) {
+                *out_message = "existing PNG has an invalid IHDR chunk";
+            }
+            return TransferStatus::Malformed;
+        }
+        const size_t payload_offset = static_cast<size_t>(ihdr.data_offset);
+        const std::span<const std::byte> payload = input.subspan(payload_offset,
+                                                                 13U);
+        uint32_t width                           = 0U;
+        uint32_t height                          = 0U;
+        uint32_t stored_crc                      = 0U;
+        if (!read_u32be(input, payload_offset, &width)
+            || !read_u32be(input, payload_offset + 4U, &height)
+            || !read_u32be(input, payload_offset + 13U, &stored_crc)) {
+            if (out_message) {
+                *out_message = "existing PNG IHDR fields are truncated";
+            }
+            return TransferStatus::Malformed;
+        }
+        const std::array<char, 4> ihdr_type = { 'I', 'H', 'D', 'R' };
+        if (png_chunk_crc(ihdr_type, payload) != stored_crc) {
+            if (out_message) {
+                *out_message = "existing PNG IHDR CRC does not match";
+            }
+            return TransferStatus::Malformed;
+        }
+
+        const uint8_t bit_depth  = std::to_integer<uint8_t>(payload[8U]);
+        const uint8_t color_type = std::to_integer<uint8_t>(payload[9U]);
+        const uint8_t compression_method = std::to_integer<uint8_t>(
+            payload[10U]);
+        const uint8_t filter_method    = std::to_integer<uint8_t>(payload[11U]);
+        const uint8_t interlace_method = std::to_integer<uint8_t>(payload[12U]);
+        uint16_t samples_per_pixel     = 0U;
+        bool bit_depth_valid           = false;
+        switch (color_type) {
+        case 0U:
+            samples_per_pixel = 1U;
+            bit_depth_valid   = bit_depth == 1U || bit_depth == 2U
+                              || bit_depth == 4U || bit_depth == 8U
+                              || bit_depth == 16U;
+            break;
+        case 2U:
+            samples_per_pixel = 3U;
+            bit_depth_valid   = bit_depth == 8U || bit_depth == 16U;
+            break;
+        case 3U:
+            samples_per_pixel = 1U;
+            bit_depth_valid   = bit_depth == 1U || bit_depth == 2U
+                              || bit_depth == 4U || bit_depth == 8U;
+            break;
+        case 4U:
+            samples_per_pixel = 2U;
+            bit_depth_valid   = bit_depth == 8U || bit_depth == 16U;
+            break;
+        case 6U:
+            samples_per_pixel = 4U;
+            bit_depth_valid   = bit_depth == 8U || bit_depth == 16U;
+            break;
+        default: break;
+        }
+        if (width == 0U || height == 0U || width > 0x7FFFFFFFU
+            || height > 0x7FFFFFFFU || !bit_depth_valid
+            || compression_method != 0U || filter_method != 0U
+            || interlace_method > 1U) {
+            if (out_message) {
+                *out_message = "existing PNG IHDR fields are invalid";
+            }
+            return TransferStatus::Malformed;
+        }
+
+        uint64_t chunk_offset = ihdr.offset + ihdr.size;
+        while (chunk_offset < input.size()) {
+            TransferPngChunk chunk;
+            if (!parse_transfer_png_chunk(input, chunk_offset, &chunk)
+                || chunk.data_size > 0x7FFFFFFFU) {
+                if (out_message) {
+                    *out_message
+                        = "existing PNG chunk before IDAT is truncated or invalid";
+                }
+                return TransferStatus::Malformed;
+            }
+            if (chunk.type == fourcc('a', 'c', 'T', 'L')) {
+                if (chunk.data_size != 8U) {
+                    if (out_message) {
+                        *out_message = "existing PNG acTL chunk is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                if (out_message) {
+                    *out_message
+                        = "animated PNG raster preflight is unsupported";
+                }
+                return TransferStatus::Unsupported;
+            }
+            if (chunk.type == fourcc('I', 'D', 'A', 'T')) {
+                out->width             = width;
+                out->height            = height;
+                out->samples_per_pixel = samples_per_pixel;
+                out->bits_per_sample   = bit_depth;
+                return TransferStatus::Ok;
+            }
+            if (chunk.type == fourcc('I', 'E', 'N', 'D')) {
+                break;
+            }
+            chunk_offset += chunk.size;
+        }
+        if (out_message) {
+            *out_message = "existing PNG ends before its first IDAT chunk";
+        }
+        return TransferStatus::Malformed;
+    }
+
+    static uint32_t read_u24le_encoded_target(std::span<const std::byte> input,
+                                              size_t offset) noexcept
+    {
+        return static_cast<uint32_t>(std::to_integer<uint8_t>(input[offset]))
+               | (static_cast<uint32_t>(
+                      std::to_integer<uint8_t>(input[offset + 1U]))
+                  << 8U)
+               | (static_cast<uint32_t>(
+                      std::to_integer<uint8_t>(input[offset + 2U]))
+                  << 16U);
+    }
+
+    static TransferStatus
+    parse_encoded_webp_raster_facts(std::span<const std::byte> input,
+                                    EncodedUniformRasterFacts* out,
+                                    std::string* out_message) noexcept
+    {
+        if (!out) {
+            if (out_message) {
+                *out_message = "encoded WebP fact output is null";
+            }
+            return TransferStatus::InvalidArgument;
+        }
+        *out                 = EncodedUniformRasterFacts {};
+        out->bits_per_sample = 8U;
+        uint32_t riff_fourcc = 0U;
+        uint32_t webp_fourcc = 0U;
+        uint32_t riff_length = 0U;
+        if (input.size() < 12U || !read_u32be(input, 0U, &riff_fourcc)
+            || !read_u32le(input, 4U, &riff_length)
+            || !read_u32be(input, 8U, &webp_fourcc)
+            || riff_fourcc != fourcc('R', 'I', 'F', 'F')
+            || webp_fourcc != fourcc('W', 'E', 'B', 'P') || riff_length < 4U
+            || (riff_length & 1U) != 0U || riff_length > 0xFFFFFFF6U
+            || static_cast<uint64_t>(riff_length)
+                   > static_cast<uint64_t>(input.size()) - 8U) {
+            if (out_message) {
+                *out_message = "existing WebP RIFF header fields are invalid";
+            }
+            return TransferStatus::Malformed;
+        }
+        const uint64_t file_end  = 8U + static_cast<uint64_t>(riff_length);
+        uint64_t chunk_offset    = 12U;
+        const uint32_t vp8x_type = fourcc('V', 'P', '8', 'X');
+        const uint32_t vp8_type  = fourcc('V', 'P', '8', ' ');
+        const uint32_t vp8l_type = fourcc('V', 'P', '8', 'L');
+        const uint32_t alph_type = fourcc('A', 'L', 'P', 'H');
+        bool first_chunk         = true;
+        bool vp8x_found          = false;
+        bool vp8_found           = false;
+        bool vp8l_found          = false;
+        bool alph_found          = false;
+        bool vp8x_alpha          = false;
+        uint32_t canvas_width    = 0U;
+        uint32_t canvas_height   = 0U;
+
+        while (chunk_offset < file_end) {
+            TransferWebpChunk chunk;
+            if (!parse_transfer_webp_chunk(input, chunk_offset, file_end,
+                                           &chunk)) {
+                if (out_message) {
+                    *out_message = "existing WebP chunk is truncated or invalid";
+                }
+                return TransferStatus::Malformed;
+            }
+            if ((chunk.data_size & 1U) != 0U) {
+                const size_t padding_offset = static_cast<size_t>(
+                    chunk.data_offset + chunk.data_size);
+                if (input[padding_offset] != std::byte { 0U }) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP RIFF padding byte is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+            }
+            if (first_chunk && chunk.type != vp8x_type && chunk.type != vp8_type
+                && chunk.type != vp8l_type) {
+                if (out_message) {
+                    *out_message
+                        = "existing WebP first chunk is not an image header";
+                }
+                return TransferStatus::Malformed;
+            }
+            first_chunk = false;
+
+            if (chunk.type == vp8x_type) {
+                if (vp8x_found || chunk.offset != 12U
+                    || chunk.data_size != 10U) {
+                    if (out_message) {
+                        *out_message = "existing WebP VP8X chunk is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                vp8x_found                  = true;
+                const size_t payload_offset = static_cast<size_t>(
+                    chunk.data_offset);
+                const uint8_t flags = std::to_integer<uint8_t>(
+                    input[payload_offset]);
+                vp8x_alpha = (flags & 0x10U) != 0U;
+                if ((flags & 0x02U) != 0U) {
+                    if (out_message) {
+                        *out_message
+                            = "animated WebP raster preflight is unsupported";
+                    }
+                    return TransferStatus::Unsupported;
+                }
+                canvas_width = read_u24le_encoded_target(input,
+                                                         payload_offset + 4U)
+                               + 1U;
+                canvas_height = read_u24le_encoded_target(input,
+                                                          payload_offset + 7U)
+                                + 1U;
+                if (static_cast<uint64_t>(canvas_width) * canvas_height
+                    > 0xFFFFFFFFULL) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8X canvas dimensions are invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+            } else if (chunk.type == fourcc('A', 'N', 'I', 'M')
+                       || chunk.type == fourcc('A', 'N', 'M', 'F')) {
+                if (out_message) {
+                    *out_message
+                        = "animated WebP raster preflight is unsupported";
+                }
+                return TransferStatus::Unsupported;
+            } else if (chunk.type == alph_type) {
+                if (alph_found || vp8_found || vp8l_found
+                    || chunk.data_size < 2U) {
+                    if (out_message) {
+                        *out_message = "existing WebP ALPH chunk is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                const size_t payload_offset = static_cast<size_t>(
+                    chunk.data_offset);
+                const uint8_t alpha_flags = std::to_integer<uint8_t>(
+                    input[payload_offset]);
+                const uint8_t preprocessing = static_cast<uint8_t>(
+                    (alpha_flags >> 4U) & 0x03U);
+                const uint8_t compression = static_cast<uint8_t>(alpha_flags
+                                                                 & 0x03U);
+                if ((alpha_flags & 0xC0U) != 0U || preprocessing > 1U
+                    || compression > 1U) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP ALPH header fields are invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                alph_found = true;
+            } else if (chunk.type == vp8_type) {
+                if (vp8_found || vp8l_found || chunk.data_size < 10U) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8 frame header is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                vp8_found                   = true;
+                const size_t payload_offset = static_cast<size_t>(
+                    chunk.data_offset);
+                const uint32_t frame_tag
+                    = read_u24le_encoded_target(input, payload_offset);
+                if ((frame_tag & 1U) != 0U) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8 image is not a key frame";
+                    }
+                    return TransferStatus::Unsupported;
+                }
+                if (input[payload_offset + 3U] != std::byte { 0x9D }
+                    || input[payload_offset + 4U] != std::byte { 0x01 }
+                    || input[payload_offset + 5U] != std::byte { 0x2A }) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8 key-frame signature is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                size_t dimension_offset = payload_offset + 6U;
+                uint16_t raw_width      = 0U;
+                uint16_t raw_height     = 0U;
+                if (!read_u16le(input, &dimension_offset, &raw_width)
+                    || !read_u16le(input, &dimension_offset, &raw_height)) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8 dimensions are truncated";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                out->width  = raw_width & 0x3FFFU;
+                out->height = raw_height & 0x3FFFU;
+                if (out->width == 0U || out->height == 0U) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8 dimensions are invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+            } else if (chunk.type == vp8l_type) {
+                if (vp8_found || vp8l_found || alph_found
+                    || chunk.data_size < 5U) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8L frame header is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                vp8l_found                  = true;
+                const size_t payload_offset = static_cast<size_t>(
+                    chunk.data_offset);
+                if (input[payload_offset] != std::byte { 0x2F }) {
+                    if (out_message) {
+                        *out_message = "existing WebP VP8L signature is invalid";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                uint32_t packed_dimensions = 0U;
+                if (!read_u32le(input, payload_offset + 1U,
+                                &packed_dimensions)) {
+                    if (out_message) {
+                        *out_message = "existing WebP VP8L header is truncated";
+                    }
+                    return TransferStatus::Malformed;
+                }
+                if ((packed_dimensions >> 29U) != 0U) {
+                    if (out_message) {
+                        *out_message
+                            = "existing WebP VP8L version is unsupported";
+                    }
+                    return TransferStatus::Unsupported;
+                }
+                out->width  = (packed_dimensions & 0x3FFFU) + 1U;
+                out->height = ((packed_dimensions >> 14U) & 0x3FFFU) + 1U;
+            }
+            chunk_offset += chunk.size;
+        }
+
+        if (!vp8_found && !vp8l_found) {
+            if (out_message) {
+                *out_message
+                    = "existing WebP has no supported still-image frame";
+            }
+            return TransferStatus::Unsupported;
+        }
+        if (vp8x_found
+            && (canvas_width != out->width || canvas_height != out->height)) {
+            if (out_message) {
+                *out_message
+                    = "existing WebP VP8X canvas conflicts with encoded frame dimensions";
+            }
+            return TransferStatus::Malformed;
+        }
+        // VP8L always stores ARGB samples; alpha_is_used is only a hint.
+        out->samples_per_pixel      = vp8l_found ? 4U : (alph_found ? 4U : 3U);
+        out->alpha_signals_disagree = vp8_found && vp8x_found
+                                      && vp8x_alpha != alph_found;
+        return TransferStatus::Ok;
+    }
+
     static bool encoded_sample_values_match(
         const std::array<uint16_t, kTransferTargetImageSpecMaxSamples>& actual,
         uint16_t actual_count,
@@ -10042,6 +10492,29 @@ namespace {
         return true;
     }
 
+    static bool encoded_uniform_sample_values_match(
+        const std::array<uint16_t, kTransferTargetImageSpecMaxSamples>& values,
+        uint16_t value_count, uint16_t actual_value, uint16_t samples_per_pixel,
+        bool has_samples_per_pixel) noexcept
+    {
+        if (value_count == 0U) {
+            return true;
+        }
+        if (value_count == 1U) {
+            return (has_samples_per_pixel || samples_per_pixel <= 1U)
+                   && values[0U] == actual_value;
+        }
+        if (value_count != samples_per_pixel) {
+            return false;
+        }
+        for (uint16_t i = 0U; i < value_count; ++i) {
+            if (values[i] != actual_value) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     static bool encoded_target_spec_has_raster_facts(
         TransferTargetFormat target,
         const TransferTargetImageSpec& spec) noexcept
@@ -10051,7 +10524,9 @@ namespace {
                    || spec.bits_per_sample_count > 0U
                    || spec.sample_format_count > 0U;
         }
-        if (target == TransferTargetFormat::Tiff) {
+        if (target == TransferTargetFormat::Tiff
+            || target == TransferTargetFormat::Png
+            || target == TransferTargetFormat::Webp) {
             return spec.has_dimensions || spec.has_samples_per_pixel
                    || spec.bits_per_sample_count > 0U
                    || spec.sample_format_count > 0U
@@ -10066,6 +10541,87 @@ namespace {
         const TransferTargetImageSpec& spec, std::string* out_message) noexcept
     {
         if (!encoded_target_spec_has_raster_facts(target, spec)) {
+            return TransferStatus::Ok;
+        }
+        if (target == TransferTargetFormat::Png
+            || target == TransferTargetFormat::Webp) {
+            if (spec.has_photometric_interpretation
+                || spec.has_planar_configuration || spec.has_compression) {
+                if (out_message) {
+                    *out_message
+                        = target == TransferTargetFormat::Png
+                              ? "PNG raster preflight does not support TIFF-specific photometric, planar, or compression claims"
+                              : "WebP raster preflight does not support TIFF-specific photometric, planar, or compression claims";
+                }
+                return TransferStatus::Unsupported;
+            }
+
+            const bool is_png = target == TransferTargetFormat::Png;
+            EncodedUniformRasterFacts actual;
+            const TransferStatus parsed
+                = is_png ? parse_encoded_png_raster_facts(input, &actual,
+                                                          out_message)
+                         : parse_encoded_webp_raster_facts(input, &actual,
+                                                           out_message);
+            if (parsed != TransferStatus::Ok) {
+                return parsed;
+            }
+            if (spec.has_dimensions
+                && (actual.width != spec.width
+                    || actual.height != spec.height)) {
+                if (out_message) {
+                    *out_message
+                        = is_png
+                              ? "target image spec width/height conflicts with PNG IHDR dimensions"
+                              : "target image spec width/height conflicts with WebP canvas dimensions";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+            if (actual.alpha_signals_disagree
+                && (spec.has_samples_per_pixel
+                    || spec.bits_per_sample_count > 0U
+                    || spec.sample_format_count > 0U)) {
+                if (out_message) {
+                    *out_message
+                        = "WebP alpha signals do not establish a supported sample count";
+                }
+                return TransferStatus::Unsupported;
+            }
+            if (spec.has_samples_per_pixel
+                && spec.samples_per_pixel != actual.samples_per_pixel) {
+                if (out_message) {
+                    *out_message
+                        = is_png
+                              ? "target image spec SamplesPerPixel conflicts with PNG IHDR color type"
+                              : "target image spec SamplesPerPixel conflicts with WebP encoded image channels";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+            if (spec.bits_per_sample_count > 0U
+                && !encoded_uniform_sample_values_match(
+                    spec.bits_per_sample, spec.bits_per_sample_count,
+                    actual.bits_per_sample, actual.samples_per_pixel,
+                    spec.has_samples_per_pixel)) {
+                if (out_message) {
+                    *out_message
+                        = is_png
+                              ? "target image spec BitsPerSample conflicts with PNG IHDR stored sample depth or component count"
+                              : "target image spec BitsPerSample conflicts with WebP 8-bit component depth or component count";
+                }
+                return TransferStatus::InvalidArgument;
+            }
+            if (spec.sample_format_count > 0U
+                && !encoded_uniform_sample_values_match(
+                    spec.sample_format, spec.sample_format_count, 1U,
+                    actual.samples_per_pixel, spec.has_samples_per_pixel)) {
+                if (out_message) {
+                    *out_message
+                        = is_png
+                              ? "target image spec SampleFormat conflicts with PNG unsigned integer samples"
+                              : "target image spec SampleFormat conflicts with WebP unsigned 8-bit samples";
+                }
+                return TransferStatus::InvalidArgument;
+            }
             return TransferStatus::Ok;
         }
         if (target == TransferTargetFormat::Jpeg) {
@@ -15218,7 +15774,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             transfer_target_is_tiff_family(request.target_format),
             inject_minimal_dng_version, true, kMaxJpegExifTiffBytes, false,
             false, explicit_empty_exif_ifd, bundle.tiff_merge_existing_gps,
-            has_dirty_tiff_native_gps_update(store), skip_clean_dng_version);
+            has_dirty_tiff_native_gps_update(store), skip_clean_dng_version,
+            transfer_safety_mode_is_rendered(effective_profile.safety)
+                ? &request.target_format
+                : nullptr);
         if (exif_build.produced && !exif_build.tiff_payload.empty()) {
             const uint32_t block_index = static_cast<uint32_t>(
                 bundle.blocks.size());
@@ -43358,10 +43917,12 @@ validate_transfer_target_image_spec_for_edit(
         return TransferStatus::InvalidArgument;
     }
     if (target != TransferTargetFormat::Jpeg
-        && target != TransferTargetFormat::Tiff) {
+        && target != TransferTargetFormat::Tiff
+        && target != TransferTargetFormat::Png
+        && target != TransferTargetFormat::Webp) {
         if (out_message) {
             *out_message
-                = "encoded target fact validation supports JPEG and TIFF";
+                = "encoded target fact validation supports JPEG, TIFF, PNG, and WebP";
         }
         return TransferStatus::Unsupported;
     }

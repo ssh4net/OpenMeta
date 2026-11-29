@@ -1,6 +1,6 @@
 # Still-image metadata transfer by source and destination
 
-Draft product specification and coverage estimates for OpenMeta C++ 0.8.36.
+Draft product specification and coverage estimates for OpenMeta C++ 0.8.37.
 The contract below defines acceptance for each pair. Evidence also records
 the 0.8.35 baseline at commit `1acd1c3`.
 
@@ -151,11 +151,11 @@ retention and independent profile qualification have their own checks below.
 | JPEG | 80% | 80% | 0% | 0% | 80% | Embedded edit and metadata emission |
 | JP2 | 60% | 60% | 0% | 0% | 70% | Boxed file edit. Existing header for ICC. |
 | JPH | 60% | 60% | 0% | 0% | 70% | Shared boxed JP2 edit. Encoded 10-bit JPH spot check. |
-| PNG | 60% | 60% | 0% | 0% | 70% | Bounded chunk edit |
+| PNG | 70% | 60% | 0% | 0% | 70% | Bounded chunk edit with still-image IHDR preflight |
 | TIFF | 80% | 80% | 0% | 0% | 80% | Classic TIFF and BigTIFF metadata edits |
 | EXR | 50% | 50% | 0% | 40% | 50% | Host emission through the EXR adapter |
 | PSD | 0% | 0% | 0% | 0% | 0% | Standalone PSD destination integration needed |
-| WebP | 60% | 60% | 0% | 0% | 70% | Bounded RIFF chunk edit |
+| WebP | 70% | 60% | 0% | 0% | 70% | Existing VP8X edit with still-image frame preflight |
 | JPEG XL | 60% | 60% | 0% | 0% | 70% | Bounded box edit with a separate encoder ICC handoff |
 | BMP | 0% | 0% | 0% | 0% | 0% | Embedded BMP V5 ICC integration needed. Sidecar for portable descriptions. |
 | Netpbm | 0% | 0% | 0% | 0% | 0% | Host-managed sidecar profile |
@@ -168,6 +168,11 @@ to 80%. The evidence is limited to the tested capture sources and output
 profiles. The JPEG and TIFF preflight protects their specified raster facts.
 Independent pair qualification covers the other mandatory checks below.
 
+The 0.8.37 NEF, ARW, and DNG checks expand the JPEG and TIFF evidence and
+raise the Camera RAW estimates for PNG and WebP to 70%. These checks cover
+selected RGB and RGBA still images, host-supplied raster facts, and retained
+destination profiles.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -179,9 +184,9 @@ file, one wrapper, or one group of fields earns partial credit.
 | --- | --- |
 | Source | 20 for the established RAW, TIFF, and JPEG read paths within the source profiles above. 10 for EXR native attributes feeding the EXR host path. RAW file support and metadata contents vary by camera family. |
 | Carriers | 20 for JPEG, TIFF, and DNG with native EXIF, IIM, XMP, and ICC routes. 10 for the other supported destinations, where the active set or the host delivery is narrower. |
-| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF and TIFF primary IFD validation in 0.8.36. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
+| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, and WebP still frame validation. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
 | Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The AVIF encoded evidence covers primary ICC removal. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
+| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
@@ -228,6 +233,13 @@ sidecar delivery for portable photographic metadata.
   strips matched before and after each edit, as did the decoded pixel hashes.
   Contradictory JPEG dimensions and TIFF compression failed before replacing
   the output files.
+- The 0.8.37 batch used original Nikon NEF, Sony ARW, and Pentax DNG metadata.
+  Their embedded previews supplied target pixels for a resized 8-bit JPEG,
+  uncompressed and ZIP 16-bit TIFF, 8-bit RGB and 16-bit RGBA PNG, and lossy
+  RGB and lossless RGBA WebP. The output preserved capture metadata, the
+  destination ICC, encoded media payloads, and independently decoded pixel
+  hashes. Nikon and Sony rotation was baked into the target pixels. Four
+  contradictory PNG and WebP requests preserved existing output files.
 - The 0.8.35 Linux external image-usability check used a JPEG metadata source
   and encoded targets for JPEG, TIFF, DNG, PNG, WebP, JP2, JPEG XL and HEIC.
   The AVIF CLI lane was skipped in that run. A separate encoded AVIF sample

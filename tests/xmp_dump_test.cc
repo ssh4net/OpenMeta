@@ -2335,7 +2335,7 @@ TEST(XmpDump, PortableNormalizesEnumAndGpsRefTextValues)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(s.find("<tiff:Compression>T6/Group 4 Fax</tiff:Compression>"),
+    EXPECT_NE(s.find("<tiff:Compression>4</tiff:Compression>"),
               std::string_view::npos);
     EXPECT_NE(
         s.find(

@@ -72,16 +72,24 @@ file-helper integration checks.
 
 Portable XMP derives primary raster assertions from the primary TIFF and
 ExifIFD entries. Auxiliary raster properties retain their own IFD scope
-and cannot supply primary aliases. Rendered transfers also drop the source
-auxiliary layout before packing native EXIF. The bounded native page and
-SubIFD operations remain available for compatible TIFF edits.
+and cannot supply primary aliases. Rendered transfers omit native source
+page and SubIFD directories. The bounded native page and SubIFD operations
+remain available for compatible TIFF edits.
 
-When file or snapshot transfer edits an existing JPEG or TIFF destination,
+When file or snapshot transfer edits an existing JPEG, TIFF, PNG, or WebP
+destination,
 OpenMeta checks supplied raster facts against the input before exposing edit,
 emit, or sidecar output. JPEG checks stored dimensions, component count,
 sample precision, and unsigned sample type. TIFF uses the primary IFD in
 classic TIFF or BigTIFF to check dimensions, sample count, sample precision
 and format, compression, photometric interpretation, and planar organization.
+PNG uses IHDR dimensions, depth, and stored unsigned samples. Indexed PNG
+has one sample per pixel. Transparency from ``tRNS`` does not add a stored sample.
+WebP checks the frame dimensions against the extended canvas when present.
+VP8 has three unsigned 8-bit samples plus one when it carries an alpha plane.
+VP8L stores four unsigned 8-bit samples even when fully opaque. Animated PNG
+and WebP and TIFF-only layout claims on PNG or WebP are outside this raster
+validation profile.
 Orientation and output color remain explicit host metadata decisions. The
 CLI uses the same check before preparation. Hosts that apply prepared bundles
 directly can call ``validate_transfer_target_image_spec_for_edit(...)`` with

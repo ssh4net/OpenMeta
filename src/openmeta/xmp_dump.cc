@@ -3825,18 +3825,6 @@ namespace {
     {
         if (prefix == "tiff") {
             switch (tag) {
-            case 0x0103U:  // Compression
-                switch (value) {
-                case 1U: return "Uncompressed";
-                case 4U: return "T6/Group 4 Fax";
-                case 6U: return "JPEG (old-style)";
-                case 7U: return "JPEG";
-                case 8U: return "Adobe Deflate";
-                case 9U: return "JBIG B&W or VC-5";
-                case 32770U: return "Samsung SRW Compressed";
-                case 32773U: return "PackBits";
-                default: return {};
-                }
             case 0x011CU:  // PlanarConfiguration
                 switch (value) {
                 case 1U: return "Chunky";

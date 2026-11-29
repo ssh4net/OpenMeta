@@ -80,6 +80,11 @@ set(_rich_checker_py "${WORK_DIR}/check_rich_tiff_transfer.py")
 set(_target_spec_checker_py "${WORK_DIR}/check_target_spec.py")
 set(_sidecar_only_strip_tif "${WORK_DIR}/sidecar_only_strip_tiff.tif")
 set(_sidecar_only_strip_tif_sidecar "${WORK_DIR}/sidecar_only_strip_tiff.xmp")
+set(_raster_png "${WORK_DIR}/raster_target.png")
+set(_raster_webp "${WORK_DIR}/raster_target.webp")
+set(_raster_codec_builder_py "${WORK_DIR}/build_png_webp_raster_fixtures.py")
+set(_protected_png_output "${WORK_DIR}/protected_raster_output.png")
+set(_protected_webp_output "${WORK_DIR}/protected_raster_output.webp")
 file(MAKE_DIRECTORY "${_dump_dir}")
 
 #Minimal JPEG with APP1 Exif payload:
@@ -1645,6 +1650,53 @@ execute_process(
   COMMAND_ERROR_IS_FATAL ANY
 )
 
+file(WRITE "${_raster_codec_builder_py}" [=[
+from pathlib import Path
+import struct
+import sys
+import zlib
+
+width = 320
+height = 240
+
+def png_chunk(kind, payload):
+    crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", crc)
+
+raw = b"".join(b"\x00" + bytes(width * 3) for _ in range(height))
+png = (b"\x89PNG\r\n\x1a\n"
+       + png_chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+       + png_chunk(b"IDAT", zlib.compress(raw))
+       + png_chunk(b"IEND", b""))
+
+def webp_chunk(kind, payload):
+    chunk = kind + struct.pack("<I", len(payload)) + payload
+    if len(payload) & 1:
+        chunk += b"\x00"
+    return chunk
+
+frame = bytes((0x10, 0x00, 0x00, 0x9D, 0x01, 0x2A))
+frame += struct.pack("<HH", width, height)
+vp8x = bytes((0, 0, 0, 0)) + (width - 1).to_bytes(3, "little")
+vp8x += (height - 1).to_bytes(3, "little")
+webp_body = b"WEBP" + webp_chunk(b"VP8X", vp8x) + webp_chunk(b"VP8 ", frame)
+webp = b"RIFF" + struct.pack("<I", len(webp_body)) + webp_body
+
+Path(sys.argv[1]).write_bytes(png)
+Path(sys.argv[2]).write_bytes(webp)
+]=])
+execute_process(
+  COMMAND "${_openmeta_test_python}" "${_raster_codec_builder_py}"
+          "${_raster_png}" "${_raster_webp}"
+  RESULT_VARIABLE _rv_raster_codec_fixtures
+  OUTPUT_VARIABLE _out_raster_codec_fixtures
+  ERROR_VARIABLE _err_raster_codec_fixtures
+)
+if(NOT _rv_raster_codec_fixtures EQUAL 0)
+  message(FATAL_ERROR
+    "failed to write PNG/WebP raster fixtures (${_rv_raster_codec_fixtures})\nstdout:\n${_out_raster_codec_fixtures}\nstderr:\n${_err_raster_codec_fixtures}")
+endif()
+
 execute_process(
   COMMAND "${METATRANSFER_BIN}" --no-build-info
           --source-meta "${_jpg}"
@@ -1699,6 +1751,47 @@ if(_rv_raster_mismatch EQUAL 0 OR NOT _protected_bytes STREQUAL "existing output
     OR NOT _err_raster_mismatch MATCHES "dimensions")
   message(FATAL_ERROR
     "metatransfer accepted mismatching target width or changed existing output\n${_err_raster_mismatch}")
+endif()
+
+file(WRITE "${_protected_png_output}" "existing PNG output")
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --no-build-info
+          --source-meta "${_jpg}"
+          --target-png
+          --target-width 321 --target-height 240
+          --output "${_protected_png_output}" --force "${_raster_png}"
+  RESULT_VARIABLE _rv_png_width_mismatch
+  ERROR_VARIABLE _err_png_width_mismatch
+  OUTPUT_QUIET
+)
+file(READ "${_protected_png_output}" _protected_png_bytes)
+if(_rv_png_width_mismatch EQUAL 0
+    OR NOT _protected_png_bytes STREQUAL "existing PNG output"
+    OR NOT _err_png_width_mismatch MATCHES "width|dimension")
+  message(FATAL_ERROR
+    "metatransfer accepted mismatching PNG width or changed existing output\n${_err_png_width_mismatch}")
+endif()
+
+file(WRITE "${_protected_webp_output}" "existing WebP output")
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --no-build-info
+          --source-meta "${_jpg}"
+          --target-webp
+          --target-width 320 --target-height 240
+          --target-samples-per-pixel 3
+          --target-bits-per-sample 16,16,16
+          --target-sample-format 1,1,1
+          --output "${_protected_webp_output}" --force "${_raster_webp}"
+  RESULT_VARIABLE _rv_webp_precision_mismatch
+  ERROR_VARIABLE _err_webp_precision_mismatch
+  OUTPUT_QUIET
+)
+file(READ "${_protected_webp_output}" _protected_webp_bytes)
+if(_rv_webp_precision_mismatch EQUAL 0
+    OR NOT _protected_webp_bytes STREQUAL "existing WebP output"
+    OR NOT _err_webp_precision_mismatch MATCHES "bit|depth|precision|sample")
+  message(FATAL_ERROR
+    "metatransfer accepted mismatching WebP precision or changed existing output\n${_err_webp_precision_mismatch}")
 endif()
 
 execute_process(
