@@ -1,5 +1,9 @@
 # Metadata Transfer Plan (Draft)
 
+The [still-image transfer pair specification](design/metadata_transfer_pair_spec.md)
+defines source and destination profiles, output metadata checks, and
+implementation coverage estimates for the 0.8.35 baseline.
+
 ## Bounded standard LangAlt provider merge (0.8.34)
 
 Direct languages under `dc:title`, `dc:description` and `dc:rights` can now be

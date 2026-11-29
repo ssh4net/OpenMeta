@@ -1,0 +1,281 @@
+# Still-image metadata transfer by source and destination
+
+Draft product specification and coverage baseline for OpenMeta C++ 0.8.35,
+commit `1acd1c3`. The contract below defines acceptance for each pair. The
+coverage matrix scores the implementation at that revision.
+
+## Scope
+
+- Sources are Camera RAW, TIFF, Photoshop PSD, and OpenEXR. JPEG is included
+  as a reference source because it exercises the common photographic metadata
+  families and has an established read and write path.
+- Destinations are JPEG, JP2, JPH, PNG, TIFF, EXR, PSD, WebP, JPEG XL, BMP,
+  Netpbm, HEIC, AVIF, and DNG. `EXR` denotes OpenEXR. The first profile targets
+  a primary still image with a known image, page, part, or item association.
+- A host encoder creates new image pixels and supplies their actual properties.
+  For existing images, the host or the edit planner obtains those properties
+  from the existing image. This specification covers OpenMeta metadata
+  preparation, embedding, and readback.
+- Every pair targeting a rendered image uses the rendered export rules.
+  Metadata-only editing of an existing image uses that image's actual facts.
+  Compatible RAW transfer to DNG has its own rules below. Additional profiles
+  for image sequences, arbitrary multi-image graphs, deep EXR, and layered
+  document reconstruction need separate acceptance evidence.
+
+## Metadata authority
+
+| Class | Source of truth | Transfer rule |
+| --- | --- | --- |
+| Capture facts | Selected source capture and its associated EXIF, XMP, or native attributes | Keep supported capture date, offset and subseconds, camera, lens, exposure, and geographic capture facts when relevant and permitted by the host's privacy policy. Preserve their precision and original meaning. |
+| Descriptive and editorial data | Explicit edit followed by the configured source and destination provider order | Transfer applicable titles, descriptions, creators, rights, keywords, and supported IPTC properties. Select localized values and preserve equivalent groups using their documented rules. Map IIM to XMP where the destination uses XMP. Report any loss of structure, precision, or encoding. |
+| Raster facts | Encoded destination and its selected primary image | Derive stored dimensions, component count, per-component precision, integer or float representation, packing, alpha, photometric interpretation, compression, and layout from the destination. Preserve authoritative existing destination fields during metadata-only editing. |
+| Display geometry | Actual output crop, resampling, and orientation | Keep stored dimensions distinct from the displayed dimensions. If the encoder physically reorients the raster, set the intended neutral orientation wherever required and remove conflicting aliases. Transform image-bound coordinates only with known source-to-target geometry. Otherwise omit those coordinates from the active output. |
+| Color and HDR | Output color transform, encoder, and the intended rendering | Use the ICC profile, color encoding, chromaticities, transfer function, range, and HDR declarations that describe the output. Reuse a source ICC profile only when the host establishes that it still applies to the encoded output. A matching profile data-color-space signature alone is insufficient. Use the destination's native precedence rules and reject conflicting active color declarations. |
+| Storage and dependent data | Output writer, offsets, and encoded media | Generate pointers, lengths, strip or tile layout, chunk flags, checksums, sample digests, and references from the actual output. Retain an existing preview or auxiliary record only when its relationship is valid. Replace or omit stale derivatives. |
+| RAW and private processing data | Identified data plane and processing stage | Handle CFA, levels, matrices, opcodes, motion/thermal fields, lens corrections, and MakerNotes according to their documented applicability. Drop RAW processing state from rendered exports. Keep private data in a compatible transfer only with explicit bounds on layout, offsets, and interpretation. |
+| Provenance and authentication | Actual derivation and final bytes | Keep attributable source history as history. Update output-instance identifiers where applicable. Revalidate any retained authenticity binding. Generate any new signed claim against the final output. |
+
+Use the rules in the [writer target contract](../writer_target_contract.md),
+[XMP synchronization policy](../xmp_sync_policy.md), and
+[descriptive reconciliation contract](../descriptive_reconciliation.md).
+Use the [CIPA Exif and Exif-for-XMP standards](https://www.cipa.jp/e/std/std-sec.html),
+[IPTC mapping guidelines](https://www.iptc.org/std/photometadata/documentation/mappingguidelines/),
+and [ICC specifications](https://www.color.org/icc_specs2/) for the wire
+representations and cross-family meaning.
+
+### Required output checks
+
+1. Select the source capture and destination primary image. Keep capture
+   metadata from embedded thumbnails, previews, unrelated images, and EXR
+   parts in their own scope.
+2. Obtain authoritative output facts. When both host facts and decoded target
+   facts are available, check agreement before writing. The target encoder owns
+   mandatory header and codestream fields. OpenMeta can consume a subset of
+   those facts through `PrepareTransferRequest::target_image_spec`.
+3. Reconcile portable metadata by field and carrier. Omit an optional
+   image-dependent field when its target value is unknown or its representation
+   is inapplicable. Reject conflicts in required or explicitly requested
+   metadata. Keep omission, an explicit deletion, and a failed conversion
+   distinguishable. Retain unrelated valid target fields when performing a
+   selective edit.
+4. Validate the candidate and the assembled output. Read back the target
+   carrier and its encoding. Compare active metadata to target raster facts
+   and applicable output profile requirements. For existing-image editing,
+   verify that all media payloads and unmanaged structures are preserved and
+   all affected references still resolve. Publish only after the operation
+   meets the selected contract.
+
+The metadata value type and raster sample precision are independent. An
+8-bit JPEG can legitimately store an EXIF orientation as a 16-bit SHORT.
+For a 14-bit mosaic RAW rendered to that JPEG, derive sample precision from
+the JPEG SOF and omit TIFF raster-layout or compression tags where the JPEG
+profile forbids them. A descriptive tag about the original capture may retain
+its original value and scope. The project currently validates bounded logical
+EXIF profiles. This pair contract also requires file-level comparison to the
+encoded image. [Target-profile validation](../target_profile_validation.md)
+
+Apply this check to every active representation, including values regenerated
+in XMP from EXIF and values preserved from source XMP. A source auxiliary
+IFD's width, depth or compression belongs to that auxiliary image. Require a
+verified matching target auxiliary image before writing those facts in a
+target auxiliary scope. Exclude them from primary-image aliases.
+
+## Source profiles
+
+| Source | Metadata to select | Source-specific safeguards |
+| --- | --- | --- |
+| Camera RAW | Capture EXIF and GPS, timestamps, understood vendor values with explicit provenance, embedded or explicitly selected XMP and IPTC, and source color information when applicable | Distinguish TIFF-based camera files and DNG from CR3 item graphs and native wrappers such as RAF, X3F, MRW, and CRW. Qualify each by family and source profile. Identify the actual capture plane. Use preview metadata only with a documented role. Preserve unknown vendor payloads in the source or archive. |
+| TIFF | Primary IFD or selected page, ExifIFD, GPS, IPTC-IIM, XMP, ICC, and qualified Photoshop resources | Resolve primary/page/SubIFD scope before selection. Capture and editorial data can travel from that image. Keep offsets, codecs, channel and sample layout, and page associations as source context. TIFF with eligible camera data uses the RAW compatibility profile for that plane. |
+| PSD | Capture and editorial metadata from recognized image resources, XMP, and ICC, with the document or selected composite identified | Keep layer and mask semantics separate. Transform clipping paths and regions only with known output geometry and a supported target representation. A rendered composite gets the color encoding and dimensions of the actual rendition. |
+| EXR | Selected part's appropriate capture and descriptive attributes, for example owner, comments, capture time, exposure, and GPS where recognized and correctly mapped | Preserve evidence of attribute name, type, and part. Use the selected part's data window and display window for source geometry. Treat channel and scene-linear color description as source context when producing a different image representation. |
+| JPEG | Primary image EXIF, XMP, ICC, IPTC and recognized APP resources | Use the primary image rather than a preview IFD or other image in an aggregate file. Keep original capture fields separate from JPEG encoding, APP layout, and original color declarations. |
+
+Reader scope and source-bound processing rules are documented in
+[metadata support](../metadata_support.md),
+[RAW read parity](../raw_read_parity_plan.md), and the
+[writer target contract](../writer_target_contract.md).
+
+## Destination profiles
+
+The carriers below describe the intended product contract. Implementation and
+evidence are scored separately in the matrix. Where native IIM is unavailable
+or unsuitable for a field, use the equivalent supported XMP property or an
+explicit sidecar request. A sidecar describes the target rendition's active
+metadata and records any retained source facts with their original meaning.
+
+| Destination | Portable metadata delivery | Target-owned facts and required checks |
+| --- | --- | --- |
+| JPEG | EXIF and XMP APP1, ICC APP2, IPTC-IIM in Photoshop APP13 | Read frame dimensions, precision, and components from SOF. Honor the selected EXIF/JPEG profile and orientation. Preserve the scan stream for metadata-only edits. Keep APP sizes and split rules valid. [CIPA Exif](https://www.cipa.jp/e/std/std-sec.html) and [ITU-T JPEG](https://www.itu.int/rec/T-REC-T.81/en) |
+| JP2 | EXIF and XMP through a qualified box or UUID convention, ICC through a legal `jp2h/colr` method | Check `ihdr` and per-component `bpcc` where applicable against the codestream. Check `colr`, component/channel mapping, and the JP2 brand and profile. Qualify both literal and UUID carrier handling in the chosen consumer. [ITU-T T.800 Annex I](https://www.itu.int/ITU-T/recommendations/rec.aspx?lang=en&rec=15939) |
+| JPH | Qualified JP2-style metadata box routes using the JPH profile | Check JPH brand and HTJ2K codestream. Apply the JPH-specific `colr` and unknown-color rules. An extension or a shared box parser alone does not qualify the profile. [ITU-T T.814 Annex D](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-T.814-201906-I%21%21PDF-E&lang=e&type=items) |
+| PNG | `eXIf`, XMP in `iTXt`, and output ICC in `iCCP` when appropriate | Validate IHDR dimensions, bit depth, color type, compression method, and ordering. For indexed PNG, IHDR bit depth describes palette indices. Keep active color chunks consistent with the intended rendering. Verify chunk lengths and CRCs. [W3C PNG](https://www.w3.org/TR/png/) |
+| TIFF | Native IFD/ExifIFD/GPS, IIM, XMP, and ICC | Use the target IFD's dimensions, per-sample precision and format, photometric interpretation, planar organization, compression, extra samples, and actual strip or tile references. Check Classic TIFF or BigTIFF and the selected byte order. [Adobe TIFF 6.0](https://helpx.adobe.com/camera-raw/desktop/dng-and-file-formats/digital-negative.html#tiff-specifications) |
+| EXR | Host-owned native header attributes. OpenMeta prepares bounded string attributes for emission | Use per-part channel types and sampling, data and display windows, native compression, line order, and the correct color declaration. Use typed attributes through the host path where a standard attribute requires a type other than string. Keep structural and pixel-rendering attributes under encoder authority. [OpenEXR attributes](https://openexr.com/en/latest/StandardAttributes.html) |
+| PSD | EXIF, XMP, IIM, and ICC in suitable Photoshop image resources | Validate document dimensions, depth, color mode, channels, and resource lengths and padding. Compression belongs to the actual image or channel data. Preserve layer/mask and composite data as configured for the edit. [Adobe PSD specification](https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/) |
+| WebP | `EXIF`, `XMP `, and `ICCP` chunks | Check actual VP8 or VP8L encoding, canvas, alpha, RIFF lengths, chunk order, and `VP8X` flags. The encoded image supplies pixel facts. [Google WebP container specification](https://developers.google.com/speed/webp/docs/riff_container) |
+| JPEG XL | Container `Exif` and `xml ` boxes, including supported `brob` wrappers. Output ICC or color encoding is provided through the codec | Check dimensions, sample and extra-channel facts, color, and orientation against the codestream. Codestream orientation takes precedence over EXIF. Preserve the codestream and its ordering during a metadata edit. [libjxl container and codestream documentation](https://libjxl.readthedocs.io/en/latest/api_decoder.html) |
+| BMP | Optional embedded output ICC in a suitable V5 header. Use a sidecar for portable descriptive metadata | Validate dimensions, orientation convention, bits per pixel, masks/palette, actual compression, and V5 profile extent. A 24-bit RGB BMP commonly has three 8-bit components. Prefer an embedded profile over a machine-local linked profile. [Microsoft BITMAPV5HEADER](https://learn.microsoft.com/en-us/windows/win32/api/wingdi/ns-wingdi-bitmapv5header) |
+| Netpbm | XMP sidecar for PBM, PGM, PPM, or PAM transfer under this profile | Keep the actual variant, dimensions, tuple/depth and Maxval where applicable. Binary PGM/PPM storage width depends on Maxval. Omit inherited compression or active ICC declarations in the file. Treat comments as comments. [Netpbm format specification](https://netpbm.sourceforge.net/doc/ppm.html) |
+| HEIC | EXIF and XMP on the intended HEIF image item, output color on the correct item property | Resolve a primary item or derived primary image and its coded components. Check dimensions, sample representation, codec/color properties, crop and transforms for their actual scope. Preserve unaffected media, auxiliary associations, and references. [MPEG HEIF](https://www.mpeg.org/standards/MPEG-H/12/) and [MIAF](https://www.mpeg.org/standards/MPEG-A/22/) |
+| AVIF | EXIF and XMP on the intended image item, suitable ICC and/or parameterized color on that item | Check AV1 configuration, coded data, dimensional and pixel information, color properties, transform and auxiliary links, and applicable AVIF profile. Preserve unrelated media and associations. [AOMedia AVIF specification](https://aomediacodec.github.io/av1-avif/) |
+| DNG | TIFF-family portable metadata on a conforming DNG target. RAW-specific metadata follows the compatibility profile below | Select the actual RAW IFD or target rendition. Check DNG profile and version, photometric mode, bit depth and sample format, compression, target offsets, and data-plane/calibration dependencies. [Adobe DNG specification](https://helpx.adobe.com/content/dam/help/en/camera-raw/digital-negative/jcr_content/root/content/flex/items/position/position-par/download_section_733958301/download-1/DNG_Spec_1_7_1_0.pdf) |
+
+Example checks include stripping a stale TIFF compression assertion on a PPM
+export, preserving a JPEG SOF's 8-bit precision when the capture came from a
+16-bit TIFF, and using a new output RGB profile when converting a CMYK PSD to
+an RGB PNG. For EXR-to-JPEG, require the host's tone mapping and output color
+description. For HEIC or AVIF, compare the primary item's stored and presented
+geometry after the selected item transforms.
+
+### Compatible DNG export
+
+Use a pre-existing conforming DNG or a conforming DNG assembled by the host.
+The host identifies the selected mosaic CFA or LinearRaw data plane, sample
+domain, crop, and encoding. Carry calibration, black/white levels, CFA pattern,
+linearization and opcodes only when they still apply. Recompute dependent
+offsets, digests, and storage information for the produced file. A source
+with rendered pixels can contribute portable metadata to an appropriate DNG
+target while the target retains its own RAW header and calibration. Treat
+creation of a new CFA or LinearRaw primary from already rendered values as
+outside this export profile. A qualifying DNG needs a valid backing container
+and image plane. [Existing DNG target contract](../writer_target_contract.md)
+
+## Current pair coverage
+
+The percentages estimate how much of this contract has an implementation
+and evidence. The unit is readiness of the specified workflow. Field
+retention and independent profile qualification have their own checks below.
+
+| Destination | Camera RAW | TIFF | PSD | EXR | JPEG reference | Available destination route |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| JPEG | 70%† | 80% | 0% | 0% | 80% | Embedded edit and metadata emission |
+| JP2 | 60% | 60% | 0% | 0% | 70% | Boxed file edit. Existing header for ICC. |
+| JPH | 60% | 60% | 0% | 0% | 70% | Shared boxed JP2 edit. Encoded 10-bit JPH spot check. |
+| PNG | 60% | 60% | 0% | 0% | 70% | Bounded chunk edit |
+| TIFF | 70%† | 80% | 0% | 0% | 80% | Classic TIFF and BigTIFF metadata edits |
+| EXR | 50% | 50% | 0% | 40% | 50% | Host emission through the EXR adapter |
+| PSD | 0% | 0% | 0% | 0% | 0% | Standalone PSD destination integration needed |
+| WebP | 60% | 60% | 0% | 0% | 70% | Bounded RIFF chunk edit |
+| JPEG XL | 60% | 60% | 0% | 0% | 70% | Bounded box edit with a separate encoder ICC handoff |
+| BMP | 0% | 0% | 0% | 0% | 0% | Embedded BMP V5 ICC integration needed. Sidecar for portable descriptions. |
+| Netpbm | 0% | 0% | 0% | 0% | 0% | Host-managed sidecar profile |
+| HEIC | 60% | 60% | 0% | 0% | 70% | Bounded still-image item graph edit |
+| AVIF | 60% | 60% | 0% | 0% | 60% | Bounded still-image item graph edit |
+| DNG | 70% | 70% | 0% | 0% | 80% | Bounded TIFF-family edit of an existing DNG |
+
+† Actual CR2-to-JPEG and CR2-to-TIFF transfers failed the primary XMP
+raster-fact check. Treat the tested RAW profiles as blocked for acceptance.
+JPEG also has a known gap in checking caller-supplied dimensions against the
+actual JPEG frame. Those failures are recorded below.
+
+### How the estimates were assigned
+
+Five groups contribute up to 20 points each. When the current workflow cannot
+deliver eligible metadata from the specified source into the target, the
+score is zero. Scores are rounded to 10-point steps. Evidence for a single
+file, one wrapper, or one group of fields earns partial credit.
+
+| Group | Current assignment |
+| --- | --- |
+| Source | 20 for the established RAW, TIFF, and JPEG read paths within the source profiles above. 10 for EXR native attributes feeding the EXR host path. RAW file support and metadata contents vary by camera family. |
+| Carriers | 20 for JPEG, TIFF, and DNG with native EXIF, IIM, XMP, and ICC routes. 10 for the other supported destinations, where the active set or the host delivery is narrower. |
+| Raster facts | 10 for source filtering and explicit target facts within supported routes. 0 for RAW to JPEG and TIFF due to the observed cross-scope XMP failures. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
+| Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The AVIF encoded evidence covers primary ICC removal. The DNG row covers the portable metadata edit path. |
+| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
+
+For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
+raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
+
+The Photoshop IRB decoder handles resources embedded in JPEG and TIFF.
+Standalone PSD needs a source adapter as well as a destination adapter. EXR
+has a native header reader and a same-format host route. Moving native EXR
+attributes to the photographic carriers requires an explicit mapping. The JPEG
+probe produced an empty RDF description from the EXR owner and exposure
+fixture. An EXR host can supply explicitly authored portable values separately.
+The public target set and host contracts are in
+[metadata_transfer.h](../../src/include/openmeta/metadata_transfer.h#L53),
+[the transfer roadmap](../metadata_transfer_plan.md), and
+[the EXR attribute contract](../sphinx/exr_metadata_contract.rst).
+
+For JPEG XL, the encoder owns output ICC and codestream color. For JP2 and JPH,
+the current writer recognizes selected UUID inputs and writes `Exif` and
+`xml ` box replacements. JPH shares that route. Broader current-revision
+ICC and consumer coverage need their own checks. A bare J2K or HTJ2K codestream
+needs host framing for embedded metadata. [JP2/JPH qualification](../translation.md#jp2-and-jph-qualification-boundary)
+
+The standalone [XMP sidecar generator](../quick_start.md#6-export-xmp-from-metastore)
+is available to hosts. A host can prepare an output-bound portable sidecar for
+BMP, Netpbm, or PSD with an already selected and sanitized store. These routes
+earn embedded coverage when a supported workflow writes metadata into the
+destinations themselves. For Netpbm, the selected profile intentionally uses
+sidecar delivery for portable photographic metadata.
+
+### Baseline evidence and failures
+
+- Six rendered export probes used one original CR2, one original RAF, and
+  one generated 16-bit ZIP-compressed TIFF as sources. OpenImageIO rendered
+  each to 12 × 8, 8-bit JPEG and uncompressed TIFF fixtures. OpenMeta
+  transferred metadata into those fixtures. ExifTool confirmed selected
+  capture values and stored image facts, and OpenImageIO decoded identical
+  pixel hashes before and after the metadata edit in all six cases.
+- Both CR2 outputs declared `539 × 356` and `16, 16, 16` for the primary
+  image in XMP, matching an auxiliary source IFD. The RAF-to-TIFF output
+  declared old-style JPEG compression in primary XMP while its TIFF IFD
+  correctly identified the encoded output as uncompressed.
+- A contradictory caller width of 13 was written into JPEG metadata while
+  the encoded frame remained 12 pixels wide. A successful edit result and
+  a successful image decode therefore leave an output-correctness check
+  outstanding.
+- The 0.8.35 Linux external image-usability check used a JPEG metadata source
+  and encoded targets for JPEG, TIFF, DNG, PNG, WebP, JP2, JPEG XL and HEIC.
+  The AVIF CLI lane was skipped in that run. A separate encoded AVIF sample
+  passed the primary ICC removal and decoder checks, which supports the
+  bounded container operation.
+  [Image-usability test](../../tests/metatransfer_image_usability_test.cmake#L682)
+- The archived OpenMeta 0.5.1 qualification covers 14 encoded JP2/JPH cases,
+  including 8-, 10- and 12-bit grayscale. For the current baseline, a JPEG
+  source transferred capture metadata to one archived 64 × 64, 10-bit JPH.
+  ExifTool read back the metadata and the correct precision. The codestream
+  and independently decoded pixel hash matched the original JPH.
+  [Boxed JP2/JPH regression tests](../../tests/jp2_rewrite_test.cc#L121)
+- Historical camera and JPEG corpus comparisons establish broad reading
+  evidence. Pair acceptance requires a checked destination with actual
+  raster facts, eligible metadata and a decoder result.
+
+## Pair qualification
+
+Use real source files with known portable metadata and actual encoded targets.
+Use focused synthetic fixtures for precise conflicting fields, malformed
+carriers, and uncommon encodings. Run the same portable field groups across
+destinations in a batch.
+
+| Check | Required evidence |
+| --- | --- |
+| Capture and editorial metadata | Compare representative original date, offset, subseconds, exposure, GPS, rights, localized text, creators, and keywords with normalized readback. Record each omission, privacy removal, and representation loss. Include absent values, conflicting providers, and explicit deletions. |
+| Output truth | Exercise a depth reduction, crop or resize, orientation baked into pixels, change of color space or alpha, and a compression change. Select reachable variations for each destination. Probe the encoded header or bitstream independently and compare every active alias that asserts one of those facts. |
+| Color | Exercise an eligible output ICC and a mismatched source profile. Cross-check header and codestream signaling, active rendering metadata, and profile or attribute association. Include HDR and scene-linear paths in their own profiles when supported. |
+| Edit preservation | Compare media payload hashes in metadata-only edits, then independently decode representative outputs. When a permitted orientation or color change changes presentation, compare media bytes and verify the intended presentation separately. Read back unmanaged metadata and unaffected references. |
+| Rejection and rollback | Make host declarations disagree with encoded facts, exercise recognized unsupported graphs and carrier layouts, and verify the original file and any caller-owned output remain intact on preflight failure. |
+
+The pair receipt records source family and selected image, source and target
+hashes, destination encoding and geometry, transfer mode, OpenMeta revision,
+reader and decoder versions, expected and observed metadata by family, and
+the outcome of the mandatory checks. Measure portable field retention over
+the eligible source fields with a legal target carrier. Track safe omissions
+separately. A false target fact, invalid reference, or failed decode disqualifies
+the tested profile regardless of its metadata retention score.
+
+### First qualification batches
+
+1. Fix and group-test primary versus auxiliary image scope in EXIF and XMP.
+   Verify that callers supplying contradictory dimensions or other raster
+   facts cannot publish them. Use the CR2 and RAF witnesses to qualify JPEG
+   and TIFF first, with TIFF and JPEG controls.
+2. Reuse the same field checks on PNG and WebP. Add JP2, JPH, JPEG XL, HEIC,
+   and AVIF with format-specific independent decode and carrier readback.
+   Qualify RAW-compatible DNG with decoded RAW-plane identity and checks
+   for dependent storage and calibration values.
+3. Add a narrow, typed EXR-to-portable mapping and qualify the EXR host route
+   with real header readback. For PSD, build the standalone resource reader
+   on the IRB decoder first, then qualify its own destination writer. Use the
+   resulting pair evidence to extend native field editing across formats.
