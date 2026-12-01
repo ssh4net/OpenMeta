@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "icc_authoring_test_fixture.h"
+
 #include "openmeta/container_scan.h"
+#include "openmeta/exif_tiff_decode.h"
+#include "openmeta/icc_decode.h"
+#include "openmeta/icc_serialize.h"
+#include "openmeta/metadata_authoring.h"
+#include "openmeta/metadata_editing.h"
 #include "openmeta/metadata_transfer.h"
 
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -118,6 +127,204 @@ rewrite(const Bytes& input, bool exif, bool xmp)
     return openmeta::execute_prepared_transfer(&bundle, input, options);
 }
 
+static uint32_t
+read_u32be(std::span<const std::byte> input, size_t offset) noexcept
+{
+    return (static_cast<uint32_t>(std::to_integer<uint8_t>(input[offset]))
+            << 24U)
+           | (static_cast<uint32_t>(
+                  std::to_integer<uint8_t>(input[offset + 1U]))
+              << 16U)
+           | (static_cast<uint32_t>(
+                  std::to_integer<uint8_t>(input[offset + 2U]))
+              << 8U)
+           | static_cast<uint32_t>(
+               std::to_integer<uint8_t>(input[offset + 3U]));
+}
+
+static Bytes
+make_icc_profile_with_reversed_tag_table()
+{
+    openmeta::test::IccAuthoringFixtureData fixture_data;
+    const std::array<openmeta::MetadataAuthoringEntry, 10U> entries
+        = openmeta::test::icc_authoring_fixture_entries(fixture_data);
+    openmeta::MetaStore authored;
+    if (!openmeta::create_metadata_store(entries, &authored).ok()) {
+        return {};
+    }
+
+    const openmeta::IccProfileSerializeResult measured
+        = openmeta::serialize_icc_profile(authored, {});
+    if (measured.status != openmeta::IccProfileSerializeStatus::OutputTruncated
+        || measured.needed < 156U) {
+        return {};
+    }
+    Bytes profile(static_cast<size_t>(measured.needed));
+    const openmeta::IccProfileSerializeResult serialized
+        = openmeta::serialize_icc_profile(authored, profile);
+    if (!serialized.ok() || serialized.written != profile.size()
+        || read_u32be(profile, 128U) != 2U) {
+        return {};
+    }
+
+    std::array<std::byte, 12U> first_record {};
+    std::copy_n(profile.begin() + 132U, first_record.size(),
+                first_record.begin());
+    std::copy_n(profile.begin() + 144U, first_record.size(),
+                profile.begin() + 132U);
+    std::copy(first_record.begin(), first_record.end(),
+              profile.begin() + 144U);
+    return profile;
+}
+
+static bool
+add_exif_bytes(openmeta::MetaStore* store, openmeta::BlockId block,
+               std::string_view ifd, uint16_t tag,
+               std::span<const std::byte> value, uint32_t order) noexcept
+{
+    if (!store || value.size() > UINT32_MAX) {
+        return false;
+    }
+    openmeta::Entry entry;
+    entry.key = openmeta::make_exif_tag_key(store->arena(), ifd, tag);
+    entry.value = openmeta::make_bytes(store->arena(), value);
+    entry.origin.block = block;
+    entry.origin.order_in_block = order;
+    entry.origin.wire_type
+        = openmeta::WireType { openmeta::WireFamily::Tiff, 7U };
+    entry.origin.wire_count = static_cast<uint32_t>(value.size());
+    return store->add_entry(entry) != openmeta::kInvalidEntryId;
+}
+
+static bool
+make_icc_source_store(std::span<const std::byte> profile,
+                     openmeta::MetaStore* out,
+                     std::span<const std::byte> second_profile = {})
+{
+    if (!out || profile.empty()) {
+        return false;
+    }
+    openmeta::MetaStore store;
+    const openmeta::BlockId native_block = store.add_block(openmeta::BlockInfo {});
+    if (native_block == openmeta::kInvalidBlockId
+        || !add_exif_bytes(&store, native_block, "ifd0", 34675U, profile, 0U)) {
+        return false;
+    }
+    const std::array<std::byte, 4U> auxiliary = {
+        std::byte { 'a' }, std::byte { 'u' }, std::byte { 'x' },
+        std::byte { '!' },
+    };
+    if (!add_exif_bytes(&store, native_block, "exififd", 34675U, auxiliary,
+                        1U)) {
+        return false;
+    }
+    const openmeta::IccDecodeResult decoded
+        = openmeta::decode_icc_profile(profile, store);
+    if (decoded.status != openmeta::IccDecodeStatus::Ok) {
+        return false;
+    }
+    if (!second_profile.empty()
+        && openmeta::decode_icc_profile(second_profile, store).status
+               != openmeta::IccDecodeStatus::Ok) {
+        return false;
+    }
+    store.finalize();
+    *out = std::move(store);
+    return true;
+}
+
+static const openmeta::PreparedTransferBlock*
+find_prepared_route(const openmeta::PreparedTransferBundle& bundle,
+                    std::string_view route) noexcept
+{
+    for (const openmeta::PreparedTransferBlock& block : bundle.blocks) {
+        if (block.route == route) {
+            return &block;
+        }
+    }
+    return nullptr;
+}
+
+static bool
+decode_prepared_exif(const openmeta::PreparedTransferBlock& block,
+                     bool jp2_box,
+                     openmeta::MetaStore* out)
+{
+    if (!out) {
+        return false;
+    }
+    const size_t tiff_offset = jp2_box ? 10U : 6U;
+    if (block.payload.size() < tiff_offset) {
+        return false;
+    }
+    if (jp2_box && read_u32be(block.payload, 0U) != 6U) {
+        return false;
+    }
+    static constexpr std::array<std::byte, 6U> kExifPrefix = {
+        std::byte { 'E' }, std::byte { 'x' }, std::byte { 'i' },
+        std::byte { 'f' }, std::byte { 0U }, std::byte { 0U },
+    };
+    if (!std::equal(kExifPrefix.begin(), kExifPrefix.end(),
+                    block.payload.begin() + (jp2_box ? 4U : 0U))) {
+        return false;
+    }
+    std::array<openmeta::ExifIfdRef, 64U> ifds {};
+    const openmeta::ExifDecodeResult decoded = openmeta::decode_exif_tiff(
+        std::span<const std::byte>(block.payload.data() + tiff_offset,
+                                   block.payload.size() - tiff_offset),
+        *out, ifds, openmeta::ExifDecodeOptions {});
+    if (decoded.status != openmeta::ExifDecodeStatus::Ok) {
+        return false;
+    }
+    out->finalize();
+    return true;
+}
+
+static std::span<const std::byte>
+jp2_colr_icc_profile(const openmeta::PreparedTransferBlock& block) noexcept
+{
+    if (block.payload.size() < 11U || read_u32be(block.payload, 0U)
+                                          != block.payload.size()
+        || read_u32be(block.payload, 4U)
+               != openmeta::fourcc('c', 'o', 'l', 'r')
+        || block.payload[8U] != std::byte { 2U }) {
+        return {};
+    }
+    return std::span<const std::byte>(block.payload.data() + 11U,
+                                      block.payload.size() - 11U);
+}
+
+static void
+expect_exif_icc_scopes(const openmeta::PreparedTransferBundle& bundle,
+                       std::string_view route, bool jp2_box,
+                       bool expect_primary_ifd0_icc)
+{
+    const openmeta::PreparedTransferBlock* exif
+        = find_prepared_route(bundle, route);
+    ASSERT_NE(exif, nullptr);
+    openmeta::MetaStore decoded_exif;
+    ASSERT_TRUE(decode_prepared_exif(*exif, jp2_box, &decoded_exif));
+    EXPECT_EQ(decoded_exif.find_all(
+                  openmeta::make_exif_tag_key_view("ifd0", 34675U))
+                  .size(),
+              expect_primary_ifd0_icc ? 1U : 0U);
+    const std::span<const openmeta::EntryId> auxiliary_ids
+        = decoded_exif.find_all(
+            openmeta::make_exif_tag_key_view("exififd", 34675U));
+    ASSERT_EQ(auxiliary_ids.size(), 1U);
+    const openmeta::Entry& auxiliary
+        = decoded_exif.entry(auxiliary_ids.front());
+    ASSERT_EQ(auxiliary.value.kind, openmeta::MetaValueKind::Bytes);
+    static constexpr std::array<std::byte, 4U> kAuxiliary = {
+        std::byte { 'a' }, std::byte { 'u' }, std::byte { 'x' },
+        std::byte { '!' },
+    };
+    const std::span<const std::byte> auxiliary_value
+        = decoded_exif.arena().span(auxiliary.value.data.span);
+    EXPECT_TRUE(std::equal(kAuxiliary.begin(), kAuxiliary.end(),
+                           auxiliary_value.begin(), auxiliary_value.end()));
+}
+
 TEST(Jp2Rewrite, ReplacesSelectedLiteralAndUuidCarriersOnly)
 {
     for (std::string_view brand : { "jp2 ", "jph " }) {
@@ -160,6 +367,158 @@ TEST(Jp2Rewrite, ReplacesSelectedLiteralAndUuidCarriersOnly)
             EXPECT_EQ(result.edited_output, expected);
         }
     }
+}
+
+TEST(Jp2Rewrite,
+     PreservesCleanNativeIccAndSuppressesPrimaryExifDuplicateOnly)
+{
+    const Bytes source_profile = make_icc_profile_with_reversed_tag_table();
+    ASSERT_FALSE(source_profile.empty());
+
+    openmeta::MetaStore source_store;
+    ASSERT_TRUE(make_icc_source_store(source_profile, &source_store));
+    const openmeta::IccProfileSerializeResult canonical_size
+        = openmeta::serialize_icc_profile(source_store, {});
+    ASSERT_EQ(canonical_size.status,
+              openmeta::IccProfileSerializeStatus::OutputTruncated);
+    Bytes canonical_profile(static_cast<size_t>(canonical_size.needed));
+    const openmeta::IccProfileSerializeResult canonical_result
+        = openmeta::serialize_icc_profile(source_store, canonical_profile);
+    ASSERT_TRUE(canonical_result.ok());
+    ASSERT_NE(canonical_profile, source_profile);
+
+    openmeta::PrepareTransferRequest jp2_request;
+    jp2_request.target_format = openmeta::TransferTargetFormat::Jp2;
+    openmeta::PreparedTransferBundle clean_bundle;
+    const openmeta::PrepareTransferResult clean_prepared
+        = openmeta::prepare_metadata_for_target(source_store, jp2_request,
+                                                &clean_bundle);
+    ASSERT_EQ(clean_prepared.status, openmeta::TransferStatus::Ok)
+        << clean_prepared.message;
+    const openmeta::PreparedTransferBlock* clean_icc
+        = find_prepared_route(clean_bundle, "jp2:box-jp2h-colr");
+    ASSERT_NE(clean_icc, nullptr);
+    const std::span<const std::byte> preserved_profile
+        = jp2_colr_icc_profile(*clean_icc);
+    ASSERT_EQ(preserved_profile.size(), source_profile.size());
+    EXPECT_TRUE(std::equal(source_profile.begin(), source_profile.end(),
+                           preserved_profile.begin()));
+    expect_exif_icc_scopes(clean_bundle, "jp2:box-exif", true, false);
+
+    // A TIFF can expose its ICC entries via two reader paths. Preserve the
+    // original table layout only when every typed observation agrees.
+    for (const bool conflict : { false, true }) {
+        SCOPED_TRACE(conflict);
+        Bytes repeated_profile = source_profile;
+        if (conflict) {
+            repeated_profile[80] ^= std::byte { 1 };  // ICC profile creator
+        }
+        openmeta::MetaStore repeated;
+        ASSERT_TRUE(
+            make_icc_source_store(source_profile, &repeated, repeated_profile));
+        openmeta::PreparedTransferBundle bundle;
+        ASSERT_EQ(openmeta::prepare_metadata_for_target(repeated, jp2_request,
+                                                        &bundle)
+                      .status,
+                  openmeta::TransferStatus::Ok);
+        const auto* block = find_prepared_route(bundle, "jp2:box-jp2h-colr");
+        ASSERT_NE(block, nullptr);
+        const auto actual = jp2_colr_icc_profile(*block);
+        EXPECT_EQ(std::equal(actual.begin(), actual.end(),
+                             source_profile.begin(), source_profile.end()),
+                  !conflict);
+    }
+
+    Bytes zero_declared_profile = source_profile;
+    std::fill(zero_declared_profile.begin(), zero_declared_profile.begin() + 4U,
+              std::byte { 0U });
+    openmeta::MetaStore zero_declared_store;
+    ASSERT_TRUE(make_icc_source_store(zero_declared_profile,
+                                      &zero_declared_store));
+    openmeta::PreparedTransferBundle zero_declared_bundle;
+    const openmeta::PrepareTransferResult zero_declared_prepared
+        = openmeta::prepare_metadata_for_target(
+            zero_declared_store, jp2_request, &zero_declared_bundle);
+    ASSERT_EQ(zero_declared_prepared.status, openmeta::TransferStatus::Ok)
+        << zero_declared_prepared.message;
+    const openmeta::PreparedTransferBlock* zero_declared_icc
+        = find_prepared_route(zero_declared_bundle,
+                              "jp2:box-jp2h-colr");
+    ASSERT_NE(zero_declared_icc, nullptr);
+    const std::span<const std::byte> zero_declared_output
+        = jp2_colr_icc_profile(*zero_declared_icc);
+    ASSERT_FALSE(zero_declared_output.empty());
+    EXPECT_FALSE(std::equal(zero_declared_profile.begin(),
+                            zero_declared_profile.end(),
+                            zero_declared_output.begin(),
+                            zero_declared_output.end()));
+    EXPECT_EQ(read_u32be(zero_declared_output, 0U),
+              zero_declared_output.size());
+
+    openmeta::MetadataTypedEditingOperation set_creator;
+    set_creator.kind = openmeta::MetadataEditingOperationKind::Set;
+    set_creator.entry.key
+        = openmeta::make_icc_header_field_key_view(80U);
+    set_creator.entry.value = openmeta::make_value_view_u32(0x4E455721U);
+    const std::array<openmeta::MetadataTypedEditingOperation, 1U> edits = {
+        set_creator,
+    };
+    openmeta::MetaStore edited_store;
+    const openmeta::MetadataTypedEditingResult edited
+        = openmeta::edit_metadata_typed(source_store, edits, &edited_store);
+    ASSERT_TRUE(edited.ok());
+
+    openmeta::PreparedTransferBundle edited_bundle;
+    const openmeta::PrepareTransferResult edited_prepared
+        = openmeta::prepare_metadata_for_target(edited_store, jp2_request,
+                                                &edited_bundle);
+    ASSERT_EQ(edited_prepared.status, openmeta::TransferStatus::Ok)
+        << edited_prepared.message;
+    const openmeta::PreparedTransferBlock* edited_icc
+        = find_prepared_route(edited_bundle, "jp2:box-jp2h-colr");
+    ASSERT_NE(edited_icc, nullptr);
+    const std::span<const std::byte> edited_profile
+        = jp2_colr_icc_profile(*edited_icc);
+    ASSERT_FALSE(edited_profile.empty());
+    EXPECT_FALSE(std::equal(source_profile.begin(), source_profile.end(),
+                            edited_profile.begin(), edited_profile.end()));
+    EXPECT_EQ(read_u32be(edited_profile, 80U), 0x4E455721U);
+    expect_exif_icc_scopes(edited_bundle, "jp2:box-exif", true, false);
+
+    openmeta::PrepareTransferRequest omitted_request = jp2_request;
+    omitted_request.include_icc_app2 = false;
+    openmeta::PreparedTransferBundle omitted_bundle;
+    const openmeta::PrepareTransferResult omitted_prepared
+        = openmeta::prepare_metadata_for_target(source_store, omitted_request,
+                                                &omitted_bundle);
+    ASSERT_EQ(omitted_prepared.status, openmeta::TransferStatus::Ok)
+        << omitted_prepared.message;
+    EXPECT_EQ(find_prepared_route(omitted_bundle, "jp2:box-jp2h-colr"),
+              nullptr);
+    expect_exif_icc_scopes(omitted_bundle, "jp2:box-exif", true, false);
+
+    openmeta::PrepareTransferRequest removed_request = jp2_request;
+    removed_request.remove_existing_icc = true;
+    openmeta::PreparedTransferBundle removed_bundle;
+    const openmeta::PrepareTransferResult removed_prepared
+        = openmeta::prepare_metadata_for_target(source_store, removed_request,
+                                                &removed_bundle);
+    ASSERT_EQ(removed_prepared.status, openmeta::TransferStatus::Ok)
+        << removed_prepared.message;
+    EXPECT_TRUE(removed_bundle.remove_existing_icc);
+    EXPECT_EQ(find_prepared_route(removed_bundle, "jp2:box-jp2h-colr"),
+              nullptr);
+    expect_exif_icc_scopes(removed_bundle, "jp2:box-exif", true, false);
+
+    openmeta::PrepareTransferRequest jpeg_request;
+    jpeg_request.target_format = openmeta::TransferTargetFormat::Jpeg;
+    openmeta::PreparedTransferBundle jpeg_bundle;
+    const openmeta::PrepareTransferResult jpeg_prepared
+        = openmeta::prepare_metadata_for_target(source_store, jpeg_request,
+                                                &jpeg_bundle);
+    ASSERT_EQ(jpeg_prepared.status, openmeta::TransferStatus::Ok)
+        << jpeg_prepared.message;
+    expect_exif_icc_scopes(jpeg_bundle, "jpeg:app1-exif", false, true);
 }
 
 TEST(Jp2Rewrite, KeepsPreservedZeroLengthBoxLast)

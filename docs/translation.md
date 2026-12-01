@@ -2423,7 +2423,14 @@ TIFF/BigTIFF. Omission remains distinct from deletion. See
 The existing JP2 writer path also accepts boxed JPH brands. It replaces selected
 Exif/XML carriers, preserves unknown UUID boxes and the codestream, and updates
 an existing `jp2h/colr` ICC child without synthesizing a missing `jp2h`. Focused
-tests cover ordinary and extended boxes, zero-length terminal boxes, positional
-scans that skip codestream bytes, and both `jp2 ` and `jph ` brands. Real-file
-ICC/read-back and OIIO/iRAW consumer acceptance remain external qualification
-gates.
+tests cover ordinary and extended boxes, zero-length terminal boxes, and
+positional scans that skip codestream payloads.
+
+In 0.8.38, ExifTool read capture fields from all 126 NEF, ARW and DNG
+metadata transfers to boxed JP2 and JPH targets. OpenJPEG and OpenJPH
+confirmed that the edits preserved the decoded samples. The cases include
+lossless and lossy 8-, 10- and 12-bit grayscale, 8-bit RGB JP2 and a
+separate 8-bit RGB JPH reference. A separate RGB JP2 check exercises the
+replacement of a selected output ICC in `colr`. The rendered transfer tests
+retain the target's existing color. OIIO and iRAW have separate consumer
+acceptance requirements. [Pair coverage and scope](design/metadata_transfer_pair_spec.md)

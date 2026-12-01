@@ -81,9 +81,8 @@ and cannot supply primary aliases. Rendered transfers omit native source
 page and SubIFD directories. The bounded native page and SubIFD operations
 remain available for compatible TIFF edits.
 
-When file or snapshot transfer edits an existing JPEG, TIFF, PNG, or WebP
-destination,
-OpenMeta checks supplied raster facts against the input before exposing edit,
+For existing JPEG, TIFF, PNG, WebP, boxed JP2, and boxed JPH destinations,
+file and snapshot transfers check supplied raster facts before exposing edit,
 emit, or sidecar output. JPEG checks stored dimensions, component count,
 sample precision, and unsigned sample type. TIFF uses the primary IFD in
 classic TIFF or BigTIFF to check dimensions, sample count, sample precision
@@ -95,6 +94,24 @@ VP8 has three unsigned 8-bit samples plus one when it carries an alpha plane.
 VP8L stores four unsigned 8-bit samples even when fully opaque. Animated PNG
 and WebP and TIFF-only layout claims on PNG or WebP are outside this raster
 validation profile.
+
+For a boxed JP2 or JPH, OpenMeta checks the image header and any per-component
+precision table against the codestream size marker. Dimensions use the stored
+reference grid minus its origin. Component precision and integer signedness
+must agree across the two headers. TIFF-specific compression, photometric,
+and planar layout requests are outside the boxed raster profile. A target
+with a palette or component mapping supports dimension checks. Per-component
+claims on those targets and edits with raster claims on multiple codestreams
+return Unsupported. The scan stops at the first tile header and checks the
+Part 15 capability marker for boxed JPH. Full decoding and color-profile
+conformance require separate checks.
+
+For a selected ICC, the boxed writer uses the color specification box and
+omits the primary TIFF ICC tag from the embedded EXIF it generates. It can
+preserve the original TIFF profile bytes, including shared tag payloads,
+when a single clean IFD0 profile passes structural checks and all selected
+typed ICC fields agree. Edited profiles use the typed writer.
+
 Orientation and output color remain explicit host metadata decisions. The
 CLI uses the same check before preparation. Hosts that apply prepared bundles
 directly can call `validate_transfer_target_image_spec_for_edit(...)` with
@@ -334,6 +351,12 @@ bytes without decoding them. Raw J2K/J2C codestreams require a host-supplied
 container and are not inputs to this edit path. A preserved zero-length box
 stays last; new metadata is inserted before it. Extended sizes and truncated
 UUID headers are checked before any edit output is produced.
+
+On compatible transfers from TIFF, the JP2 colour box carries the selected
+primary ICC profile. OpenMeta omits the primary ICC tag from the embedded
+EXIF block. A clean, unambiguous native TIFF profile can retain its original
+bytes when its decoded contents agree with the selected typed ICC entries.
+Edited ICC entries use the ICC serializer.
 
 ICC update uses the bounded `jp2h/colr` route. OpenMeta rewrites the existing
 `jp2h` box to replace existing `colr` children with the prepared ICC `colr`

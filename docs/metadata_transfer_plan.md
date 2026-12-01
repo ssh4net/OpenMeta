@@ -4,6 +4,21 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## Boxed JP2 and JPH raster validation (0.8.38)
+
+File, snapshot, and CLI edits with explicit raster facts check the box
+header against the JPEG 2000 codestream before publishing output. The JP2
+transfer target serves both JP2 and boxed JPH. The check uses the existing
+target image specification in ABI 4. Boxed edits keep a single codestream
+and select the primary image. Palette or component mapping supports dimension
+checks. Sample checks require a direct component layout.
+
+The encoded transfer suite covers capture fields from NEF, ARW, and DNG
+across literal and UUID carriers. Compatible profile replacement uses the
+boxed color specification and preserves eligible original TIFF ICC bytes.
+See the [pair matrix](design/metadata_transfer_pair_spec.md#current-pair-coverage)
+for the separate JP2 and JPH results and the next destination profiles.
+
 ## Encoded still-image raster validation (0.8.37)
 
 File, snapshot, and CLI edits compare host raster claims with existing JPEG,

@@ -3639,6 +3639,7 @@ main(int argc, char** argv)
         const bool preflight_edit_target
             = has_raster_claim
               && (need_jpeg_edit || need_png_edit || need_webp_edit
+                  || need_jp2_edit
                   || (need_tiff_edit
                       && options.prepare.target_format
                              == TransferTargetFormat::Tiff));

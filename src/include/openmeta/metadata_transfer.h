@@ -967,11 +967,13 @@ struct TransferTargetImageSpec final {
  * transparency outside the raster samples does not change that count. WebP
  * checks VP8 or VP8L frame dimensions and the VP8X canvas when present. VP8L
  * stores four samples per pixel regardless of the alpha hint.
+ * Boxed JP2 and JPH check image dimensions, component count, precision, and
+ * signedness against the codestream size marker and the container header.
  * Orientation and EXIF ColorSpace remain under their separate edit
  * authorities. A fact left unset in \p spec is not checked.
  *
  * Unsupported target formats, animated raster checks, and TIFF-only layout
- * claims on PNG and WebP return \ref TransferStatus::Unsupported.
+ * claims on PNG, WebP, JP2, and JPH return \ref TransferStatus::Unsupported.
  */
 TransferStatus
 validate_transfer_target_image_spec_for_edit(

@@ -1,6 +1,6 @@
 # Still-image metadata transfer by source and destination
 
-Draft product specification and coverage estimates for OpenMeta C++ 0.8.37.
+Draft product specification and coverage estimates for OpenMeta C++ 0.8.38.
 The contract below defines acceptance for each pair. Evidence also records
 the 0.8.35 baseline at commit `1acd1c3`.
 
@@ -149,8 +149,8 @@ retention and independent profile qualification have their own checks below.
 | Destination | Camera RAW | TIFF | PSD | EXR | JPEG reference | Available destination route |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | JPEG | 80% | 80% | 0% | 0% | 80% | Embedded edit and metadata emission |
-| JP2 | 60% | 60% | 0% | 0% | 70% | Boxed file edit. Existing header for ICC. |
-| JPH | 60% | 60% | 0% | 0% | 70% | Shared boxed JP2 edit. Encoded 10-bit JPH spot check. |
+| JP2 | 70% | 60% | 0% | 0% | 70% | Boxed edit with header and codestream checks. RGB and grayscale target readback. |
+| JPH | 70% | 60% | 0% | 0% | 70% | Boxed HTJ2K edit with capability, header and codestream checks. Grayscale and RGB target readback. |
 | PNG | 70% | 60% | 0% | 0% | 70% | Bounded chunk edit with still-image IHDR preflight |
 | TIFF | 80% | 80% | 0% | 0% | 80% | Classic TIFF and BigTIFF metadata edits |
 | EXR | 50% | 50% | 0% | 40% | 50% | Host emission through the EXR adapter |
@@ -173,6 +173,11 @@ raise the Camera RAW estimates for PNG and WebP to 70%. These checks cover
 selected RGB and RGBA still images, host-supplied raster facts, and retained
 destination profiles.
 
+In 0.8.38, the same three camera sources earned 10 points for direct pair
+evidence on each boxed JPEG 2000 destination. OpenJPEG decoded the JP2
+outputs and OpenJPH decoded the JPH outputs. Full credit still requires
+broader editorial, color, and profile coverage.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -184,9 +189,9 @@ file, one wrapper, or one group of fields earns partial credit.
 | --- | --- |
 | Source | 20 for the established RAW, TIFF, and JPEG read paths within the source profiles above. 10 for EXR native attributes feeding the EXR host path. RAW file support and metadata contents vary by camera family. |
 | Carriers | 20 for JPEG, TIFF, and DNG with native EXIF, IIM, XMP, and ICC routes. 10 for the other supported destinations, where the active set or the host delivery is narrower. |
-| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, and WebP still frame validation. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
+| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, WebP still frames, and agreement between boxed JP2/JPH headers and codestream SIZ. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
 | Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The AVIF encoded evidence covers primary ICC removal. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
+| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
@@ -204,8 +209,12 @@ The public target set and host contracts are in
 
 For JPEG XL, the encoder owns output ICC and codestream color. For JP2 and JPH,
 the current writer recognizes selected UUID inputs and writes `Exif` and
-`xml ` box replacements. JPH shares that route. Broader current-revision
-ICC and consumer coverage need their own checks. A bare J2K or HTJ2K codestream
+`xml ` box replacements. JPH shares that route. A separate TIFF-to-RGB-JP2
+control recovered the exact 480-byte selected Display P3 profile from
+`jp2h/colr` with ExifTool. Its generated primary EXIF had no second ICC, and
+the stored RGB samples were identical before and after the profile change.
+JPH profile replacement and downstream adoption need their own checks.
+A bare J2K or HTJ2K codestream
 needs host framing for embedded metadata. [JP2/JPH qualification](../translation.md#jp2-and-jph-qualification-boundary)
 
 The standalone [XMP sidecar generator](../quick_start.md#6-export-xmp-from-metastore)
@@ -240,6 +249,15 @@ sidecar delivery for portable photographic metadata.
   destination ICC, encoded media payloads, and independently decoded pixel
   hashes. Nikon and Sony rotation was baked into the target pixels. Four
   contradictory PNG and WebP requests preserved existing output files.
+- In 0.8.38, three original camera sources supplied capture metadata to eight
+  JP2 and six JPH targets. Each pair exercised literal boxes, recognized UUID
+  boxes, and both forms carrying conflicting old values. All 72 JP2 and 54
+  JPH edits preserved the target codestream, independently decoded samples,
+  color and unrelated UUIDs. The targets included lossy and lossless
+  8-, 10- and 12-bit grayscale for both formats, and 8-bit RGB JP2. One
+  additional Sony-to-RGB-JPH edit preserved all 2717 × 3701 RGB samples.
+  Six contradictory host requests and ten inconsistent file headers
+  preserved the existing output on refusal.
 - The 0.8.35 Linux external image-usability check used a JPEG metadata source
   and encoded targets for JPEG, TIFF, DNG, PNG, WebP, JP2, JPEG XL and HEIC.
   The AVIF CLI lane was skipped in that run. A separate encoded AVIF sample
@@ -247,7 +265,7 @@ sidecar delivery for portable photographic metadata.
   bounded container operation.
   [Image-usability test](../../tests/metatransfer_image_usability_test.cmake#L682)
 - The archived OpenMeta 0.5.1 qualification covers 14 encoded JP2/JPH cases,
-  including 8-, 10- and 12-bit grayscale. For the current baseline, a JPEG
+  including 8-, 10- and 12-bit grayscale. For the 0.8.35 baseline, a JPEG
   source transferred capture metadata to one archived 64 × 64, 10-bit JPH.
   ExifTool read back the metadata and the correct precision. The codestream
   and independently decoded pixel hash matched the original JPH.
@@ -279,15 +297,14 @@ the eligible source fields with a legal target carrier. Track safe omissions
 separately. A false target fact, invalid reference, or failed decode disqualifies
 the tested profile regardless of its metadata retention score.
 
-### First qualification batches
+### Next qualification batches
 
-1. Extend the verified JPEG and TIFF cases to additional camera families,
-   codecs and profile variations. Reuse the 0.8.36 regression checks for
-   primary versus auxiliary scope and contradictory output facts.
-2. Reuse the same field checks on PNG and WebP. Add JP2, JPH, JPEG XL, HEIC,
-   and AVIF with format-specific independent decode and carrier readback.
-   Qualify RAW-compatible DNG with decoded RAW-plane identity and checks
-   for dependent storage and calibration values.
+1. Qualify Camera RAW to JPEG XL with the same capture fields and independent
+   pixel checks. Verify codestream orientation and the encoder's output color,
+   including the behavior of conflicting source metadata.
+2. Extend that suite to HEIC and AVIF with primary-item, orientation and
+   color association checks. For compatible DNG, verify decoded RAW-plane
+   identity and the storage and calibration values that depend on that plane.
 3. Add a narrow, typed EXR-to-portable mapping and qualify the EXR host route
    with real header readback. For PSD, build the standalone resource reader
    on the IRB decoder first, then qualify its own destination writer. Use the

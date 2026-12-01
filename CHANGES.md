@@ -1,5 +1,14 @@
 # OpenMeta Changes
 
+## 0.8.38 - 2026-12-02
+
+- Check supplied raster facts against both the boxed JP2 or JPH image header
+  and the codestream before publishing metadata edits. A mismatch in image
+  dimensions, component count, precision, or signedness rejects the edit.
+- Use the JP2 colour box as the primary ICC carrier. Preserve an eligible
+  clean TIFF profile byte for byte and honor explicitly edited ICC entries.
+- Retain ABI 4 and the existing transfer wire formats.
+
 ## 0.8.37 - 2026-11-30
 
 - Compare supplied raster facts with existing still PNG and WebP output

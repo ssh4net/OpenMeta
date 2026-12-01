@@ -2382,6 +2382,22 @@ if(NOT EXISTS "${_edited_jp2}")
     "metatransfer jp2 edit did not write output\nstdout:\n${_out_jp2_edit}\nstderr:\n${_err_jp2_edit}")
 endif()
 
+# This box-only target permits metadata editing but cannot verify a raster claim.
+file(SHA256 "${_edited_jp2}" _jp2_before_rejected_edit)
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --no-build-info --source-meta "${_jpg}"
+          --target-jp2 --target-width 64 --target-height 32
+          --output "${_edited_jp2}" --force "${_target_jp2}"
+  RESULT_VARIABLE _rv_jp2_missing_raster
+  OUTPUT_QUIET ERROR_VARIABLE _err_jp2_missing_raster
+)
+file(SHA256 "${_edited_jp2}" _jp2_after_rejected_edit)
+if(_rv_jp2_missing_raster EQUAL 0 OR
+    NOT _jp2_before_rejected_edit STREQUAL _jp2_after_rejected_edit OR
+    NOT _err_jp2_missing_raster MATCHES "edit_input:")
+  message(FATAL_ERROR "JP2 raster preflight failed to protect output\n${_err_jp2_missing_raster}")
+endif()
+
 execute_process(
   COMMAND "${METATRANSFER_BIN}" --no-build-info
           --target-jp2

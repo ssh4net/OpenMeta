@@ -76,8 +76,9 @@ two-part Copyright conflict behavior. It does not infer ICC, image or audio
 authority and does not impose a complete-file profile.
 
 Existing JP2 and boxed JPH rewrite support is covered by focused ordinary,
-extended, terminal-box and positional-scan tests. Downstream OIIO/iRAW
-acceptance and real-file ICC/read-back remain external gates.
+extended, terminal-box and positional-scan tests. The subsequent 0.8.38
+batch added encoded readback and an RGB JP2 profile replacement check.
+Downstream OIIO/iRAW acceptance requires consumer runs.
 
 ## EXIF 3.1 development and correction data in 0.5.11
 

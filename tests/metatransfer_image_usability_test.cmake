@@ -698,7 +698,7 @@ function(_om_transfer_and_check format extension width height samples bits
     --target-exif-color-space "${color_space}"
     --output "${_output}"
     --force)
-  if(NOT "${format}" STREQUAL "png" AND NOT "${format}" STREQUAL "webp")
+  if(NOT "${format}" MATCHES "^(png|webp|jp2)$")
     list(APPEND _common --target-photometric "${photometric}"
       --target-planar-configuration "${planar}")
   endif()
@@ -765,7 +765,7 @@ function(_om_transfer_makernote_and_check format extension safety expect_present
     --target-exif-color-space "${color_space}"
     --output "${_output}"
     --force)
-  if(NOT "${format}" STREQUAL "png" AND NOT "${format}" STREQUAL "webp")
+  if(NOT "${format}" MATCHES "^(png|webp|jp2)$")
     list(APPEND _common --target-photometric "${photometric}"
       --target-planar-configuration "${planar}")
   endif()

@@ -308,5 +308,6 @@ two-part-Copyright conflict rules without inferring ICC, image or audio
 authority or imposing a complete-file profile.
 
 Existing JP2 and boxed JPH rewrite support is covered by focused carrier,
-codestream-preservation and positional-scan tests. Downstream OIIO/iRAW
-acceptance and real-file ICC/read-back remain external gates.
+codestream-preservation and positional-scan tests. The subsequent 0.8.38
+batch added encoded readback and an RGB JP2 profile replacement check.
+Downstream OIIO/iRAW acceptance requires consumer runs.

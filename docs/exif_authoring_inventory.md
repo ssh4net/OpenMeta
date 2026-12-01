@@ -178,8 +178,8 @@ context for mandatory tags, color/Interop agreement and companion requirements.
 The current dimensions/CFA validation context does not supply that profile.
 
 Downstream OIIO/iRAW application acceptance remains on hold pending consumer
-runs. Existing JP2 and boxed JPH rewrite support is qualified by focused tests;
-real-file ICC/read-back and downstream corpus acceptance remain external gates.
+runs. The [pair specification](design/metadata_transfer_pair_spec.md#current-pair-coverage)
+records the subsequent 0.8.38 encoded JP2/JPH readback and RGB JP2 ICC check.
 This audit does not change C/Rust implementations or vendor rewrite guarantees.
 Fuzzy search remains the lowest priority.
 

@@ -1400,6 +1400,214 @@ build_minimal_jp2_file(std::span<const std::byte> metadata_boxes)
     return jp2;
 }
 
+struct TestJp2Component final {
+    uint8_t precision = 8U;
+    bool is_signed = false;
+};
+
+static constexpr std::array<TestJp2Component, 3U> kTestJp2Rgb8 {};
+
+struct TestJp2Offsets final {
+    size_t ihdr_width = SIZE_MAX;
+    size_t bpcc_first = SIZE_MAX;
+    size_t siz_rsiz = SIZE_MAX;
+    size_t soc = SIZE_MAX;
+};
+
+enum class TestJp2EarlyMarker : uint8_t {
+    None,
+    Sod,
+    Eoc,
+};
+
+struct TestJp2Options final {
+    bool jph = false;
+    bool mapped_components = false;
+    bool cap_after_sod = false;
+    bool omit_bpcc = false;
+    bool omit_jph_cap = false;
+    TestJp2EarlyMarker early_marker_before_cap = TestJp2EarlyMarker::None;
+    bool duplicate_codestream = false;
+    size_t leading_free_box_count = 0U;
+};
+
+static std::vector<std::byte>
+build_test_jp2_with_primary_raster_facts(
+    uint32_t width, uint32_t height, uint32_t x_origin, uint32_t y_origin,
+    std::span<const TestJp2Component> components, TestJp2Options options = {},
+    TestJp2Offsets* offsets = nullptr)
+{
+    if (width == 0U || height == 0U || components.empty()
+        || components.size() > 16384U
+        || width > UINT32_MAX - x_origin
+        || height > UINT32_MAX - y_origin) {
+        return {};
+    }
+    for (const TestJp2Component& component : components) {
+        if (component.precision == 0U || component.precision > 128U) {
+            return {};
+        }
+    }
+
+    std::vector<std::byte> file = {
+        std::byte { 0x00U }, std::byte { 0x00U }, std::byte { 0x00U },
+        std::byte { 0x0CU }, std::byte { 'j' }, std::byte { 'P' },
+        std::byte { ' ' }, std::byte { ' ' }, std::byte { 0x0DU },
+        std::byte { 0x0AU }, std::byte { 0x87U }, std::byte { 0x0AU },
+    };
+
+    std::vector<std::byte> ftyp;
+    const uint32_t major_brand
+        = options.jph ? openmeta::fourcc('j', 'p', 'h', ' ')
+                      : openmeta::fourcc('j', 'p', '2', ' ');
+    append_u32be(&ftyp, major_brand);
+    append_u32be(&ftyp, 0U);
+    append_u32be(&ftyp, openmeta::fourcc('j', 'p', '2', ' '));
+    if (options.jph) {
+        append_u32be(&ftyp, openmeta::fourcc('j', 'p', 'h', ' '));
+    }
+    append_jp2_box(&file, openmeta::fourcc('f', 't', 'y', 'p'), ftyp);
+    for (size_t box_index = 0U;
+         box_index < options.leading_free_box_count;
+         ++box_index) {
+        append_jp2_box(&file, openmeta::fourcc('f', 'r', 'e', 'e'),
+                       std::span<const std::byte> {});
+    }
+
+    const uint8_t first_ssiz = static_cast<uint8_t>(
+        ((components[0U].is_signed ? 0x80U : 0U)
+         | static_cast<uint8_t>(components[0U].precision - 1U)));
+    bool uniform_components = true;
+    for (size_t i = 1U; i < components.size(); ++i) {
+        const uint8_t ssiz = static_cast<uint8_t>(
+            ((components[i].is_signed ? 0x80U : 0U)
+             | static_cast<uint8_t>(components[i].precision - 1U)));
+        uniform_components = uniform_components && ssiz == first_ssiz;
+    }
+
+    std::vector<std::byte> jp2h_payload;
+    std::vector<std::byte> ihdr;
+    append_u32be(&ihdr, height);
+    append_u32be(&ihdr, width);
+    append_u16be(&ihdr, static_cast<uint16_t>(components.size()));
+    ihdr.push_back(uniform_components ? static_cast<std::byte>(first_ssiz)
+                                      : std::byte { 0xFFU });
+    ihdr.push_back(std::byte { 7U });
+    ihdr.push_back(options.jph ? std::byte { 1U } : std::byte { 0U });
+    ihdr.push_back(std::byte { 0U });
+    append_jp2_box(&jp2h_payload, openmeta::fourcc('i', 'h', 'd', 'r'), ihdr);
+    size_t bpcc_data_offset = SIZE_MAX;
+    if (!uniform_components && !options.omit_bpcc) {
+        bpcc_data_offset = jp2h_payload.size() + 8U;
+        std::vector<std::byte> bpcc;
+        for (const TestJp2Component& component : components) {
+            bpcc.push_back(static_cast<std::byte>(
+                (component.is_signed ? 0x80U : 0U)
+                | static_cast<uint8_t>(component.precision - 1U)));
+        }
+        append_jp2_box(&jp2h_payload, openmeta::fourcc('b', 'p', 'c', 'c'),
+                       bpcc);
+    }
+    if (!options.jph) {
+        const std::array<std::byte, 7U> colr = {
+            std::byte { 1U }, std::byte { 0U }, std::byte { 0U },
+            std::byte { 0U }, std::byte { 0U }, std::byte { 0U },
+            std::byte { 16U },
+        };
+        append_jp2_box(&jp2h_payload, openmeta::fourcc('c', 'o', 'l', 'r'),
+                       colr);
+    }
+    if (options.mapped_components) {
+        const std::array<std::byte, 5U> palette = {
+            std::byte { 0U }, std::byte { 1U }, std::byte { 1U },
+            std::byte { 7U }, std::byte { 0U },
+        };
+        append_jp2_box(&jp2h_payload, openmeta::fourcc('p', 'c', 'l', 'r'),
+                       palette);
+        const std::array<std::byte, 4U> component_mapping = {
+            std::byte { 0U }, std::byte { 0U }, std::byte { 1U },
+            std::byte { 0U },
+        };
+        append_jp2_box(&jp2h_payload, openmeta::fourcc('c', 'm', 'a', 'p'),
+                       component_mapping);
+    }
+    const size_t jp2h_box_start = file.size();
+    append_jp2_box(&file, openmeta::fourcc('j', 'p', '2', 'h'), jp2h_payload);
+    if (offsets) {
+        offsets->ihdr_width = jp2h_box_start + 20U;
+        if (bpcc_data_offset != SIZE_MAX) {
+            offsets->bpcc_first = jp2h_box_start + 8U + bpcc_data_offset;
+        }
+    }
+
+    std::vector<std::byte> codestream = {
+        std::byte { 0xFFU }, std::byte { 0x4FU },
+        std::byte { 0xFFU }, std::byte { 0x51U },
+    };
+    append_u16be(&codestream, static_cast<uint16_t>(
+        38U + 3U * static_cast<uint32_t>(components.size())));
+    append_u16be(&codestream, options.jph ? 0x4000U : 0U);
+    append_u32be(&codestream, width + x_origin);
+    append_u32be(&codestream, height + y_origin);
+    append_u32be(&codestream, x_origin);
+    append_u32be(&codestream, y_origin);
+    append_u32be(&codestream, width + x_origin);
+    append_u32be(&codestream, height + y_origin);
+    append_u32be(&codestream, 0U);
+    append_u32be(&codestream, 0U);
+    append_u16be(&codestream, static_cast<uint16_t>(components.size()));
+    for (const TestJp2Component& component : components) {
+        codestream.push_back(static_cast<std::byte>(
+            (component.is_signed ? 0x80U : 0U)
+            | static_cast<uint8_t>(component.precision - 1U)));
+        codestream.push_back(std::byte { 1U });
+        codestream.push_back(std::byte { 1U });
+    }
+    if (options.early_marker_before_cap == TestJp2EarlyMarker::Sod) {
+        codestream.push_back(std::byte { 0xFFU });
+        codestream.push_back(std::byte { 0x93U });
+    } else if (options.early_marker_before_cap == TestJp2EarlyMarker::Eoc) {
+        codestream.push_back(std::byte { 0xFFU });
+        codestream.push_back(std::byte { 0xD9U });
+    }
+    if (options.jph && !options.cap_after_sod && !options.omit_jph_cap) {
+        codestream.push_back(std::byte { 0xFFU });
+        codestream.push_back(std::byte { 0x50U });
+        append_u16be(&codestream, 8U);
+        append_u32be(&codestream, 0x00020000U);
+        append_u16be(&codestream, 0U);
+    }
+    codestream.push_back(std::byte { 0xFFU });
+    codestream.push_back(std::byte { 0x90U });
+    append_u16be(&codestream, 10U);
+    append_u16be(&codestream, 0U);
+    append_u32be(&codestream, 16U);
+    codestream.push_back(std::byte { 0U });
+    codestream.push_back(std::byte { 1U });
+    codestream.push_back(std::byte { 0xFFU });
+    codestream.push_back(std::byte { 0x93U });
+    if (options.jph && options.cap_after_sod && !options.omit_jph_cap) {
+        codestream.push_back(std::byte { 0xFFU });
+        codestream.push_back(std::byte { 0x50U });
+        append_u16be(&codestream, 8U);
+        append_u32be(&codestream, 0x00020000U);
+        append_u16be(&codestream, 0U);
+    }
+    codestream.push_back(std::byte { 0xFFU });
+    codestream.push_back(std::byte { 0xD9U });
+    const size_t codestream_box_start = file.size();
+    append_jp2_box(&file, openmeta::fourcc('j', 'p', '2', 'c'), codestream);
+    if (options.duplicate_codestream) {
+        append_jp2_box(&file, openmeta::fourcc('j', 'p', '2', 'c'), codestream);
+    }
+    if (offsets) {
+        const size_t codestream_start = codestream_box_start + 8U;
+        offsets->siz_rsiz = codestream_start + 6U;
+        offsets->soc = codestream_start;
+    }
+    return file;
+}
+
 static std::vector<std::byte>
 build_png_itxt_xmp_chunk_data(const char* text)
 {
@@ -50849,7 +51057,8 @@ TEST(MetadataTransferApi,
 
         const bool has_tiff_layout_claims
             = kCases[i].format != openmeta::TransferTargetFormat::Png
-              && kCases[i].format != openmeta::TransferTargetFormat::Webp;
+              && kCases[i].format != openmeta::TransferTargetFormat::Webp
+              && kCases[i].format != openmeta::TransferTargetFormat::Jp2;
         std::vector<std::byte> target_bytes;
         if (kCases[i].format == openmeta::TransferTargetFormat::Jpeg) {
             target_bytes = make_test_jpeg_with_primary_frame(320U, 240U, 3U,
@@ -50858,6 +51067,9 @@ TEST(MetadataTransferApi,
             target_bytes = make_test_tiff_with_primary_raster_facts(false,
                                                                     false, 320U,
                                                                     240U, 8U);
+        } else if (kCases[i].format == openmeta::TransferTargetFormat::Jp2) {
+            target_bytes = build_test_jp2_with_primary_raster_facts(
+                320U, 240U, 0U, 0U, kTestJp2Rgb8);
         } else if (kCases[i].format == openmeta::TransferTargetFormat::Png) {
             target_bytes = make_test_png_with_primary_raster_facts(
                 320U, 240U, 8U, 2U);
@@ -51319,7 +51531,275 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     EncodedPngAndWebpRasterPreflightRollsBackSnapshotAndFileOutputs)
+     EncodedJp2AndJphRasterFactsMatchTheStoredCodestreamComponents)
+{
+    TestJp2Offsets jp2_offsets;
+    const std::vector<std::byte> jp2
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kTestJp2Rgb8, {}, &jp2_offsets);
+    ASSERT_FALSE(jp2.empty());
+    openmeta::TransferTargetImageSpec rgb_spec
+        = make_test_transfer_target_image_spec(12U, 8U, 3U, 8U);
+    std::string message;
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, jp2, rgb_spec,
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    openmeta::TransferTargetImageSpec width_mismatch = rgb_spec;
+    width_mismatch.width = 13U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, jp2, width_mismatch,
+                  &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    openmeta::TransferTargetImageSpec depth_mismatch = rgb_spec;
+    depth_mismatch.bits_per_sample[0U] = 16U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, jp2, depth_mismatch,
+                  &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    openmeta::TransferTargetImageSpec signed_claim = rgb_spec;
+    signed_claim.sample_format[0U] = 2U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, jp2, signed_claim,
+                  &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    const std::vector<std::byte> offset_jp2
+        = build_test_jp2_with_primary_raster_facts(12U, 8U, 7U, 5U,
+                                                    kTestJp2Rgb8);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, offset_jp2, rgb_spec,
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+    openmeta::TransferTargetImageSpec reference_grid_dimensions = rgb_spec;
+    reference_grid_dimensions.width = 19U;
+    reference_grid_dimensions.height = 13U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, offset_jp2,
+                  reference_grid_dimensions, &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    std::vector<std::byte> bad_ihdr = jp2;
+    ASSERT_NE(jp2_offsets.ihdr_width, SIZE_MAX);
+    ASSERT_LT(jp2_offsets.ihdr_width + 3U, bad_ihdr.size());
+    bad_ihdr[jp2_offsets.ihdr_width + 3U] = std::byte { 13U };
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, bad_ihdr, rgb_spec,
+                  &message),
+              openmeta::TransferStatus::Malformed);
+
+    std::vector<std::byte> bad_soc = jp2;
+    ASSERT_NE(jp2_offsets.soc, SIZE_MAX);
+    ASSERT_LT(jp2_offsets.soc, bad_soc.size());
+    bad_soc[jp2_offsets.soc] = std::byte { 0U };
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, bad_soc, rgb_spec,
+                  &message),
+              openmeta::TransferStatus::Malformed);
+
+    static constexpr std::array<TestJp2Component, 3U> kMixedComponents = { {
+        { 8U, false },
+        { 12U, true },
+        { 8U, false },
+    } };
+    TestJp2Offsets mixed_offsets;
+    const std::vector<std::byte> mixed_jp2
+        = build_test_jp2_with_primary_raster_facts(12U, 8U, 0U, 0U,
+                                                    kMixedComponents, {},
+                                                    &mixed_offsets);
+    ASSERT_FALSE(mixed_jp2.empty());
+    openmeta::TransferTargetImageSpec mixed_spec = rgb_spec;
+    mixed_spec.bits_per_sample_count = 3U;
+    mixed_spec.bits_per_sample[0U] = 8U;
+    mixed_spec.bits_per_sample[1U] = 12U;
+    mixed_spec.bits_per_sample[2U] = 8U;
+    mixed_spec.sample_format_count = 3U;
+    mixed_spec.sample_format[0U] = 1U;
+    mixed_spec.sample_format[1U] = 2U;
+    mixed_spec.sample_format[2U] = 1U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, mixed_jp2, mixed_spec,
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    openmeta::TransferTargetImageSpec mixed_signedness_mismatch = mixed_spec;
+    mixed_signedness_mismatch.sample_format[1U] = 1U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, mixed_jp2,
+                  mixed_signedness_mismatch, &message),
+              openmeta::TransferStatus::InvalidArgument);
+
+    TestJp2Options missing_bpcc_options;
+    missing_bpcc_options.omit_bpcc = true;
+    std::vector<std::byte> missing_bpcc
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kMixedComponents, missing_bpcc_options);
+    ASSERT_FALSE(missing_bpcc.empty());
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, missing_bpcc,
+                  mixed_spec, &message),
+              openmeta::TransferStatus::Malformed);
+
+    std::vector<std::byte> bad_bpcc = mixed_jp2;
+    ASSERT_NE(mixed_offsets.bpcc_first, SIZE_MAX);
+    ASSERT_LT(mixed_offsets.bpcc_first, bad_bpcc.size());
+    bad_bpcc[mixed_offsets.bpcc_first] = std::byte { 8U };
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, bad_bpcc, mixed_spec,
+                  &message),
+              openmeta::TransferStatus::Malformed);
+
+    TestJp2Options mapped_options;
+    mapped_options.mapped_components = true;
+    const std::vector<std::byte> mapped_jp2
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kTestJp2Rgb8, mapped_options);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, mapped_jp2, rgb_spec,
+                  &message),
+              openmeta::TransferStatus::Unsupported);
+    openmeta::TransferTargetImageSpec dimensions_only;
+    dimensions_only.has_dimensions = true;
+    dimensions_only.width = 12U;
+    dimensions_only.height = 8U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, mapped_jp2,
+                  dimensions_only, &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    openmeta::TransferTargetImageSpec tiff_layout_claim = rgb_spec;
+    tiff_layout_claim.has_photometric_interpretation = true;
+    tiff_layout_claim.photometric_interpretation = 2U;
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, jp2, tiff_layout_claim,
+                  &message),
+              openmeta::TransferStatus::Unsupported);
+
+    TestJp2Options jph_options;
+    jph_options.jph = true;
+    const std::vector<std::byte> jph
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kTestJp2Rgb8, jph_options);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, jph, rgb_spec,
+                  &message),
+              openmeta::TransferStatus::Ok)
+        << message;
+
+    TestJp2Options jph_cap_after_sod_options;
+    jph_cap_after_sod_options.jph = true;
+    jph_cap_after_sod_options.cap_after_sod = true;
+    const std::vector<std::byte> jph_cap_after_sod
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kTestJp2Rgb8,
+            jph_cap_after_sod_options);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, jph_cap_after_sod,
+                  rgb_spec, &message),
+              openmeta::TransferStatus::Malformed);
+
+    TestJp2Options missing_jph_cap_options;
+    missing_jph_cap_options.jph = true;
+    missing_jph_cap_options.omit_jph_cap = true;
+    const std::vector<std::byte> missing_jph_cap
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kTestJp2Rgb8, missing_jph_cap_options);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, missing_jph_cap,
+                  rgb_spec, &message),
+              openmeta::TransferStatus::Malformed);
+
+    for (const TestJp2EarlyMarker early_marker : {
+             TestJp2EarlyMarker::Sod, TestJp2EarlyMarker::Eoc }) {
+        TestJp2Options early_marker_options;
+        early_marker_options.jph = true;
+        early_marker_options.early_marker_before_cap = early_marker;
+        const std::vector<std::byte> early_marker_before_cap
+            = build_test_jp2_with_primary_raster_facts(
+                12U, 8U, 0U, 0U, kTestJp2Rgb8, early_marker_options);
+        message.clear();
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      openmeta::TransferTargetFormat::Jp2,
+                      early_marker_before_cap, rgb_spec, &message),
+                  openmeta::TransferStatus::Malformed)
+            << static_cast<int>(early_marker);
+    }
+
+    TestJp2Options multiple_codestreams_options;
+    multiple_codestreams_options.duplicate_codestream = true;
+    const std::vector<std::byte> multiple_codestreams
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kTestJp2Rgb8,
+            multiple_codestreams_options);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, multiple_codestreams,
+                  rgb_spec, &message),
+              openmeta::TransferStatus::Unsupported);
+
+    TestJp2Options box_budget_options;
+    box_budget_options.leading_free_box_count = 4097U;
+    const std::vector<std::byte> over_box_budget
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kTestJp2Rgb8, box_budget_options);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, over_box_budget,
+                  rgb_spec, &message),
+              openmeta::TransferStatus::LimitExceeded);
+
+    static constexpr std::array<TestJp2Component, 1U> kThirtyNineBit = { {
+        { 39U, false },
+    } };
+    const std::vector<std::byte> thirty_nine_bit_jp2
+        = build_test_jp2_with_primary_raster_facts(
+            12U, 8U, 0U, 0U, kThirtyNineBit);
+    const openmeta::TransferTargetImageSpec thirty_nine_bit_spec
+        = make_test_transfer_target_image_spec(12U, 8U, 1U, 39U);
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, thirty_nine_bit_jp2,
+                  thirty_nine_bit_spec, &message),
+              openmeta::TransferStatus::Malformed);
+
+    std::vector<std::byte> unsupported_profile = jp2;
+    ASSERT_NE(jp2_offsets.siz_rsiz, SIZE_MAX);
+    ASSERT_LT(jp2_offsets.siz_rsiz + 1U, unsupported_profile.size());
+    unsupported_profile[jp2_offsets.siz_rsiz] = std::byte { 0x40U };
+    unsupported_profile[jp2_offsets.siz_rsiz + 1U] = std::byte { 0U };
+    message.clear();
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  openmeta::TransferTargetFormat::Jp2, unsupported_profile,
+                  rgb_spec, &message),
+              openmeta::TransferStatus::Unsupported);
+}
+
+TEST(MetadataTransferApi,
+     EncodedStillImageRasterPreflightRollsBackSnapshotAndFileOutputs)
 {
     openmeta::MetaStore source_store;
     const openmeta::BlockId source_block
@@ -51353,18 +51833,25 @@ TEST(MetadataTransferApi,
     static constexpr Case kCases[] = {
         { openmeta::TransferTargetFormat::Png, ".png", 3U },
         { openmeta::TransferTargetFormat::Webp, ".webp", 3U },
+        { openmeta::TransferTargetFormat::Jp2, ".jp2", 3U },
     };
 
     for (size_t case_index = 0U; case_index < std::size(kCases);
          ++case_index) {
         SCOPED_TRACE(static_cast<int>(kCases[case_index].format));
 
-        const std::vector<std::byte> target_bytes
-            = kCases[case_index].format == openmeta::TransferTargetFormat::Png
-                  ? make_test_png_with_primary_raster_facts(12U, 8U, 8U, 2U)
-                  : make_test_webp_with_frame(
-                        openmeta::fourcc('V', 'P', '8', ' '), 12U, 8U, true,
-                        12U, 8U);
+        std::vector<std::byte> target_bytes;
+        if (kCases[case_index].format == openmeta::TransferTargetFormat::Png) {
+            target_bytes = make_test_png_with_primary_raster_facts(
+                12U, 8U, 8U, 2U);
+        } else if (kCases[case_index].format
+                   == openmeta::TransferTargetFormat::Webp) {
+            target_bytes = make_test_webp_with_frame(
+                openmeta::fourcc('V', 'P', '8', ' '), 12U, 8U, true, 12U, 8U);
+        } else {
+            target_bytes = build_test_jp2_with_primary_raster_facts(
+                12U, 8U, 0U, 0U, kTestJp2Rgb8);
+        }
         ASSERT_FALSE(target_bytes.empty());
         const std::string target_path
             = unique_temp_path(kCases[case_index].extension);

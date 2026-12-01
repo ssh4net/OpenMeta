@@ -2550,10 +2550,17 @@ JP2 and JPH Qualification Boundary
 The existing JP2 writer path accepts boxed JPH brands, replaces selected
 Exif/XML carriers, preserves unknown UUID boxes and the codestream, and updates
 an existing ``jp2h/colr`` child without synthesizing ``jp2h``. Focused tests
-cover ordinary and extended boxes, terminal zero-length boxes, positional
-scans that skip codestream bytes, and both ``jp2`` and ``jph`` brands.
-Real-file ICC/read-back and OIIO/iRAW consumer acceptance remain external
-qualification gates.
+cover ordinary and extended boxes, terminal zero-length boxes, and positional
+scans that skip codestream payloads.
+
+In 0.8.38, ExifTool read capture fields from all 126 NEF, ARW and DNG
+metadata transfers to boxed JP2 and JPH targets. OpenJPEG and OpenJPH
+confirmed that the edits preserved the decoded samples. The cases include
+lossless and lossy 8-, 10- and 12-bit grayscale, 8-bit RGB JP2 and a
+separate 8-bit RGB JPH reference. A separate RGB JP2 check exercises the
+replacement of a selected output ICC in ``colr``. The rendered transfer tests
+retain the target's existing color. OIIO and iRAW have separate consumer
+acceptance requirements.
 
 Capture and lens lifecycle (0.7.1)
 ----------------------------------

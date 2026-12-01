@@ -149,9 +149,9 @@ The other twenty unrouted Table 6 fields describe raster/color/layout facts and
 need host/encoder authority. Full mandatory-tag and color/Interop validation
 requires file/container/version context beyond today's dimensions/CFA context.
 
-Downstream OIIO/iRAW acceptance stays on hold pending consumer runs. Existing
-JP2 and boxed JPH rewrite support is covered by focused tests; real-file
-ICC/read-back remains external qualification. C/Rust and vendor rewrite
+Downstream OIIO/iRAW acceptance stays on hold pending consumer runs.
+The :doc:`translation` guide records the subsequent 0.8.38 encoded JP2/JPH
+readback and RGB JP2 ICC check. C/Rust and vendor rewrite
 guarantees are unchanged. Fuzzy search remains lowest priority.
 
 .. _EXIF 3.0, corrected 2024 edition: https://www.cipa.jp/std/documents/download_e.html?CIPA_DC-008-2024-E=

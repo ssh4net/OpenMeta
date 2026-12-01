@@ -20,6 +20,7 @@
 #include "openmeta/exif_tag_names.h"
 #include "openmeta/exif_tiff_decode.h"
 #include "openmeta/exif_tiff_serialize.h"
+#include "openmeta/icc_decode.h"
 #include "openmeta/icc_serialize.h"
 #include "openmeta/interop_export.h"
 #include "openmeta/jumbf_decode.h"
@@ -44,6 +45,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <bitset>
 #include <cctype>
 #include <cstddef>
@@ -7755,7 +7757,8 @@ namespace {
         bool dirty_supported_gps_only       = false,
         bool include_gps_version_for_update = false,
         bool skip_clean_dng_version         = false,
-        const TransferTargetFormat* rendered_target = nullptr) noexcept
+        const TransferTargetFormat* rendered_target = nullptr,
+        bool suppress_ifd0_icc_tag = false) noexcept
     {
         ExifPackBuild out;
 
@@ -7792,6 +7795,11 @@ namespace {
             }
 
             const uint16_t tag = e.key.data.exif_tag.tag;
+            if (suppress_ifd0_icc_tag
+                && ifd_ref.slot == ExifIfdSlot::Ifd0 && tag == 34675U) {
+                out.source_count -= 1U;
+                continue;
+            }
             if (rendered_target && (ifd_ref.is_page || ifd_ref.is_subifd)) {
                 out.source_count -= 1U;
                 continue;
@@ -8592,8 +8600,8 @@ namespace {
             return false;
         }
         out_profile->clear();
-        const IccProfileSerializeResult measured = serialize_icc_profile(store,
-                                                                         {});
+        const IccProfileSerializeResult measured
+            = serialize_icc_profile(store, {});
         if (measured.status != IccProfileSerializeStatus::OutputTruncated
             || measured.needed == 0U
             || measured.needed > out_profile->max_size()) {
@@ -8811,6 +8819,142 @@ namespace {
 
         std::stable_sort(tags.begin(), tags.end(), IccTagItemLess {});
         return build_icc_profile_bytes_from_items(headers, tags, out_profile);
+    }
+
+    // Compare the unsigned scalars, arrays and byte strings emitted by the
+    // ICC decoder. A differently typed authoring value takes the writer path.
+    static bool same_decoded_icc_value(const MetaStore& source,
+                                       const MetaValue& expected,
+                                       const MetaStore& selected,
+                                       const MetaValue& actual) noexcept
+    {
+        if (expected.kind != actual.kind || expected.count != actual.count
+            || expected.elem_type != actual.elem_type
+            || expected.text_encoding != actual.text_encoding) {
+            return false;
+        }
+        if (expected.kind == MetaValueKind::Scalar) {
+            return (expected.elem_type == MetaElementType::U32
+                    || expected.elem_type == MetaElementType::U64)
+                   && expected.data.u64 == actual.data.u64;
+        }
+        if (expected.kind != MetaValueKind::Array
+            && expected.kind != MetaValueKind::Bytes) {
+            return false;
+        }
+        const auto left  = source.arena().span(expected.data.span);
+        const auto right = selected.arena().span(actual.data.span);
+        return left.size() == expected.data.span.size
+               && right.size() == actual.data.span.size
+               && std::equal(left.begin(), left.end(), right.begin(),
+                             right.end());
+    }
+
+    static bool clean_native_ifd0_icc_matches_typed_entries(
+        const MetaStore& store,
+        std::span<const std::byte>* out_profile) noexcept
+    {
+        static constexpr EntryFlags kUncleanIccFlags = EntryFlags::Dirty
+                                                       | EntryFlags::Deleted
+                                                       | EntryFlags::Truncated
+                                                       | EntryFlags::Unreadable;
+        if (!out_profile) {
+            return false;
+        }
+        *out_profile = {};
+
+        const Entry* native_icc_entry   = nullptr;
+        uint32_t native_icc_entry_count = 0U;
+        size_t typed_entry_count        = 0U;
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind == MetaKeyKind::ExifTag
+                && entry.key.data.exif_tag.tag == 34675U) {
+                if (arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                    == "ifd0") {
+                    native_icc_entry = &entry;
+                    native_icc_entry_count += 1U;
+                }
+            }
+            if (entry.key.kind == MetaKeyKind::IccHeaderField
+                || entry.key.kind == MetaKeyKind::IccTag) {
+                ++typed_entry_count;
+                if (any(entry.flags, kUncleanIccFlags)) {
+                    return false;
+                }
+            }
+        }
+
+        if (native_icc_entry_count != 1U || !native_icc_entry
+            || any(native_icc_entry->flags, kUncleanIccFlags)
+            || native_icc_entry->origin.wire_type.family != WireFamily::Tiff
+            || native_icc_entry->origin.wire_type.code != 7U
+            || native_icc_entry->value.kind != MetaValueKind::Bytes) {
+            return false;
+        }
+
+        const std::span<const std::byte> source_profile = store.arena().span(
+            native_icc_entry->value.data.span);
+        const IccProfileSerializeOptions profile_options {};
+        if (source_profile.size() < 132U
+            || static_cast<uint64_t>(source_profile.size())
+                   > profile_options.max_output_bytes
+            || native_icc_entry->value.count != source_profile.size()
+            || native_icc_entry->origin.wire_count != source_profile.size()) {
+            return false;
+        }
+
+        uint32_t declared_size = 0U;
+        if (!read_u32be(source_profile, 0U, &declared_size)
+            || declared_size != source_profile.size()) {
+            return false;
+        }
+        if (!std::all_of(source_profile.begin() + 100U,
+                         source_profile.begin() + 128U, [](std::byte value) {
+                             return value == std::byte { 0U };
+                         })) {
+            return false;
+        }
+
+        MetaStore decoded_source_profile;
+        const IccDecodeResult decoded
+            = decode_icc_profile(source_profile, decoded_source_profile);
+        if (decoded.status != IccDecodeStatus::Ok) {
+            return false;
+        }
+        decoded_source_profile.finalize();
+
+        if (serialize_icc_profile(decoded_source_profile, {}).status
+            != IccProfileSerializeStatus::OutputTruncated) {
+            return false;
+        }
+        // A TIFF block scan and its embedded-container decode can expose
+        // the same fields twice. Require every selected copy to agree and
+        // account for all selected keys before borrowing the original bytes.
+        size_t matched = 0U;
+        for (const Entry& field : decoded_source_profile.entries()) {
+            const MetaKeyView key
+                = field.key.kind == MetaKeyKind::IccHeaderField
+                      ? make_icc_header_field_key_view(
+                            field.key.data.icc_header_field.offset)
+                      : make_icc_tag_key_view(field.key.data.icc_tag.signature);
+            const auto selected = store.find_all(key);
+            if (selected.empty()) {
+                return false;
+            }
+            for (EntryId id : selected) {
+                if (!same_decoded_icc_value(decoded_source_profile, field.value,
+                                            store, store.entry(id).value)) {
+                    return false;
+                }
+            }
+            matched += selected.size();
+        }
+        if (matched != typed_entry_count) {
+            return false;
+        }
+
+        *out_profile = source_profile;
+        return true;
     }
 
     static bool value_to_raw_bytes(const MetaStore& store, const MetaValue& v,
@@ -9582,6 +9726,11 @@ namespace {
         std::array<uint64_t, kTransferTargetImageSpecMaxSamples> values {};
         bool present = false;
     };
+
+    static TransferStatus
+    validate_jp2_raster_facts(std::span<const std::byte> input,
+                              const TransferTargetImageSpec& spec,
+                              std::string* message) noexcept;
 
     static bool jpeg_sof_marker(uint8_t marker) noexcept
     {
@@ -10526,7 +10675,8 @@ namespace {
         }
         if (target == TransferTargetFormat::Tiff
             || target == TransferTargetFormat::Png
-            || target == TransferTargetFormat::Webp) {
+            || target == TransferTargetFormat::Webp
+            || target == TransferTargetFormat::Jp2) {
             return spec.has_dimensions || spec.has_samples_per_pixel
                    || spec.bits_per_sample_count > 0U
                    || spec.sample_format_count > 0U
@@ -10623,6 +10773,9 @@ namespace {
                 return TransferStatus::InvalidArgument;
             }
             return TransferStatus::Ok;
+        }
+        if (target == TransferTargetFormat::Jp2) {
+            return validate_jp2_raster_facts(input, spec, out_message);
         }
         if (target == TransferTargetFormat::Jpeg) {
             EncodedJpegRasterFacts actual;
@@ -15777,7 +15930,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             has_dirty_tiff_native_gps_update(store), skip_clean_dng_version,
             transfer_safety_mode_is_rendered(effective_profile.safety)
                 ? &request.target_format
-                : nullptr);
+                : nullptr,
+            request.target_format == TransferTargetFormat::Jp2);
         if (exif_build.produced && !exif_build.tiff_payload.empty()) {
             const uint32_t block_index = static_cast<uint32_t>(
                 bundle.blocks.size());
@@ -16088,15 +16242,25 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         } else if (request.target_format == TransferTargetFormat::Jp2) {
             std::vector<std::byte> icc_profile;
             uint32_t skipped_icc = 0U;
-            if (build_icc_profile_bytes(prepared_store, dirty_icc_input,
-                                        &icc_profile, &skipped_icc)
+            std::span<const std::byte> icc_profile_view;
+            // Prefer an exact source carrier only after its decoded metadata
+            // has been shown to match the clean typed profile.
+            const bool use_native_profile
+                = !dirty_icc_input
+                  && clean_native_ifd0_icc_matches_typed_entries(
+                      prepared_store, &icc_profile_view);
+            if (!use_native_profile
+                && build_icc_profile_bytes(prepared_store, dirty_icc_input,
+                                           &icc_profile, &skipped_icc)
                 && !icc_profile.empty()) {
+                icc_profile_view = std::span<const std::byte>(
+                    icc_profile.data(), icc_profile.size());
+            }
+            if (!icc_profile_view.empty()) {
                 PreparedTransferBlock b;
                 std::string err;
-                if (!build_jp2_colr_icc_payload(
-                        std::span<const std::byte>(icc_profile.data(),
-                                                   icc_profile.size()),
-                        &b.payload, &err)) {
+                if (!build_jp2_colr_icc_payload(icc_profile_view, &b.payload,
+                                                &err)) {
                     requested_present_but_unpacked = true;
                     if (r.code == PrepareTransferCode::None) {
                         r.code = PrepareTransferCode::IccPackFailed;
@@ -31978,6 +32142,397 @@ namespace {
         return true;
     }
 
+    struct Jp2RasterHeaders final {
+        std::span<const std::byte> ihdr;
+        std::span<const std::byte> bpcc;
+        std::span<const std::byte> codestream;
+        bool mapped_components = false;
+        bool jph               = false;
+    };
+
+    static TransferStatus jp2_fact_error(TransferStatus status,
+                                         const char* reason,
+                                         std::string* message) noexcept
+    {
+        if (message) {
+            *message = reason;
+        }
+        return status;
+    }
+
+    static constexpr size_t kMaxJp2FactItems = 4096U;
+
+    static TransferStatus
+    read_jp2_raster_header(std::span<const std::byte> header,
+                           Jp2RasterHeaders* facts,
+                           std::string* message) noexcept
+    {
+        bool has_colr    = false;
+        bool has_bpcc    = false;
+        bool has_palette = false;
+        size_t count     = 0;
+        for (uint64_t pos = 0; pos < header.size();) {
+            if (++count > kMaxJp2FactItems) {
+                return jp2_fact_error(TransferStatus::LimitExceeded,
+                                      "JP2 header has too many boxes", message);
+            }
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(header, pos, header.size(), &box)) {
+                return jp2_fact_error(TransferStatus::Malformed,
+                                      "invalid JP2 header child box", message);
+            }
+            const auto payload = header.subspan(
+                static_cast<size_t>(pos + box.header_size),
+                static_cast<size_t>(box.size - box.header_size));
+            if (box.type == fourcc('i', 'h', 'd', 'r')) {
+                if (pos != 0 || payload.size() != 14U
+                    || payload[11] != std::byte { 7 }
+                    || payload[12] > std::byte { 1 }
+                    || payload[13] > std::byte { 1 }) {
+                    return jp2_fact_error(TransferStatus::Malformed,
+                                          "invalid JP2 image header", message);
+                }
+                facts->ihdr = payload;
+            } else if (box.type == fourcc('b', 'p', 'c', 'c')) {
+                if (has_bpcc || payload.empty()) {
+                    return jp2_fact_error(TransferStatus::Malformed,
+                                          "invalid or duplicate JP2 bpcc",
+                                          message);
+                }
+                has_bpcc    = true;
+                facts->bpcc = payload;
+            } else if (box.type == fourcc('c', 'o', 'l', 'r')) {
+                if (payload.size() < 3U) {
+                    return jp2_fact_error(TransferStatus::Malformed,
+                                          "truncated JP2 colour specification",
+                                          message);
+                }
+                has_colr = true;
+            } else if (box.type == fourcc('c', 'm', 'a', 'p')) {
+                facts->mapped_components = true;
+            } else if (box.type == fourcc('p', 'c', 'l', 'r')) {
+                has_palette = true;
+            }
+            pos += box.size;
+        }
+        if (facts->ihdr.empty()
+            || (has_bpcc != (facts->ihdr[10] == std::byte { 0xff }))
+            || (has_palette && !facts->mapped_components)
+            || (!has_colr
+                && (!facts->jph || facts->ihdr[12] != std::byte { 1 }))) {
+            return jp2_fact_error(
+                TransferStatus::Malformed,
+                "missing or inconsistent boxed image header fields", message);
+        }
+        return TransferStatus::Ok;
+    }
+
+    static TransferStatus read_jp2_raster_boxes(std::span<const std::byte> input,
+                                                Jp2RasterHeaders* facts,
+                                                std::string* message) noexcept
+    {
+        constexpr uint32_t jp2_brand = fourcc('j', 'p', '2', ' ');
+        constexpr uint32_t jph_brand = fourcc('j', 'p', 'h', ' ');
+        size_t count                 = 0;
+        for (uint64_t pos = 0; pos < input.size();) {
+            if (++count > kMaxJp2FactItems) {
+                return jp2_fact_error(TransferStatus::LimitExceeded,
+                                      "too many JP2 top-level boxes", message);
+            }
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(input, pos, input.size(), &box)) {
+                return jp2_fact_error(TransferStatus::Malformed,
+                                      "invalid boxed JP2 target", message);
+            }
+            const auto payload
+                = input.subspan(static_cast<size_t>(pos + box.header_size),
+                                static_cast<size_t>(box.size - box.header_size));
+            if (count == 1U) {
+                uint32_t magic = 0;
+                if (box.type != fourcc('j', 'P', ' ', ' ') || box.size != 12U
+                    || !read_u32be(payload, 0, &magic)
+                    || magic != 0x0d0a870aU) {
+                    return jp2_fact_error(TransferStatus::Malformed,
+                                          "invalid JPEG 2000 signature box",
+                                          message);
+                }
+            } else if (count == 2U) {
+                uint32_t brand = 0, version = 0;
+                if (box.type != fourcc('f', 't', 'y', 'p')
+                    || payload.size() < 12U || payload.size() % 4U != 0U) {
+                    return jp2_fact_error(TransferStatus::Malformed,
+                                          "invalid JPEG 2000 file type box",
+                                          message);
+                }
+                read_u32be(payload, 0, &brand);
+                read_u32be(payload, 4, &version);
+                if ((brand != jp2_brand && brand != jph_brand)
+                    || version != 0U) {
+                    return jp2_fact_error(
+                        TransferStatus::Unsupported,
+                        "unsupported JPEG 2000 brand or version", message);
+                }
+                if ((payload.size() - 8U) / 4U > 64U) {
+                    return jp2_fact_error(
+                        TransferStatus::LimitExceeded,
+                        "too many JPEG 2000 compatibility brands", message);
+                }
+                bool compatible = false;
+                for (size_t i = 8U; i < payload.size(); i += 4U) {
+                    uint32_t entry = 0;
+                    read_u32be(payload, i, &entry);
+                    if (entry == brand) {
+                        compatible = true;
+                        break;
+                    }
+                }
+                if (!compatible) {
+                    return jp2_fact_error(
+                        TransferStatus::Malformed,
+                        "missing JPEG 2000 compatibility brand", message);
+                }
+                facts->jph = brand == jph_brand;
+            } else if (box.type == fourcc('j', 'p', '2', 'h')) {
+                if (!facts->ihdr.empty()) {
+                    return jp2_fact_error(TransferStatus::Malformed,
+                                          "duplicate JP2 image header",
+                                          message);
+                }
+                const TransferStatus status
+                    = read_jp2_raster_header(payload, facts, message);
+                if (status != TransferStatus::Ok) {
+                    return status;
+                }
+            } else if (box.type == fourcc('j', 'p', '2', 'c')) {
+                if (!facts->codestream.empty()) {
+                    return jp2_fact_error(
+                        TransferStatus::Unsupported,
+                        "JP2 raster preflight requires a single codestream",
+                        message);
+                }
+                if (facts->ihdr.empty() || payload.empty()) {
+                    return jp2_fact_error(
+                        TransferStatus::Malformed,
+                        "missing JP2 image header or codestream", message);
+                }
+                facts->codestream = payload;
+            } else if (box.type == fourcc('f', 't', 'y', 'p')
+                       || box.type == fourcc('j', 'P', ' ', ' ')) {
+                return jp2_fact_error(
+                    TransferStatus::Malformed,
+                    "duplicate JPEG 2000 signature or file type", message);
+            }
+            pos += box.size;
+        }
+        if (facts->codestream.empty()) {
+            return jp2_fact_error(TransferStatus::Malformed,
+                                  "missing JP2 image codestream", message);
+        }
+        return TransferStatus::Ok;
+    }
+
+    static TransferStatus
+    check_jp2_codestream_profile(std::span<const std::byte> stream, size_t pos,
+                                 bool jph, uint16_t rsiz,
+                                 std::string* message) noexcept
+    {
+        bool has_cap   = false;
+        bool ht        = false;
+        size_t scanned = 0;
+        while (pos < stream.size()) {
+            if (stream[pos] != std::byte { 0xff }) {
+                break;
+            }
+            do {
+                if (++scanned > kMaxJp2FactItems) {
+                    return jp2_fact_error(
+                        TransferStatus::LimitExceeded,
+                        "JP2 main-header marker scan limit exceeded", message);
+                }
+                ++pos;
+            } while (pos < stream.size() && stream[pos] == std::byte { 0xff });
+            if (stream.size() - pos < 3U) {
+                break;
+            }
+            const uint8_t marker = std::to_integer<uint8_t>(stream[pos++]);
+            if (marker == 0x00U || marker == 0x4fU || marker == 0x51U
+                || marker == 0x92U || marker == 0x93U || marker == 0xd9U) {
+                break;
+            }
+            if (marker >= 0x30U && marker <= 0x3fU) {
+                continue;
+            }
+            const uint16_t size = read_u16be(stream, pos);
+            if (size < 2U || size > stream.size() - pos) {
+                break;
+            }
+            if (marker == 0x90U) {  // SOT ends the main header.
+                if (size != 10U) {
+                    break;
+                }
+                const bool extended = (rsiz & 0x4000U) != 0U;
+                if (jph != ht || (ht && !extended)) {
+                    return jp2_fact_error(
+                        TransferStatus::Malformed,
+                        "JPEG 2000 brand and codestream capabilities disagree",
+                        message);
+                }
+                if ((rsiz & 0x8000U) != 0U || (!jph && (extended || has_cap))) {
+                    return jp2_fact_error(
+                        TransferStatus::Unsupported,
+                        "unsupported JPEG 2000 codestream capabilities",
+                        message);
+                }
+                return TransferStatus::Ok;
+            }
+            if (marker
+                == 0x50U) {  // CAP contains one 16-bit word for each set Pcap bit.
+                uint32_t pcap = 0;
+                if (has_cap || size < 8U || !read_u32be(stream, pos + 2U, &pcap)
+                    || pcap == 0U || size != 6 + 2 * std::popcount(pcap)) {
+                    break;
+                }
+                has_cap = true;
+                ht      = (pcap & 0x00020000U) != 0U;
+            }
+            pos += size;
+        }
+        return jp2_fact_error(TransferStatus::Malformed,
+                              "invalid JPEG 2000 codestream main header",
+                              message);
+    }
+
+    static TransferStatus
+    validate_jp2_raster_facts(std::span<const std::byte> input,
+                              const TransferTargetImageSpec& spec,
+                              std::string* message) noexcept
+    {
+        if (spec.has_photometric_interpretation || spec.has_planar_configuration
+            || spec.has_compression) {
+            return jp2_fact_error(
+                TransferStatus::Unsupported,
+                "TIFF-specific layout claims are unsupported for JP2/JPH",
+                message);
+        }
+        Jp2RasterHeaders headers;
+        const TransferStatus status = read_jp2_raster_boxes(input, &headers,
+                                                            message);
+        if (status != TransferStatus::Ok) {
+            return status;
+        }
+        const auto stream = headers.codestream;
+        uint32_t prefix   = 0;
+        if (stream.size() < 42U || !read_u32be(stream, 0, &prefix)
+            || prefix != 0xff4fff51U) {
+            return jp2_fact_error(TransferStatus::Malformed,
+                                  "missing JPEG 2000 SOC/SIZ markers", message);
+        }
+        const uint16_t size       = read_u16be(stream, 4);
+        const uint16_t components = read_u16be(stream, 40);
+        if (components == 0U || components > 16384U
+            || size != 38U + 3U * components || size > stream.size() - 4U
+            || components != read_u16be(headers.ihdr, 8)
+            || (!headers.bpcc.empty() && headers.bpcc.size() != components)) {
+            return jp2_fact_error(TransferStatus::Malformed,
+                                  "inconsistent JPEG 2000 SIZ component table",
+                                  message);
+        }
+
+        uint32_t width = 0, height = 0;
+        read_u32be(headers.ihdr, 4, &width);
+        read_u32be(headers.ihdr, 0, &height);
+        for (size_t axis = 0; axis < 2; ++axis) {
+            const size_t off = 4U * axis;
+            uint32_t end = 0, origin = 0, tile = 0, tile_origin = 0;
+            read_u32be(stream, 8U + off, &end);
+            read_u32be(stream, 16U + off, &origin);
+            read_u32be(stream, 24U + off, &tile);
+            read_u32be(stream, 32U + off, &tile_origin);
+            if (end <= origin || tile_origin > origin
+                || tile <= origin - tile_origin
+                || end - origin != (axis == 0 ? width : height)) {
+                return jp2_fact_error(
+                    TransferStatus::Malformed,
+                    "JP2 image header and SIZ grid dimensions disagree",
+                    message);
+            }
+        }
+        const bool declares_components = spec.has_samples_per_pixel
+                                         || spec.bits_per_sample_count
+                                         || spec.sample_format_count;
+        bool precision_matches    = true;
+        bool signedness_matches   = true;
+        const bool depth_count_ok = spec.bits_per_sample_count == components
+                                    || (spec.bits_per_sample_count == 1
+                                        && spec.has_samples_per_pixel);
+        const bool format_count_ok = spec.sample_format_count == components
+                                     || (spec.sample_format_count == 1
+                                         && spec.has_samples_per_pixel);
+        for (size_t i = 0; i < components; ++i) {
+            const size_t off          = 42U + 3U * i;
+            const std::byte component = stream[off];
+            const uint8_t ssiz        = std::to_integer<uint8_t>(component);
+            const unsigned depth      = (ssiz & 0x7fU) + 1U;
+            if (depth > 38U || stream[off + 1] == std::byte { 0 }
+                || stream[off + 2] == std::byte { 0 }
+                || component
+                       != (headers.bpcc.empty() ? headers.ihdr[10]
+                                                : headers.bpcc[i])) {
+                return jp2_fact_error(
+                    TransferStatus::Malformed,
+                    "JP2 component precision, sign, or sampling disagrees with SIZ",
+                    message);
+            }
+            if (spec.bits_per_sample_count != 0) {
+                precision_matches
+                    &= depth_count_ok
+                       && spec.bits_per_sample[spec.bits_per_sample_count == 1
+                                                   ? 0
+                                                   : i]
+                              == depth;
+            }
+            if (spec.sample_format_count != 0) {
+                signedness_matches
+                    &= format_count_ok
+                       && spec.sample_format[spec.sample_format_count == 1 ? 0
+                                                                           : i]
+                              == ((ssiz & 0x80U) ? 2U : 1U);
+            }
+        }
+        const TransferStatus profile
+            = check_jp2_codestream_profile(stream, 4U + size, headers.jph,
+                                           read_u16be(stream, 6), message);
+        if (profile != TransferStatus::Ok) {
+            return profile;
+        }
+        if (spec.has_dimensions
+            && (width != spec.width || height != spec.height)) {
+            return jp2_fact_error(
+                TransferStatus::InvalidArgument,
+                "target dimensions conflict with JP2/JPH codestream", message);
+        }
+        if (headers.mapped_components && declares_components) {
+            return jp2_fact_error(
+                TransferStatus::Unsupported,
+                "JP2 channel mapping is outside the component validation profile",
+                message);
+        }
+        if (spec.has_samples_per_pixel
+            && spec.samples_per_pixel != components) {
+            return jp2_fact_error(
+                TransferStatus::InvalidArgument,
+                "target sample count conflicts with JP2/JPH codestream",
+                message);
+        }
+        if (!precision_matches || !signedness_matches) {
+            return jp2_fact_error(
+                TransferStatus::InvalidArgument,
+                "target sample precision or signedness conflicts with JP2/JPH codestream",
+                message);
+        }
+        return TransferStatus::Ok;
+    }
+
     static Jp2RewriteFamily
     classify_source_jp2_rewrite_family(const TransferBmffBox& box) noexcept
     {
@@ -43919,10 +44474,11 @@ validate_transfer_target_image_spec_for_edit(
     if (target != TransferTargetFormat::Jpeg
         && target != TransferTargetFormat::Tiff
         && target != TransferTargetFormat::Png
-        && target != TransferTargetFormat::Webp) {
+        && target != TransferTargetFormat::Webp
+        && target != TransferTargetFormat::Jp2) {
         if (out_message) {
             *out_message
-                = "encoded target fact validation supports JPEG, TIFF, PNG, and WebP";
+                = "encoded target fact validation supports JPEG, TIFF, PNG, WebP, and JP2/JPH";
         }
         return TransferStatus::Unsupported;
     }
