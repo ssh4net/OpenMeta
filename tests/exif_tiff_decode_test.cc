@@ -2196,6 +2196,7 @@ TEST(SimpleMetaRead, DecodesRafPreviewJpegExif)
               "2024:01:01 00:00:00");
 }
 
+#if !defined(OPENMETA_TEST_SHARED)
 TEST(SimpleMetaRead, LegacyRafHeaderStopsAtDeclaredPreview)
 {
     std::vector<std::byte> raf;
@@ -2244,6 +2245,7 @@ TEST(SimpleMetaRead, LegacyRafHeaderStopsAtDeclaredPreview)
         ASSERT_EQ(store->find_all(exif_key("raf_0", 0x0100U)).size(), 1U);
     }
 }
+#endif
 
 TEST(SimpleMetaRead, DecodesRafNativeDirectory)
 {

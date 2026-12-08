@@ -121,6 +121,7 @@ namespace {
         return tiff;
     }
 
+#if !defined(OPENMETA_TEST_SHARED)
     static std::vector<std::byte>
     make_note_with_valid_second_entry(bool little_endian)
     {
@@ -171,6 +172,7 @@ namespace {
         write_u16(&note, 30U, 64U, little_endian);
         return note;
     }
+#endif
 
     static MetaKeyView canon_key(std::string_view ifd, uint16_t tag) noexcept
     {
@@ -210,6 +212,7 @@ namespace {
         return true;
     }
 
+#if !defined(OPENMETA_TEST_SHARED)
     static void expect_no_extent_recovery(const TiffConfig& cfg,
                                           std::span<const std::byte> maker_note,
                                           uint64_t maker_note_off,
@@ -223,6 +226,7 @@ namespace {
         EXPECT_EQ(effective_count, 0xa55aU);
         EXPECT_EQ(ifd_bytes, 0x123456789abcdef0ULL);
     }
+#endif
 
     static void expect_camera_settings(const MetaStore& store,
                                        std::span<const uint16_t> expected)
@@ -331,6 +335,7 @@ namespace {
         }
     }
 
+#if !defined(OPENMETA_TEST_SHARED)
     TEST(CanonDirectoryExtent,
          ExtentRepairRequiresExactSelfSizedSingleRowOvercount)
     {
@@ -432,6 +437,7 @@ namespace {
         expect_no_extent_recovery(cfg, unsupported_prior_type, kMakerNoteOffset,
                                   3U);
     }
+#endif
 
 }  // namespace
 }  // namespace openmeta

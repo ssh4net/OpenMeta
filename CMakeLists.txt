@@ -1048,7 +1048,6 @@ if(OPENMETA_BUILD_TESTS)
     tests/iptc_iim_decode_test.cc
     tests/iptc_iim_serialize_test.cc
     tests/iptc_iim_serialize_transfer_test.cc
-    tests/jpeg_photoshop_irb_test.cc
     tests/jpeg_iptc_resource_edit_test.cc
     tests/jpeg_iptc_c2pa_test.cc
     tests/interop_export_test.cc
@@ -1059,7 +1058,6 @@ if(OPENMETA_BUILD_TESTS)
     tests/canon_table_resolution_test.cc
     tests/canon_directory_extent_test.cc
     tests/nikon_raw_gap_test.cc
-    tests/nikon_capture_decode_test.cc
     tests/metadata_capabilities_test.cc
     tests/metadata_concepts_test.cc
     tests/metadata_authoring_serialize_test.cc
@@ -1085,9 +1083,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_companion_scope_test.cc
     tests/metadata_transfer_api_test.cc
     tests/prepared_transfer_handoff_test.cc
-    tests/ciff_raw_gap_test.cc
     tests/sony_raw_gap_test.cc
-    tests/raf_private_metadata_test.cc
     tests/minolta_a100_gap_test.cc
     tests/mrw_decode_test.cc
     tests/flir_fff_decode_test.cc
@@ -1112,17 +1108,30 @@ if(OPENMETA_BUILD_TESTS)
     tests/xmp_decode_test.cc
     tests/xmp_dump_test.cc
   )
-  if(OPENMETA_BUILD_SHARED)
+  if(OPENMETA_LIB_TARGET STREQUAL "openmeta_shared")
     # This test probes a private formatter. Static linkage can resolve it from
     # the archive, but a shared library correctly keeps the implementation
     # hidden, so compile the test-only copy into the test executable.
     target_sources(openmeta_tests PRIVATE
       src/openmeta/interop_value_format_internal.cc)
-  endif()
-  if(NOT OPENMETA_BUILD_SHARED)
-    # Direct private-model probes need static linkage. Public lifecycle and I/O
-    # tests still run against shared builds without exporting private symbols.
-    target_sources(openmeta_tests PRIVATE tests/xmp_structure_test.cc)
+    # These mixed suites include direct private probes. Keep their public tests
+    # linked to the shared library while excluding only those probes.
+    set_source_files_properties(
+      tests/icc_serialize_test.cc
+      tests/exif_tiff_decode_test.cc
+      tests/canon_directory_extent_test.cc
+      tests/sony_raw_gap_test.cc
+      tests/mrw_decode_test.cc
+      PROPERTIES COMPILE_DEFINITIONS OPENMETA_TEST_SHARED=1)
+  else()
+    # Direct private-model probes need static linkage. Shared consumers are
+    # exercised by the install gate registered above.
+    target_sources(openmeta_tests PRIVATE
+      tests/ciff_raw_gap_test.cc
+      tests/jpeg_photoshop_irb_test.cc
+      tests/nikon_capture_decode_test.cc
+      tests/raf_private_metadata_test.cc
+      tests/xmp_structure_test.cc)
   endif()
   target_link_libraries(openmeta_tests PRIVATE ${OPENMETA_LIB_TARGET} gtest_main)
   if(MSVC)

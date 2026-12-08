@@ -599,6 +599,7 @@ namespace {
     }
 }
 
+#if !defined(OPENMETA_TEST_SHARED)
 TEST(SonyRawGaps, Sr2CipherMatchesIndependentReference)
 {
     std::array<std::byte, 48> bytes {};
@@ -616,6 +617,7 @@ TEST(SonyRawGaps, Sr2CipherMatchesIndependentReference)
     EXPECT_FALSE(exif_internal::sony_sr2_decrypt(malformed, 886953816U));
     EXPECT_EQ(malformed, (std::array<std::byte, 3> {}));
 }
+#endif
 
 TEST(SonyRawGaps, Sr2PrivateSubtreeMatchesMemoryAndPrefixedCallback)
 {

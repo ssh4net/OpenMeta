@@ -573,6 +573,7 @@ namespace {
     }
 
 
+#if !defined(OPENMETA_TEST_SHARED)
     TEST(IccSerialize, SharedEmitterSupportsBorrowingFromDestination)
     {
         std::vector<std::byte> profile(160U);
@@ -599,6 +600,7 @@ namespace {
         EXPECT_EQ(read_u32be(profile, 136U), 144U);
         EXPECT_EQ(read_u32be(profile, 140U), 8U);
     }
+#endif
 
 }  // namespace
 }  // namespace openmeta

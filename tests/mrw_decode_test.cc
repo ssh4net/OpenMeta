@@ -216,6 +216,7 @@ namespace {
         return file;
     }
 
+#if !defined(OPENMETA_TEST_SHARED)
     static void put_u16le_if_range(std::span<std::byte> bytes, size_t offset,
                                    uint16_t value)
     {
@@ -314,7 +315,9 @@ namespace {
         put_u32le(file, 4U, static_cast<uint32_t>(file.size() - 8U));
         return file;
     }
+#endif
 
+#if !defined(OPENMETA_TEST_SHARED)
     static bool add_context_text(MetaStore& store, BlockId block,
                                  uint32_t order, uint16_t tag,
                                  std::string_view text)
@@ -328,6 +331,7 @@ namespace {
         entry.value = make_text(store.arena(), text, TextEncoding::Ascii);
         return store.add_entry(entry) != kInvalidEntryId;
     }
+#endif
 
     static const Entry* find_entry(const MetaStore& store, std::string_view ifd,
                                    uint16_t tag)
@@ -340,6 +344,7 @@ namespace {
         return &store.entry(ids[0]);
     }
 
+#if !defined(OPENMETA_TEST_SHARED)
     struct MrwCallbackState final {
         std::span<const std::byte> bytes;
         uint64_t forbidden_begin = UINT64_MAX;
@@ -373,7 +378,9 @@ namespace {
             RandomAccessIoCode::Ok, static_cast<uint64_t>(destination.size())
         };
     }
+#endif
 
+#if !defined(OPENMETA_TEST_SHARED)
     static void expect_u16_array(const MetaStore& store, const Entry& entry,
                                  std::span<const uint16_t> expected)
     {
@@ -389,9 +396,11 @@ namespace {
             EXPECT_EQ(values[i], expected[i]);
         }
     }
+#endif
 
 }  // namespace
 
+#if !defined(OPENMETA_TEST_SHARED)
 TEST(MrwDecode, DecodesGroupedPrdWbgRifFieldsAndStopsAtMetadataEnd)
 {
     const std::vector<std::byte> file = make_mrw_fixture();
@@ -959,6 +968,8 @@ TEST(MrwDecode, SkipsTruncatedA100ArraysBeforeEntryLimitChecks)
     EXPECT_EQ(find_entry(store, "mk_minoltaraw_rif_0", 0x0050U), nullptr);
 }
 
+#endif
+
 TEST(MrwDecode, SimpleMetaOptionGatesNativeGroupsAndKeepsTtwExif)
 {
     const std::vector<std::byte> file = make_mrw_fixture(4U, "DiMAGE A200");
@@ -1016,6 +1027,7 @@ TEST(MrwDecode, SimpleMetaOptionGatesNativeGroupsAndKeepsTtwExif)
     EXPECT_EQ(ordinary_tiff_width->value.data.u64, 640U);
 }
 
+#if !defined(OPENMETA_TEST_SHARED)
 TEST(MrwDecode, EnforcesEntryAndValueLimitsAndRejectsInvalidDeclaredBounds)
 {
     const std::vector<std::byte> file = make_mrw_fixture();
@@ -1109,5 +1121,6 @@ TEST(MrwDecode, EnforcesEntryAndValueLimitsAndRejectsInvalidDeclaredBounds)
                                           ExifDecodeLimits {});
     EXPECT_EQ(unsupported_result.status, ExifDecodeStatus::Unsupported);
 }
+#endif
 
 }  // namespace openmeta
