@@ -6755,7 +6755,7 @@ TEST(JumbfDecode,
     MetaStore store;
     JumbfDecodeOptions options;
     options.verify_c2pa    = true;
-    options.verify_backend = C2paVerifyBackend::OpenSsl;
+    options.verify_backend = C2paVerifyBackend::Auto;
     // Explicit-reference policy is intentionally disabled in this test.
     options.verify_require_resolved_references = false;
     const JumbfDecodeResult result
@@ -6771,7 +6771,8 @@ TEST(JumbfDecode,
     ASSERT_EQ(strict_ids.size(), 1U);
     EXPECT_EQ(store.entry(strict_ids[0]).value.data.u64, 0U);
 
-#if OPENMETA_ENABLE_C2PA_VERIFY
+#if OPENMETA_ENABLE_C2PA_VERIFY \
+    && (OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE || OPENMETA_C2PA_VERIFY_NATIVE_AVAILABLE)
     EXPECT_EQ(read_jumbf_field_u64(
                   store,
                   "c2pa.verify.explicit_reference_unresolved_signature_count"),
@@ -6781,7 +6782,11 @@ TEST(JumbfDecode,
                   store,
                   "c2pa.verify.explicit_reference_unresolved_signature_count"),
               0U);
+#    if OPENMETA_ENABLE_C2PA_VERIFY
+    EXPECT_EQ(result.verify_status, C2paVerifyStatus::BackendUnavailable);
+#    else
     EXPECT_EQ(result.verify_status, C2paVerifyStatus::DisabledByBuild);
+#    endif
 #endif
     EXPECT_NE(read_jumbf_field_text(store, "c2pa.verify.profile_reason"),
               "explicit_reference_unresolved");

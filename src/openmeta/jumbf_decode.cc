@@ -543,6 +543,7 @@ namespace {
     }
 
 #if OPENMETA_ENABLE_C2PA_VERIFY
+#    if OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
     static uint8_t c2pa_chain_rank(C2paVerifyDetailStatus status) noexcept
     {
         switch (status) {
@@ -552,6 +553,8 @@ namespace {
         }
         return 0U;
     }
+#    endif
+
     static C2paVerifyBackend
     resolve_c2pa_verify_backend(C2paVerifyBackend requested) noexcept
     {
@@ -11163,13 +11166,15 @@ namespace {
         bool saw_backend_error          = false;
         bool saw_chain_backend_error    = false;
 
-        bool best_verified               = false;
+        bool best_verified = false;
+#    if OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
         uint8_t best_verified_chain_rank = 0U;
+        uint8_t best_attempt_chain_rank  = 0U;
+#    endif
         C2paVerifyDetailStatus best_verified_chain_status
             = C2paVerifyDetailStatus::NotChecked;
         const char* best_verified_chain_reason = "not_checked";
 
-        uint8_t best_attempt_chain_rank = 0U;
         C2paVerifyDetailStatus best_attempt_chain_status
             = C2paVerifyDetailStatus::NotChecked;
         const char* best_attempt_chain_reason = "not_checked";
@@ -11215,7 +11220,7 @@ namespace {
                                     candidate.cose_protected_bytes.size()),
                                 static_cast<uint64_t>(
                                     candidate.cose_payload_bytes.size())))) {
-                        return false;
+                        return evaluation;
                     }
                     if (cose_build_sig_structure(
                             std::span<const std::byte>(
