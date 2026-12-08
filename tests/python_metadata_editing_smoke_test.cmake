@@ -10,6 +10,11 @@ if(NOT DEFINED OPENMETA_PYTHONPATH OR OPENMETA_PYTHONPATH STREQUAL "")
   message(FATAL_ERROR "OPENMETA_PYTHONPATH is required")
 endif()
 
+if(NOT DEFINED WORK_DIR OR WORK_DIR STREQUAL "")
+  set(WORK_DIR "${CMAKE_CURRENT_BINARY_DIR}/_python_metadata_editing_smoke")
+endif()
+file(MAKE_DIRECTORY "${WORK_DIR}")
+
 set(_py_code
 "import openmeta
 
@@ -290,6 +295,7 @@ xmlns:i=\"http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/\">
         assert 'entry_limit_exceeded' in str(exc)
     else:
         raise AssertionError('location entry limit was ignored')
+    del location
 
 with tempfile.TemporaryDirectory() as temporary:
     editorial_path = Path(temporary) / 'editorial.jpg'
@@ -333,11 +339,13 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('editorial entry limit was ignored')
     assert editorial.entry_count == original_count
+    del editorial
     xml = xml.replace(b'JOB-42', b'R' * 33)
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
-    editorial_path.write_bytes(bytes.fromhex('ffd8ffe1') +
+    oversized_editorial_path = Path(temporary) / 'oversized_editorial.jpg'
+    oversized_editorial_path.write_bytes(bytes.fromhex('ffd8ffe1') +
         (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    oversized_editorial = openmeta.read(str(editorial_path))
+    oversized_editorial = openmeta.read(str(oversized_editorial_path))
     try:
         oversized_editorial.translate_editorial_metadata(
             source_mode=openmeta.MetadataDescriptiveTranslationSourceMode.All)
@@ -345,6 +353,7 @@ with tempfile.TemporaryDirectory() as temporary:
         assert 'value_too_long for photoshop_transmission_reference' in str(exc)
     else:
         raise AssertionError('oversized editorial identifier was accepted')
+    del oversized_editorial
 
 with tempfile.TemporaryDirectory() as temporary:
     batch_path = Path(temporary) / 'iptc.jpg'
@@ -408,9 +417,10 @@ xmlns:i=\"http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/\">
         raise AssertionError('combined IPTC entry limit was ignored')
     xml = xml.replace(b'<p:Urgency>5</p:Urgency>', b'<p:Urgency>9</p:Urgency>')
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
-    batch_path.write_bytes(bytes.fromhex('ffd8ffe1') +
+    invalid_batch_path = Path(temporary) / 'invalid_iptc.jpg'
+    invalid_batch_path.write_bytes(bytes.fromhex('ffd8ffe1') +
         (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    invalid = openmeta.read(str(batch_path))
+    invalid = openmeta.read(str(invalid_batch_path))
     try:
         invalid.translate_iptc_metadata(source_mode=openmeta.MetadataDescriptiveTranslationSourceMode.All)
     except ValueError as exc:
@@ -418,6 +428,7 @@ xmlns:i=\"http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/\">
     else:
         raise AssertionError('invalid priority was accepted')
     assert batch.entry_count == count
+    del batch, invalid
 
 with tempfile.TemporaryDirectory() as temporary:
     native_path = Path(temporary) / 'native_iptc.jpg'
@@ -436,11 +447,11 @@ with tempfile.TemporaryDirectory() as temporary:
     ]
     def iim(record, dataset, value):
         return bytes([28, record, dataset]) + len(value).to_bytes(2, 'big') + value
-    def write_iptc_jpeg(payload):
+    def write_iptc_jpeg(payload, output_path=native_path):
         resource = (b'8BIM' + bytes.fromhex('04040000') +
             len(payload).to_bytes(4, 'big') + payload + bytes(len(payload) % 2))
         app13 = b'Photoshop 3.0' + bytes([0]) + resource
-        native_path.write_bytes(bytes.fromhex('ffd8ffed') +
+        output_path.write_bytes(bytes.fromhex('ffd8ffed') +
             (len(app13) + 2).to_bytes(2, 'big') + app13 + bytes.fromhex('ffd9'))
     native_bytes = b''.join(iim(2, ds, value.encode('utf-8')) for _, ds, value in fields)
     native_bytes += iim(2, 80, b'Bob') + iim(2, 25, '京都'.encode('utf-8')) + iim(2, 20, b'Gallery')
@@ -488,8 +499,9 @@ with tempfile.TemporaryDirectory() as temporary:
         assert 'entry_limit_exceeded' in str(exc)
     else:
         raise AssertionError('IPTC to XMP entry limit was ignored')
-    write_iptc_jpeg(native_bytes)
-    undeclared = openmeta.read(str(native_path))
+    undeclared_path = Path(temporary) / 'native_iptc_undeclared.jpg'
+    write_iptc_jpeg(native_bytes, undeclared_path)
+    undeclared = openmeta.read(str(undeclared_path))
     try:
         undeclared.translate_iptc_to_xmp()
     except ValueError as exc:
@@ -497,25 +509,27 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('undeclared non-ASCII IPTC was guessed')
     assert native.entry_count == native_count
+    del native, undeclared
 
 with tempfile.TemporaryDirectory() as temporary:
     native_path = Path(temporary) / 'native_iptc_dates.jpg'
+    deletion_path = Path(temporary) / 'native_iptc_deletion_source.jpg'
     def date_dataset(tag, value):
         data = value.encode('ascii')
         return bytes([28, 2, tag]) + len(data).to_bytes(2, 'big') + data
-    def native_dates(fields):
+    def native_dates(fields, fixture_path):
         payload = b''.join(date_dataset(tag, value) for tag, value in fields)
         resource = (b'8BIM' + bytes.fromhex('04040000') +
             len(payload).to_bytes(4, 'big') + payload + bytes(len(payload) % 2))
         app13 = b'Photoshop 3.0' + bytes([0]) + resource
-        native_path.write_bytes(bytes.fromhex('ffd8ffed') +
+        fixture_path.write_bytes(bytes.fromhex('ffd8ffed') +
             (len(app13) + 2).to_bytes(2, 'big') + app13 + bytes.fromhex('ffd9'))
-        return openmeta.read(str(native_path))
+        return openmeta.read(str(fixture_path))
     def date_packet(document):
         return document.dump_xmp_portable(include_existing_xmp=True,
             include_iptc=False, include_exif=False)[0]
     native = native_dates([(55, '20240229'), (60, '235959-0000'),
-        (62, '20261016'), (63, '123456+0545')])
+        (62, '20261016'), (63, '123456+0545')], native_path)
     count = native.entry_count
     translated = native.translate_iptc_dates_to_xmp()
     packet = date_packet(translated)
@@ -523,7 +537,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert b'<xmp:CreateDate>2026-10-16T12:34:56+05:45</xmp:CreateDate>' in packet
     assert native.entry_count == count and translated.entry_count == count + 2
     # Removing the final native fields must clear the carrier, not restore its opaque bytes.
-    deletion_source = native_dates([(62, '20261016'), (63, '123456+0545')])
+    deletion_source = native_dates([(62, '20261016'), (63, '123456+0545')], deletion_path)
     deleted_dates = deletion_source.translate_iptc_dates_to_xmp().edit_metadata([
         openmeta.metadata_edit_remove_all(K.CreateDate),
     ]).translate_creation_dates(
@@ -536,7 +550,7 @@ with tempfile.TemporaryDirectory() as temporary:
             target_format=openmeta.TransferTargetFormat.Jpeg,
             include_exif_app1=False, include_xmp_app1=False, include_icc_app2=False,
             include_iptc_app13=enabled, edit_target_path='memory_iptc.jpg',
-            target_bytes=native_path.read_bytes(), include_edited_bytes=True)
+            target_bytes=deletion_path.read_bytes(), include_edited_bytes=True)
         assert removed['prepare_status'] == openmeta.TransferStatus.Ok, removed
         assert removed['remove_existing_iptc'] is enabled, removed
         assert removed['edit_apply_status'] == openmeta.TransferStatus.Ok, removed
@@ -544,7 +558,7 @@ with tempfile.TemporaryDirectory() as temporary:
             assert removed['blocks'] == [], removed
             assert bytes(removed['edited_bytes']) == bytes.fromhex('ffd8ffd9'), removed
         else:
-            assert bytes(removed['edited_bytes']) == native_path.read_bytes(), removed
+            assert bytes(removed['edited_bytes']) == deletion_path.read_bytes(), removed
     assert native.translate_iptc_dates_to_xmp(created=False).entry_count == count + 1
     assert native.translate_iptc_dates_to_xmp(digital_creation=False).entry_count == count + 1
     assert native.translate_iptc_dates_to_xmp(created=False, digital_creation=False).entry_count == count
@@ -580,7 +594,8 @@ with tempfile.TemporaryDirectory() as temporary:
             assert status in str(exc)
         else:
             raise AssertionError('native IPTC date limit was ignored')
-    partial = native_dates([(55, '18610000'), (62, '20261000')]).translate_iptc_dates_to_xmp()
+    partial_path = Path(temporary) / 'native_iptc_partial.jpg'
+    partial = native_dates([(55, '18610000'), (62, '20261000')], partial_path).translate_iptc_dates_to_xmp()
     assert b'<photoshop:DateCreated>1861</photoshop:DateCreated>' in date_packet(partial)
     assert b'<xmp:CreateDate>2026-10</xmp:CreateDate>' in date_packet(partial)
     partial_count = partial.entry_count
@@ -603,14 +618,16 @@ with tempfile.TemporaryDirectory() as temporary:
             create_date_to_exif_digitized=False,
             date_time_original_to_exif_original=False)
         assert projected_partial.entry_count == authored_partial.entry_count + 1
-    unzoned = native_dates([(55, '20190529'), (60, '211240'), (62, '20190529')])
+    unzoned_path = Path(temporary) / 'native_iptc_unzoned.jpg'
+    unzoned = native_dates([(55, '20190529'), (60, '211240'), (62, '20190529')], unzoned_path)
     unzoned_packet = date_packet(unzoned.translate_iptc_dates_to_xmp())
     assert b'<photoshop:DateCreated>2019-05-29T21:12:40</photoshop:DateCreated>' in unzoned_packet
     assert b'<xmp:CreateDate>2019-05-29</xmp:CreateDate>' in unzoned_packet
-    for fields, status in [([(55, '20230229')], 'invalid_date_time'),
+    for fixture_index, (fields, status) in enumerate([([(55, '20230229')], 'invalid_date_time'),
                            ([(60, '211240')], 'incomplete_source'),
-                           ([(55, '20260000'), (60, '211240')], 'unsupported_precision')]:
-        bad = native_dates(fields)
+                           ([(55, '20260000'), (60, '211240')], 'unsupported_precision')]):
+        bad_path = Path(temporary) / f'native_iptc_invalid_{fixture_index}.jpg'
+        bad = native_dates(fields, bad_path)
         initial_count = bad.entry_count
         try:
             bad.translate_iptc_dates_to_xmp()
@@ -619,6 +636,7 @@ with tempfile.TemporaryDirectory() as temporary:
         else:
             raise AssertionError('invalid native IPTC date was accepted')
         assert bad.entry_count == initial_count
+    del native, deletion_source, bad, unzoned
 
 with tempfile.TemporaryDirectory() as temporary:
     gps_path = Path(temporary) / 'gps.jpg'
@@ -655,9 +673,10 @@ with tempfile.TemporaryDirectory() as temporary:
         raise AssertionError('GPS version was omitted from entry accounting')
     xml = xml.replace(b'35,48.125N', b'91,0N')
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
-    gps_path.write_bytes(bytes.fromhex('ffd8ffe1') +
+    invalid_gps_path = Path(temporary) / 'invalid_gps.jpg'
+    invalid_gps_path.write_bytes(bytes.fromhex('ffd8ffe1') +
         (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    invalid = openmeta.read(str(gps_path))
+    invalid = openmeta.read(str(invalid_gps_path))
     try:
         invalid.translate_gps_metadata(source_mode=openmeta.MetadataGpsTranslationSourceMode.All)
     except ValueError as exc:
@@ -665,6 +684,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('invalid GPS latitude accepted')
     assert gps.entry_count == count
+    del gps, invalid
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'structured.jpg'
@@ -711,6 +731,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('missing location index accepted')
     assert document.entry_count == count
+    del document
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'gps_navigation.jpg'
@@ -746,6 +767,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('GPS navigation addition budget ignored')
     assert document.entry_count == count
+    del document
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'gps_destination.jpg'
@@ -781,6 +803,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('GPS destination addition budget ignored')
     assert document.entry_count == count
+    del document
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'gps_quality.jpg'
@@ -814,6 +837,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('GPS quality addition budget ignored')
     assert document.entry_count == count
+    del document
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'gps_text.jpg'
@@ -847,6 +871,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('GPS text addition budget ignored')
     assert document.entry_count == count
+    del document
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'capture_locations.jpg'
@@ -884,6 +909,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('structured destination was inferred')
     assert document.entry_count == count
+    del document
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'capture_rationals.jpg'
@@ -925,10 +951,11 @@ with tempfile.TemporaryDirectory() as temporary:
     )
     assert promoted_probe['overall_status'] == openmeta.TransferStatus.Ok, promoted_probe
     assert promoted_probe['tiff_merge_existing_exif'] is True, promoted_probe
+    del document, clean_native
 
 with tempfile.TemporaryDirectory() as temporary:
-    path = Path(temporary) / 'flash.jpg'
-    for body in (b'<e:Flash>95</e:Flash>', b'<e:Flash rdf:parseType=\"Resource\"><e:Fired>True</e:Fired><e:Function>False</e:Function><e:Mode>3</e:Mode><e:RedEyeMode>True</e:RedEyeMode><e:Return>3</e:Return></e:Flash>'):
+    for fixture_index, body in enumerate((b'<e:Flash>95</e:Flash>', b'<e:Flash rdf:parseType=\"Resource\"><e:Fired>True</e:Fired><e:Function>False</e:Function><e:Mode>3</e:Mode><e:RedEyeMode>True</e:RedEyeMode><e:Return>3</e:Return></e:Flash>')):
+        path = Path(temporary) / f'flash_{fixture_index}.jpg'
         xml = b'<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:e=\"http://ns.adobe.com/exif/1.0/\">' + body + b'</rdf:Description></rdf:RDF>'
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
         path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
@@ -941,14 +968,16 @@ with tempfile.TemporaryDirectory() as temporary:
         assert translated.translate_flash_metadata(source_mode=openmeta.MetadataCaptureTranslationSourceMode.All).entry_count == count + 1
         payload, _ = translated.dump_xmp_portable(include_existing_xmp=True, conflict_policy=openmeta.XmpConflictPolicy.ExistingWins)
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-        path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-        restored = openmeta.read(str(path))
+        restored_path = Path(temporary) / f'flash_restored_{fixture_index}.jpg'
+        restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+        restored = openmeta.read(str(restored_path))
         restored.translate_flash_metadata(source_mode=openmeta.MetadataCaptureTranslationSourceMode.All)
         assert document.entry_count == count
+    del document, restored
 
 with tempfile.TemporaryDirectory() as temporary:
-    path = Path(temporary) / 'light_source.jpg'
-    for value in ('1', '25', 'D65', 'Daylight LED', 'Warm white LED', 'Tungsten', 'Cloudy weather', 'Daylight'):
+    for fixture_index, value in enumerate(('1', '25', 'D65', 'Daylight LED', 'Warm white LED', 'Tungsten', 'Cloudy weather', 'Daylight')):
+        path = Path(temporary) / f'light_source_{fixture_index}.jpg'
         xml = ('<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:e=\"http://ns.adobe.com/exif/1.0/\"><e:LightSource>' + value + '</e:LightSource></rdf:Description></rdf:RDF>').encode()
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
         path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
@@ -971,15 +1000,17 @@ with tempfile.TemporaryDirectory() as temporary:
         if value in ('1', '25'):
             assert ('<exif:LightSource>' + value + '</exif:LightSource>').encode() in payload
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-        path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-        restored = openmeta.read(str(path))
+        restored_path = Path(temporary) / f'light_source_restored_{fixture_index}.jpg'
+        restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+        restored = openmeta.read(str(restored_path))
         assert restored.translate_light_source_metadata(source_mode=openmeta.MetadataCaptureTranslationSourceMode.All).entry_count == restored.entry_count + 1
         assert document.entry_count == count
+    del document, restored
 
 with tempfile.TemporaryDirectory() as temporary:
-    path = Path(temporary) / 'sensitivity.jpg'
     fields = {'PhotographicSensitivity': 65535, 'SensitivityType': 7, 'StandardOutputSensitivity': 4294967295, 'RecommendedExposureIndex': 4294967295, 'ISOSpeed': 4294967295, 'ISOSpeedLatitudeyyy': 100, 'ISOSpeedLatitudezzz': 200}
-    for valid in (True, False):
+    for fixture_index, valid in enumerate((True, False)):
+        path = Path(temporary) / f'sensitivity_{fixture_index}.jpg'
         fields['RecommendedExposureIndex'] = 4294967295 if valid else 100
         xml = ('<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:e=\"http://cipa.jp/exif/1.0/\">' + ''.join('<e:' + key + '>' + str(value) + '</e:' + key + '>' for key, value in fields.items()) + '</rdf:Description></rdf:RDF>').encode()
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
@@ -1002,17 +1033,19 @@ with tempfile.TemporaryDirectory() as temporary:
         payload, _ = translated.dump_xmp_portable(include_existing_xmp=False)
         assert b'<exifEX:ISOSpeed>4294967295</exifEX:ISOSpeed>' in payload
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-        path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-        restored = openmeta.read(str(path))
+        restored_path = Path(temporary) / f'sensitivity_restored_{fixture_index}.jpg'
+        restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+        restored = openmeta.read(str(restored_path))
         assert restored.translate_sensitivity_metadata(source_mode=openmeta.MetadataCaptureTranslationSourceMode.All).entry_count == restored.entry_count + 7
         assert document.entry_count == count
+    del document, restored
 
 with tempfile.TemporaryDirectory() as temporary:
-    path = Path(temporary) / 'camera_text.jpg'
     names = ('SpectralSensitivity', 'CameraOwnerName', 'BodySerialNumber', 'LensMake', 'LensModel', 'LensSerialNumber')
     flags = ('spectral_sensitivity', 'camera_owner_name', 'body_serial_number', 'lens_make', 'lens_model', 'lens_serial_number')
     mode = openmeta.MetadataTechnicalTranslationSourceMode.All
-    for value, valid in ((' 001 &amp; &lt;identity&gt; ', True), ('caf&#233;', False)):
+    for fixture_index, (value, valid) in enumerate(((' 001 &amp; &lt;identity&gt; ', True), ('caf&#233;', False))):
+        path = Path(temporary) / f'camera_text_{fixture_index}.jpg'
         xml = ('<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description xmlns:e=\"http://ns.adobe.com/exif/1.0/\" xmlns:x=\"http://cipa.jp/exif/1.0/\">' + ''.join('<' + prefix + ':' + name + '>' + value + '</' + prefix + ':' + name + '>' for prefix, name in zip(('e', 'x', 'x', 'x', 'x', 'x'), names)) + '</rdf:Description></rdf:RDF>').encode()
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
         path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
@@ -1045,15 +1078,17 @@ with tempfile.TemporaryDirectory() as temporary:
         payload, _ = translated.dump_xmp_portable(include_existing_xmp=False)
         assert b'<exifEX:LensModel> 001 &amp; &lt;identity&gt; </exifEX:LensModel>' in payload
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-        path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-        restored = openmeta.read(str(path))
+        restored_path = Path(temporary) / f'camera_text_restored_{fixture_index}.jpg'
+        restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+        restored = openmeta.read(str(restored_path))
         assert restored.translate_camera_text_metadata(source_mode=mode).entry_count == restored.entry_count + 6
         assert document.entry_count == count
+    del document, restored
 
 with tempfile.TemporaryDirectory() as temporary:
-    path = Path(temporary) / 'identity.jpg'
     mode = openmeta.MetadataCaptureTranslationSourceMode.All
-    for identity in ('00112233445566778899aAbBcCdDeEfF', ' 00112233445566778899aAbBcCdDeEfF '):
+    for fixture_index, identity in enumerate(('00112233445566778899aAbBcCdDeEfF', ' 00112233445566778899aAbBcCdDeEfF ')):
+        path = Path(temporary) / f'identity_{fixture_index}.jpg'
         xml = (\"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><r:Description xmlns:e='http://ns.adobe.com/exif/1.0/' xmlns:x='http://cipa.jp/exif/1.0/'><x:LensSpecification><r:Seq><r:li>50/3</r:li><r:li>200/3</r:li><r:li>2.8</r:li><r:li>0/0</r:li></r:Seq></x:LensSpecification><e:ImageUniqueID>\" + identity + \"</e:ImageUniqueID></r:Description></r:RDF>\").encode()
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
         path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
@@ -1068,6 +1103,7 @@ with tempfile.TemporaryDirectory() as temporary:
                 assert 'invalid_source_value' in str(error) and 'xmp_image_unique_id' in str(error)
             else:
                 raise AssertionError('invalid identity accepted')
+            del document
             continue
         translated = document.translate_identity_metadata(source_mode=mode)
         assert translated.entry_count == count + 2
@@ -1084,10 +1120,12 @@ with tempfile.TemporaryDirectory() as temporary:
         assert b'<exifEX:LensSpecification>' in payload and b'<rdf:li>50/3</rdf:li>' in payload
         assert b'<rdf:li>0/0</rdf:li>' in payload and identity.encode() in payload
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-        path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-        restored = openmeta.read(str(path))
+        restored_path = Path(temporary) / f'identity_restored_{fixture_index}.jpg'
+        restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+        restored = openmeta.read(str(restored_path))
         assert restored.translate_identity_metadata(source_mode=mode).entry_count == restored.entry_count + 2
         assert document.entry_count == count
+        del document, restored
         probe = openmeta.unsafe_transfer_snapshot_probe(
             translated.build_transfer_source_snapshot(),
             target_format=openmeta.TransferTargetFormat.Tiff,
@@ -1111,12 +1149,13 @@ with tempfile.TemporaryDirectory() as temporary:
         )
         assert promoted_probe['overall_status'] == openmeta.TransferStatus.Ok, promoted_probe
         assert promoted_probe['tiff_merge_existing_exif'] is True, promoted_probe
+    del clean_native
 
 with tempfile.TemporaryDirectory() as temporary:
-    path = Path(temporary) / 'apex.jpg'
     mode = openmeta.MetadataCaptureTranslationSourceMode.All
     flags = ('shutter_speed_value', 'aperture_value', 'brightness_value', 'exposure_bias_value', 'max_aperture_value')
-    for brightness in ('-0.5', 'Unknown'):
+    for fixture_index, brightness in enumerate(('-0.5', 'Unknown')):
+        path = Path(temporary) / f'apex_{fixture_index}.jpg'
         xml = (\"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><r:Description xmlns:e='http://ns.adobe.com/exif/1.0/' e:ShutterSpeedValue='-7/3' e:ApertureValue='0' e:ExposureBiasValue='1/3' e:MaxApertureValue='4294967295/2' e:BrightnessValue='\" + brightness + \"'/></r:RDF>\").encode()
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
         path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
@@ -1141,10 +1180,12 @@ with tempfile.TemporaryDirectory() as temporary:
         assert b'<exif:ExposureCompensation>1/3</exif:ExposureCompensation>' in payload
         assert (b'<exif:BrightnessValue>-1/1</exif:BrightnessValue>' if brightness == 'Unknown' else b'<exif:BrightnessValue>-2/4</exif:BrightnessValue>') in payload
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-        path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-        restored = openmeta.read(str(path))
+        restored_path = Path(temporary) / f'apex_restored_{fixture_index}.jpg'
+        restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+        restored = openmeta.read(str(restored_path))
         assert restored.translate_apex_metadata(source_mode=mode).entry_count == restored.entry_count + 5
         assert document.entry_count == count
+    del document, restored
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'apex_settings.jpg'
@@ -1173,6 +1214,7 @@ with tempfile.TemporaryDirectory() as temporary:
     else:
         raise AssertionError('combined settings budget ignored')
     assert apex.entry_count == document.entry_count + 5
+    del document
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'capture_spatial.jpg'
@@ -1200,8 +1242,9 @@ with tempfile.TemporaryDirectory() as temporary:
     assert b'<exif:FocalPlaneXResolution>10000/3</exif:FocalPlaneXResolution>' in payload
     assert b'<exif:SubjectArea>' in payload and b'<rdf:li>65535</rdf:li>' in payload
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    restored = openmeta.read(str(path))
+    restored_path = Path(temporary) / 'capture_spatial_restored.jpg'
+    restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    restored = openmeta.read(str(restored_path))
     assert restored.translate_capture_spatial_metadata(source_mode=mode).entry_count == restored.entry_count + 5
     assert document.entry_count == count
     probe = openmeta.unsafe_transfer_snapshot_probe(
@@ -1230,9 +1273,9 @@ with tempfile.TemporaryDirectory() as temporary:
     exact_payload, _ = promoted.dump_xmp_portable(include_existing_xmp=False)
     assert b'<exif:FocalPlaneXResolution>10000/3</exif:FocalPlaneXResolution>' in exact_payload
     assert b'<rdf:li>65535</rdf:li>' in exact_payload
+    del document, restored, clean_native
 
 with tempfile.TemporaryDirectory() as temporary:
-    path = Path(temporary) / 'additional_environment.jpg'
     mode = openmeta.MetadataCaptureTranslationSourceMode.All
     for stem, prefix, namespace, fields in [
         ('capture_additional', 'e', 'http://ns.adobe.com/exif/1.0/', [
@@ -1242,6 +1285,7 @@ with tempfile.TemporaryDirectory() as temporary:
             ('Temperature', '-41/2', 'temperature'), ('Humidity', '301/3', 'humidity'),
             ('Pressure', '7/4294967295', 'pressure'), ('WaterDepth', '-7/-1', 'water_depth'),
             ('Acceleration', '980665', 'acceleration'), ('CameraElevationAngle', '-180', 'camera_elevation_angle')])]:
+        path = Path(temporary) / f'{stem}.jpg'
         properties = ''.join(f'<{prefix}:{name}>{value}</{prefix}:{name}>' for name, value, _ in fields)
         xml = (f'<r:RDF xmlns:r=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><r:Description xmlns:{prefix}=\"{namespace}\">' + properties + '</r:Description></r:RDF>').encode()
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + xml
@@ -1271,8 +1315,9 @@ with tempfile.TemporaryDirectory() as temporary:
         else:
             assert b'<exif:FileSource>2</exif:FileSource>' in payload
         packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-        path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-        restored = openmeta.read(str(path))
+        restored_path = Path(temporary) / f'{stem}_restored.jpg'
+        restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+        restored = openmeta.read(str(restored_path))
         assert getattr(restored, 'translate_' + stem + '_metadata')(source_mode=mode).entry_count == restored.entry_count + len(fields)
         assert document.entry_count == count
         probe = openmeta.unsafe_transfer_snapshot_probe(
@@ -1284,7 +1329,7 @@ with tempfile.TemporaryDirectory() as temporary:
         )
         assert probe['overall_status'] == openmeta.TransferStatus.Ok, probe
         assert probe['tiff_merge_existing_exif'] is True, probe
-        native_path = Path(temporary) / 'additional_environment.tiff'
+        native_path = Path(temporary) / f'{stem}.tiff'
         native_path.write_bytes(bytes(probe['edited_bytes']))
         clean_native = openmeta.read(str(native_path))
         promoted = getattr(clean_native, 'translate_' + stem + '_metadata')(source_mode=mode)
@@ -1298,6 +1343,7 @@ with tempfile.TemporaryDirectory() as temporary:
         )
         assert promoted_probe['overall_status'] == openmeta.TransferStatus.Ok, promoted_probe
         assert promoted_probe['tiff_merge_existing_exif'] is True, promoted_probe
+        del document, restored, clean_native, method
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'encoding_composite.jpg'
@@ -1357,11 +1403,13 @@ with tempfile.TemporaryDirectory() as temporary:
     assert b'<exifEX:Gamma>11/5</exifEX:Gamma>' in payload
     assert b'<exifEX:SumOfExposureTimesOfUsed>0/0</exifEX:SumOfExposureTimesOfUsed>' in payload
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    restored = openmeta.read(str(path))
+    restored_path = Path(temporary) / 'encoding_composite_restored.jpg'
+    restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    restored = openmeta.read(str(restored_path))
     result = restored.translate_image_encoding_metadata(source_mode=mode).translate_composite_metadata(source_mode=mode)
     assert result.entry_count == restored.entry_count + 6
     assert document.entry_count == count
+    del document, clean_native, restored, method
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'structured_capture.jpg'
@@ -1402,7 +1450,8 @@ with tempfile.TemporaryDirectory() as temporary:
     assert b'&#13;&#10;&#9;' in payload
     assert b'<rdf:li></rdf:li>' in payload
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    restored_path = Path(temporary) / 'structured_capture_restored.jpg'
+    restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
     probe = openmeta.unsafe_transfer_snapshot_probe(
         translated.build_transfer_source_snapshot(),
         target_format=openmeta.TransferTargetFormat.Tiff,
@@ -1426,10 +1475,11 @@ with tempfile.TemporaryDirectory() as temporary:
     )
     assert promoted_probe['overall_status'] == openmeta.TransferStatus.Ok, promoted_probe
     assert promoted_probe['tiff_merge_existing_exif'] is True, promoted_probe
-    restored = openmeta.read(str(path)).translate_structured_capture_metadata(source_mode=mode)
+    restored = openmeta.read(str(restored_path)).translate_structured_capture_metadata(source_mode=mode)
     again, _ = restored.dump_xmp_portable(include_existing_xmp=False)
     assert again == payload
     assert document.entry_count == count
+    del document, clean_native
 
 
 with tempfile.TemporaryDirectory() as temporary:
@@ -1482,12 +1532,14 @@ with tempfile.TemporaryDirectory() as temporary:
     assert promoted_probe['overall_status'] == openmeta.TransferStatus.Ok, promoted_probe
     assert promoted_probe['tiff_merge_existing_exif'] is True, promoted_probe
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet)+2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    restored = openmeta.read(str(path)).translate_exif_text_metadata(source_mode=mode)
+    restored_path = Path(temporary) / 'exif_text_restored.jpg'
+    restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet)+2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    restored = openmeta.read(str(restored_path)).translate_exif_text_metadata(source_mode=mode)
     again, _ = restored.dump_xmp_portable(include_existing_xmp=True,
         existing_standard_namespace_policy=openmeta.XmpExistingStandardNamespacePolicy.CanonicalizeManaged)
     assert again == payload
     assert document.entry_count == count
+    del document, clean_native
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'development_correction.jpg'
@@ -1546,11 +1598,13 @@ with tempfile.TemporaryDirectory() as temporary:
     assert b'<exifEX:DevelopmentCharacterstic>1</exifEX:DevelopmentCharacterstic>' in payload
     assert b'<exifEX:FactoryDefault>4</exifEX:FactoryDefault>' in payload
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    restored = openmeta.read(str(path)).translate_development_correction_metadata(source_mode=mode, exif_version=300)
+    restored_path = Path(temporary) / 'development_correction_restored.jpg'
+    restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    restored = openmeta.read(str(restored_path)).translate_development_correction_metadata(source_mode=mode, exif_version=300)
     again, _ = restored.dump_xmp_portable(include_existing_xmp=False)
     assert again == payload
     assert document.entry_count == count
+    del document, clean_native
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'learning_opt_out_in.jpg'
@@ -1601,11 +1655,13 @@ with tempfile.TemporaryDirectory() as temporary:
     assert b'<exifEX:LearningOptOutIn rdf:parseType=\"Resource\">' in payload
     assert b'<exifEX:NumberOfSets>3</exifEX:NumberOfSets>' in payload
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    restored = openmeta.read(str(path)).translate_learning_opt_out_in_metadata(source_mode=mode, exif_version=300)
+    restored_path = Path(temporary) / 'learning_opt_out_in_restored.jpg'
+    restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    restored = openmeta.read(str(restored_path)).translate_learning_opt_out_in_metadata(source_mode=mode, exif_version=300)
     again, _ = restored.dump_xmp_portable(include_existing_xmp=False)
     assert again == payload
     assert document.entry_count == count
+    del document, clean_native
 
 with tempfile.TemporaryDirectory() as temporary:
     path = Path(temporary) / 'profile_authoring.jpg'
@@ -1656,11 +1712,13 @@ with tempfile.TemporaryDirectory() as temporary:
     assert b'<tiff:ImageDescription>A scene</tiff:ImageDescription>' in payload
     assert b'<exif:ColorSpace>sRGB</exif:ColorSpace>' in payload
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + payload
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    restored = openmeta.read(str(path)).translate_xmp_profile_metadata(source_mode=mode)
+    restored_path = Path(temporary) / 'profile_authoring_restored.jpg'
+    restored_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    restored = openmeta.read(str(restored_path)).translate_xmp_profile_metadata(source_mode=mode)
     again, _ = restored.dump_xmp_portable(include_existing_xmp=False)
     assert again == payload
     assert document.entry_count == count
+    del document, clean_native
 
 with tempfile.TemporaryDirectory() as temporary:
     import struct
@@ -1708,8 +1766,9 @@ with tempfile.TemporaryDirectory() as temporary:
     assert set(before) == set(range(32))
     partial_xml = b\"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><r:Description xmlns:e='http://ns.adobe.com/exif/1.0/' e:GPSLatitude='36,1N'/></r:RDF>\"
     packet = b'http://ns.adobe.com/xap/1.0/' + bytes([0]) + partial_xml
-    path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
-    partial = openmeta.read(str(path)).translate_gps_metadata(source_mode=mode)
+    partial_path = Path(temporary) / 'gps_combined_partial.jpg'
+    partial_path.write_bytes(bytes.fromhex('ffd8ffe1') + (len(packet) + 2).to_bytes(2, 'big') + packet + bytes.fromhex('ffd9'))
+    partial = openmeta.read(str(partial_path)).translate_gps_metadata(source_mode=mode)
     changed = openmeta.unsafe_transfer_snapshot_probe(
         partial.build_transfer_source_snapshot(),
         target_format=openmeta.TransferTargetFormat.Tiff,
@@ -1721,6 +1780,7 @@ with tempfile.TemporaryDirectory() as temporary:
     assert set(after) == set(range(32)) and after[2] != before[2]
     assert all(after[tag] == value for tag, value in before.items() if tag not in (1, 2))
     assert original.entry_count == gps_source_count
+    del original
 
 assert openmeta.metadata_editing_status_name(
     openmeta.MetadataEditingStatus.ResourceLimitExceeded) == 'resource_limit_exceeded'
@@ -1747,14 +1807,18 @@ with tempfile.TemporaryDirectory() as directory:
     assert limited.entry_count == 1 and limited.dump_xmp_portable()[0] == before
     control = openmeta.read(str(path)).edit_metadata([operation])
     assert control.entry_count == 2
+    del limited
 
 print('openmeta metadata editing smoke ok')
 ")
 
+set(_py_script "${WORK_DIR}/metadata_editing_smoke.py")
+file(WRITE "${_py_script}" "${_py_code}")
+
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env
           "PYTHONPATH=${OPENMETA_PYTHONPATH}"
-          "${OPENMETA_PYTHON_EXECUTABLE}" -c "${_py_code}"
+          "${OPENMETA_PYTHON_EXECUTABLE}" "${_py_script}"
   RESULT_VARIABLE _rv
   OUTPUT_VARIABLE _out
   ERROR_VARIABLE _err

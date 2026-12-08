@@ -56,6 +56,7 @@ p_orient_xmp = Path(r'''${WORK_DIR}/orient_xmp.jpg''')
 p_dng_target = Path(r'''${WORK_DIR}/target_sdk.dng''')
 p_dng_target_helper = Path(r'''${WORK_DIR}/target_sdk_helper.dng''')
 p_array = Path(r'''${WORK_DIR}/array_values.tif''')
+p_unsafe_array = Path(r'''${WORK_DIR}/unsafe_array_values.tif''')
 array_tiff = bytearray([73, 73, 42, 0])
 array_tiff += (8).to_bytes(4, 'little')
 array_tiff += (2).to_bytes(2, 'little')
@@ -69,18 +70,19 @@ p_array.write_bytes(array_tiff)
 array_entry = openmeta.read(str(p_array)).find_exif('ifd0', 0x0102)[0]
 assert list(array_entry.value()) == [8, 12, 16]
 assert list(array_entry.value(max_elements=2)) == [8, 12]
+del array_entry
 unsafe_tiff = bytearray([73, 73, 42, 0]) + (8).to_bytes(4, 'little')
 unsafe_tiff += (1).to_bytes(2, 'little')
 unsafe_tiff += (0x010f).to_bytes(2, 'little') + (2).to_bytes(2, 'little')
 unsafe_tiff += (3).to_bytes(4, 'little') + bytes([65, 1, 0, 0])
 unsafe_tiff += (0).to_bytes(4, 'little')
-p_array.write_bytes(unsafe_tiff)
-unsafe_packet, unsafe_result = openmeta.read(str(p_array)).dump_xmp_portable()
+p_unsafe_array.write_bytes(unsafe_tiff)
+unsafe_packet, unsafe_result = openmeta.read(str(p_unsafe_array)).dump_xmp_portable()
 assert unsafe_result.status == openmeta.XmpDumpStatus.Ok
 assert unsafe_result.text_sanitized is True
 assert bytes([92, 120, 48, 49]) in unsafe_packet
 unsafe_transfer = openmeta.transfer_probe(
-    str(p_array),
+    str(p_unsafe_array),
     format=openmeta.XmpSidecarFormat.Portable,
     xmp_merge_standard_lang_alt=True,
     xmp_merge_custom_lang_alt=True,
@@ -1016,10 +1018,13 @@ assert bytes(r10['edited_bytes'])[4:8] == b'JXL ', r10
 print('openmeta.transfer_probe smoke ok')
 ")
 
+set(_py_script "${WORK_DIR}/transfer_probe_smoke.py")
+file(WRITE "${_py_script}" "${_py_code}")
+
 execute_process(
   COMMAND "${CMAKE_COMMAND}" -E env
           "PYTHONPATH=${OPENMETA_PYTHONPATH}"
-          "${OPENMETA_PYTHON_EXECUTABLE}" -c "${_py_code}"
+          "${OPENMETA_PYTHON_EXECUTABLE}" "${_py_script}"
   RESULT_VARIABLE _rv
   OUTPUT_VARIABLE _out
   ERROR_VARIABLE _err

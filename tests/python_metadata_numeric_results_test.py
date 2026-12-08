@@ -418,6 +418,10 @@ def main():
         assert counts_only_result["total_numeric_values"] > 0
         assert counts_only_result["returned_numeric_values"] == 0
 
+        # PyDocument owns a mapped file. Release both mappings before the
+        # temporary directory removes their fixtures (required on Windows).
+        del scoped_document, document
+
 
 if __name__ == "__main__":
     main()
