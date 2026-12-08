@@ -4527,7 +4527,7 @@ namespace {
     {
         for (const bool bigtiff : { false, true }) {
             for (const bool le : { false, true }) {
-                for (const uint16_t tag : { 0U, 0x014aU, 0x8769U, 0x8825U,
+                for (const auto tag : std::array<uint16_t, 5> { 0U, 0x014aU, 0x8769U, 0x8825U,
                                             0xa005U }) {
                     for (const uint32_t count : { 1U, 64U, 65U, 256U, 257U }) {
                         for (const bool cycle : { false, true }) {

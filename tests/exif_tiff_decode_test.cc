@@ -25,8 +25,9 @@ namespace {
 
     static void append_bytes(std::vector<std::byte>* out, std::string_view s)
     {
-        out->insert(out->end(), reinterpret_cast<const std::byte*>(s.data()),
-                    reinterpret_cast<const std::byte*>(s.data() + s.size()));
+        for (const char c : s) {
+            out->push_back(static_cast<std::byte>(c));
+        }
     }
 
 

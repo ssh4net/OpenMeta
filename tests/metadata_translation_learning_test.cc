@@ -198,7 +198,7 @@ namespace {
 
     TEST(MetadataLearningOptOutInTranslation, ValidationAndAtomicConflicts)
     {
-        for (const std::array<std::string_view, 6U> values : {
+        for (const std::array<std::string_view, 6U>& values : {
                  std::array<std::string_view, 6U> { "1", "2", "1", "1", "4",
                                                    "0" },
                  std::array<std::string_view, 6U> { "0", "2", "1", "1", "1",

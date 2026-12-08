@@ -32,6 +32,7 @@
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
 #include "array_bytes.h"
+#include "../../openmeta/crt_file_compat.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/pair.h>
@@ -511,7 +512,7 @@ namespace {
         if (!path || !*path) {
             throw std::runtime_error("empty path");
         }
-        std::FILE* f = std::fopen(path, "rb");
+        std::FILE* f = detail::open_binary_file(path, "rb");
         if (!f) {
             throw std::runtime_error("failed to open file");
         }
@@ -8967,7 +8968,7 @@ read_document(const std::string& path, bool include_pointer_tags,
             if (p.empty()) {
                 return false;
             }
-            std::FILE* f = std::fopen(p.c_str(), "rb");
+            std::FILE* f = detail::open_binary_file(p.c_str(), "rb");
             if (!f) {
                 return false;
             }

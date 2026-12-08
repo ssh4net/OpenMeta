@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/jumbf_decode.h"
+#include "../src/openmeta/crt_file_compat.h"
+#include "test_environment.h"
 
 #include "openmeta/meta_key.h"
 #include "openmeta/simple_meta.h"
@@ -206,6 +208,7 @@ namespace {
         out->insert(out->end(), payload.begin(), payload.end());
     }
 
+#if OPENMETA_ENABLE_C2PA_VERIFY && OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
     static void append_jpeg_segment(std::vector<std::byte>* out,
                                     uint8_t marker,
                                     std::span<const std::byte> payload)
@@ -216,6 +219,7 @@ namespace {
         append_u16be(out, seg_len);
         out->insert(out->end(), payload.begin(), payload.end());
     }
+#endif
 
     static std::vector<std::byte>
     make_jumbf_payload_with_cbor(std::span<const std::byte> cbor_payload);
@@ -425,6 +429,7 @@ namespace {
         return file;
     }
 
+#if OPENMETA_ENABLE_C2PA_VERIFY && OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
     static std::vector<std::byte>
     make_jpeg_app11_jumbf_file(std::span<const std::byte> jumbf_box)
     {
@@ -449,17 +454,14 @@ namespace {
 
     static std::string temp_root()
     {
-        const char* tmp = std::getenv("TMPDIR");
-        if (!tmp || !*tmp) {
-            tmp = std::getenv("TEMP");
+        std::string tmp = ::openmeta::test::environment_variable_value("TMPDIR");
+        if (tmp.empty()) {
+            tmp = ::openmeta::test::environment_variable_value("TEMP");
         }
-        if (!tmp || !*tmp) {
-            tmp = std::getenv("TMP");
+        if (tmp.empty()) {
+            tmp = ::openmeta::test::environment_variable_value("TMP");
         }
-        if (!tmp || !*tmp) {
-            tmp = "/tmp";
-        }
-        return std::string(tmp);
+        return tmp.empty() ? "/tmp" : tmp;
     }
 
     static std::string make_temp_path(const char* suffix)
@@ -487,7 +489,7 @@ namespace {
     static bool write_bytes_file(const std::string& path,
                                  std::span<const std::byte> bytes)
     {
-        std::FILE* f = std::fopen(path.c_str(), "wb");
+        std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "wb");
         if (!f) {
             return false;
         }
@@ -521,6 +523,7 @@ namespace {
     private:
         std::string path_;
     };
+#endif
 
     static std::vector<std::byte> make_cose_protected_es256()
     {
@@ -531,6 +534,7 @@ namespace {
         return out;
     }
 
+#if OPENMETA_ENABLE_C2PA_VERIFY && OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
     static std::vector<std::byte>
     make_cose_sig_structure(std::span<const std::byte> protected_header_bytes,
                             std::span<const std::byte> payload_bytes)
@@ -543,6 +547,7 @@ namespace {
         append_cbor_bytes(&out, payload_bytes);
         return out;
     }
+#endif
 
 #if defined(OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE) \
     && OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
@@ -755,6 +760,7 @@ namespace {
         return entry.value.data.u64;
     }
 
+#if OPENMETA_ENABLE_C2PA_VERIFY && OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
     static bool validate_result_has_issue(const ValidateResult& result,
                                           std::string_view category,
                                           std::string_view code) noexcept
@@ -767,6 +773,7 @@ namespace {
         }
         return false;
     }
+#endif
 
     static int32_t
     find_signature_projection_slot_by_suffix(const MetaStore& store,
@@ -845,6 +852,7 @@ namespace {
     }
 
 
+#if OPENMETA_ENABLE_C2PA_VERIFY && OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
     static std::vector<std::byte> make_c2pa_manifest_with_key_and_certificate(
         std::string_view algorithm, std::span<const std::byte> signing_input,
         std::span<const std::byte> signature,
@@ -875,6 +883,7 @@ namespace {
         append_cbor_bytes(&cbor_payload, certificate_der);
         return make_jumbf_payload_with_cbor(cbor_payload);
     }
+#endif
 
 }  // namespace
 
@@ -1772,18 +1781,6 @@ TEST(JumbfDecode, EmitsDraftC2paIngredientProjectionFields)
         return e.value.data.u64;
     };
 
-    auto read_u8_field = [&](std::string_view field_name) -> uint8_t {
-        MetaKeyView key;
-        key.kind                   = MetaKeyKind::JumbfField;
-        key.data.jumbf_field.field = field_name;
-        const std::span<const EntryId> ids = store.find_all(key);
-        EXPECT_EQ(ids.size(), 1U);
-        const Entry& e = store.entry(ids[0]);
-        EXPECT_EQ(e.value.kind, MetaValueKind::Scalar);
-        EXPECT_EQ(e.value.elem_type, MetaElementType::U8);
-        return static_cast<uint8_t>(e.value.data.u64);
-    };
-
     auto read_text_field = [&](std::string_view field_name) -> std::string {
         MetaKeyView key;
         key.kind                   = MetaKeyKind::JumbfField;
@@ -2138,18 +2135,6 @@ TEST(JumbfDecode, EmitsDraftC2paIngredientClaimTopologyFields)
         EXPECT_EQ(e.value.kind, MetaValueKind::Scalar);
         EXPECT_EQ(e.value.elem_type, MetaElementType::U64);
         return e.value.data.u64;
-    };
-
-    auto read_u8_field = [&](std::string_view field_name) -> uint8_t {
-        MetaKeyView key;
-        key.kind                   = MetaKeyKind::JumbfField;
-        key.data.jumbf_field.field = field_name;
-        const std::span<const EntryId> ids = store.find_all(key);
-        EXPECT_EQ(ids.size(), 1U);
-        const Entry& e = store.entry(ids[0]);
-        EXPECT_EQ(e.value.kind, MetaValueKind::Scalar);
-        EXPECT_EQ(e.value.elem_type, MetaElementType::U8);
-        return static_cast<uint8_t>(e.value.data.u64);
     };
 
     EXPECT_EQ(read_u64_field("c2pa.semantic.claim_count"), 3U);
@@ -4071,18 +4056,6 @@ TEST(JumbfDecode, EmitsDraftC2paPerManifestProjectionFields)
         EXPECT_EQ(e.value.kind, MetaValueKind::Scalar);
         EXPECT_EQ(e.value.elem_type, MetaElementType::U64);
         return e.value.data.u64;
-    };
-
-    auto read_u8_field = [&](std::string_view field_name) -> uint8_t {
-        MetaKeyView key;
-        key.kind                           = MetaKeyKind::JumbfField;
-        key.data.jumbf_field.field         = field_name;
-        const std::span<const EntryId> ids = store.find_all(key);
-        EXPECT_EQ(ids.size(), 1U);
-        const Entry& e = store.entry(ids[0]);
-        EXPECT_EQ(e.value.kind, MetaValueKind::Scalar);
-        EXPECT_EQ(e.value.elem_type, MetaElementType::U8);
-        return static_cast<uint8_t>(e.value.data.u64);
     };
 
     auto read_text_field = [&](std::string_view field_name) -> std::string {

@@ -86,7 +86,7 @@ TEST(InteropImport, UpdatesByUniqueNameAndIdentityAndAddsExplicitKey)
     items[2].value.kind                                   = MetaValueKind::Text;
     items[2].value.elem_type                              = MetaElementType::U8;
     items[2].value.text_encoding                          = TextEncoding::Utf8;
-    items[2].value.count                                  = custom_text.size();
+    items[2].value.count = static_cast<uint32_t>(custom_text.size());
     items[2].value.payload                                = custom_text;
 
     FlatHostImportOptions options;

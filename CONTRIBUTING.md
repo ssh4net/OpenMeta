@@ -66,6 +66,14 @@ Main public paths:
 
 ## Build and Test
 
+All OpenMeta C++ targets treat compiler warnings as errors in every build
+configuration. This includes the libraries, tools, Python module, tests,
+benchmarks, and fuzz targets. MSVC uses `/W4 /WX`. GCC and Clang use
+`-Wall -Wextra -Wpedantic -Werror`. When adding a C++ target, call
+`openmeta_apply_target_settings()`, or use `openmeta_warnings_as_errors()` if
+the target needs its own exception or RTTI settings. Fix warnings at their
+source. Applications linking the installed library choose their own policy.
+
 Core library:
 
 ```bash

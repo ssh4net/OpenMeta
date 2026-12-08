@@ -2,8 +2,11 @@
 
 #include "openmeta/metadata_transfer.h"
 
+#include <array>
+#include <bit>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <utility>
 
 namespace openmeta {
@@ -467,7 +470,32 @@ namespace {
             if (!in->u64(&raw)) {
                 return false;
             }
-            std::memcpy(&value->data, &raw, sizeof(raw));
+            // Version 1 stores the scalar's eight-byte object representation.
+            // Activate the member that readers select from elem_type.
+            switch (value->elem_type) {
+            case MetaElementType::U8:
+            case MetaElementType::U16:
+            case MetaElementType::U32:
+            case MetaElementType::U64: value->data.u64 = raw; break;
+            case MetaElementType::I8:
+            case MetaElementType::I16:
+            case MetaElementType::I32:
+            case MetaElementType::I64:
+                value->data.i64 = std::bit_cast<int64_t>(raw);
+                break;
+            case MetaElementType::F32:
+                value->data.u64 = raw;
+                value->data.f32_bits
+                    = std::bit_cast<std::array<uint32_t, 2>>(raw)[0];
+                break;
+            case MetaElementType::F64: value->data.f64_bits = raw; break;
+            case MetaElementType::URational:
+                std::construct_at(&value->data.ur, std::bit_cast<URational>(raw));
+                break;
+            case MetaElementType::SRational:
+                std::construct_at(&value->data.sr, std::bit_cast<SRational>(raw));
+                break;
+            }
             return true;
         }
         if (value->kind == MetaValueKind::Array

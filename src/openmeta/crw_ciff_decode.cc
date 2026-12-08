@@ -119,22 +119,6 @@ namespace {
     }
 
 
-    static bool read_i16(const CiffConfig& cfg,
-                         std::span<const std::byte> bytes, uint64_t offset,
-                         int16_t* out) noexcept
-    {
-        if (!out) {
-            return false;
-        }
-        uint16_t u = 0;
-        if (!read_u16(cfg, bytes, offset, &u)) {
-            return false;
-        }
-        *out = static_cast<int16_t>(u);
-        return true;
-    }
-
-
     static void update_status(ExifDecodeResult* out,
                               ExifDecodeStatus in) noexcept
     {

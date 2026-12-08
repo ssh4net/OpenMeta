@@ -2812,8 +2812,15 @@ sony_private_field_enabled(SonyPrivateGate gate, std::string_view model,
         return faces
                >= ordinal - static_cast<uint8_t>(SonyPrivateGate::Face1) + 1U;
     }
-    const uint16_t required
-        = ordinal - static_cast<uint8_t>(SonyPrivateGate::PotentialFace1) + 1U;
+    const uint8_t first_potential
+        = static_cast<uint8_t>(SonyPrivateGate::PotentialFace1);
+    const uint8_t last_potential
+        = static_cast<uint8_t>(SonyPrivateGate::PotentialFace8);
+    if (ordinal < first_potential || ordinal > last_potential) {
+        return false;
+    }
+    const uint32_t required
+        = static_cast<uint32_t>(ordinal - first_potential) + 1U;
     uint16_t test2 = 0U, test8 = 0U;
     (void)read_u16le(raw, 4U, &test2);
     (void)read_u16le(raw, 16U, &test8);

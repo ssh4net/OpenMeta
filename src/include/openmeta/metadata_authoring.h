@@ -34,7 +34,7 @@ enum class MetadataAuthoringDuplicatePolicy : uint8_t {
 struct MetadataAuthoringEntry final {
     MetaKeyView key;
     MetaValueView value;
-    WireType wire_type;
+    WireType wire_type {};
     uint32_t wire_count = 0U;
 };
 
@@ -55,8 +55,8 @@ struct MetadataAuthoringOptions final {
     MetadataAuthoringDuplicatePolicy duplicate_policy
         = MetadataAuthoringDuplicatePolicy::Allow;
     bool validate = true;
-    MetadataValidationOptions validation;
-    BlockInfo block;
+    MetadataValidationOptions validation {};
+    BlockInfo block {};
 };
 
 /// Stable result status for `create_metadata_store()`.

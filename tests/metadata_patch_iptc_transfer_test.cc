@@ -440,7 +440,6 @@ namespace {
             || bytes[1U] != std::byte { 0xD8U }) {
             return false;
         }
-        static constexpr char kPhotoshopHeader[] = "Photoshop 3.0";
         static constexpr char kEightBim[]        = "8BIM";
         bool found_iptc                          = false;
         size_t offset                            = 2U;

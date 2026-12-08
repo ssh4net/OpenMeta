@@ -2,6 +2,7 @@
 
 #include "custom_xmp_test_fixture.h"
 #include "metadata_container_test_fixture.h"
+#include "../src/openmeta/crt_file_compat.h"
 #include "openmeta/container_scan.h"
 #include "openmeta/meta_edit.h"
 #include "openmeta/meta_flags.h"
@@ -1306,7 +1307,8 @@ write_bytes_file(const std::filesystem::path& path,
                  std::span<const std::byte> bytes)
 {
     const std::string name = path.string();
-    std::FILE* output      = std::fopen(name.c_str(), "wb");
+    std::FILE* output = ::openmeta::detail::open_binary_file(
+        name.c_str(), "wb");
     if (output == nullptr) {
         return false;
     }

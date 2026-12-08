@@ -133,10 +133,11 @@ namespace {
         ASSERT_NE(entry, nullptr) << ifd << '/' << tag << '/' << name;
         EXPECT_EQ(entry->value.kind, MetaValueKind::Scalar);
         EXPECT_EQ(entry->value.data.u64, expected);
-        if (!name.empty())
+        if (!name.empty()) {
             EXPECT_EQ(exif_entry_name(store, *entry,
                                       ExifTagNamePolicy::ExifToolCompat),
                       name);
+        }
     }
     static std::vector<std::byte> more_info(uint16_t child, uint16_t size)
     {
@@ -305,7 +306,7 @@ TEST(SonyRawGaps, FaceCountsAndDirectoryBounds)
 {
     for (bool callback : { false, true }) {
         SCOPED_TRACE(callback);
-        for (uint16_t faces : { 0U, 1U, 9U }) {
+        for (const auto faces : std::array<uint16_t, 3> { 0U, 1U, 9U }) {
             std::vector<std::byte> raw = more_info(2U, 400U);
             word(raw, 12U, 257U);
             word(raw, 14U, faces);  // test2 and FacesDetected
@@ -463,7 +464,7 @@ TEST(SonyRawGaps, MoreInfoRetainsOutOfOrderOpaqueRecords)
                       .status,
                   ExifDecodeStatus::Ok);
         store.finalize();
-        for (uint16_t tag : { 0x0101U, 0xffffU }) {
+        for (const auto tag : std::array<uint16_t, 2> { 0x0101U, 0xffffU }) {
             const Entry* entry = find(store, "mk_sony_moreinfo_0", tag);
             ASSERT_NE(entry, nullptr);
             ASSERT_EQ(entry->value.kind, MetaValueKind::Bytes);

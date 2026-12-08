@@ -479,7 +479,7 @@ TEST(MetadataGpsTranslation, CleanTombstonesDoNotDeleteNativePairs)
 
 TEST(MetadataGpsTranslation, Gps24PreservesSeaLevelMeaningAndVersion)
 {
-    for (const uint8_t reference : { 0U, 1U }) {
+    for (const auto reference : std::array<uint8_t, 2> { 0U, 1U }) {
         MetaStore source;
         xmp_text(source, "GPSAltitude", "123.5");
         xmp(source, "GPSAltitudeRef", make_u8(reference));
@@ -877,7 +877,7 @@ TEST(MetadataGpsNavigation, RequiresCompletePairsAndRejectsDuplicateSources)
 
 TEST(MetadataGpsNavigation, ConflictsPreserveOrRepairTheWholeNativePair)
 {
-    for (const uint16_t tag : { 7U, 29U, 12U, 13U }) {
+    for (const auto tag : std::array<uint16_t, 4> { 7U, 29U, 12U, 13U }) {
         MetaStore source = navigation();
         native(source, tag,
                make_text(source.arena(), "old", TextEncoding::Ascii));
@@ -982,7 +982,7 @@ TEST(MetadataGpsNavigation,
 
 TEST(MetadataGpsNavigation, TimeVersionPolicyDoesNotUpgradeExistingGps)
 {
-    for (const uint8_t minor : { 0U, 1U, 2U, 3U, 4U, 5U }) {
+    for (const auto minor : std::array<uint8_t, 6> { 0U, 1U, 2U, 3U, 4U, 5U }) {
         MetaStore source = navigation();
         native(source, 0U,
                make_u8_array(source.arena(),
@@ -1473,7 +1473,7 @@ TEST(MetadataGpsDestination, ResourceAndOptionLimitsLeaveOutputUnchanged)
 TEST(MetadataGpsDestination,
      RetainsVersionAndUnrelatedGpsWithoutVersionInference)
 {
-    for (const uint8_t minor : { 0U, 2U, 3U, 4U, 9U }) {
+    for (const auto minor : std::array<uint8_t, 5> { 0U, 2U, 3U, 4U, 9U }) {
         MetaStore source = destination();
         native(source, 0U,
                make_u8_array(source.arena(),
@@ -1677,7 +1677,7 @@ TEST(MetadataGpsQuality, VersionRequirementsDoNotUpgradeNativeGps)
         const uint8_t minimum = std::string_view(path) == "GPSDifferential"
                                     ? 2U
                                     : 3U;
-        for (const uint8_t minor : { 0U, 1U, 2U, 3U, 4U, 5U }) {
+        for (const auto minor : std::array<uint8_t, 6> { 0U, 1U, 2U, 3U, 4U, 5U }) {
             MetaStore source;
             xmp_text(source, path, "1");
             native(source, 0U,
@@ -2121,7 +2121,7 @@ TEST(MetadataGpsText, RemovalCleansLastVersionAndLeavesUnrelatedSingletons)
 }
 TEST(MetadataGpsText, VersionChecksApplyOnlyToSelectedActiveEncodedFields)
 {
-    for (const uint8_t minor : { 0U, 1U, 2U, 3U, 4U, 5U }) {
+    for (const auto minor : std::array<uint8_t, 6> { 0U, 1U, 2U, 3U, 4U, 5U }) {
         MetaStore source = gps_text();
         native(source, 0U,
                make_u8_array(source.arena(),

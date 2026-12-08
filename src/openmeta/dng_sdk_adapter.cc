@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/dng_sdk_adapter.h"
+#include "crt_file_compat.h"
 
 #include <array>
 #include <cstddef>
@@ -438,7 +439,7 @@ update_dng_sdk_file_from_file(
         return out;
     }
 
-    std::FILE* file = std::fopen(target_path, "r+b");
+    std::FILE* file = detail::open_binary_file(target_path, "r+b");
     if (!file) {
         out.adapter.status = DngSdkAdapterStatus::InvalidArgument;
         out.adapter.message = "failed to open target DNG for update";

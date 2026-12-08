@@ -330,8 +330,9 @@ namespace {
                               .size()),
                       "retained-type");
             EXPECT_TRUE(any(entry->flags, EntryFlags::Dirty));
-            if (i == 2U)
+            if (i == 2U) {
                 EXPECT_TRUE(any(entry->flags, EntryFlags::ValueBigEndian));
+            }
         }
         const auto repeated = translate_xmp_exif_text_metadata(store, {}, &store);
         EXPECT_EQ(repeated.status, kOk);
@@ -803,8 +804,9 @@ namespace {
                       kOk);
             const auto comment = raw(store, 0x9286);
             EXPECT_EQ(comment.substr(0, 8), std::string("UNICODE\0", 8));
-            if (std::string_view(version) == "0232")
+            if (std::string_view(version) == "0232") {
                 EXPECT_EQ(comment.substr(8, 2), std::string("\xff\xfe", 2));
+            }
             EXPECT_NE(packet(store).find("日本 😀"), std::string::npos);
         }
         MetaStore ascii;
@@ -945,7 +947,7 @@ namespace {
     TEST(MetadataExifText, BudgetsControlsTombstonesAndSourceModes)
     {
         using S = MetadataCaptureTranslationStatus;
-        for (const auto invalid :
+        for (const auto& invalid :
              { std::string("a\0b", 3), std::string("\xc0\x80", 2),
                std::string("\xed\xa0\x80", 3), std::string("\x01", 1),
                std::string("\xef\xbb\xbf", 3) }) {

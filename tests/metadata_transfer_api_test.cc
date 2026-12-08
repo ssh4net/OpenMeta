@@ -3,6 +3,8 @@
 #include "capture_sync_fixture.h"
 
 #include "../src/openmeta/icc_profile_layout_internal.h"
+#include "../src/openmeta/crt_file_compat.h"
+#include "test_environment.h"
 
 #include "openmeta/compatibility_dump.h"
 #include "openmeta/container_scan.h"
@@ -843,17 +845,6 @@ add_bmff_text(openmeta::MetaStore* store, std::string_view field,
     entry.key   = openmeta::make_bmff_field_key(store->arena(), field);
     entry.value = openmeta::make_text(store->arena(), value,
                                       openmeta::TextEncoding::Utf8);
-    const openmeta::EntryId id = store->add_entry(entry);
-    EXPECT_NE(id, openmeta::kInvalidEntryId);
-    return id;
-}
-
-static openmeta::EntryId
-add_bmff_u8(openmeta::MetaStore* store, std::string_view field, uint8_t value)
-{
-    openmeta::Entry entry;
-    entry.key   = openmeta::make_bmff_field_key(store->arena(), field);
-    entry.value = openmeta::make_u8(value);
     const openmeta::EntryId id = store->add_entry(entry);
     EXPECT_NE(id, openmeta::kInvalidEntryId);
     return id;
@@ -5749,9 +5740,10 @@ temp_root()
 {
     constexpr const char* kVariables[] = { "TMPDIR", "TEMP", "TMP" };
     for (const char* variable : kVariables) {
-        const char* value = std::getenv(variable);
-        if (value && *value) {
-            return std::string(value);
+        const std::string value
+            = ::openmeta::test::environment_variable_value(variable);
+        if (!value.empty()) {
+            return value;
         }
     }
 #if defined(_WIN32)
@@ -5789,7 +5781,7 @@ unique_temp_path(const char* suffix)
 static bool
 write_bytes_file(const std::string& path, std::span<const std::byte> bytes)
 {
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+    std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "wb");
     if (!f) {
         return false;
     }
@@ -5810,7 +5802,7 @@ read_bytes_file(const std::string& path, std::vector<std::byte>* out)
         return false;
     }
     out->clear();
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "rb");
     if (!f) {
         return false;
     }
@@ -13788,11 +13780,11 @@ TEST(MetadataTransferApi,
                                          0x8769U, variant.big_tiff,
                                          variant.big_endian, nullptr, nullptr,
                                          &clean_live_exif));
-        const ExpectedTiffScalar clean_live_x = { 0xA20EU, 5U, 50000, 9U };
+        const ExpectedTiffScalar expected_live_x = { 0xA20EU, 5U, 50000, 9U };
         expect_tiff_scalar_wire(
             clean_live_bytes, clean_live_exif, variant.big_tiff,
             variant.big_endian, variant_index,
-            std::span<const ExpectedTiffScalar>(&clean_live_x, 1U));
+            std::span<const ExpectedTiffScalar>(&expected_live_x, 1U));
         for (uint16_t tag : spatial_tombstone_tags) {
             if (tag == 0xA20EU) {
                 continue;
@@ -14819,7 +14811,7 @@ TEST(MetadataTransferApi,
             ASSERT_EQ(code_ids.size(), 1U);
             EXPECT_EQ(decoded_code.entry(code_ids[0U]).value.data.u64,
                       expected_code);
-            for (uint16_t tag : { 0xA461U, 0xA462U })
+            for (const auto tag : std::array<uint16_t, 2> { 0xA461U, 0xA462U })
                 EXPECT_TRUE(decoded_code.find_all(exif_key_view("exififd", tag))
                                 .empty())
                     << "tag=" << tag;
@@ -15880,7 +15872,7 @@ TEST(MetadataTransferApi, NativeRationalIdentityTiffLifecycleAcrossVariants)
         EXPECT_TRUE(find_tiff_test_entry(input, input_exif, 0xA432U,
                                          variant.big_tiff, variant.big_endian,
                                          nullptr, nullptr, nullptr));
-        for (uint16_t tag : { 0x9206U, 0xA20BU, 0xA215U, 0xA404U, 0xA420U }) {
+        for (const auto tag : std::array<uint16_t, 5> { 0x9206U, 0xA20BU, 0xA215U, 0xA404U, 0xA420U }) {
             EXPECT_FALSE(find_tiff_test_entry(input, input_exif, tag,
                                               variant.big_tiff,
                                               variant.big_endian, nullptr,
@@ -16320,14 +16312,14 @@ TEST(MetadataTransferApi, TiffMalformedTargetExifPointersFailBeforeWriterCalls)
         EXPECT_EQ(invalid_plan.status, openmeta::TransferStatus::Malformed)
             << "malformed-case=" << malformed_case << ": "
             << invalid_plan.message;
-        std::vector<std::byte> output         = { std::byte { 0xA5U } };
-        const std::vector<std::byte> sentinel = output;
+        constexpr std::byte sentinel { 0xA5U };
+        std::vector<std::byte> output { sentinel };
         EXPECT_NE(openmeta::apply_prepared_bundle_tiff_edit(malformed, bundle,
                                                             invalid_plan,
                                                             &output)
                       .status,
                   openmeta::TransferStatus::Ok);
-        EXPECT_EQ(output, sentinel);
+        EXPECT_EQ(output, std::vector { sentinel });
         BufferByteWriter writer;
         EXPECT_NE(openmeta::write_prepared_bundle_tiff_edit(malformed, bundle,
                                                             invalid_plan,
@@ -16882,7 +16874,7 @@ TEST(MetadataTransferApi,
     change.value.kind          = openmeta::MetaValueKind::Text;
     change.value.elem_type     = openmeta::MetaElementType::U8;
     change.value.text_encoding = openmeta::TextEncoding::Utf8;
-    change.value.count         = replacement.size();
+    change.value.count         = static_cast<uint32_t>(replacement.size());
     change.value.payload       = replacement;
     openmeta::FlatHostImportResult imported
         = openmeta::import_flat_host_metadata(
@@ -21059,7 +21051,7 @@ TEST(MetadataTransferApi,
         SCOPED_TRACE(test_case.remove);
         openmeta::MetaStore source;
         openmeta::MetaStore stale;
-        for (const uint16_t dataset : { 55U, 60U, 62U, 63U, 120U }) {
+        for (const auto dataset : std::array<uint16_t, 5> { 55U, 60U, 62U, 63U, 120U }) {
             const std::string_view value = dataset == 120U ? "Retained caption"
                                            : dataset == 55U || dataset == 62U
                                                ? "20240102"
@@ -21147,7 +21139,7 @@ TEST(MetadataTransferApi,
                 EXPECT_TRUE(store_has_any_text_entry(decoded,
                                                      iptc_key_view(2U, 120U),
                                                      "Retained caption"));
-                for (const uint16_t time : { 60U, 63U }) {
+                for (const auto time : std::array<uint16_t, 2> { 60U, 63U }) {
                     if (replacement) {
                         EXPECT_TRUE(
                             decoded.find_all(iptc_key_view(2U, time)).empty());
@@ -22300,7 +22292,7 @@ TEST(MetadataTransferApi,
                                                   1U));
             EXPECT_TRUE(store_has_urational_scalar_entry(
                 decoded, exif_key_view("gpsifd", 6U), 2469U, 20U));
-            for (const uint16_t tag : { 2U, 4U }) {
+            for (const auto tag : std::array<uint16_t, 2> { 2U, 4U }) {
                 const auto ids = decoded.find_all(exif_key_view("gpsifd", tag));
                 ASSERT_EQ(ids.size(), 1U);
                 const auto& entry = decoded.entry(ids[0]);
@@ -45405,7 +45397,8 @@ TEST(MetadataTransferApi,
         ASSERT_TRUE(read_bytes_file(expected_sidecar_path, &persisted_sidecar));
 
         std::FILE* default_sidecar_file
-            = std::fopen(output_sidecar_path.c_str(), "rb");
+            = ::openmeta::detail::open_binary_file(
+                output_sidecar_path.c_str(), "rb");
         const bool default_sidecar_exists = default_sidecar_file != nullptr;
         if (default_sidecar_file) {
             std::fclose(default_sidecar_file);
@@ -45580,7 +45573,8 @@ TEST(MetadataTransferApi,
         std::vector<std::byte> persisted_output;
         ASSERT_TRUE(read_bytes_file(output_path, &persisted_output));
 
-        std::FILE* sidecar_file = std::fopen(output_sidecar_path.c_str(), "rb");
+        std::FILE* sidecar_file = ::openmeta::detail::open_binary_file(
+            output_sidecar_path.c_str(), "rb");
         const bool sidecar_still_exists = sidecar_file != nullptr;
         if (sidecar_file) {
             std::fclose(sidecar_file);
@@ -47255,7 +47249,7 @@ TEST(MetadataTransferApi,
         ASSERT_TRUE(read_bytes_file(override_sidecar_path, &persisted_sidecar));
 
         std::FILE* default_sidecar_file
-            = std::fopen(output_sidecar_path.c_str(), "rb");
+            = ::openmeta::detail::open_binary_file(output_sidecar_path.c_str(), "rb");
         const bool default_sidecar_exists = default_sidecar_file != nullptr;
         if (default_sidecar_file) {
             std::fclose(default_sidecar_file);
@@ -47399,7 +47393,8 @@ TEST(MetadataTransferApi,
                 read_bytes_file(expected_sidecar_path, &persisted_sidecar));
 
             std::FILE* default_sidecar_file
-                = std::fopen(output_sidecar_path.c_str(), "rb");
+                = ::openmeta::detail::open_binary_file(
+                    output_sidecar_path.c_str(), "rb");
             const bool default_sidecar_exists = default_sidecar_file != nullptr;
             if (default_sidecar_file) {
                 std::fclose(default_sidecar_file);
@@ -47569,7 +47564,8 @@ TEST(MetadataTransferApi,
                 read_bytes_file(expected_sidecar_path, &persisted_sidecar));
 
             std::FILE* default_sidecar_file
-                = std::fopen(output_sidecar_path.c_str(), "rb");
+                = ::openmeta::detail::open_binary_file(
+                    output_sidecar_path.c_str(), "rb");
             const bool default_sidecar_exists = default_sidecar_file != nullptr;
             if (default_sidecar_file) {
                 std::fclose(default_sidecar_file);
@@ -47723,7 +47719,8 @@ TEST(MetadataTransferApi,
         std::vector<std::byte> persisted_output;
         ASSERT_TRUE(read_bytes_file(output_path, &persisted_output));
 
-        std::FILE* sidecar_file = std::fopen(output_sidecar_path.c_str(), "rb");
+        std::FILE* sidecar_file = ::openmeta::detail::open_binary_file(
+            output_sidecar_path.c_str(), "rb");
         const bool sidecar_still_exists = sidecar_file != nullptr;
         if (sidecar_file) {
             std::fclose(sidecar_file);
@@ -47845,7 +47842,8 @@ TEST(MetadataTransferApi,
         ASSERT_TRUE(read_bytes_file(override_sidecar_path, &persisted_sidecar));
 
         std::FILE* default_sidecar_file
-            = std::fopen(output_sidecar_path.c_str(), "rb");
+            = ::openmeta::detail::open_binary_file(
+                output_sidecar_path.c_str(), "rb");
         const bool default_sidecar_exists = default_sidecar_file != nullptr;
         if (default_sidecar_file) {
             std::fclose(default_sidecar_file);
@@ -48012,7 +48010,8 @@ TEST(MetadataTransferApi,
         ASSERT_TRUE(read_bytes_file(override_sidecar_path, &persisted_sidecar));
 
         std::FILE* default_sidecar_file
-            = std::fopen(output_sidecar_path.c_str(), "rb");
+            = ::openmeta::detail::open_binary_file(
+                output_sidecar_path.c_str(), "rb");
         const bool default_sidecar_exists = default_sidecar_file != nullptr;
         if (default_sidecar_file) {
             std::fclose(default_sidecar_file);
@@ -48163,7 +48162,8 @@ TEST(MetadataTransferApi,
             read_bytes_file(secondary_sidecar_path, &secondary_sidecar));
 
         std::FILE* default_sidecar_file
-            = std::fopen(output_sidecar_path.c_str(), "rb");
+            = ::openmeta::detail::open_binary_file(
+                output_sidecar_path.c_str(), "rb");
         const bool default_sidecar_exists = default_sidecar_file != nullptr;
         if (default_sidecar_file) {
             std::fclose(default_sidecar_file);
@@ -48316,14 +48316,16 @@ TEST(MetadataTransferApi,
                                     &remaining_secondary_sidecar));
 
         std::FILE* primary_sidecar_file
-            = std::fopen(primary_sidecar_path.c_str(), "rb");
+            = ::openmeta::detail::open_binary_file(
+                primary_sidecar_path.c_str(), "rb");
         const bool primary_sidecar_exists = primary_sidecar_file != nullptr;
         if (primary_sidecar_file) {
             std::fclose(primary_sidecar_file);
         }
 
         std::FILE* default_sidecar_file
-            = std::fopen(output_sidecar_path.c_str(), "rb");
+            = ::openmeta::detail::open_binary_file(
+                output_sidecar_path.c_str(), "rb");
         const bool default_sidecar_exists = default_sidecar_file != nullptr;
         if (default_sidecar_file) {
             std::fclose(default_sidecar_file);
@@ -48643,7 +48645,8 @@ TEST(MetadataTransferApi,
     std::vector<std::byte> persisted_output;
     ASSERT_TRUE(read_bytes_file(output_path, &persisted_output));
 
-    std::FILE* sidecar_file = std::fopen(output_sidecar_path.c_str(), "rb");
+    std::FILE* sidecar_file = ::openmeta::detail::open_binary_file(
+        output_sidecar_path.c_str(), "rb");
     const bool sidecar_still_exists = sidecar_file != nullptr;
     if (sidecar_file) {
         std::fclose(sidecar_file);
@@ -59100,9 +59103,9 @@ TEST(MetadataTransferApi,
     options.edit_requested = true;
     options.edit_apply     = true;
     BufferByteWriter writer;
-    writer.out                                   = { std::byte { 0xA5 } };
-    const std::vector<std::byte> original_output = writer.out;
-    options.edit_output_writer                   = &writer;
+    constexpr std::byte sentinel { 0xA5 };
+    writer.out = { sentinel };
+    options.edit_output_writer = &writer;
 
     const openmeta::ExecutePreparedTransferResult result
         = openmeta::execute_prepared_transfer(
@@ -59118,7 +59121,7 @@ TEST(MetadataTransferApi,
     EXPECT_EQ(result.edit_output_size, 0U);
     EXPECT_TRUE(result.edited_output.empty());
     EXPECT_EQ(writer.writes, 0U);
-    EXPECT_EQ(writer.out, original_output);
+    EXPECT_EQ(writer.out, std::vector { sentinel });
 }
 
 TEST(MetadataTransferApi,
@@ -63351,7 +63354,7 @@ TEST(MetadataTransferApi,
     items[2].value.kind          = openmeta::MetaValueKind::Text;
     items[2].value.elem_type     = openmeta::MetaElementType::U8;
     items[2].value.text_encoding = openmeta::TextEncoding::Utf8;
-    items[2].value.count         = custom_value.size();
+    items[2].value.count         = static_cast<uint32_t>(custom_value.size());
     items[2].value.payload       = custom_value;
 
     openmeta::FlatHostImportOptions import_options;
@@ -63842,9 +63845,10 @@ TEST(MetadataTransferApi, CaptureRationalSnapshotsPreserveExactValuesAndRemoval)
                         decoded, exif_key_view("exififd", tags[i]),
                         values[i].numer, values[i].denom));
             }
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -63956,9 +63960,10 @@ TEST(MetadataTransferApi, FlashSnapshotsPreserveBitsAndWholeRemoval)
             else
                 EXPECT_TRUE(store_has_u16_scalar_entry(
                     decoded, exif_key_view("exififd", 0x9209U), 95U));
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -64064,9 +64069,10 @@ TEST(MetadataTransferApi, LightSourceSnapshotsPreserveDistinctCodesAndRemoval)
             else
                 EXPECT_TRUE(store_has_u16_scalar_entry(
                     decoded, exif_key_view("exififd", 0x9208U), 25U));
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -64199,9 +64205,10 @@ TEST(MetadataTransferApi, SensitivitySnapshotsPreserveLongCompanionsAndRemoval)
                     EXPECT_TRUE(store_has_u32_scalar_entry(
                         decoded, exif_key_view("exififd", tags[i]), UINT32_MAX));
             }
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -64335,9 +64342,10 @@ TEST(MetadataTransferApi, CameraTextSnapshotsPreserveSixAsciiFieldsAndRemoval)
                         decoded, exif_key_view("exififd", tags[i]),
                         " 001 & <identity> "));
             }
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -64481,9 +64489,10 @@ TEST(MetadataTransferApi, IdentitySnapshotsPersistTypedLensAndIdThroughRemoval)
                               0);
                 }
             }
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -64625,9 +64634,10 @@ TEST(MetadataTransferApi,
                     }
                 }
             }
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -65572,9 +65582,10 @@ TEST(MetadataTransferApi, StructuredCaptureDirtyTiffUpdateAndDeletionMerge)
             ASSERT_NO_FATAL_FAILURE(expect_structured_tiff_target_carriers(
                 input, field_deleted_target, variant.big_tiff,
                 variant.big_endian));
-            if (tag == 0xA302U)
+            if (tag == 0xA302U) {
                 EXPECT_FALSE(payload_contains_ascii(field_deleted_target,
                                                     "CFAPattern"));
+            }
         }
 
         MetaStore deleted_source;
@@ -65737,7 +65748,7 @@ TEST(MetadataTransferApi, StructuredCaptureRenderedImageDropsNativeAndXmpCfa)
             restored.find_all(exif_key_view("exififd", 0xa302U)).empty());
         EXPECT_FALSE(
             payload_contains_ascii(result.execute.edited_output, "CFAPattern"));
-        for (uint16_t tag : { 0x8828U, 0xa20cU, 0xa40bU }) {
+        for (const auto tag : std::array<uint16_t, 3> { 0x8828U, 0xa20cU, 0xa40bU }) {
             ASSERT_EQ(restored.find_all(exif_key_view("exififd", tag)).size(),
                       1U);
         }
@@ -65902,9 +65913,10 @@ TEST(MetadataTransferApi,
                     }
                 }
             }
-            if (mode == 3U)
+            if (mode == 3U) {
                 EXPECT_TRUE(store_has_urational_scalar_entry(
                     decoded, exif_key_view("exififd", 0x829aU), 1U, 125U));
+            }
         }
     }
 }
@@ -67814,10 +67826,12 @@ TEST(MetadataTransferApi,
                 EXPECT_EQ(decoded.remove_existing_iptc, remove);
                 EXPECT_EQ(snap.blocks.size(), direct.blocks.size());
                 EXPECT_EQ(decoded.blocks.size(), direct.blocks.size());
-                if (remove)
+                if (remove) {
                     EXPECT_TRUE(direct.blocks.empty());
-                if (enabled && state >= 3U && state <= 5U)
+                }
+                if (enabled && state >= 3U && state <= 5U) {
                     EXPECT_FALSE(direct.blocks.empty());
+                }
             }
         }
     }

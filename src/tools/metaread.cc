@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cli_parse.h"
+#include "../openmeta/crt_file_compat.h"
+
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
 #include "openmeta/container_payload.h"
@@ -462,7 +464,7 @@ namespace {
         if (out_size) {
             *out_size = 0;
         }
-        std::FILE* f = std::fopen(path, "rb");
+        std::FILE* f = detail::open_binary_file(path, "rb");
         if (!f) {
             return ReadFileStatus::OpenFailed;
         }
@@ -512,7 +514,7 @@ namespace {
         if (!path || !*path) {
             return false;
         }
-        std::FILE* f = std::fopen(path, "rb");
+        std::FILE* f = detail::open_binary_file(path, "rb");
         if (!f) {
             return false;
         }

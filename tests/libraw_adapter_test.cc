@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/libraw_adapter.h"
+#include "../src/openmeta/crt_file_compat.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_value.h"
+#include "test_environment.h"
 
 #include <gtest/gtest.h>
 
@@ -20,7 +22,7 @@ static bool write_bytes(const char* path,
     if (!path) {
         return false;
     }
-    std::FILE* f = std::fopen(path, "wb");
+    std::FILE* f = ::openmeta::detail::open_binary_file(path, "wb");
     if (!f) {
         return false;
     }
@@ -36,8 +38,9 @@ static std::string temp_path(const char* name)
     constexpr const char* kVariables[] = { "TMPDIR", "TEMP", "TMP" };
     std::string path;
     for (const char* variable : kVariables) {
-        const char* value = std::getenv(variable);
-        if (value && *value) {
+        const std::string value
+            = ::openmeta::test::environment_variable_value(variable);
+        if (!value.empty()) {
             path = value;
             break;
         }

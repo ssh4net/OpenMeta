@@ -2,6 +2,7 @@
 
 #include "openmeta/validate.h"
 
+#include "crt_file_compat.h"
 #include "openmeta/mapped_file.h"
 #include "openmeta/xmp_decode.h"
 
@@ -167,7 +168,7 @@ namespace {
         if (!path || !out_size) {
             return false;
         }
-        std::FILE* f = std::fopen(path, "rb");
+        std::FILE* f = detail::open_binary_file(path, "rb");
         if (!f) {
             return false;
         }
@@ -280,7 +281,7 @@ namespace {
             return ReadFileStatus::OpenFailed;
         }
 
-        std::FILE* f = std::fopen(path, "rb");
+        std::FILE* f = detail::open_binary_file(path, "rb");
         if (!f) {
             return ReadFileStatus::OpenFailed;
         }

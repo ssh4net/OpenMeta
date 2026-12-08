@@ -72,7 +72,7 @@ TEST(RafPrivateMetadata, TypedFieldsMatchMemoryAndBoundedPrefixedCallback)
     for (bool callback:{false,true}) {
         MetaStore store; const auto r=decode(b,store,callback);
         EXPECT_EQ(r.decode.status,ExifDecodeStatus::Ok); EXPECT_TRUE(r.input.ok()); store.finalize();
-        for (const auto pair: {std::pair<uint16_t,uint64_t>{0xf001,4992},{0xf002,3296},{0xf003,14},
+        for (const auto& pair: {std::pair<uint16_t,uint64_t>{0xf001,4992},{0xf002,3296},{0xf003,14},
                               {0xf006,0},{0xf007,512},{0xf008,7424}}) {
             const Entry* e=find(store,pair.first); ASSERT_NE(e,nullptr);
             EXPECT_EQ(e->origin.wire_type.code,4U); EXPECT_EQ(e->origin.wire_count,1U);
@@ -112,7 +112,9 @@ TEST(RafPrivateMetadata, EnforcesIfdEntryValueAndStoreBudgets)
         if (variant==2) limits.max_value_bytes=8;
         if (variant==3) limits.max_total_entries=2;
         MetaStore store; EXPECT_EQ(decode(fixture(),store,callback,limits).decode.status,ExifDecodeStatus::LimitExceeded);
-        if (variant==3) EXPECT_LE(store.entries().size(),2U);
+        if (variant==3) {
+            EXPECT_LE(store.entries().size(),2U);
+        }
     }
 }
 TEST(RafPrivateMetadata, ReportsExactValueScratchNeed)

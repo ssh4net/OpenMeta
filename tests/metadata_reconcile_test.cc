@@ -1003,8 +1003,9 @@ namespace {
             ASSERT_NE(dc, kInvalidEntryId);
             ASSERT_NE(alias_tombstone, kInvalidEntryId);
             ASSERT_NE(native, kInvalidEntryId);
-            if (policy == MetadataReconcileDeletionPolicy::PropagateDirty)
+            if (policy == MetadataReconcileDeletionPolicy::PropagateDirty) {
                 ASSERT_NE(alias_active, kInvalidEntryId);
+            }
             source.finalize();
 
             MetadataReconcileOptions options;
@@ -1026,9 +1027,10 @@ namespace {
             EXPECT_EQ(entry_text(output, output.entry(active_native)), "keep");
             EXPECT_TRUE(
                 any(output.entry(alias_tombstone).flags, EntryFlags::Deleted));
-            if (alias_active != kInvalidEntryId)
+            if (alias_active != kInvalidEntryId) {
                 EXPECT_EQ(find_xmp(output, kTiff, "ImageDescription"),
                           alias_active);
+            }
         }
     }
 

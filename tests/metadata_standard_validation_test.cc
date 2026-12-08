@@ -46,22 +46,22 @@ namespace {
         for (uint16_t tag = 0x8831U; tag <= 0x8835U; ++tag)
             entries.push_back({ make_exif_tag_key_view("exififd", tag),
                                 make_value_view_u32(400U) });
-        for (uint16_t tag : { 0x9201U, 0x9203U })
+        for (const auto tag : std::array<uint16_t, 2> { 0x9201U, 0x9203U })
             entries.push_back({ make_exif_tag_key_view("exififd", tag),
                                 make_value_view_srational(-1, 7) });
-        for (uint16_t tag : { 0x9202U, 0x9205U, 0x9206U, 0xa20bU, 0xa20eU,
+        for (const auto tag : std::array<uint16_t, 8> { 0x9202U, 0x9205U, 0x9206U, 0xa20bU, 0xa20eU,
                               0xa20fU, 0xa215U, 0xa404U })
             entries.push_back({ make_exif_tag_key_view("exififd", tag),
                                 make_value_view_urational(1U, 3U) });
-        for (uint16_t tag : { 0x8824U, 0xa431U, 0xa435U })
+        for (const auto tag : std::array<uint16_t, 3> { 0x8824U, 0xa431U, 0xa435U })
             entries.push_back(
                 { make_exif_tag_key_view("exififd", tag),
                   make_value_view_text("camera", TextEncoding::Ascii) });
-        for (uint16_t tag : { 0x9290U, 0x9291U, 0x9292U })
+        for (const auto tag : std::array<uint16_t, 3> { 0x9290U, 0x9291U, 0x9292U })
             entries.push_back({ make_exif_tag_key_view("exififd", tag),
                                 make_value_view_text("1234567890123456789  ",
                                                      TextEncoding::Ascii) });
-        for (uint16_t tag : { 0x9214U, 0xa214U }) {
+        for (const auto tag : std::array<uint16_t, 2> { 0x9214U, 0xa214U }) {
             const uint32_t count = tag == 0x9214U ? 4U : 2U;
             entries.push_back(
                 { make_exif_tag_key_view("exififd", tag),
@@ -78,7 +78,7 @@ namespace {
             { make_exif_tag_key_view("exififd", 0xa432U),
               make_value_view_array(MetaElementType::URational,
                                     std::as_bytes(std::span(kLens)), 4U) });
-        for (uint16_t tag : { 0x0008U, 0x0012U })
+        for (const auto tag : std::array<uint16_t, 2> { 0x0008U, 0x0012U })
             entries.push_back(
                 { make_exif_tag_key_view("gpsifd", tag),
                   make_value_view_text("", TextEncoding::Ascii) });
@@ -93,17 +93,17 @@ namespace {
             entries.push_back(
                 { make_exif_tag_key_view("gpsifd", ref_tags[i]),
                   make_value_view_text(refs[i], TextEncoding::Ascii) });
-        for (uint16_t tag :
-             { 0x000bU, 0x000dU, 0x000fU, 0x0011U, 0x0018U, 0x001aU, 0x001fU })
+        for (const auto tag :
+             std::array<uint16_t, 7> { 0x000bU, 0x000dU, 0x000fU, 0x0011U, 0x0018U, 0x001aU, 0x001fU })
             entries.push_back({ make_exif_tag_key_view("gpsifd", tag),
                                 make_value_view_urational(1U, 3U) });
-        for (uint16_t tag : { 0x0014U, 0x0016U })
+        for (const auto tag : std::array<uint16_t, 2> { 0x0014U, 0x0016U })
             entries.push_back(
                 { make_exif_tag_key_view("gpsifd", tag),
                   make_value_view_array(MetaElementType::URational,
                                         std::as_bytes(std::span(kCoordinate)),
                                         3U) });
-        for (uint16_t tag : { 0x001bU, 0x001cU })
+        for (const auto tag : std::array<uint16_t, 2> { 0x001bU, 0x001cU })
             entries.push_back(
                 { make_exif_tag_key_view("gpsifd", tag),
                   make_value_view_bytes(std::as_bytes(std::span(kGpsText))
@@ -1428,7 +1428,7 @@ namespace {
               { 0, 0, 0, 0, 0, 0, 0, 0 } }
         };
         MetaStore output;
-        for (uint16_t tag : { 0x001bU, 0x001cU }) {
+        for (const auto tag : std::array<uint16_t, 2> { 0x001bU, 0x001cU }) {
             for (const std::array<char, 8>& header : headers) {
                 const MetadataAuthoringEntry entry {
                     make_exif_tag_key_view("gpsifd", tag),

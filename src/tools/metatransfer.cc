@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cli_parse.h"
+#include "../openmeta/crt_file_compat.h"
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
 #include "openmeta/dng_sdk_adapter.h"
@@ -12,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -25,10 +27,10 @@
 #    include <fcntl.h>
 #    include <io.h>
 #    include <process.h>
+#    include <share.h>
 #    include <sys/stat.h>
 #    include <windows.h>
 #else
-#    include <cerrno>
 #    include <fcntl.h>
 #    include <sys/stat.h>
 #    include <sys/types.h>
@@ -1193,7 +1195,7 @@ namespace {
 
     static bool file_exists(const std::string& path)
     {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
+        std::FILE* f = detail::open_binary_file(path.c_str(), "rb");
         if (!f) {
             return false;
         }
@@ -1246,7 +1248,7 @@ namespace {
     static bool write_file_bytes(const std::string& path,
                                  std::span<const std::byte> bytes)
     {
-        std::FILE* f = std::fopen(path.c_str(), "wb");
+        std::FILE* f = detail::open_binary_file(path.c_str(), "wb");
         if (!f) {
             return false;
         }
@@ -1376,7 +1378,7 @@ namespace {
             return false;
         }
         out->clear();
-        std::FILE* f = std::fopen(path.c_str(), "rb");
+        std::FILE* f = detail::open_binary_file(path.c_str(), "rb");
         if (!f) {
             return false;
         }
@@ -1645,14 +1647,27 @@ namespace {
                     std::to_string(static_cast<unsigned long long>(
                         nonce.fetch_add(1U, std::memory_order_relaxed))));
 #if defined(_WIN32)
-                const int fd = _open(temp_path_.c_str(),
-                                     _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY
-                                         | _O_NOINHERIT,
-                                     _S_IREAD | _S_IWRITE);
+#if defined(_MSC_VER)
+                int fd = -1;
+                const int open_status = ::_sopen_s(
+                    &fd, temp_path_.c_str(),
+                    _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
+                    _SH_DENYNO, _S_IREAD | _S_IWRITE);
+                if (open_status != 0) {
+                    fd = -1;
+                }
+#else
+                int fd = _open(temp_path_.c_str(),
+                               _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY
+                                   | _O_NOINHERIT,
+                               _S_IREAD | _S_IWRITE);
+#endif
                 if (fd >= 0) {
                     file_ = _fdopen(fd, "wb");
                     if (!file_) {
+                        const int error = errno;
                         _close(fd);
+                        errno = error;
                     }
                 }
 #else

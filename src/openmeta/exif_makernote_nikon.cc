@@ -39,7 +39,7 @@ nikon_parse_u32_dec(std::string_view s, uint32_t* out) noexcept
         if (c < '0' || c > '9') {
             return false;
         }
-        v = v * 10ULL + static_cast<uint64_t>(c - '0');
+        v = v * 10U + static_cast<uint64_t>(c - '0');
         if (v > 0xFFFFFFFFULL) {
             return false;
         }
@@ -63,7 +63,7 @@ nikon_parse_u32_digits(std::string_view s, uint32_t* out) noexcept
             continue;
         }
         saw_digit = true;
-        v         = v * 10ULL + static_cast<uint64_t>(c - '0');
+        v         = v * 10U + static_cast<uint64_t>(c - '0');
         if (v > 0xFFFFFFFFULL) {
             return false;
         }

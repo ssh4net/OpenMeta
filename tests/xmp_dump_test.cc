@@ -11228,7 +11228,7 @@ TEST(XmpDump, PortableCanSuppressIptcProjection)
 TEST(XmpDump, PortableDistinguishesNauticalMilesFromKnots)
 {
     openmeta::MetaStore store;
-    for (const uint16_t tag : { 12U, 25U }) {
+    for (const auto tag : std::array<uint16_t, 2> { 12U, 25U }) {
         openmeta::Entry entry;
         entry.key   = openmeta::make_exif_tag_key(store.arena(), "gpsifd", tag);
         entry.value = openmeta::make_text(store.arena(), "N",

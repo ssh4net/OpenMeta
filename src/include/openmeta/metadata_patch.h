@@ -116,7 +116,7 @@ struct MetadataPatchPlanOptions final {
     /// while a prior plan, worker or handle with that ID may still be used.
     /// The host coordinates ID assignment across its preparation callers.
     uint64_t plan_id = 0U;
-    MetadataPatchExifOptions exif;
+    MetadataPatchExifOptions exif {};
     /// Portable XMP policy. \hideinitializer
     XmpPortableOptions xmp {
         .limits                    = { 16U * 1024U * 1024U, 65536U },
@@ -127,7 +127,7 @@ struct MetadataPatchPlanOptions final {
     };
     uint32_t max_patch_requests = 4096U;
     bool validate               = true;
-    IptcIimSerializeOptions iptc;
+    IptcIimSerializeOptions iptc {};
 };
 
 struct MetadataPatchResult final {

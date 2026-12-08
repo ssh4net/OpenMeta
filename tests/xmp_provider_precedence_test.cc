@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "metadata_container_test_fixture.h"
+#include "../src/openmeta/crt_file_compat.h"
 
 #include "openmeta/meta_flags.h"
 #include "openmeta/meta_key.h"
@@ -133,7 +134,8 @@ namespace {
                                  std::span<const std::byte> bytes)
     {
         const std::string path_text = path.string();
-        std::FILE* file             = std::fopen(path_text.c_str(), "wb");
+        std::FILE* file = ::openmeta::detail::open_binary_file(
+            path_text.c_str(), "wb");
         if (!file) {
             return false;
         }

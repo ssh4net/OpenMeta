@@ -5473,7 +5473,7 @@ namespace {
             settings_xmp(source, kSettingsPaths[i], make_u32(65536U));
             settings_failure(source, SettingsStatus::ValueOutOfRange);
         }
-        for (const auto item : { std::pair<size_t, uint16_t> { 0, 9 },
+        for (const auto& item : { std::pair<size_t, uint16_t> { 0, 9 },
                                  { 1, 7 },
                                  { 2, 0 },
                                  { 2, 6 },
@@ -6443,7 +6443,7 @@ namespace {
     }
     TEST(MetadataFlash, RejectsReservedBitsInvalidCodesAndCoercion)
     {
-        for (uint16_t code : { 128U, 255U, 65535U }) {
+        for (const auto code : std::array<uint16_t, 3> { 128U, 255U, 65535U }) {
             MetaStore source;
             settings_xmp(source, "Flash", make_u16(code));
             flash_failure(source, SettingsStatus::ValueOutOfRange);
@@ -6766,7 +6766,7 @@ namespace {
         for (const SettingsPolicy policy :
              { SettingsPolicy::FailOnConflict, SettingsPolicy::PreserveExisting,
                SettingsPolicy::ReplaceExisting }) {
-            for (const uint16_t native_code : { 1U, 25U, 255U }) {
+            for (const auto native_code : std::array<uint16_t, 3> { 1U, 25U, 255U }) {
                 MetaStore source;
                 settings_xmp(source, "LightSource",
                              make_text(source.arena(), "Daylight",
@@ -7188,7 +7188,7 @@ namespace {
     TEST(MetadataSensitivity, StrictNumericShapesAliasesAndLimits)
     {
         for (size_t i = 0U; i < kSensitivityNames.size(); ++i) {
-            for (const std::string text :
+            for (const std::string& text :
                  { std::string("-1"), std::string("1.5"),
                    std::string("4294967296"), std::string("0") }) {
                 if (i == 1U && text == "0")
@@ -7356,8 +7356,9 @@ namespace {
             const Entry& entry = source.entry(ids.front());
             EXPECT_TRUE(any(entry.flags, EntryFlags::Dirty)) << i;
             EXPECT_EQ(any(entry.flags, EntryFlags::Deleted), i >= 2U) << i;
-            if (i < 2U)
+            if (i < 2U) {
                 EXPECT_EQ(entry.value.data.u64, i == 0U ? 400U : 0U) << i;
+            }
         }
         const auto repeated = translate_xmp_sensitivity_metadata(source, {},
                                                                  &source);
@@ -9661,7 +9662,7 @@ namespace {
         EXPECT_EQ(promoted.groups_translated, 2U);
         EXPECT_EQ(promoted.entries_added, 1U);
         EXPECT_EQ(promoted.entries_updated, 3U);
-        for (uint16_t tag : { 0xa20eU, 0xa20fU, 0x9214U }) {
+        for (const auto tag : std::array<uint16_t, 3> { 0xa20eU, 0xa20fU, 0x9214U }) {
             const Entry* entry = settings_find(source, tag);
             ASSERT_NE(entry, nullptr);
             EXPECT_TRUE(any(entry->flags, EntryFlags::Dirty));
@@ -9676,8 +9677,9 @@ namespace {
                                            name.data()),
                                        name.size()),
                       "spatial-native");
-            if (tag == 0x9214U)
+            if (tag == 0x9214U) {
                 EXPECT_TRUE(any(entry->flags, EntryFlags::ContextualName));
+            }
         }
         EXPECT_EQ(settings_find(source, 0xa20eU)->value.data.ur.numer, 20000U);
         EXPECT_EQ(settings_find(source, 0xa20eU)->value.data.ur.denom, 6U);
@@ -9819,7 +9821,7 @@ namespace {
         EXPECT_EQ(settings_find(exact_focal, 0xa20fU)->value.data.ur.numer,
                   5000U);
         EXPECT_EQ(settings_find(exact_focal, 0xa20fU)->value.data.ur.denom, 2U);
-        for (uint16_t tag : { 0xa20eU, 0xa20fU, 0xa210U })
+        for (const auto tag : std::array<uint16_t, 3> { 0xa20eU, 0xa20fU, 0xa210U })
             EXPECT_TRUE(
                 any(settings_find(exact_focal, tag)->flags, EntryFlags::Dirty));
         EXPECT_TRUE(any(settings_find(exact_focal, 0xa20eU)->flags,
@@ -10288,11 +10290,12 @@ namespace {
                 for (unsigned mode = 0U; mode < 3U; ++mode) {
                     MetaStore source = spatial_source(indexed, count);
                     source.finalize();
-                    if (mode != 0U)
+                    if (mode != 0U) {
                         ASSERT_EQ(translate_xmp_capture_spatial_metadata(
                                       source, {}, &source)
                                       .status,
                                   SpatialStatus::Ok);
+                    }
                     XmpPortableOptions portable;
                     portable.include_existing_xmp = mode != 1U;
                     portable.existing_standard_namespace_policy
@@ -10337,7 +10340,7 @@ namespace {
             ASSERT_EQ(translate_xmp_capture_spatial_metadata(source, {}, &source)
                           .status,
                       SpatialStatus::Ok);
-            for (uint16_t tag : { 0x9214U, 0xa214U }) {
+            for (const auto tag : std::array<uint16_t, 2> { 0x9214U, 0xa214U }) {
                 const auto ids = source.find_all(
                     make_exif_tag_key_view("exififd", tag));
                 ASSERT_EQ(ids.size(), 1U);
@@ -10373,7 +10376,7 @@ namespace {
                 if (!canonical)
                     spatial_expect(restored);
                 else {
-                    for (uint16_t tag : { 0x9214U, 0xa214U }) {
+                    for (const auto tag : std::array<uint16_t, 2> { 0x9214U, 0xa214U }) {
                         const auto& value = settings_find(restored, tag)->value;
                         EXPECT_EQ(value.count, 2U);
                         for (std::byte byte :
@@ -10568,7 +10571,7 @@ namespace {
         ASSERT_EQ(synthesized.status, MetadataGpsTranslationStatus::Ok);
         EXPECT_EQ(synthesized.groups_translated, 1U);
         EXPECT_EQ(synthesized.entries_added, 2U);
-        for (uint16_t tag : { 5U, 6U }) {
+        for (const auto tag : std::array<uint16_t, 2> { 5U, 6U }) {
             bool found = false;
             for (const Entry& entry : deleted.entries()) {
                 if (entry.key.kind != MetaKeyKind::ExifTag
@@ -12155,7 +12158,7 @@ namespace {
             EXPECT_EQ(result.entries_added, 3U);
             EXPECT_EQ(settings_find(source, 0xa405U)->value.data.u64,
                       code == 0U ? 0U : UINT16_MAX);
-            for (uint16_t tag : { 0xa300U, 0xa301U }) {
+            for (const auto tag : std::array<uint16_t, 2> { 0xa300U, 0xa301U }) {
                 const auto& value = settings_find(source, tag)->value;
                 ASSERT_EQ(value.kind, MetaValueKind::Bytes);
                 ASSERT_EQ(value.count, 1U);
@@ -12576,7 +12579,7 @@ namespace {
         const Entry* scene_type  = settings_find(output, 0xa301U);
         ASSERT_NE(file_source, nullptr);
         ASSERT_NE(scene_type, nullptr);
-        for (const auto [entry, expected] :
+        for (const auto& [entry, expected] :
              { std::pair<const Entry*, uint8_t> { file_source, 3U },
                std::pair<const Entry*, uint8_t> { scene_type, 1U } }) {
             EXPECT_TRUE(any(entry->flags, EntryFlags::Dirty));
@@ -12704,8 +12707,9 @@ namespace {
                 << i;
             EXPECT_EQ(intent.value.elem_type, types[i]) << i;
             EXPECT_EQ(intent.value.count, i == 0U ? 1U : 0U) << i;
-            if (i > 0U)
+            if (i > 0U) {
                 EXPECT_EQ(intent.value.data.span.size, 0U) << i;
+            }
         }
         const auto repeated
             = translate_xmp_capture_additional_metadata(source, options,
@@ -15589,7 +15593,7 @@ namespace {
 
     TEST(MetadataStructuredCapture, SourceShapesAliasesAndResourceBudgets)
     {
-        for (const auto change :
+        for (const auto& change :
              { std::pair { "OECF/Columns", "0" },
                std::pair { "OECF/Rows", "65536" },
                std::pair { "OECF/Values[1]", "2147483648/1" },
@@ -15880,7 +15884,7 @@ namespace {
                       valid, { .source_mode = kEncodingAll }, &valid)
                       .status,
                   kEncodingOk);
-        for (uint16_t tag : { 0x8828U, 0xa20cU }) {
+        for (const auto tag : std::array<uint16_t, 2> { 0x8828U, 0xa20cU }) {
             auto raw = structured_native_bytes(valid, tag);
             std::fill(raw.end() - 4, raw.end(), std::byte { 0 });
             MetaStore source;

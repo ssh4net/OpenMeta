@@ -2,6 +2,7 @@
 
 #include "openmeta/metadata_transfer.h"
 #include "openmeta/xmp_structure.h"
+#include "../src/openmeta/crt_file_compat.h"
 
 #include <gtest/gtest.h>
 
@@ -165,7 +166,8 @@ namespace {
                 }
                 directory    = candidate;
                 path         = (directory / "input.jpg").string();
-                FILE* output = std::fopen(path.c_str(), "wb");
+                FILE* output = ::openmeta::detail::open_binary_file(
+                    path.c_str(), "wb");
                 if (!output)
                     return;
                 const size_t written = std::fwrite(content.data(), 1U,
@@ -318,7 +320,8 @@ namespace {
                 if (sidecar) {
                     const std::string path
                         = (file.directory / "input.xmp").string();
-                    FILE* output = std::fopen(path.c_str(), "wb");
+                    FILE* output = ::openmeta::detail::open_binary_file(
+                        path.c_str(), "wb");
                     ASSERT_NE(output, nullptr);
                     const size_t written = std::fwrite(packet.data(), 1U,
                                                        packet.size(), output);

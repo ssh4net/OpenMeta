@@ -2,6 +2,8 @@
 
 #include "openmeta/validate.h"
 #include "openmeta/mapped_file.h"
+#include "../src/openmeta/crt_file_compat.h"
+#include "test_environment.h"
 
 #include <gtest/gtest.h>
 
@@ -70,17 +72,14 @@ namespace {
 
     static std::string temp_root()
     {
-        const char* tmp = std::getenv("TMPDIR");
-        if (!tmp || !*tmp) {
-            tmp = std::getenv("TEMP");
+        std::string tmp = ::openmeta::test::environment_variable_value("TMPDIR");
+        if (tmp.empty()) {
+            tmp = ::openmeta::test::environment_variable_value("TEMP");
         }
-        if (!tmp || !*tmp) {
-            tmp = std::getenv("TMP");
+        if (tmp.empty()) {
+            tmp = ::openmeta::test::environment_variable_value("TMP");
         }
-        if (!tmp || !*tmp) {
-            tmp = "/tmp";
-        }
-        return std::string(tmp);
+        return tmp.empty() ? "/tmp" : tmp;
     }
 
 
@@ -110,7 +109,7 @@ namespace {
     static bool write_bytes_file(const std::string& path,
                                  std::span<const std::byte> bytes)
     {
-        std::FILE* f = std::fopen(path.c_str(), "wb");
+        std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "wb");
         if (!f) {
             return false;
         }
@@ -127,7 +126,7 @@ namespace {
 
     static bool write_text_file(const std::string& path, std::string_view text)
     {
-        std::FILE* f = std::fopen(path.c_str(), "wb");
+        std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "wb");
         if (!f) {
             return false;
         }
@@ -144,7 +143,7 @@ namespace {
 
     static bool write_sparse_file(const std::string& path, uint64_t size)
     {
-        std::FILE* f = std::fopen(path.c_str(), "wb");
+        std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "wb");
         if (!f) {
             return false;
         }

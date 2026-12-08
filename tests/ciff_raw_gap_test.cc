@@ -248,11 +248,12 @@ TEST(CiffRawGaps, CanonTablesFollowNativeWordsAndLateModel)
                 std::memcpy(actual.data(), raw.data(), raw.size());
                 const std::array<int16_t, 4> expected { -1, -2, -3, -4 };
                 EXPECT_EQ(actual, expected);
-                if (model == "EOS D60")
+                if (model == "EOS D60") {
                     for (auto policy : { ExifTagNamePolicy::Canonical,
                                          ExifTagNamePolicy::ExifToolCompat })
                         EXPECT_EQ(exif_entry_name(store, *levels, policy),
                                   "BlackLevels");
+                }
             }
 }
 TEST(CiffRawGaps, DisablingVendorTablesKeepsRawParents)

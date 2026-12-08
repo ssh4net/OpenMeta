@@ -521,8 +521,9 @@ namespace {
                 EXPECT_EQ(marker->value.elem_type, MetaElementType::U16);
                 EXPECT_EQ(marker->origin.wire_type.code, 3U);
                 EXPECT_EQ(marker->origin.wire_count, 1U);
-                if (tag == 0xa40dU)
+                if (tag == 0xa40dU) {
                     EXPECT_EQ(marker->value.data.u64, 0x0101U);
+                }
             }
         }
         const auto repeated = translate_xmp_development_correction_metadata(

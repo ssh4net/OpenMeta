@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cli_parse.h"
+#include "../openmeta/crt_file_compat.h"
+
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
 #include "openmeta/mapped_file.h"
@@ -170,7 +172,7 @@ namespace {
 
     static bool file_exists(const std::string& path)
     {
-        std::FILE* f = std::fopen(path.c_str(), "rb");
+        std::FILE* f = detail::open_binary_file(path.c_str(), "rb");
         if (!f) {
             return false;
         }
@@ -182,7 +184,7 @@ namespace {
     static bool write_file_bytes(const std::string& path,
                                  std::span<const std::byte> bytes)
     {
-        std::FILE* f = std::fopen(path.c_str(), "wb");
+        std::FILE* f = detail::open_binary_file(path.c_str(), "wb");
         if (!f) {
             return false;
         }
@@ -206,7 +208,7 @@ namespace {
             return false;
         }
 
-        std::FILE* f = std::fopen(path, "rb");
+        std::FILE* f = detail::open_binary_file(path, "rb");
         if (!f) {
             return false;
         }

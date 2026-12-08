@@ -1158,8 +1158,9 @@ TEST(MetadataQuery, NativeNikonCaptureCropUsesHalfUnitsAndRejectsNonfiniteBounds
         if (right_bits != 0x40bf540000000000ULL) {
             EXPECT_TRUE(result.has_invalid_numeric_values);
             for (const MetadataQueryCandidate& invalid_crop : result.candidates) {
-                if (invalid_crop.semantic == MetadataQuerySemanticKind::Crop)
+                if (invalid_crop.semantic == MetadataQuerySemanticKind::Crop) {
                     EXPECT_FALSE(invalid_crop.has_rect);
+                }
             }
             continue;
         }

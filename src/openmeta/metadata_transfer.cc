@@ -5,6 +5,7 @@
 #include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
+#include "crt_file_compat.h"
 
 #include "openmeta/metadata_transfer.h"
 
@@ -2932,7 +2933,7 @@ namespace {
         if (!path || !*path) {
             return false;
         }
-        std::FILE* f = std::fopen(path, "rb");
+        std::FILE* f = detail::open_binary_file(path, "rb");
         if (!f) {
             return false;
         }

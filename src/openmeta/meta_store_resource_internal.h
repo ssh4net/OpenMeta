@@ -9,7 +9,11 @@ struct MetaStoreResourceAccess final {
     static void inherit(const MetaStore& source,
                         MetaStore& destination) noexcept
     {
-        destination.constrain_resources(source.max_entries_,
+        const uint32_t max_entries
+            = source.max_entries_ > UINT32_MAX
+                  ? UINT32_MAX
+                  : static_cast<uint32_t>(source.max_entries_);
+        destination.constrain_resources(max_entries,
                                         source.arena_.max_size_bytes_);
         destination.entry_limit_exceeded_ = destination.entry_limit_exceeded_
                                             || source.entry_limit_exceeded_;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/dng_sdk_adapter.h"
+#include "../src/openmeta/crt_file_compat.h"
 
 #include "openmeta/meta_key.h"
 #include "openmeta/metadata_transfer.h"
@@ -28,7 +29,6 @@
 #    include "dng_host.h"
 #    include "dng_info.h"
 #    include "dng_negative.h"
-#endif
 
 namespace {
 
@@ -79,7 +79,7 @@ unique_temp_path(const char* suffix)
 static bool
 write_bytes_file(const std::string& path, std::span<const std::byte> bytes)
 {
-    std::FILE* f = std::fopen(path.c_str(), "wb");
+    std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "wb");
     if (!f) {
         return false;
     }
@@ -95,7 +95,7 @@ read_bytes_file(const std::string& path, std::vector<std::byte>* out)
         return false;
     }
     out->clear();
-    std::FILE* f = std::fopen(path.c_str(), "rb");
+    std::FILE* f = ::openmeta::detail::open_binary_file(path.c_str(), "rb");
     if (!f) {
         return false;
     }
@@ -210,6 +210,7 @@ make_prepared_dng_bundle()
 }
 
 }  // namespace
+#endif
 
 TEST(DngSdkAdapter, ReportsAvailabilityFlag)
 {
@@ -293,7 +294,8 @@ TEST(DngSdkAdapter, UpdatesPreparedMetadataIntoDngFileStream)
         AutoPtr<dng_negative> negative(host.Make_dng_negative());
         ASSERT_NE(negative.Get(), nullptr);
 
-        std::FILE* file = std::fopen(target_path.c_str(), "r+b");
+        std::FILE* file = ::openmeta::detail::open_binary_file(
+            target_path.c_str(), "r+b");
         ASSERT_NE(file, nullptr);
         ::dng_file_stream stream(file);
 

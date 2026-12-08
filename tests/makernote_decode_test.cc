@@ -26,8 +26,9 @@ namespace {
 
     static void append_bytes(std::vector<std::byte>* out, std::string_view s)
     {
-        out->insert(out->end(), reinterpret_cast<const std::byte*>(s.data()),
-                    reinterpret_cast<const std::byte*>(s.data() + s.size()));
+        for (const char c : s) {
+            out->push_back(static_cast<std::byte>(c));
+        }
     }
 
 
@@ -1479,20 +1480,6 @@ namespace {
             return {};
         }
         std::memcpy(cam.data() + tag, text.data(), text.size());
-        return cam;
-    }
-
-    static std::vector<std::byte>
-    make_canon_camera_info_blob_with_ifd_short(uint16_t tag, uint16_t value)
-    {
-        std::vector<std::byte> cam(18U, std::byte { 0 });
-        write_u16le_at(&cam, 0, 1);
-        write_u16le_at(&cam, 2, tag);
-        write_u16le_at(&cam, 4, 3);
-        write_u32le_at(&cam, 6, 1);
-        write_u16le_at(&cam, 10, value);
-        write_u16le_at(&cam, 12, 0);
-        write_u32le_at(&cam, 14, 0);
         return cam;
     }
 
@@ -12501,7 +12488,7 @@ TEST(MakerNoteDecode, KodakPrivateIfdProcessingKeepsNativeWhiteBalanceWords)
             append_u32be(&tiff, 44U); append_u32be(&tiff, 0U);
         }
         tiff.resize(44U + 40U);
-        for (uint16_t word : { 0x0102U, 0x0304U, 0x0506U }) {
+        for (const auto word : std::array<uint16_t, 3> { 0x0102U, 0x0304U, 0x0506U }) {
             if (le) append_u16le(&tiff, word); else append_u16be(&tiff, word);
         }
         tiff.resize(44U + 72U);

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/meta_edit.h"
+#include "../src/openmeta/crt_file_compat.h"
+#include "test_environment.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/metadata_transfer.h"
 
@@ -161,23 +163,23 @@ make_source_jpeg()
 static std::string
 make_temp_path()
 {
-    const char* root = std::getenv("TMPDIR");
-    if (!root || !*root) {
-        root = std::getenv("TEMP");
+    std::string root = ::openmeta::test::environment_variable_value("TMPDIR");
+    if (root.empty()) {
+        root = ::openmeta::test::environment_variable_value("TEMP");
     }
 #if defined(_WIN32)
-    if (!root || !*root) {
+    if (root.empty()) {
         root = ".";
     }
 #else
-    if (!root || !*root) {
+    if (root.empty()) {
         root = "/tmp";
     }
 #endif
 
     const uint64_t ticks = static_cast<uint64_t>(
         std::chrono::steady_clock::now().time_since_epoch().count());
-    std::string path(root);
+    std::string path = root;
     if (!path.empty() && path.back() != '/' && path.back() != '\\') {
 #if defined(_WIN32)
         path.push_back('\\');
@@ -194,7 +196,8 @@ static bool
 write_file(std::string_view path, std::span<const std::byte> bytes)
 {
     const std::string owned_path(path);
-    std::FILE* file = std::fopen(owned_path.c_str(), "wb");
+    std::FILE* file = ::openmeta::detail::open_binary_file(
+        owned_path.c_str(), "wb");
     if (!file) {
         return false;
     }

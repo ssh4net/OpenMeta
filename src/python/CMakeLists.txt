@@ -66,6 +66,11 @@ nanobind_add_module(openmeta_python
   src/openmeta_module.cc
 )
 
+openmeta_warnings_as_errors(openmeta_python)
+# nanobind creates its runtime as a local target. Classify its headers like
+# other dependency headers when compiling OpenMeta's binding.
+target_include_directories(openmeta_python SYSTEM PRIVATE "${NB_DIR}/include")
+
 set_target_properties(openmeta_python PROPERTIES
   OUTPUT_NAME "_openmeta"
   # nanobind's suffix already contains the selected Python ABI marker, such as

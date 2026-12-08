@@ -134,8 +134,8 @@ struct InstanceWorker final {
     openmeta::PreparedTransferHandoffInstance* instance = nullptr;
     std::array<std::byte, 20> value;
     std::string_view visible_value;
-    openmeta::PreparedTransferHandoffPatchResult patch;
-    ReplayProbe replay;
+    openmeta::PreparedTransferHandoffPatchResult patch {};
+    ReplayProbe replay {};
 };
 
 static void

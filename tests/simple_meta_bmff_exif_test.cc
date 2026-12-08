@@ -2456,8 +2456,9 @@ TEST(SimpleMetaRead, Cr3KnownBoxesHavePositionalParityWithoutMediaReads)
                 }
                 ++compared;
             }
-            if (mode != 2U)
+            if (mode != 2U) {
                 EXPECT_GT(compared, 0U);
+            }
         }
     }
 }
@@ -2577,8 +2578,9 @@ TEST(SimpleMetaRead, Cr3AfInfo2ModelBelongsToCurrentPrimaryMetadata)
                 EXPECT_EQ(e.origin.wire_count, 1U);
                 EXPECT_EQ(e.value.data.i64, -32768);
             }
-            if (!primary.empty())
+            if (!primary.empty()) {
                 EXPECT_EQ(store.entry(primary[0]).value.data.u64, 7U);
+            }
             const auto raw = store.find_all(exif_key("mk_canon0", 0x0026U));
             ASSERT_EQ(raw.size(), 1U);
             EXPECT_EQ(store.entry(raw[0]).origin.wire_count, 48U);

@@ -641,7 +641,8 @@ namespace detail {
             return false;
         }
         const size_t output_size = static_cast<size_t>(profile_size);
-        if (output_size > out_profile->max_size()) {
+        if (output_size < header.size() + sizeof(uint32_t)
+            || output_size > out_profile->max_size()) {
             return false;
         }
 

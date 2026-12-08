@@ -368,7 +368,8 @@ encode_exif_prefixed_text_from_valid_utf8(std::string_view text,
                                           std::string* out)
 {
     bool ascii = true;
-    for (const unsigned char c : text) {
+    for (const char raw : text) {
+        const uint8_t c = static_cast<uint8_t>(raw);
         ascii = ascii && c < 0x80U;
     }
     if (ascii) {
