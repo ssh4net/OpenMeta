@@ -3663,9 +3663,7 @@ main(int argc, char** argv)
             = has_raster_claim
               && (need_jpeg_edit || need_png_edit || need_webp_edit
                   || need_jp2_edit || need_jxl_edit || need_bmff_still_raster
-                  || (need_tiff_edit
-                      && options.prepare.target_format
-                             == TransferTargetFormat::Tiff));
+                  || need_tiff_edit);
         MappedFile mapped_edit_file;
         if (preflight_edit_target) {
             const MappedFileStatus map_status

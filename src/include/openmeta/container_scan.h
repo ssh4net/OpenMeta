@@ -46,6 +46,8 @@ enum class ContainerFormat : uint8_t {
     Cr3,
     Exr,
     Mrw,
+    /// Adobe Photoshop document (PSD v1). Appended to preserve existing values.
+    Psd,
 };
 
 /// Logical kind of a discovered metadata block.
@@ -357,6 +359,13 @@ scan_mrw(std::span<const std::byte> bytes,
          std::span<ContainerBlockRef> out) noexcept;
 ScanResult
 measure_scan_mrw(std::span<const std::byte> bytes) noexcept;
+/// Scans PSD v1 document-level Image Resources. PSB and pixel/layer data are
+/// not decoded by this scanner.
+ScanResult
+scan_psd(std::span<const std::byte> bytes,
+         std::span<ContainerBlockRef> out) noexcept;
+ScanResult
+measure_scan_psd(std::span<const std::byte> bytes) noexcept;
 /// Scans a JPEG 2000 (JP2) byte stream and returns metadata boxes found.
 ScanResult
 scan_jp2(std::span<const std::byte> bytes,

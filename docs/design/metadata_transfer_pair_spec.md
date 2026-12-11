@@ -148,12 +148,12 @@ retention and independent profile qualification have their own checks below.
 
 | Destination | Camera RAW | TIFF | PSD | EXR | JPEG reference | Available destination route |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| JPEG | 80% | 80% | 0% | 0% | 80% | Embedded edit and metadata emission |
+| JPEG | 80% | 80% | 70% | 60% | 80% | Embedded edit and metadata emission |
 | JP2 | 70% | 60% | 0% | 0% | 70% | Boxed edit with header and codestream checks. RGB and grayscale target readback. |
 | JPH | 70% | 60% | 0% | 0% | 70% | Boxed HTJ2K edit with capability, header and codestream checks. Grayscale and RGB target readback. |
 | PNG | 70% | 60% | 0% | 0% | 70% | Bounded chunk edit with still-image IHDR preflight |
-| TIFF | 80% | 80% | 0% | 0% | 80% | Classic TIFF and BigTIFF metadata edits |
-| EXR | 50% | 50% | 0% | 40% | 50% | Host emission through the EXR adapter |
+| TIFF | 80% | 80% | 70% | 60% | 80% | Classic TIFF and BigTIFF metadata edits |
+| EXR | 50% | 50% | 0% | 50% | 50% | Host emission through the EXR adapter |
 | PSD | 0% | 0% | 0% | 0% | 0% | Standalone PSD destination integration needed |
 | WebP | 70% | 60% | 0% | 0% | 70% | Existing VP8X edit with still-image frame preflight |
 | JPEG XL | 70% | 60% | 0% | 0% | 70% | Boxed still-image edit with codestream checks and a separate encoder ICC handoff |
@@ -161,7 +161,7 @@ retention and independent profile qualification have their own checks below.
 | Netpbm | 0% | 0% | 0% | 0% | 0% | Host-managed sidecar profile |
 | HEIC | 70% | 60% | 0% | 0% | 70% | Direct HEVC primary raster checks and bounded item-graph edits |
 | AVIF | 70% | 60% | 0% | 0% | 60% | Direct AV1 primary raster checks and bounded item-graph edits |
-| DNG | 70% | 70% | 0% | 0% | 80% | Bounded TIFF-family edit of an existing DNG |
+| DNG | 80% | 70% | 0% | 0% | 80% | Bounded TIFF-family edit of an existing DNG, with primary RAW IFD validation |
 
 The 0.8.36 CR2 and RAF checks raise the JPEG and TIFF Camera RAW estimates
 to 80%. The evidence is limited to the tested capture sources and output
@@ -196,6 +196,29 @@ actual AV1 frame size below its sequence limits, and preserved a HEIC grid
 through a metadata-only edit. Each direct Camera RAW pair earns 10 points
 for this evidence.
 
+In 0.8.41, two PSD v1 documents transferred to 8-bit JPEG and 16-bit TIFF.
+The replay checked document EXIF, IPTC and XMP and verified that the rendered
+targets retained their ICC and decoded samples. A typed EXR capture sample
+used both destinations and kept the same destination-owned raster and color
+facts. The 70% PSD estimate credits bounded document-resource reading and the
+qualified photographic carriers. The 60% EXR estimate credits a narrower,
+five-attribute projection from part 0 into EXIF and XMP.
+
+The same-format EXR host replay checked an encoded two-part scanline image
+through the native typed attribute adapter. Independent OpenEXR readback
+verified type and part association, each part's data window, the shared
+display window, channel layout, compression and decoded RGB samples. This
+earns 10 points for EXR to EXR pair evidence.
+
+Seven 0.8.41 compatible DNG transfers used original Canon, Pentax, OnePlus,
+and Nikon scanner destinations. The replay included Canon CHDK DNG, Pentax
+DNG, Nikon NEF and Sony ARW donors. LibRaw unpacked the mosaics and tifffile
+decoded the LinearRaw samples. The target samples, encoded raw and preview
+data, CFA, levels, crop, calibration and available digest remained identical.
+Three contradictory host claims and a two-primary control preserved the
+existing output through refusal. This earns 10 points for Camera RAW to DNG
+pair evidence.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -205,21 +228,19 @@ file, one wrapper, or one group of fields earns partial credit.
 
 | Group | Current assignment |
 | --- | --- |
-| Source | 20 for the established RAW, TIFF, and JPEG read paths within the source profiles above. 10 for EXR native attributes feeding the EXR host path. RAW file support and metadata contents vary by camera family. |
-| Carriers | 20 for JPEG, TIFF, and DNG with native EXIF, IIM, XMP, and ICC routes. 10 for the other supported destinations, where the active set or the host delivery is narrower. |
+| Source | 20 for established RAW, TIFF and JPEG read paths. 10 for PSD v1 document resources and the qualified EXR attribute paths. RAW file support and metadata contents vary by camera family. |
+| Carriers | 20 for transfers using the qualified JPEG, TIFF and DNG native EXIF, IIM, XMP and ICC routes. 10 for narrower paths, including EXR capture projection into EXIF and XMP and the native EXR host delivery. |
 | Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, WebP still frames, agreement between boxed JP2/JPH headers and codestream SIZ, and directly coded HEIC/AVIF primary raster checks. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
 | Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH/JXL/HEIC/AVIF, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
+| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH/JXL/HEIC/AVIF/DNG, TIFF and PSD to JPEG/TIFF, EXR to JPEG/TIFF/EXR, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
 
-The Photoshop IRB decoder handles resources embedded in JPEG and TIFF.
-Standalone PSD needs a source adapter as well as a destination adapter. EXR
-has a native header reader and a same-format host route. Moving native EXR
-attributes to the photographic carriers requires an explicit mapping. The JPEG
-probe produced an empty RDF description from the EXR owner and exposure
-fixture. An EXR host can supply explicitly authored portable values separately.
+The Photoshop IRB decoder handles resources embedded in JPEG and TIFF and
+document resources in PSD v1. EXR has a native header reader and a same-format
+host route. The typed capture mapping applies to JPEG and TIFF. Hosts can
+also supply authored portable values for other supported fields.
 The public target set and host contracts are in
 [metadata_transfer.h](../../src/include/openmeta/metadata_transfer.h#L53),
 [the transfer roadmap](../metadata_transfer_plan.md), and
@@ -317,9 +338,8 @@ the tested profile regardless of its metadata retention score.
 
 ### Next qualification batches
 
-1. For compatible DNG, verify decoded RAW-plane identity and the storage
-   and calibration values that depend on that plane.
-2. Add a narrow, typed EXR-to-portable mapping and qualify the EXR host route
-   with real header readback. For PSD, build the standalone resource reader
-   on the IRB decoder first, then qualify its own destination writer. Use the
-   resulting pair evidence to extend native field editing across formats.
+1. Extend compatible DNG qualification to more RAW compressions, layouts and
+   native profile and digest variants.
+2. Extend PSD and EXR source qualification to more rendered destinations and
+   output color profiles. Use the pair evidence to select further native
+   editing and destination writer work.

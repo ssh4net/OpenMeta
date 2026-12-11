@@ -975,6 +975,9 @@ struct TransferTargetImageSpec final {
  * HEIC and AVIF check the stored dimensions, integer sample format, color
  * component count, and depth of a directly coded primary image. Clean aperture
  * and orientation use the primary item's transformative properties.
+ * Existing DNG files with RAW storage check the unique primary CFA or
+ * LinearRaw IFD, which may be a SubIFD. DNG metadata scaffolds keep their
+ * separate contract.
  * A fact left unset in \p spec is not checked against the target.
  *
  * Unsupported target formats, animated raster checks, derived HEIC or AVIF

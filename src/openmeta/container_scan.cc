@@ -2,6 +2,7 @@
 
 #include "openmeta/container_scan.h"
 #include "jp2_metadata_internal.h"
+#include "photoshop_irb_internal.h"
 
 #include <array>
 #include <cstring>
@@ -6461,11 +6462,182 @@ scan_mrw(std::span<const std::byte> bytes,
 
 
 ScanResult
+scan_psd(std::span<const std::byte> bytes,
+         std::span<ContainerBlockRef> out) noexcept
+{
+    ScanResult result;
+    if (bytes.size() < 4U || !match(bytes, 0U, "8BPS", 4U)) {
+        result.status = ScanStatus::Unsupported;
+        return result;
+    }
+    if (bytes.size() < 26U) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+
+    uint16_t version = 0U;
+    if (!read_u16be(bytes, 4U, &version)) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+    if (version != 1U) {
+        // Version 2 is PSB; this scanner only supports PSD v1.
+        result.status = ScanStatus::Unsupported;
+        return result;
+    }
+
+    for (uint64_t offset = 6U; offset < 12U; ++offset) {
+        if (u8(bytes[offset]) != 0U) {
+            result.status = ScanStatus::Malformed;
+            return result;
+        }
+    }
+
+    uint16_t channels = 0U;
+    uint32_t height   = 0U;
+    uint32_t width    = 0U;
+    uint16_t depth    = 0U;
+    uint16_t mode     = 0U;
+    if (!read_u16be(bytes, 12U, &channels) || !read_u32be(bytes, 14U, &height)
+        || !read_u32be(bytes, 18U, &width) || !read_u16be(bytes, 22U, &depth)
+        || !read_u16be(bytes, 24U, &mode)) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+    if (channels == 0U || channels > 56U || height == 0U || height > 30000U
+        || width == 0U || width > 30000U
+        || (depth != 1U && depth != 8U && depth != 16U && depth != 32U)
+        || (mode != 0U && mode != 1U && mode != 2U && mode != 3U && mode != 4U
+            && mode != 7U && mode != 8U && mode != 9U)) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+
+    uint32_t color_mode_size = 0U;
+    if (!read_u32be(bytes, 26U, &color_mode_size)) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+    const uint64_t color_mode_offset = 30U;
+    const uint64_t color_mode_length = static_cast<uint64_t>(color_mode_size);
+    if (!checked_range(color_mode_offset, color_mode_length, bytes.size())) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+
+    const uint64_t resource_length_offset = color_mode_offset
+                                            + color_mode_length;
+    uint32_t resource_size32 = 0U;
+    if (!read_u32be(bytes, resource_length_offset, &resource_size32)) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+    const uint64_t resource_offset = resource_length_offset + 4U;
+    const uint64_t resource_size   = static_cast<uint64_t>(resource_size32);
+    if (!checked_range(resource_offset, resource_size, bytes.size())) {
+        result.status = ScanStatus::Malformed;
+        return result;
+    }
+    if (resource_size == 0U) {
+        return result;
+    }
+
+    BlockSink sink;
+    sink.out = out.data();
+    sink.cap = static_cast<uint32_t>(out.size());
+
+    ContainerBlockRef block;
+    block.format       = ContainerFormat::Psd;
+    block.kind         = ContainerBlockKind::PhotoshopIrB;
+    block.outer_offset = resource_length_offset;
+    block.outer_size   = 4U + resource_size;
+    block.data_offset  = resource_offset;
+    block.data_size    = resource_size;
+    block.id           = fourcc('8', 'B', 'I', 'M');
+    sink_emit(&sink, block);
+
+    const uint64_t resource_end = resource_offset + resource_size;
+    uint64_t offset             = resource_offset;
+    uint32_t resource_count     = 0U;
+    while (offset < resource_end) {
+        const uint64_t remaining = resource_end - offset;
+        if (remaining < 12U || !match(bytes, offset, "8BIM", 4U)) {
+            bool zero_padding = true;
+            for (uint64_t tail = offset; tail < resource_end; ++tail) {
+                if (u8(bytes[tail]) != 0U) {
+                    zero_padding = false;
+                    break;
+                }
+            }
+            if (zero_padding) {
+                break;
+            }
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
+        if (resource_count >= (1U << 16U)) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
+        ++resource_count;
+
+        uint16_t resource_id = 0U;
+        if (!read_u16be(bytes, offset + 4U, &resource_id)) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
+        const uint64_t name_size = photoshop_irb_internal::pascal_name_size(
+            u8(bytes[offset + 6U]));
+        const uint64_t name_offset = offset + 6U;
+        if (!checked_range(name_offset, name_size, resource_end)) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
+        const uint64_t data_size_offset = name_offset + name_size;
+        uint32_t data_size32            = 0U;
+        if (!checked_range(data_size_offset, 4U, resource_end)
+            || !read_u32be(bytes, data_size_offset, &data_size32)) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
+        const uint64_t data_offset = data_size_offset + 4U;
+        const uint64_t data_size   = static_cast<uint64_t>(data_size32);
+        const uint64_t padded_size = photoshop_irb_internal::pad2(data_size);
+        if (!checked_range(data_offset, padded_size, resource_end)) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
+
+        if (resource_id == 0x0422U) {
+            ContainerBlockRef exif;
+            exif.format       = ContainerFormat::Psd;
+            exif.kind         = ContainerBlockKind::Exif;
+            exif.outer_offset = offset;
+            exif.outer_size   = data_offset + padded_size - offset;
+            exif.data_offset  = data_offset;
+            exif.data_size    = data_size;
+            exif.id           = resource_id;
+            sink_emit(&sink, exif);
+        }
+        offset = data_offset + padded_size;
+    }
+
+    if (out.empty() && sink.result.needed > 0U) {
+        sink.result.status = ScanStatus::OutputTruncated;
+    }
+    return sink.result;
+}
+
+
+ScanResult
 scan_auto(std::span<const std::byte> bytes,
           std::span<ContainerBlockRef> out) noexcept
 {
     if (bytes.size() >= 4U && match(bytes, 0U, "\0MRM", 4U)) {
         return scan_mrw(bytes, out);
+    }
+    if (bytes.size() >= 4U && match(bytes, 0U, "8BPS", 4U)) {
+        return scan_psd(bytes, out);
     }
     if (bytes.size() >= 2 && u8(bytes[0]) == 0xFF && u8(bytes[1]) == 0xD8) {
         const ScanResult jpeg = scan_jpeg(bytes, out);
@@ -6794,6 +6966,13 @@ measure_scan_auto(std::span<const std::byte> bytes) noexcept
 {
     return normalize_estimate_scan_result(
         scan_auto(bytes, std::span<ContainerBlockRef> {}));
+}
+
+ScanResult
+measure_scan_psd(std::span<const std::byte> bytes) noexcept
+{
+    return normalize_estimate_scan_result(
+        scan_psd(bytes, std::span<ContainerBlockRef> {}));
 }
 
 ScanResult

@@ -291,20 +291,27 @@ Unrelated root IFD tags are preserved. Rewritten structures may be repacked
 into new offsets appended to the file; offset identity is not part of the
 contract.
 
-DNG uses the same TIFF-family rewrite contract. `ExistingTarget` and
-`TemplateTarget` require a backing target container. `MinimalFreshScaffold`
-can emit a minimal metadata scaffold without an existing DNG target. When a
-non-DNG source is merged into an existing DNG target, OpenMeta preserves
-existing target DNG core tags within the bounded DNG policy layer.
+DNG uses the TIFF-family rewrite contract. Existing and template targets
+require a backing container. Select the existing-target or template-target
+mode for a compatible RAW metadata transfer. When the target has CFA or
+LinearRaw storage, the target owns the RAW and preview IFDs, native camera identity and
+MakerNote, and the RAW calibration, profile and digest fields. OpenMeta
+keeps the backing pixel data and directory relationships while applying
+portable metadata. The compatible profile retains the existing explicit
+ICC carrier controls.
 
-Since 0.8.10, existing/template preparation does not generate a missing source
-DNGVersion and excludes a clean primary source DNGVersion from the update.
-The destination version therefore stays intact. An eligible dirty version can
-replace it under CompatibleFile; RenderedImage retains its RAW filtering and
-drops that source version edit. MinimalFreshScaffold still synthesizes 1.6.0.0
-when required. Direct TIFF serialization options keep their existing behavior.
-Existing/template removal-only preparation succeeds without a fabricated EXIF
-block; the existing target supplies its DNG core metadata.
+When a host supplies native raster facts, OpenMeta locates a unique primary
+RAW IFD through the main TIFF chain and SubIFDs. The IFD must agree with the
+supplied facts before file, CLI or snapshot edits publish output. Multiple
+primary RAW IFDs and a RAW tree with no primary IFD are unsupported for
+raster validation. The metadata-only edit can preserve the backing RAW
+graph without identifying a unique primary.
+
+The minimal fresh scaffold supplies DNGVersion 1.6.0.0 when required.
+Existing and template scaffolds preserve their version unless an eligible
+dirty version is supplied in CompatibleFile mode. A physical RAW DNG keeps
+its own version. Existing/template removal-only preparation can use the
+target's core metadata.
 
 ## PNG
 

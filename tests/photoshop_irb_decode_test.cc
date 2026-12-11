@@ -3,6 +3,7 @@
 #include "openmeta/photoshop_irb_decode.h"
 
 #include "openmeta/container_scan.h"
+#include "openmeta/simple_meta.h"
 
 #include <bit>
 #include <gtest/gtest.h>
@@ -161,6 +162,36 @@ namespace {
     }
 
 
+    static std::vector<std::byte>
+    make_psd_with_resources(std::span<const std::byte> resources)
+    {
+        std::vector<std::byte> out;
+        out.push_back(std::byte { '8' });
+        out.push_back(std::byte { 'B' });
+        out.push_back(std::byte { 'P' });
+        out.push_back(std::byte { 'S' });
+        append_u16be(1U, &out);
+        for (uint32_t i = 0U; i < 6U; ++i) {
+            out.push_back(std::byte { 0x00 });
+        }
+        append_u16be(1U, &out);
+        append_u32be(1U, &out);
+        append_u32be(1U, &out);
+        append_u16be(8U, &out);
+        append_u16be(1U, &out);
+        append_u32be(0U, &out);
+        append_u32be(static_cast<uint32_t>(resources.size()), &out);
+        out.insert(out.end(), resources.begin(), resources.end());
+
+        // Empty layer/mask section and a one-pixel, uncompressed grayscale
+        // image make this a complete minimal PSD v1 document.
+        append_u32be(0U, &out);
+        append_u16be(0U, &out);
+        out.push_back(std::byte { 0x00 });
+        return out;
+    }
+
+
     static std::string_view arena_string(const MetaStore& store,
                                          ByteSpan span) noexcept
     {
@@ -236,6 +267,21 @@ namespace {
             }
             if (arena_string(store, e.key.data.photoshop_irb_field.field)
                 == field) {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+
+
+    static const Entry*
+    find_photoshop_irb_resource(const MetaStore& store,
+                                uint16_t resource_id) noexcept
+    {
+        for (size_t i = 0; i < store.entries().size(); ++i) {
+            const Entry& e = store.entry(static_cast<EntryId>(i));
+            if (e.key.kind == MetaKeyKind::PhotoshopIrb
+                && e.key.data.photoshop_irb.resource_id == resource_id) {
                 return &e;
             }
         }
@@ -543,6 +589,206 @@ TEST(PhotoshopIrbDecodeTest, DecodesEmbeddedExifResourceByteCounts)
     EXPECT_EQ(exif_info2->value.kind, MetaValueKind::Scalar);
     EXPECT_EQ(exif_info2->value.elem_type, MetaElementType::U32);
     EXPECT_EQ(exif_info2->value.data.u64, 2U);
+}
+
+TEST(PhotoshopIrbDecodeTest, ScansPsdResourcesThroughPublicReader)
+{
+    const std::array<std::byte, 32U> exif = {
+        std::byte { 'I' },  std::byte { 'I' },  std::byte { 0x2A },
+        std::byte { 0x00 }, std::byte { 0x08 }, std::byte { 0x00 },
+        std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0x01 },
+        std::byte { 0x00 }, std::byte { 0x0F }, std::byte { 0x01 },
+        std::byte { 0x02 }, std::byte { 0x00 }, std::byte { 0x06 },
+        std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0x00 },
+        std::byte { 0x1A }, std::byte { 0x00 }, std::byte { 0x00 },
+        std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0x00 },
+        std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 'C' },
+        std::byte { 'a' },  std::byte { 'n' },  std::byte { 'o' },
+        std::byte { 'n' },  std::byte { 0x00 },
+    };
+    std::array<std::byte, 32U> exif_second = exif;
+    exif_second[26U]                       = std::byte { 'N' };
+    exif_second[27U]                       = std::byte { 'i' };
+    exif_second[28U]                       = std::byte { 'k' };
+    exif_second[29U]                       = std::byte { 'o' };
+    exif_second[30U]                       = std::byte { 'n' };
+    const std::array<std::byte, 9> iptc    = {
+        std::byte { 0x1C }, std::byte { 0x02 }, std::byte { 0x19 },
+        std::byte { 0x00 }, std::byte { 0x04 }, std::byte { 't' },
+        std::byte { 'e' },  std::byte { 's' },  std::byte { 't' },
+    };
+    const std::string xmp
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+          "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:xmp='http://ns.adobe.com/xap/1.0/' "
+          "xmp:CreatorTool='OpenMeta PSD'/>"
+          "</rdf:RDF>"
+          "</x:xmpmeta>";
+    const std::span<const std::byte> xmp_bytes(
+        reinterpret_cast<const std::byte*>(xmp.data()), xmp.size());
+    const std::vector<std::byte> icc = make_minimal_icc_profile();
+
+    std::vector<std::byte> resources;
+    append_irb_resource(0x0422U, exif, &resources);
+    append_irb_resource(0x0422U, exif_second, &resources);
+    append_irb_resource(0x0404U, iptc, &resources);
+    append_irb_resource(0x0424U, xmp_bytes, &resources);
+    append_irb_resource(0x040FU, icc, &resources);
+    const std::vector<std::byte> psd = make_psd_with_resources(resources);
+
+    std::array<ContainerBlockRef, 4U> blocks {};
+    std::array<ExifIfdRef, 16U> ifds {};
+    std::array<std::byte, 256U> payload {};
+    std::array<uint32_t, 16U> payload_indices {};
+    MetaStore store;
+    const SimpleMetaResult read = simple_meta_read(psd, store, blocks, ifds,
+                                                   payload, payload_indices,
+                                                   SimpleMetaDecodeOptions {});
+
+    EXPECT_EQ(read.scan.status, ScanStatus::Ok);
+    EXPECT_EQ(read.scan.written, 3U);
+    EXPECT_EQ(read.scan.needed, 3U);
+    ASSERT_EQ(read.scan.written, 3U);
+    EXPECT_EQ(blocks[0].format, ContainerFormat::Psd);
+    EXPECT_EQ(blocks[0].kind, ContainerBlockKind::PhotoshopIrB);
+    EXPECT_EQ(blocks[0].outer_offset, 30U);
+    EXPECT_EQ(blocks[0].outer_size, 4U + resources.size());
+    EXPECT_EQ(blocks[0].data_offset, 34U);
+    EXPECT_EQ(blocks[0].data_size, resources.size());
+    EXPECT_EQ(blocks[1].format, ContainerFormat::Psd);
+    EXPECT_EQ(blocks[1].kind, ContainerBlockKind::Exif);
+    EXPECT_EQ(blocks[1].id, 0x0422U);
+    EXPECT_EQ(blocks[1].data_size, exif.size());
+    EXPECT_EQ(blocks[2].format, ContainerFormat::Psd);
+    EXPECT_EQ(blocks[2].kind, ContainerBlockKind::Exif);
+    EXPECT_EQ(blocks[2].id, 0x0422U);
+    EXPECT_EQ(blocks[2].data_size, exif_second.size());
+    EXPECT_NE(blocks[1].outer_offset, blocks[2].outer_offset);
+
+    const Entry* exif_resource = find_photoshop_irb_resource(store, 0x0422U);
+    ASSERT_NE(exif_resource, nullptr);
+    EXPECT_EQ(exif_resource->value.kind, MetaValueKind::Bytes);
+    EXPECT_EQ(exif_resource->value.data.span.size, exif.size());
+    EXPECT_EQ(read.exif.status, ExifDecodeStatus::Ok);
+    EXPECT_GT(read.exif.entries_decoded, 0U);
+    EXPECT_NE(find_photoshop_irb_resource(store, 0x0404U), nullptr);
+    EXPECT_NE(find_photoshop_irb_resource(store, 0x0424U), nullptr);
+    EXPECT_NE(find_photoshop_irb_resource(store, 0x040FU), nullptr);
+    EXPECT_NE(find_photoshop_irb_field(store, 0x0422U, "EXIFInfoBytes"),
+              nullptr);
+    EXPECT_NE(find_photoshop_irb_field(store, 0x0404U, "IPTCDataBytes"),
+              nullptr);
+    EXPECT_NE(find_photoshop_irb_field(store, 0x0424U, "XMPPacketBytes"),
+              nullptr);
+    EXPECT_NE(find_photoshop_irb_field(store, 0x040FU, "ICCProfileBytes"),
+              nullptr);
+
+    const Entry* icc_size = find_icc_header_field(store, 0U);
+    ASSERT_NE(icc_size, nullptr);
+    EXPECT_EQ(icc_size->value.data.u64, icc.size());
+
+    uint32_t iptc_entries = 0U;
+    for (size_t i = 0U; i < store.entries().size(); ++i) {
+        const Entry& entry = store.entry(static_cast<EntryId>(i));
+        if (entry.key.kind == MetaKeyKind::IptcDataset
+            && entry.key.data.iptc_dataset.record == 2U
+            && entry.key.data.iptc_dataset.dataset == 25U) {
+            ++iptc_entries;
+            EXPECT_TRUE(any(entry.flags, EntryFlags::Derived));
+        }
+    }
+    EXPECT_EQ(iptc_entries, 1U);
+
+    const Entry* exif_make = nullptr;
+    for (size_t i = 0U; i < store.entries().size(); ++i) {
+        const Entry& entry = store.entry(static_cast<EntryId>(i));
+        if (entry.key.kind == MetaKeyKind::ExifTag
+            && entry.key.data.exif_tag.tag == 0x010FU
+            && arena_string(store, entry.key.data.exif_tag.ifd) == "ifd0") {
+            exif_make = &entry;
+            break;
+        }
+    }
+    ASSERT_NE(exif_make, nullptr);
+    EXPECT_EQ(exif_make->value.kind, MetaValueKind::Text);
+    EXPECT_EQ(arena_string(store, exif_make->value.data.span), "Canon");
+    const Entry* exif_make_second = nullptr;
+    for (size_t i = 0U; i < store.entries().size(); ++i) {
+        const Entry& entry = store.entry(static_cast<EntryId>(i));
+        if (entry.key.kind == MetaKeyKind::ExifTag
+            && entry.key.data.exif_tag.tag == 0x010FU
+            && arena_string(store, entry.key.data.exif_tag.ifd) == "ifd0"
+            && arena_string(store, entry.value.data.span) == "Nikon") {
+            exif_make_second = &entry;
+            break;
+        }
+    }
+    ASSERT_NE(exif_make_second, nullptr);
+    EXPECT_NE(exif_make->origin.block, exif_make_second->origin.block);
+
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    const Entry* creator_tool
+        = find_xmp_property(store, "http://ns.adobe.com/xap/1.0/",
+                            "CreatorTool");
+    ASSERT_NE(creator_tool, nullptr);
+    EXPECT_TRUE(any(creator_tool->flags, EntryFlags::Derived));
+    EXPECT_EQ(arena_string(store, creator_tool->value.data.span),
+              "OpenMeta PSD");
+#endif
+}
+
+TEST(PhotoshopIrbDecodeTest, PsdScannerBoundsAndVersionHandling)
+{
+    static_assert(static_cast<uint8_t>(ContainerFormat::Mrw) == 15U);
+    static_assert(static_cast<uint8_t>(ContainerFormat::Psd) == 16U);
+
+    const std::vector<std::byte> empty_psd = make_psd_with_resources({});
+    std::array<ContainerBlockRef, 2U> blocks {};
+    ScanResult scan = scan_psd(empty_psd, blocks);
+    EXPECT_EQ(scan.status, ScanStatus::Ok);
+    EXPECT_EQ(scan.written, 0U);
+    EXPECT_EQ(scan.needed, 0U);
+
+    const ScanResult auto_scan = scan_auto(empty_psd, blocks);
+    EXPECT_EQ(auto_scan.status, ScanStatus::Ok);
+    EXPECT_EQ(auto_scan.needed, 0U);
+
+    std::vector<std::byte> short_header = {
+        std::byte { '8' },
+        std::byte { 'B' },
+        std::byte { 'P' },
+        std::byte { 'S' },
+    };
+    EXPECT_EQ(scan_auto(short_header, blocks).status, ScanStatus::Malformed);
+
+    std::vector<std::byte> psb = empty_psd;
+    write_u16be(2U, 4U, &psb);
+    EXPECT_EQ(scan_psd(psb, blocks).status, ScanStatus::Unsupported);
+
+    std::vector<std::byte> truncated_color_mode = empty_psd;
+    truncated_color_mode.resize(30U);
+    write_u32be(1U, 26U, &truncated_color_mode);
+    EXPECT_EQ(scan_psd(truncated_color_mode, blocks).status,
+              ScanStatus::Malformed);
+
+    std::vector<std::byte> truncated_resources = empty_psd;
+    truncated_resources.resize(34U);
+    write_u32be(1U, 30U, &truncated_resources);
+    EXPECT_EQ(scan_auto(truncated_resources, blocks).status,
+              ScanStatus::Malformed);
+
+    std::vector<std::byte> resources;
+    const std::array<std::byte, 2U> payload = {
+        std::byte { 0x01 },
+        std::byte { 0x02 },
+    };
+    append_irb_resource(0x1234U, payload, &resources);
+    const std::vector<std::byte> populated_psd = make_psd_with_resources(
+        resources);
+    EXPECT_EQ(measure_scan_psd(populated_psd).status, ScanStatus::Ok);
+    EXPECT_EQ(measure_scan_psd(populated_psd).needed, 1U);
+    EXPECT_EQ(scan_psd(populated_psd, {}).status, ScanStatus::OutputTruncated);
+    EXPECT_EQ(scan_psd(populated_psd, {}).needed, 1U);
 }
 
 TEST(PhotoshopIrbDecodeTest, DecodesThumbnailHeaderResources)

@@ -2,6 +2,8 @@
 
 #include "openmeta/photoshop_irb_decode.h"
 
+#include "photoshop_irb_internal.h"
+
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -233,9 +235,6 @@ namespace {
         std::memcpy(&bits, &v, sizeof(bits));
         return bits;
     }
-
-
-    static uint64_t pad2(uint64_t n) noexcept { return (n + 1U) & ~1ULL; }
 
 
     static size_t
@@ -816,7 +815,7 @@ namespace {
                                            &encoding)) {
                 return;
             }
-            const uint64_t consumed = pad2(
+            const uint64_t consumed = photoshop_irb_internal::pad2(
                 static_cast<uint64_t>(u8(remaining[0])) + 1U);
             if (consumed == 0U || consumed > remaining.size()) {
                 return;
@@ -842,7 +841,8 @@ namespace {
             emit_derived_field(store, block, order, resource_id, item_field,
                                make_text(store.arena(), text, encoding),
                                result);
-            offset += pad2(static_cast<uint64_t>(u8(remaining[0])) + 1U);
+            offset += photoshop_irb_internal::pad2(
+                static_cast<uint64_t>(u8(remaining[0])) + 1U);
         }
     }
 
@@ -3080,7 +3080,8 @@ decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
             return result;
         }
         const uint8_t name_len    = u8(irb_bytes[p]);
-        const uint64_t name_total = pad2(static_cast<uint64_t>(1 + name_len));
+        const uint64_t name_total = photoshop_irb_internal::pascal_name_size(
+            name_len);
         if (p + name_total > irb_bytes.size()) {
             result.status = PhotoshopIrbDecodeStatus::Malformed;
             return result;
@@ -3101,7 +3102,7 @@ decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
         }
 
         const uint64_t data_off = p;
-        const uint64_t padded   = pad2(data_len);
+        const uint64_t padded   = photoshop_irb_internal::pad2(data_len);
         if (data_off + padded > irb_bytes.size()) {
             result.status = PhotoshopIrbDecodeStatus::Malformed;
             return result;

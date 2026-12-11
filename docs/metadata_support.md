@@ -77,6 +77,7 @@ Current tracked-gate status:
 | WebP | Yes | Yes | EXIF, XMP, ICC, and bounded JUMBF/C2PA; chunk scan supports bounded positional callbacks without reading image payloads |
 | GIF | Yes | Partial | XMP, ICC, and structured comments; extension scan and payload fetch support bounded positional callbacks without reading raster sub-block payloads |
 | TIFF / DNG / TIFF-based RAW | Yes | Yes | EXIF, MakerNote, XMP, IPTC, Photoshop IRB, ICC, GeoTIFF, and bounded JUMBF/C2PA |
+| Photoshop PSD v1 | Yes | Yes | Buffered document Image Resources read, with resource 0x0422 EXIF and embedded IPTC-IIM, XMP and ICC. Layer and composite data belong to the host. |
 | Minolta MRW | Yes | Partial | Contiguous `\0MRM` segment discovery, bounded TTW TIFF metadata and native PRD/WBG/RIF fields; Sony `\0MRI` records decode through their enclosing TIFF private carrier; no native writer |
 | CRW / CIFF | Yes | Partial | Recursive CIFF directories, stable scalar/subtable decode, derived EXIF bridge, and bounded native Canon CIFF naming/projection |
 | RAF / X3F | Partial | Partial | RAF includes header-declared preview-JPEG EXIF/XMP discovery, FujiIFD/TIFF follow path, native RAF header/directory geometry tags, RAFData geometry projection, and standalone XMP fallback; X3F includes header fields, known PROP properties, section-directory JPEG metadata follow path, and legacy embedded-EXIF fallback |

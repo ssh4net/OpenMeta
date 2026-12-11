@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/exr_adapter.h"
+#include "../src/openmeta/exr_capture_transfer_internal.h"
 
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_value.h"
@@ -218,7 +219,174 @@ namespace {
         return ExrAdapterStatus::Ok;
     }
 
+    static void add_exr_float_attribute(MetaStore* store, BlockId block,
+                                        uint32_t part_index,
+                                        std::string_view name, float value,
+                                        uint32_t order)
+    {
+        ASSERT_NE(store, nullptr);
+        Entry entry;
+        entry.key = make_exr_attribute_key(store->arena(), part_index, name);
+        entry.value = make_f32_bits(std::bit_cast<uint32_t>(value));
+        entry.origin.block = block;
+        entry.origin.order_in_block = order;
+        entry.origin.wire_type.family = WireFamily::Other;
+        entry.origin.wire_type.code = 9U;
+        EXPECT_NE(store->add_entry(entry), kInvalidEntryId);
+    }
+
+    static void add_exr_text_attribute(MetaStore* store, BlockId block,
+                                       uint32_t part_index,
+                                       std::string_view name,
+                                       std::string_view value,
+                                       uint32_t order)
+    {
+        ASSERT_NE(store, nullptr);
+        Entry entry;
+        entry.key = make_exr_attribute_key(store->arena(), part_index, name);
+        entry.value = make_text(store->arena(), value, TextEncoding::Utf8);
+        entry.origin.block = block;
+        entry.origin.order_in_block = order;
+        entry.origin.wire_type.family = WireFamily::Other;
+        entry.origin.wire_type.code = 20U;
+        EXPECT_NE(store->add_entry(entry), kInvalidEntryId);
+    }
+
+    static const Entry* find_exif_tag(const MetaStore& store, uint16_t tag)
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || entry.key.data.exif_tag.tag != tag) {
+                continue;
+            }
+            const std::span<const std::byte> ifd
+                = store.arena().span(entry.key.data.exif_tag.ifd);
+            if (std::string_view(reinterpret_cast<const char*>(ifd.data()),
+                                 ifd.size())
+                == "exififd") {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
 }  // namespace
+
+
+TEST(ExrCaptureTransfer, ProjectsSelectedPartAndPreservesExistingExif)
+{
+    MetaStore source;
+    const BlockId source_block = source.add_block(BlockInfo {});
+    add_exr_float_attribute(&source, source_block, 0U, "expTime", 0.25F, 0U);
+    add_exr_float_attribute(&source, source_block, 0U, "isoSpeed", 400.0F, 1U);
+    add_exr_text_attribute(&source, source_block, 0U, "capDate",
+                           "2023:07:09 08:15:30", 2U);
+    add_exr_float_attribute(&source, source_block, 0U, "utcOffset", 0.0F, 3U);
+    add_exr_float_attribute(&source, source_block, 0U, "aperture", 4.0F, 4U);
+    add_exr_float_attribute(&source, source_block, 1U, "expTime", 1.0F / 125.0F,
+                            0U);
+    add_exr_float_attribute(&source, source_block, 1U, "isoSpeed", 100.0F, 5U);
+    add_exr_float_attribute(&source, source_block, 1U, "isoSpeed", 100.0F, 1U);
+    add_exr_text_attribute(&source, source_block, 1U, "capDate",
+                           "2024:02:29 23:00:00", 2U);
+    add_exr_float_attribute(&source, source_block, 1U, "utcOffset", -18000.0F,
+                            3U);
+    add_exr_float_attribute(&source, source_block, 1U, "aperture", 2.8F, 4U);
+    source.finalize();
+
+    MetaStore destination;
+    const BlockId destination_block = destination.add_block(BlockInfo {});
+    Entry existing_exposure;
+    existing_exposure.key = make_exif_tag_key(destination.arena(), "exififd",
+                                              0x829AU);
+    existing_exposure.value = make_urational(1U, 60U);
+    existing_exposure.origin.block = destination_block;
+    existing_exposure.origin.wire_type.family = WireFamily::Tiff;
+    existing_exposure.origin.wire_type.code = 5U;
+    existing_exposure.origin.wire_count = 1U;
+    ASSERT_NE(destination.add_entry(existing_exposure), kInvalidEntryId);
+
+    const ExrCaptureTransferResult result
+        = append_exr_capture_metadata(source, 1U, &destination);
+    ASSERT_TRUE(result.append_ok);
+    EXPECT_EQ(result.entries_added, 4U);
+    EXPECT_EQ(result.preserved_existing, 1U);
+    EXPECT_EQ(result.skipped_ambiguous, 0U);
+
+    const Entry* exposure = find_exif_tag(destination, 0x829AU);
+    ASSERT_NE(exposure, nullptr);
+    ASSERT_EQ(exposure->value.kind, MetaValueKind::Scalar);
+    EXPECT_EQ(exposure->value.elem_type, MetaElementType::URational);
+    EXPECT_EQ(exposure->value.data.ur.numer, 1U);
+    EXPECT_EQ(exposure->value.data.ur.denom, 60U);
+
+    const Entry* iso = find_exif_tag(destination, 0x8827U);
+    ASSERT_NE(iso, nullptr);
+    EXPECT_EQ(iso->value.elem_type, MetaElementType::U16);
+    EXPECT_EQ(iso->value.data.u64, 100U);
+    EXPECT_EQ(iso->origin.order_in_block, 1U);
+
+    const Entry* date = find_exif_tag(destination, 0x9003U);
+    ASSERT_NE(date, nullptr);
+    EXPECT_EQ(std::string_view(
+                  reinterpret_cast<const char*>(
+                      destination.arena().span(date->value.data.span).data()),
+                  date->value.count),
+              "2024:02:29 23:00:00");
+
+    const Entry* offset = find_exif_tag(destination, 0x9011U);
+    ASSERT_NE(offset, nullptr);
+    EXPECT_EQ(std::string_view(
+                  reinterpret_cast<const char*>(destination.arena().span(
+                      offset->value.data.span).data()),
+                  offset->value.count),
+              "+05:00");
+
+    const Entry* aperture = find_exif_tag(destination, 0x829DU);
+    ASSERT_NE(aperture, nullptr);
+    EXPECT_EQ(aperture->value.elem_type, MetaElementType::URational);
+    EXPECT_EQ(aperture->value.data.ur.numer, 14U);
+    EXPECT_EQ(aperture->value.data.ur.denom, 5U);
+}
+
+
+TEST(ExrCaptureTransfer, SkipsAmbiguousInvalidAndUnrepresentableAttributes)
+{
+    MetaStore source;
+    const BlockId source_block = source.add_block(BlockInfo {});
+    add_exr_float_attribute(&source, source_block, 0U, "expTime", 1.0F / 125.0F,
+                            0U);
+    add_exr_float_attribute(&source, source_block, 0U, "expTime", 1.0F / 250.0F,
+                            1U);
+    add_exr_float_attribute(&source, source_block, 0U, "isoSpeed", 100.5F, 2U);
+    add_exr_text_attribute(&source, source_block, 0U, "capDate",
+                           "2024:02:30 23:00:00", 3U);
+    add_exr_float_attribute(&source, source_block, 0U, "utcOffset", -18000.0F,
+                            4U);
+    Entry wrong_aperture_type;
+    wrong_aperture_type.key = make_exr_attribute_key(source.arena(), 0U,
+                                                      "aperture");
+    wrong_aperture_type.value = make_f64_bits(
+        std::bit_cast<uint64_t>(2.8));
+    wrong_aperture_type.origin.block = source_block;
+    wrong_aperture_type.origin.order_in_block = 6U;
+    wrong_aperture_type.origin.wire_type.family = WireFamily::Other;
+    wrong_aperture_type.origin.wire_type.code = 7U;
+    ASSERT_NE(source.add_entry(wrong_aperture_type), kInvalidEntryId);
+    source.finalize();
+
+    MetaStore destination;
+    (void)destination.add_block(BlockInfo {});
+    const ExrCaptureTransferResult result
+        = append_exr_capture_metadata(source, 0U, &destination);
+    ASSERT_TRUE(result.append_ok);
+    EXPECT_EQ(result.entries_added, 0U);
+    EXPECT_EQ(result.skipped_ambiguous, 1U);
+    EXPECT_EQ(result.skipped_unrepresentable, 1U);
+    EXPECT_EQ(result.skipped_invalid_value, 2U);
+    EXPECT_EQ(result.skipped_unsupported_type, 1U);
+    EXPECT_EQ(destination.entries().size(), 0U);
+}
 
 
 TEST(ExrAdapter, BuildsBatchForKnownAndOpaqueAttributes)

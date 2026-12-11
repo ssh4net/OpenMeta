@@ -356,6 +356,7 @@ namespace {
         case ContainerFormat::Cr3: return "cr3";
         case ContainerFormat::Exr: return "exr";
         case ContainerFormat::Mrw: return "mrw";
+        case ContainerFormat::Psd: return "psd";
         }
         return "unknown";
     }

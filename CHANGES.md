@@ -1,5 +1,15 @@
 # OpenMeta Changes
 
+## 0.8.41 - 2026-12-12
+
+- Preserve the existing DNG's RAW storage, camera identity, calibration,
+  profiles and digests during metadata edits. Validate supplied raster facts
+  against its primary CFA or LinearRaw IFD.
+- Project typed OpenEXR part 0 capture attributes into EXIF and generated XMP
+  for JPEG and TIFF transfer.
+- Read document-level Photoshop PSD v1 EXIF, IPTC-IIM, XMP and ICC resources.
+- Retain ABI 4 and the existing transfer wire version numbers.
+
 ## 0.8.40 - 2026-12-11
 
 - Check host raster facts against directly coded HEIC and AVIF primary

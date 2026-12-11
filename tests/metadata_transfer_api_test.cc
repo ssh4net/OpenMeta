@@ -10216,8 +10216,10 @@ make_minimal_dng_merge_target_bigtiff_little_endian()
 }
 
 static std::vector<std::byte>
-make_minimal_dng_like_tiff_little_endian(
-    uint32_t dng_version_wire_value = 0x00000601U)
+make_minimal_dng_like_tiff_little_endian(uint32_t dng_version_wire_value
+                                         = 0x00000601U,
+                                         bool raw_plane     = false,
+                                         uint32_t raw_width = 4000U)
 {
     std::vector<std::byte> tiff;
     append_bytes(&tiff, "II");
@@ -10241,28 +10243,39 @@ make_minimal_dng_like_tiff_little_endian(
     append_u32le(&tiff, 4U);
     append_u32le(&tiff, dng_version_wire_value);
 
-    append_u32le(&tiff, 88U);
+    const uint32_t preview_offset = raw_plane ? 136U : 88U;
+    append_u32le(&tiff, preview_offset);
 
     EXPECT_EQ(tiff.size(), 50U);
     append_bytes(&tiff, "DNGTEST");
     tiff.push_back(std::byte { 0x00 });
 
     EXPECT_EQ(tiff.size(), 58U);
-    append_u16le(&tiff, 2U);
+    append_u16le(&tiff, raw_plane ? 6U : 2U);
 
     append_u16le(&tiff, 0x0100U);
     append_u16le(&tiff, 4U);
     append_u32le(&tiff, 1U);
-    append_u32le(&tiff, 4000U);
+    append_u32le(&tiff, raw_width);
 
     append_u16le(&tiff, 0x0101U);
     append_u16le(&tiff, 4U);
     append_u32le(&tiff, 1U);
     append_u32le(&tiff, 3000U);
 
+    if (raw_plane) {
+        constexpr uint16_t tags[]   = { 0x0102U, 0x0103U, 0x0106U, 0xC61DU };
+        constexpr uint32_t values[] = { 12U, 7U, 32803U, 4078U };
+        for (size_t i = 0; i < std::size(tags); ++i) {
+            append_u16le(&tiff, tags[i]);
+            append_u16le(&tiff, 3U);
+            append_u32le(&tiff, 1U);
+            append_u32le(&tiff, values[i]);
+        }
+    }
     append_u32le(&tiff, 0U);
 
-    EXPECT_EQ(tiff.size(), 88U);
+    EXPECT_EQ(tiff.size(), preview_offset);
     append_u16le(&tiff, 2U);
 
     append_u16le(&tiff, 0x0100U);
@@ -49060,6 +49073,82 @@ TEST(MetadataTransferApi,
     EXPECT_TRUE(decoded_transfer_roundtrip_has_expected_fields(
         std::span<const std::byte>(result.execute.edited_output.data(),
                                    result.execute.edited_output.size())));
+}
+
+TEST(MetadataTransferApi, DngTargetOwnsTheRawIfdAndValidatesHostClaims)
+{
+    using namespace openmeta;
+    constexpr TransferTargetFormat kDng = TransferTargetFormat::Dng;
+    const auto target = make_minimal_dng_like_tiff_little_endian(0x00000601U,
+                                                                 true);
+    const auto donor  = make_minimal_dng_like_tiff_little_endian(0x00000701U,
+                                                                 true, 8000U);
+    auto correct = make_test_transfer_target_image_spec(4000U, 3000U, 1U, 12U);
+    correct.has_compression = true;
+    correct.compression     = 7U;
+    std::string message;
+    EXPECT_EQ(validate_transfer_target_image_spec_for_edit(kDng, target,
+                                                           correct, &message),
+              TransferStatus::Ok)
+        << message;
+    auto wrong  = correct;
+    wrong.width = 8000U;
+    EXPECT_EQ(validate_transfer_target_image_spec_for_edit(kDng, target, wrong,
+                                                           &message),
+              TransferStatus::InvalidArgument);
+    EXPECT_NE(message.find("width/height"), std::string::npos);
+
+    // A prepared EXIF payload made before DNG preparation filtered RAW fields.
+    PreparedTransferBundle bundle;
+    bundle.target_format = kDng;
+    PreparedTransferBlock block;
+    block.kind  = TransferBlockKind::Exif;
+    block.route = "tiff:ifd-exif-app1";
+    append_bytes(&block.payload, std::string_view("Exif\0\0", 6U));
+    block.payload.insert(block.payload.end(), donor.begin(), donor.end());
+    bundle.blocks.push_back(std::move(block));
+
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const auto result = execute_prepared_transfer(&bundle, target, options);
+    ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+        << result.edit_apply.message;
+    const auto& edited         = result.edited_output;
+    const uint32_t edited_root = read_u32le(edited, 4U);
+    uint32_t raw_offset        = 0U;
+    ASSERT_TRUE(find_tiff_tag_entry_le(edited, edited_root, 0x014AU, nullptr,
+                                       nullptr, &raw_offset));
+    EXPECT_EQ(raw_offset, 58U);
+    const auto edited_raw   = std::span(edited).subspan(58U, 78U);
+    const auto original_raw = std::span(target).subspan(58U, 78U);
+    EXPECT_TRUE(
+        std::equal(edited_raw.begin(), edited_raw.end(), original_raw.begin()));
+    EXPECT_EQ(validate_transfer_target_image_spec_for_edit(kDng, edited,
+                                                           correct, &message),
+              TransferStatus::Ok)
+        << message;
+    uint32_t version = 0U;
+    ASSERT_TRUE(find_tiff_tag_entry_le(edited, edited_root, 0xC612U, nullptr,
+                                       nullptr, &version));
+    EXPECT_EQ(version, 0x00000601U);
+
+    MetaStore source;
+    source.finalize();
+    const auto snapshot = build_transfer_source_snapshot(source);
+    ExecutePreparedTransferSnapshotOptions request;
+    request.prepare.target_format     = kDng;
+    request.prepare.target_image_spec = wrong;
+    request.execute.edit_requested    = true;
+    request.execute.edit_apply        = true;
+    BufferByteWriter writer;
+    request.execute.edit_output_writer = &writer;
+    const auto refused = execute_prepared_transfer_snapshot(snapshot, target,
+                                                            request);
+    EXPECT_EQ(refused.execute.edit_apply.status,
+              TransferStatus::InvalidArgument);
+    EXPECT_EQ(writer.writes, 0U);
+    EXPECT_TRUE(refused.execute.edited_output.empty());
 }
 
 TEST(MetadataTransferApi,

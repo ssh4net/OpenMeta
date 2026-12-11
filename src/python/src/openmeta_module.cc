@@ -9897,7 +9897,8 @@ NB_MODULE(_openmeta, m)
         .value("Avif", ContainerFormat::Avif)
         .value("Cr3", ContainerFormat::Cr3)
         .value("Exr", ContainerFormat::Exr)
-        .value("Mrw", ContainerFormat::Mrw);
+        .value("Mrw", ContainerFormat::Mrw)
+        .value("Psd", ContainerFormat::Psd);
 
     nb::enum_<ContainerBlockKind>(m, "ContainerBlockKind")
         .value("Unknown", ContainerBlockKind::Unknown)

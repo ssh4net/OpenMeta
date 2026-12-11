@@ -3,6 +3,7 @@
 #include "bmff_fields_decode_internal.h"
 #include "bmff_raster_codec_internal.h"
 #include "crt_file_compat.h"
+#include "exr_capture_transfer_internal.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
@@ -9722,6 +9723,7 @@ namespace {
         bool has_width                      = false;
         bool has_height                     = false;
         bool has_photometric_interpretation = false;
+        bool selected_dng_raw               = false;
     };
 
     struct EncodedTiffFactEntry final {
@@ -10008,29 +10010,16 @@ namespace {
         return true;
     }
 
-    static TransferStatus parse_encoded_tiff_raster_facts(
-        std::span<const std::byte> input, const TransferTargetImageSpec& spec,
-        EncodedTiffRasterFacts* out, std::string* out_message) noexcept
+    static TransferStatus
+    encoded_tiff_ifd_table(std::span<const std::byte> input, TiffEndian endian,
+                           const TiffLayout& layout, uint64_t ifd_offset,
+                           uint64_t* out_entries_offset, uint64_t* out_count,
+                           std::string* out_message) noexcept
     {
-        if (!out) {
-            if (out_message) {
-                *out_message = "encoded TIFF fact output is null";
-            }
-            return TransferStatus::InvalidArgument;
-        }
-        *out = EncodedTiffRasterFacts {};
-
-        TiffEndian endian = TiffEndian::Little;
-        TiffLayout layout;
-        uint64_t ifd0_offset = 0U;
-        if (!parse_tiff_layout(input, &endian, &layout, &ifd0_offset,
-                               out_message)) {
-            return TransferStatus::Malformed;
-        }
-        if (ifd0_offset < layout.header_size
-            || ifd0_offset > static_cast<uint64_t>(input.size())
+        if (ifd_offset < layout.header_size
+            || ifd_offset > static_cast<uint64_t>(input.size())
             || layout.ifd_count_size
-                   > static_cast<uint64_t>(input.size()) - ifd0_offset) {
+                   > static_cast<uint64_t>(input.size()) - ifd_offset) {
             if (out_message) {
                 *out_message = "TIFF primary IFD offset is out of range";
             }
@@ -10039,13 +10028,13 @@ namespace {
 
         uint64_t entry_count = 0U;
         if (layout.bigtiff) {
-            entry_count = read_u64_tiff(input, static_cast<size_t>(ifd0_offset),
+            entry_count = read_u64_tiff(input, static_cast<size_t>(ifd_offset),
                                         endian);
         } else {
-            entry_count = read_u16_tiff(input, static_cast<size_t>(ifd0_offset),
+            entry_count = read_u16_tiff(input, static_cast<size_t>(ifd_offset),
                                         endian);
         }
-        const uint64_t entries_offset = ifd0_offset + layout.ifd_count_size;
+        const uint64_t entries_offset = ifd_offset + layout.ifd_count_size;
         if (entries_offset > static_cast<uint64_t>(input.size())
             || layout.ifd_next_offset_size
                    > static_cast<uint64_t>(input.size()) - entries_offset) {
@@ -10070,6 +10059,232 @@ namespace {
                     = "TIFF primary IFD exceeds the raster-fact scan limit";
             }
             return TransferStatus::LimitExceeded;
+        }
+
+        *out_entries_offset = entries_offset;
+        *out_count          = entry_count;
+        return TransferStatus::Ok;
+    }
+
+    struct DngRawIfds final {
+        uint64_t first       = 0U;
+        uint32_t count       = 0U;
+        bool has_raw_storage = false;
+    };
+
+    static bool is_dng_raw_photometric(uint64_t value) noexcept
+    {
+        return value == 32803U || value == 34892U;
+    }
+
+    static bool dng_append_ifd_offset(uint64_t offset,
+                                      std::span<uint64_t> offsets,
+                                      size_t* count) noexcept
+    {
+        if (offset == 0U) {
+            return true;
+        }
+        for (size_t i = 0U; i < *count; ++i) {
+            if (offsets[i] == offset) {
+                return true;
+            }
+        }
+        if (*count == offsets.size()) {
+            return false;
+        }
+        offsets[*count] = offset;
+        ++*count;
+        return true;
+    }
+
+    static TransferStatus select_dng_raw_ifds(std::span<const std::byte> input,
+                                              TiffEndian endian,
+                                              const TiffLayout& layout,
+                                              uint64_t ifd0, DngRawIfds* out,
+                                              std::string* message) noexcept
+    {
+        std::array<uint64_t, 64> offsets { ifd0 };
+        size_t offset_count = 1U;
+        for (size_t i = 0U; i < offset_count; ++i) {
+            uint64_t entries = 0U, count = 0U;
+            const TransferStatus status
+                = encoded_tiff_ifd_table(input, endian, layout, offsets[i],
+                                         &entries, &count, message);
+            if (status != TransferStatus::Ok) {
+                return status;
+            }
+
+            if (i == 0U) {
+                bool dng_version = false;
+                for (uint64_t entry = 0U; entry < count; ++entry) {
+                    const size_t pos = static_cast<size_t>(
+                        entries + entry * layout.ifd_entry_size);
+                    if (read_u16_tiff(input, pos, endian) == 0xC612U) {
+                        dng_version = true;
+                        break;
+                    }
+                }
+                if (!dng_version) {
+                    return TransferStatus::Ok;
+                }
+            }
+
+            bool raw_photo        = false;
+            bool saw_photo        = false;
+            bool saw_subfile_type = false;
+            uint32_t subfile_type = 0U;
+            for (uint64_t entry = 0U; entry < count; ++entry) {
+                const size_t pos = static_cast<size_t>(
+                    entries + entry * layout.ifd_entry_size);
+                const uint16_t tag = read_u16_tiff(input, pos, endian);
+                const size_t slot  = pos + (layout.bigtiff ? 12U : 8U);
+                if (tag == 0x0106U) {  // PhotometricInterpretation
+                    EncodedTiffFactEntry photo;
+                    if (saw_photo
+                        || !parse_encoded_tiff_fact_entry(input, pos, tag,
+                                                          endian, layout,
+                                                          &photo)) {
+                        if (message) {
+                            *message = "invalid DNG PhotometricInterpretation";
+                        }
+                        return TransferStatus::Malformed;
+                    }
+                    saw_photo = true;
+                    raw_photo = is_dng_raw_photometric(photo.values[0U]);
+                } else if (tag == 0x00FEU) {  // NewSubfileType
+                    const uint64_t n
+                        = layout.bigtiff
+                              ? read_u64_tiff(input, pos + 4U, endian)
+                              : read_u32_tiff(input, pos + 4U, endian);
+                    if (saw_subfile_type || n != 1U
+                        || read_u16_tiff(input, pos + 2U, endian) != 4U) {
+                        if (message) {
+                            *message = "invalid DNG NewSubfileType";
+                        }
+                        return TransferStatus::Malformed;
+                    }
+                    saw_subfile_type = true;
+                    subfile_type     = read_u32_tiff(input, slot, endian);
+                } else if (tag == 0x014AU) {  // SubIFDs
+                    const uint16_t type = read_u16_tiff(input, pos + 2U,
+                                                        endian);
+                    const uint64_t n
+                        = layout.bigtiff
+                              ? read_u64_tiff(input, pos + 4U, endian)
+                              : read_u32_tiff(input, pos + 4U, endian);
+                    const size_t width = type == 18U && layout.bigtiff ? 8U
+                                                                       : 4U;
+                    if ((width == 4U && type != 4U && type != 13U)
+                        || n > offsets.size()) {
+                        if (message) {
+                            *message = "unsupported DNG SubIFD table";
+                        }
+                        return TransferStatus::Unsupported;
+                    }
+                    const uint64_t bytes = n * width;
+                    const uint64_t address
+                        = bytes <= layout.inline_value_bytes ? slot
+                          : layout.bigtiff ? read_u64_tiff(input, slot, endian)
+                                           : read_u32_tiff(input, slot, endian);
+                    if (address > input.size()
+                        || bytes > input.size() - address) {
+                        if (message) {
+                            *message = "DNG SubIFD offsets are out of range";
+                        }
+                        return TransferStatus::Malformed;
+                    }
+                    for (uint64_t j = 0U; j < n; ++j) {
+                        const size_t field = static_cast<size_t>(address
+                                                                 + j * width);
+                        const uint64_t child
+                            = width == 4U ? read_u32_tiff(input, field, endian)
+                                          : read_u64_tiff(input, field, endian);
+                        if (!dng_append_ifd_offset(child, offsets,
+                                                   &offset_count)) {
+                            if (message) {
+                                *message
+                                    = "too many tiff directories for DNG RAW selection";
+                            }
+                            return TransferStatus::LimitExceeded;
+                        }
+                    }
+                }
+            }
+            if (raw_photo) {
+                out->has_raw_storage = true;
+                if (subfile_type == 0U) {
+                    if (out->count == 0U) {
+                        out->first = offsets[i];
+                    }
+                    ++out->count;
+                }
+            }
+
+            const size_t next_field = static_cast<size_t>(
+                entries + count * layout.ifd_entry_size);
+            const uint64_t next
+                = layout.bigtiff ? read_u64_tiff(input, next_field, endian)
+                                 : read_u32_tiff(input, next_field, endian);
+            if (!dng_append_ifd_offset(next, offsets, &offset_count)) {
+                if (message) {
+                    *message = "too many tiff directories for DNG RAW selection";
+                }
+                return TransferStatus::LimitExceeded;
+            }
+        }
+        return TransferStatus::Ok;
+    }
+
+    static TransferStatus
+    parse_encoded_tiff_raster_facts(std::span<const std::byte> input,
+                                    const TransferTargetImageSpec& spec,
+                                    bool dng, EncodedTiffRasterFacts* out,
+                                    std::string* out_message) noexcept
+    {
+        if (!out) {
+            if (out_message) {
+                *out_message = "encoded TIFF fact output is null";
+            }
+            return TransferStatus::InvalidArgument;
+        }
+        *out = EncodedTiffRasterFacts {};
+
+        TiffEndian endian = TiffEndian::Little;
+        TiffLayout layout;
+        uint64_t ifd0_offset = 0U;
+        if (!parse_tiff_layout(input, &endian, &layout, &ifd0_offset,
+                               out_message)) {
+            return TransferStatus::Malformed;
+        }
+        uint64_t selected = ifd0_offset;
+        if (dng) {
+            DngRawIfds raw;
+            const TransferStatus status
+                = select_dng_raw_ifds(input, endian, layout, ifd0_offset, &raw,
+                                      out_message);
+            if (status != TransferStatus::Ok
+                || (raw.count == 0U && !raw.has_raw_storage)) {
+                return status;
+            }
+            if (raw.count != 1U) {
+                if (out_message) {
+                    *out_message
+                        = "DNG raster claims require one primary RAW IFD";
+                }
+                return TransferStatus::Unsupported;
+            }
+            selected              = raw.first;
+            out->selected_dng_raw = true;
+        }
+
+        uint64_t entries_offset = 0U;
+        uint64_t entry_count    = 0U;
+        const TransferStatus table_status
+            = encoded_tiff_ifd_table(input, endian, layout, selected,
+                                     &entries_offset, &entry_count,
+                                     out_message);
+        if (table_status != TransferStatus::Ok) {
+            return table_status;
         }
 
         EncodedTiffFactEntry width;
@@ -10683,6 +10898,7 @@ namespace {
                    || spec.sample_format_count > 0U;
         }
         if (target == TransferTargetFormat::Tiff
+            || target == TransferTargetFormat::Dng
             || target == TransferTargetFormat::Png
             || target == TransferTargetFormat::Webp
             || target == TransferTargetFormat::Jp2
@@ -10940,19 +11156,23 @@ namespace {
         }
 
         EncodedTiffRasterFacts actual;
+        const bool dng = target == TransferTargetFormat::Dng;
         const TransferStatus parsed
-            = parse_encoded_tiff_raster_facts(input, spec, &actual,
+            = parse_encoded_tiff_raster_facts(input, spec, dng, &actual,
                                               out_message);
-        if (parsed != TransferStatus::Ok) {
+        if (parsed != TransferStatus::Ok || (dng && !actual.selected_dng_raw)) {
             return parsed;
         }
 
+        const char* fact_ifd = dng ? "DNG RAW IFD" : "TIFF primary IFD";
         if (spec.has_dimensions) {
             if (!actual.has_width || !actual.has_height
                 || actual.width != spec.width || actual.height != spec.height) {
                 if (out_message) {
                     *out_message
-                        = "target image spec width/height conflicts with TIFF primary IFD dimensions";
+                        = std::string(
+                              "target image spec width/height conflicts with ")
+                          + fact_ifd + " dimensions";
                 }
                 return TransferStatus::InvalidArgument;
             }
@@ -10961,7 +11181,9 @@ namespace {
             if (actual.samples_per_pixel != spec.samples_per_pixel) {
                 if (out_message) {
                     *out_message
-                        = "target image spec SamplesPerPixel conflicts with TIFF primary IFD";
+                        = std::string(
+                              "target image spec SamplesPerPixel conflicts with ")
+                          + fact_ifd;
                 }
                 return TransferStatus::InvalidArgument;
             }
@@ -10973,7 +11195,9 @@ namespace {
                     actual.samples_per_pixel, spec.has_samples_per_pixel)) {
                 if (out_message) {
                     *out_message
-                        = "target image spec BitsPerSample conflicts with TIFF primary IFD or serialized sample count";
+                        = std::string(
+                              "target image spec BitsPerSample conflicts with ")
+                          + fact_ifd + " or serialized sample count";
                 }
                 return TransferStatus::InvalidArgument;
             }
@@ -10985,7 +11209,9 @@ namespace {
                     actual.samples_per_pixel, spec.has_samples_per_pixel)) {
                 if (out_message) {
                     *out_message
-                        = "target image spec SampleFormat conflicts with TIFF primary IFD or serialized sample count";
+                        = std::string(
+                              "target image spec SampleFormat conflicts with ")
+                          + fact_ifd + " or serialized sample count";
                 }
                 return TransferStatus::InvalidArgument;
             }
@@ -10996,7 +11222,9 @@ namespace {
                        != spec.photometric_interpretation) {
                 if (out_message) {
                     *out_message
-                        = "target image spec PhotometricInterpretation conflicts with TIFF primary IFD";
+                        = std::string(
+                              "target image spec PhotometricInterpretation conflicts with ")
+                          + fact_ifd;
                 }
                 return TransferStatus::InvalidArgument;
             }
@@ -11005,7 +11233,9 @@ namespace {
             if (actual.planar_configuration != spec.planar_configuration) {
                 if (out_message) {
                     *out_message
-                        = "target image spec PlanarConfiguration conflicts with TIFF primary IFD";
+                        = std::string(
+                              "target image spec PlanarConfiguration conflicts with ")
+                          + fact_ifd;
                 }
                 return TransferStatus::InvalidArgument;
             }
@@ -11014,7 +11244,9 @@ namespace {
             if (actual.compression != spec.compression) {
                 if (out_message) {
                     *out_message
-                        = "target image spec compression conflicts with TIFF primary IFD Compression tag";
+                        = std::string(
+                              "target image spec compression conflicts with ")
+                          + fact_ifd + " Compression tag";
                 }
                 return TransferStatus::InvalidArgument;
             }
@@ -11779,6 +12011,77 @@ namespace {
         return false;
     }
 
+    static bool is_dng_raw_field(uint16_t tag) noexcept
+    {
+        switch (tag) {
+        case 0x00FEU:  // NewSubfileType
+        case 0x015BU:  // JPEGTables
+        case 0xC62FU:  // CameraSerialNumber
+        case 0xC630U:  // LensInfo
+        case 0xC716U:  // PreviewApplicationName
+        case 0xC717U:  // PreviewApplicationVersion
+        case 0xC718U:  // PreviewSettingsName
+        case 0xC719U:  // PreviewSettingsDigest
+        case 0xC71AU:  // PreviewColorSpace
+        case 0xC71BU:  // PreviewDateTime
+        case 0xC71EU:  // SubTileBlockSize
+        case 0xC71FU:  // RowInterleaveFactor
+        case 0xC791U:  // OriginalDefaultFinalSize
+        case 0xC792U:  // OriginalBestQualityFinalSize
+        case 0xC793U:  // OriginalDefaultCropSize
+        case 0xC7A3U:  // ProfileHueSatMapEncoding
+        case 0xC7A4U:  // ProfileLookTableEncoding
+        case 0xC7B5U:  // DefaultUserCrop
+        case 0xC7E9U:  // DepthFormat
+        case 0xC7EAU:  // DepthNear
+        case 0xC7EBU:  // DepthFar
+        case 0xC7ECU:  // DepthUnits
+        case 0xC7EDU:  // DepthMeasureType
+        case 0xC7EEU:  // EnhanceParams
+        case 0xCD2EU:  // SemanticName
+        case 0xCD30U:  // SemanticInstanceID
+        case 0xCD35U:  // IlluminantData1
+        case 0xCD36U:  // IlluminantData2
+        case 0xCD37U:  // IlluminantData3
+        case 0xCD38U:  // MaskSubArea
+        case 0xCD3FU:  // RGBTables
+        case 0xCD43U:  // ColumnInterleaveFactor
+        case 0xCD44U:  // ImageSequenceInfo
+        case 0xCD46U:  // ImageStats
+        case 0xCD47U:  // ProfileDynamicRange
+        case 0xCD48U:  // ProfileGroupName
+        case 0xCD49U:  // JXLDistance
+        case 0xCD4AU:  // JXLEffort
+        case 0xCD4BU:  // JXLDecodeSpeed
+            return true;
+        default: return is_exif_raw_color_calibration_transfer_tag({}, tag);
+        }
+    }
+
+    static bool is_dng_camera_identity_tag(uint16_t tag) noexcept
+    {
+        switch (tag) {
+        case 0x010FU:  // Make
+        case 0x0110U:  // Model
+        case 0xA431U:  // BodySerialNumber
+        case 0xA432U:  // LensSpecification
+        case 0xA433U:  // LensMake
+        case 0xA434U:  // LensModel
+        case 0xA435U:  // LensSerialNumber
+            return true;
+        default: return false;
+        }
+    }
+
+    static bool is_dng_target_owned_ifd0_tag(uint16_t tag) noexcept
+    {
+        // The requested orientation is a metadata transform, separate from
+        // the RAW storage geometry.
+        return tag != 0x0112U
+               && (tag == 0x014AU || detail::is_tiff_image_layout_tag(tag)
+                   || is_dng_raw_field(tag) || is_dng_camera_identity_tag(tag));
+    }
+
     static bool is_vendor_raw_processing_transfer_group(
         VendorRawProcessingGroup groups) noexcept
     {
@@ -12000,6 +12303,63 @@ namespace {
         return is_xmp_camera_raw_settings_transfer_property(ns);
     }
 
+    static bool entry_is_dng_raw_claim(const MetaStore& store,
+                                       const Entry& entry) noexcept
+    {
+        if (entry.key.kind == MetaKeyKind::ExifTag) {
+            const uint16_t tag = entry.key.data.exif_tag.tag;
+            // Explicit versions still serve the metadata-only scaffold.
+            return is_standard_tiff_ifd_pointer_tag(tag)
+                   || (is_dng_camera_identity_tag(tag)
+                       && !any(entry.flags, EntryFlags::Dirty))
+                   || (is_dng_raw_field(tag)
+                       && !(tag == 0xC612U
+                            && any(entry.flags, EntryFlags::Dirty)));
+        }
+        if (entry.key.kind != MetaKeyKind::XmpProperty) {
+            return false;
+        }
+        const std::string_view ns
+            = arena_string(store.arena(),
+                           entry.key.data.xmp_property.schema_ns);
+        const std::string_view path
+            = arena_string(store.arena(),
+                           entry.key.data.xmp_property.property_path);
+        if (is_xmp_raw_color_calibration_transfer_property(ns, path)) {
+            return true;
+        }
+        const std::string_view name = xmp_transfer_property_base(path);
+        if (ns == "http://cipa.jp/exif/1.0/") {
+            return name == "BodySerialNumber" || name == "LensSpecification"
+                   || name == "LensMake" || name == "LensModel"
+                   || name == "LensSerialNumber";
+        }
+        if (ns != "http://ns.adobe.com/tiff/1.0/") {
+            return false;
+        }
+        return name == "Make" || name == "Model" || name == "ExifTag"
+               || name == "GPSTag" || name == "SubIFDs"
+               || name == "NewSubfileType" || name == "DNGVersion"
+               || name == "DNGBackwardVersion" || name == "UniqueCameraModel"
+               || name == "CFARepeatPatternDim" || name == "CFAPattern"
+               || name == "CFAPlaneColor" || name == "CFALayout"
+               || name == "BlackLevel" || name == "WhiteLevel"
+               || name == "BlackLevelRepeatDim" || name == "BlackLevelDeltaH"
+               || name == "BlackLevelDeltaV" || name == "ColorMatrix1"
+               || name == "ColorMatrix2" || name == "ColorMatrix3"
+               || name == "CameraCalibration1" || name == "CameraCalibration2"
+               || name == "CameraCalibration3" || name == "ForwardMatrix1"
+               || name == "ForwardMatrix2" || name == "ForwardMatrix3"
+               || name == "AnalogBalance" || name == "AsShotNeutral"
+               || name == "AsShotWhiteXY" || name == "LinearizationTable"
+               || name == "DefaultCropOrigin" || name == "DefaultCropSize"
+               || name == "DefaultScale" || name == "ActiveArea"
+               || name == "MaskedAreas" || name == "OpcodeList1"
+               || name == "OpcodeList2" || name == "OpcodeList3"
+               || name == "RawImageDigest" || name == "NewRawImageDigest"
+               || name == "RawDataUniqueID" || name == "DNGPrivateData";
+    }
+
     struct TransferSafetyFilterCounts final {
         uint32_t image_properties      = 0U;
         uint32_t raw_color_calibration = 0U;
@@ -12048,7 +12408,7 @@ namespace {
         const MetaStore& store, TransferSafetyMode safety,
         const MetadataRawDataDescriptor* raw_descriptor,
         std::span<const uint8_t> raw_inapplicable_entries,
-        TransferSafetyFilterCounts* out_counts) noexcept
+        TransferSafetyFilterCounts* out_counts, bool dng = false) noexcept
     {
         if (!out_counts) {
             return;
@@ -12066,9 +12426,10 @@ namespace {
                 out_counts->image_properties += 1U;
                 continue;
             }
-            if ((filter_raw
-                 && entry_is_raw_color_calibration_for_rendered_transfer(store,
-                                                                         entry))
+            if ((dng && entry_is_dng_raw_claim(store, entry))
+                || (filter_raw
+                    && entry_is_raw_color_calibration_for_rendered_transfer(
+                        store, entry))
                 || (i < raw_inapplicable_entries.size()
                     && raw_inapplicable_entries[i] != 0U)) {
                 out_counts->raw_color_calibration += 1U;
@@ -12086,7 +12447,7 @@ namespace {
         const MetaStore& src, TransferSafetyMode safety,
         const MetadataRawDataDescriptor* raw_descriptor,
         std::span<const uint8_t> raw_inapplicable_entries, MetaStore* dst,
-        TransferSafetyFilterCounts* out_counts) noexcept
+        TransferSafetyFilterCounts* out_counts, bool dng = false) noexcept
     {
         if (!dst) {
             return false;
@@ -12119,9 +12480,10 @@ namespace {
                 }
                 continue;
             }
-            if ((filter_raw
-                 && entry_is_raw_color_calibration_for_rendered_transfer(src,
-                                                                         entry))
+            if ((dng && entry_is_dng_raw_claim(src, entry))
+                || (filter_raw
+                    && entry_is_raw_color_calibration_for_rendered_transfer(
+                        src, entry))
                 || (i < raw_inapplicable_entries.size()
                     && raw_inapplicable_entries[i] != 0U)) {
                 if (out_counts) {
@@ -13801,8 +14163,22 @@ namespace {
         return true;
     }
 
+    static bool is_dng_raw_update(const TiffTagUpdate& update) noexcept
+    {
+        return is_dng_target_owned_ifd0_tag(update.tag);
+    }
+
+    static bool
+    is_dng_source_exif_raster_entry(const ParsedTiffIfdEntry& entry) noexcept
+    {
+        return entry.tag == 0x927CU
+               || detail::is_exif_ifd_image_layout_tag(entry.tag)
+               || is_dng_raw_field(entry.tag)
+               || is_dng_camera_identity_tag(entry.tag);
+    }
+
     static bool build_tiff_rewrite_tail(
-        std::span<const std::byte> input,
+        std::span<const std::byte> input, TransferTargetFormat target,
         const std::vector<TiffTagUpdate>& updates,
         std::span<const std::byte> exif_app1_payload,
         const std::vector<uint16_t>& exif_removals, bool merge_existing_exif,
@@ -13891,6 +14267,14 @@ namespace {
                   : static_cast<uint64_t>(read_u32_tiff(
                         input, static_cast<size_t>(entries_end_u64), endian));
 
+        DngRawIfds raw;
+        if (target == TransferTargetFormat::Dng
+            && select_dng_raw_ifds(input, endian, layout, ifd0_off_u64, &raw,
+                                   err)
+                   != TransferStatus::Ok) {
+            return false;
+        }
+
         ParsedTransferExif parsed_exif;
         if (!exif_app1_payload.empty()
             && !parse_exif_app1_for_tiff_transfer(exif_app1_payload,
@@ -13910,6 +14294,18 @@ namespace {
             return false;
         }
         remove_target_local_tiff_storage_updates(&parsed_exif.ifd0_updates);
+        if (raw.has_raw_storage) {
+            // IFD chains, media and profiles belong to the backing DNG.
+            std::erase_if(parsed_exif.ifd0_updates, is_dng_raw_update);
+            parsed_exif.page_ifds.clear();
+            parsed_exif.subifds.clear();
+            auto& entries          = parsed_exif.exif_ifd.entries;
+            const bool had_entries = !entries.empty();
+            std::erase_if(entries, is_dng_source_exif_raster_entry);
+            if (had_entries && entries.empty()) {
+                parsed_exif.exif_ifd.present = false;
+            }
+        }
 
         const bool gps_destination_merge = merge_existing_gps
                                            || !gps_removals.empty();
@@ -13927,6 +14323,9 @@ namespace {
         }
 
         std::vector<TiffTagUpdate> merged_updates = updates;
+        if (raw.has_raw_storage) {
+            std::erase_if(merged_updates, is_dng_raw_update);
+        }
         const bool clear_exif_ifd                 = parsed_exif.exif_ifd.present
                                     && parsed_exif.exif_ifd.entries.empty();
         if (clear_exif_ifd) {
@@ -13981,6 +14380,7 @@ namespace {
         const bool strip_existing_xmp = has_remove_for_tag(merged_updates,
                                                            700U);
         const bool preserve_missing_exif_entries = merge_existing_exif
+                                                   || raw.has_raw_storage
                                                    || !exif_removals.empty();
         bool need_exif_ptr = parsed_exif.exif_ifd.present;
         bool need_gps_ptr  = parsed_exif.gps_ifd.present || merge_gps_directory;
@@ -14825,7 +15225,7 @@ namespace {
     }
 
     static bool rewrite_tiff_ifd0_tags(
-        std::span<const std::byte> input,
+        std::span<const std::byte> input, TransferTargetFormat target,
         const std::vector<TiffTagUpdate>& updates,
         std::span<const std::byte> exif_app1_payload,
         const std::vector<uint16_t>& exif_removals, bool merge_existing_exif,
@@ -14838,7 +15238,7 @@ namespace {
         out->clear();
 
         TiffRewriteTail rewrite;
-        if (!build_tiff_rewrite_tail(input, updates, exif_app1_payload,
+        if (!build_tiff_rewrite_tail(input, target, updates, exif_app1_payload,
                                      exif_removals, merge_existing_exif,
                                      gps_removals, merge_existing_gps, &rewrite,
                                      err)) {
@@ -15405,22 +15805,29 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     const bool has_target_image_spec    = transfer_target_image_spec_has_any(
         request.target_image_spec);
     TransferSafetyFilterCounts filter_counts;
+    const bool backing_dng = request.target_format == TransferTargetFormat::Dng
+                             && request.dng_target_mode
+                                    != DngTargetMode::MinimalFreshScaffold;
+    const bool project_exr_capture
+        = (request.target_format == TransferTargetFormat::Jpeg
+           || request.target_format == TransferTargetFormat::Tiff)
+          && has_kind(store, MetaKeyKind::ExrAttribute);
     const std::vector<uint8_t> raw_inapplicable_entries
         = raw_inapplicable_entry_mask(store, source_raw_descriptor,
                                       custom_entries);
     count_transfer_safety_filter_entries(store, effective_profile.safety,
                                          source_raw_descriptor,
                                          raw_inapplicable_entries,
-                                         &filter_counts);
+                                         &filter_counts, backing_dng);
     if (filter_counts.image_properties > 0U
         || filter_counts.raw_color_calibration > 0U
-        || filter_counts.camera_raw_settings > 0U || has_target_image_spec) {
+        || filter_counts.camera_raw_settings > 0U || has_target_image_spec
+        || project_exr_capture) {
         TransferSafetyFilterCounts built_filter_counts;
-        if (!build_target_safe_transfer_store(store, effective_profile.safety,
-                                              source_raw_descriptor,
-                                              raw_inapplicable_entries,
-                                              &target_safe_store,
-                                              &built_filter_counts)) {
+        if (!build_target_safe_transfer_store(
+                store, effective_profile.safety, source_raw_descriptor,
+                raw_inapplicable_entries, &target_safe_store,
+                &built_filter_counts, backing_dng)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -15434,6 +15841,16 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
             r.message   = "target image spec metadata injection failed";
+            *out_bundle = std::move(bundle);
+            return r;
+        }
+        if (project_exr_capture
+            && !append_exr_capture_metadata(store, 0U, &target_safe_store)
+                    .append_ok) {
+            r.status    = TransferStatus::LimitExceeded;
+            r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
+            r.errors    = 1U;
+            r.message   = "EXR capture metadata projection failed";
             *out_bundle = std::move(bundle);
             return r;
         }
@@ -15454,13 +15871,17 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     }
     if (filter_counts.raw_color_calibration > 0U) {
         const TransferPolicyReason reason
-            = raw_processing_filter_reason(effective_profile.safety,
-                                           source_raw_descriptor);
+            = backing_dng
+                  ? TransferPolicyReason::TargetImageProperties
+                  : raw_processing_filter_reason(effective_profile.safety,
+                                                 source_raw_descriptor);
         append_policy_decision(
             &bundle, TransferPolicySubject::RawColorCalibration,
             TransferPolicyAction::Keep, TransferPolicyAction::Drop, reason,
             filter_counts.raw_color_calibration,
-            reason == TransferPolicyReason::RawDataDescriptorFiltered
+            backing_dng
+                ? "the backing DNG supplies RAW storage and calibration metadata"
+            : reason == TransferPolicyReason::RawDataDescriptorFiltered
                 ? "source raw data descriptor marks raw color calibration, "
                   "linearization, crop, and correction metadata as not "
                   "applicable to stored pixels"
@@ -15561,6 +15982,14 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                makernote_reason, makernote_count,
                                "maker notes require EXIF transfer; EXIF output "
                                "is disabled");
+    } else if (backing_dng) {
+        effective_makernote = TransferPolicyAction::Drop;
+        makernote_reason    = TransferPolicyReason::TargetImageProperties;
+        append_policy_decision(
+            &bundle, TransferPolicySubject::MakerNote,
+            requested_profile.makernote, effective_makernote, makernote_reason,
+            makernote_count,
+            "DNG transfer keeps maker notes with their backing RAW");
     } else if (raw_makernote_count == 0U) {
         effective_makernote = TransferPolicyAction::Drop;
         if (requested_profile.makernote == TransferPolicyAction::Drop) {
@@ -19137,6 +19566,7 @@ namespace {
         case ContainerFormat::Tiff:
         case ContainerFormat::Crw:
         case ContainerFormat::Exr:
+        case ContainerFormat::Psd:
         case ContainerFormat::Mrw: break;
         }
         ContainerRandomAccessScanResult out;
@@ -23784,10 +24214,12 @@ plan_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
 
     TiffRewriteTail rewrite;
     std::string err;
-    if (!build_tiff_rewrite_tail(
-            input_tiff, updates, exif_payload_span, bundle.tiff_exif_removals,
-            bundle.tiff_merge_existing_exif, bundle.tiff_gps_removals,
-            bundle.tiff_merge_existing_gps, &rewrite, &err)) {
+    if (!build_tiff_rewrite_tail(input_tiff, bundle.target_format, updates,
+                                 exif_payload_span, bundle.tiff_exif_removals,
+                                 bundle.tiff_merge_existing_exif,
+                                 bundle.tiff_gps_removals,
+                                 bundle.tiff_merge_existing_gps, &rewrite,
+                                 &err)) {
         plan.status  = tiff_edit_status_from_error(err);
         plan.message = err;
         return plan;
@@ -23880,12 +24312,11 @@ apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
         }
         TiffRewriteTail validation;
         std::string err;
-        if (!build_tiff_rewrite_tail(input_tiff, updates, exif_payload_span,
-                                     bundle.tiff_exif_removals,
-                                     bundle.tiff_merge_existing_exif,
-                                     bundle.tiff_gps_removals,
-                                     bundle.tiff_merge_existing_gps,
-                                     &validation, &err)) {
+        if (!build_tiff_rewrite_tail(
+                input_tiff, bundle.target_format, updates, exif_payload_span,
+                bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
+                bundle.tiff_gps_removals, bundle.tiff_merge_existing_gps,
+                &validation, &err)) {
             out.status  = tiff_edit_status_from_error(err);
             out.code    = EmitTransferCode::PlanMismatch;
             out.errors  = 1U;
@@ -23901,7 +24332,7 @@ apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
 
     std::string err;
     const bool rewritten = rewrite_tiff_ifd0_tags(
-        input_tiff, updates,
+        input_tiff, bundle.target_format, updates,
         std::span<const std::byte>(exif_app1_payload.data(),
                                    exif_app1_payload.size()),
         bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
@@ -24529,12 +24960,11 @@ build_prepared_bundle_tiff_package(
         }
         TiffRewriteTail validation;
         std::string err;
-        if (!build_tiff_rewrite_tail(input_tiff, updates, exif_payload_span,
-                                     bundle.tiff_exif_removals,
-                                     bundle.tiff_merge_existing_exif,
-                                     bundle.tiff_gps_removals,
-                                     bundle.tiff_merge_existing_gps,
-                                     &validation, &err)) {
+        if (!build_tiff_rewrite_tail(
+                input_tiff, bundle.target_format, updates, exif_payload_span,
+                bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
+                bundle.tiff_gps_removals, bundle.tiff_merge_existing_gps,
+                &validation, &err)) {
             out.status  = tiff_edit_status_from_error(err);
             out.code    = EmitTransferCode::PlanMismatch;
             out.errors  = 1U;
@@ -24562,10 +24992,12 @@ build_prepared_bundle_tiff_package(
 
     TiffRewriteTail rewrite;
     std::string err;
-    if (!build_tiff_rewrite_tail(
-            input_tiff, updates, exif_payload_span, bundle.tiff_exif_removals,
-            bundle.tiff_merge_existing_exif, bundle.tiff_gps_removals,
-            bundle.tiff_merge_existing_gps, &rewrite, &err)) {
+    if (!build_tiff_rewrite_tail(input_tiff, bundle.target_format, updates,
+                                 exif_payload_span, bundle.tiff_exif_removals,
+                                 bundle.tiff_merge_existing_exif,
+                                 bundle.tiff_gps_removals,
+                                 bundle.tiff_merge_existing_gps, &rewrite,
+                                 &err)) {
         out.status  = tiff_edit_status_from_error(err);
         out.code    = EmitTransferCode::PlanMismatch;
         out.errors  = 1U;
@@ -45196,6 +45628,7 @@ validate_transfer_target_image_spec_for_edit(
     }
     if (target != TransferTargetFormat::Jpeg
         && target != TransferTargetFormat::Tiff
+        && target != TransferTargetFormat::Dng
         && target != TransferTargetFormat::Png
         && target != TransferTargetFormat::Webp
         && target != TransferTargetFormat::Jp2
@@ -45204,7 +45637,7 @@ validate_transfer_target_image_spec_for_edit(
         && target != TransferTargetFormat::Avif) {
         if (out_message) {
             *out_message
-                = "encoded target fact validation supports JPEG, TIFF, PNG, WebP, JP2/JPH, JPEG XL, HEIC, and AVIF";
+                = "encoded target fact validation supports JPEG, TIFF/DNG, PNG, WebP, JP2/JPH, JPEG XL, HEIC, and AVIF";
         }
         return TransferStatus::Unsupported;
     }

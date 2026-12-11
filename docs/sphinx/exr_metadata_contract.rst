@@ -49,6 +49,33 @@ Canonical Value Mapping
 - complex payloads (for example ``chlist``, ``preview``, ``stringvector``)
   remain bytes in core storage
 
+Photographic transfer
+---------------------
+
+JPEG and TIFF preparation selects part 0 for a single rendered destination.
+
+.. list-table::
+   :header-rows: 1
+
+   * - EXR attribute
+     - EXIF field
+   * - ``expTime`` (float, seconds)
+     - ExposureTime, positive unsigned rational
+   * - ``aperture`` (float, f-number)
+     - FNumber, positive unsigned rational
+   * - ``isoSpeed`` (float)
+     - PhotographicSensitivity, positive 16-bit integer
+   * - ``capDate`` (string, local time)
+     - DateTimeOriginal
+   * - ``utcOffset`` (float, seconds to UTC)
+     - OffsetTimeOriginal, whole minutes with the opposite sign
+
+The offset requires a validated local capture date. Native EXIF values in the
+transfer source take precedence. Conflicting EXR values, invalid dates and
+unrepresentable values are omitted. The host retains authority over pixel
+layout and output color. Same-format transfer uses the native EXR host
+adapter for its supported attributes and preserves their part association.
+
 Reference
 ---------
 

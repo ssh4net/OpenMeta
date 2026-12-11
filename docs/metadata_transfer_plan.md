@@ -4,6 +4,17 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## RAW DNG edits and EXR/PSD source transfer (0.8.41)
+
+Existing RAW DNG edits retain the backing mosaic or linear plane and its
+native RAW metadata. File, snapshot and CLI edits validate explicit raster
+facts against the primary RAW IFD. This includes DNGs with a preview IFD0
+and a separate RAW SubIFD.
+
+JPEG and TIFF preparation maps five typed EXR capture attributes from part 0.
+Standalone PSD v1 uses its document image resources for EXIF, IPTC-IIM, XMP
+and ICC. Rendered JPEG and TIFF retain their destination encoding and color.
+
 ## Direct HEIC and AVIF raster validation (0.8.40)
 
 When hosts supply raster facts for an existing HEIC or AVIF, the file,
