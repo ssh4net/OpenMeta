@@ -572,7 +572,14 @@ requires one existing ``jp2h`` box and does not synthesize a new ``jp2h`` box.
 JXL
 ---
 
-The JXL edit path requires a valid JXL container.
+The JXL edit path requires a valid JXL container. When a file, snapshot or
+CLI edit supplies raster facts, OpenMeta checks the still-image codestream
+before writing. Use stored width and height before applying orientation.
+OpenMeta checks orientation, sample count, depth and sample format for
+gray and RGB images with at most one full-resolution alpha channel. This
+check rejects preview headers, animation, TIFF layout claims, and EXIF
+ColorSpace claims. The codestream contains the destination orientation and
+color. Metadata edits preserve its bytes.
 
 Prepared top-level ``Exif``, XMP ``xml``, ``jumb``, and ``c2pa`` boxes replace
 existing boxes from the same managed family. Unrelated top-level boxes are
@@ -584,6 +591,11 @@ When Brotli support is available, the same family classification can inspect
 compressed ``brob`` metadata boxes by real type. The file edit path emits
 prepared metadata boxes directly; the ``jxl:icc-profile`` route remains an
 encoder-side handoff and is not serialized by the file edit path.
+
+EXIF or XMP replacement, addition, or removal also removes any JPEG bitstream
+reconstruction box (``jbrd``). Exact reconstruction can depend on the
+original metadata bytes. The edited file retains the JPEG XL codestream for
+decoding.
 
 HEIF / AVIF / CR3
 -----------------

@@ -1,6 +1,6 @@
 # Still-image metadata transfer by source and destination
 
-Draft product specification and coverage estimates for OpenMeta C++ 0.8.38.
+Draft product specification and coverage estimates for OpenMeta C++ 0.8.39.
 The contract below defines acceptance for each pair. Evidence also records
 the 0.8.35 baseline at commit `1acd1c3`.
 
@@ -156,7 +156,7 @@ retention and independent profile qualification have their own checks below.
 | EXR | 50% | 50% | 0% | 40% | 50% | Host emission through the EXR adapter |
 | PSD | 0% | 0% | 0% | 0% | 0% | Standalone PSD destination integration needed |
 | WebP | 70% | 60% | 0% | 0% | 70% | Existing VP8X edit with still-image frame preflight |
-| JPEG XL | 60% | 60% | 0% | 0% | 70% | Bounded box edit with a separate encoder ICC handoff |
+| JPEG XL | 70% | 60% | 0% | 0% | 70% | Boxed still-image edit with codestream checks and a separate encoder ICC handoff |
 | BMP | 0% | 0% | 0% | 0% | 0% | Embedded BMP V5 ICC integration needed. Sidecar for portable descriptions. |
 | Netpbm | 0% | 0% | 0% | 0% | 0% | Host-managed sidecar profile |
 | HEIC | 60% | 60% | 0% | 0% | 70% | Bounded still-image item graph edit |
@@ -178,6 +178,13 @@ evidence on each boxed JPEG 2000 destination. OpenJPEG decoded the JP2
 outputs and OpenJPH decoded the JPH outputs. Full credit still requires
 broader editorial, color, and profile coverage.
 
+In 0.8.39, those three camera sources transferred to five encoded JPEG XL
+targets in 15 combinations. The checks covered gray, RGB, RGBA, 8- and 16-bit
+integer targets, codestream rotation, embedded ICC, and Display P3. ExifTool
+confirmed the selected capture fields and target raster values. The JPEG XL
+codestream and independently decoded pixels matched before and after editing.
+This earns 10 points for direct Camera RAW to JPEG XL evidence.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -191,7 +198,7 @@ file, one wrapper, or one group of fields earns partial credit.
 | Carriers | 20 for JPEG, TIFF, and DNG with native EXIF, IIM, XMP, and ICC routes. 10 for the other supported destinations, where the active set or the host delivery is narrower. |
 | Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, WebP still frames, and agreement between boxed JP2/JPH headers and codestream SIZ. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
 | Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The AVIF encoded evidence covers primary ICC removal. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
+| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH/JXL, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
@@ -299,13 +306,10 @@ the tested profile regardless of its metadata retention score.
 
 ### Next qualification batches
 
-1. Qualify Camera RAW to JPEG XL with the same capture fields and independent
-   pixel checks. Verify codestream orientation and the encoder's output color,
-   including the behavior of conflicting source metadata.
-2. Extend that suite to HEIC and AVIF with primary-item, orientation and
+1. Extend the paired tests to HEIC and AVIF with primary-item, orientation and
    color association checks. For compatible DNG, verify decoded RAW-plane
    identity and the storage and calibration values that depend on that plane.
-3. Add a narrow, typed EXR-to-portable mapping and qualify the EXR host route
+2. Add a narrow, typed EXR-to-portable mapping and qualify the EXR host route
    with real header readback. For PSD, build the standalone resource reader
    on the IRB decoder first, then qualify its own destination writer. Use the
    resulting pair evidence to extend native field editing across formats.

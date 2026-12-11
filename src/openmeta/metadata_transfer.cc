@@ -14,6 +14,7 @@
 #include "iptc_iim_serialize_internal.h"
 #include "jp2_metadata_internal.h"
 #include "jpeg_photoshop_irb.h"
+#include "jxl_raster_internal.h"
 #include "metadata_patch_internal.h"
 #include "openmeta/console_format.h"
 #include "openmeta/container_payload.h"
@@ -947,7 +948,7 @@ namespace {
 
     static bool jxl_source_box_matches_rewrite_policy(
         std::span<const std::byte> bytes, const TransferBmffBox& box,
-        const JxlRewritePolicy& policy) noexcept;
+        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata) noexcept;
 
     static bool marker_from_jpeg_route(std::string_view route,
                                        uint8_t* out_marker) noexcept
@@ -10669,6 +10670,10 @@ namespace {
         TransferTargetFormat target,
         const TransferTargetImageSpec& spec) noexcept
     {
+        if (target == TransferTargetFormat::Jxl
+            && (spec.has_orientation || spec.has_exif_color_space)) {
+            return true;
+        }
         if (target == TransferTargetFormat::Jpeg) {
             return spec.has_dimensions || spec.has_samples_per_pixel
                    || spec.bits_per_sample_count > 0U
@@ -10677,7 +10682,8 @@ namespace {
         if (target == TransferTargetFormat::Tiff
             || target == TransferTargetFormat::Png
             || target == TransferTargetFormat::Webp
-            || target == TransferTargetFormat::Jp2) {
+            || target == TransferTargetFormat::Jp2
+            || target == TransferTargetFormat::Jxl) {
             return spec.has_dimensions || spec.has_samples_per_pixel
                    || spec.bits_per_sample_count > 0U
                    || spec.sample_format_count > 0U
@@ -10685,6 +10691,69 @@ namespace {
                    || spec.has_planar_configuration || spec.has_compression;
         }
         return false;
+    }
+
+    static TransferStatus read_jxl_encoded_raster_facts(
+        std::span<const std::byte> input, detail::JxlRasterFacts* actual) noexcept;
+
+    static TransferStatus validate_jxl_raster_facts(
+        std::span<const std::byte> input, const TransferTargetImageSpec& spec,
+        std::string* out_message) noexcept
+    {
+        if (spec.has_photometric_interpretation || spec.has_planar_configuration
+            || spec.has_compression || spec.has_exif_color_space) {
+            if (out_message) {
+                *out_message = "JPEG XL raster preflight does not support "
+                               "TIFF layout or EXIF ColorSpace claims";
+            }
+            return TransferStatus::Unsupported;
+        }
+
+        detail::JxlRasterFacts actual {};
+        const TransferStatus status = read_jxl_encoded_raster_facts(input,
+                                                                     &actual);
+        if (status != TransferStatus::Ok) {
+            if (out_message) {
+                *out_message = status == TransferStatus::Malformed
+                                   ? "invalid boxed JPEG XL raster header"
+                               : status == TransferStatus::LimitExceeded
+                                   ? "JPEG XL raster header exceeds preflight limits"
+                                   : "unsupported JPEG XL raster profile";
+            }
+            return status;
+        }
+
+        const char* mismatch = nullptr;
+        const uint16_t samples = actual.samples_per_pixel;
+        if (spec.has_dimensions
+            && (spec.width != actual.width || spec.height != actual.height)) {
+            mismatch = "dimensions conflict with stored JPEG XL dimensions";
+        } else if (spec.has_orientation
+                   && spec.orientation != actual.orientation) {
+            mismatch = "orientation conflicts with the JPEG XL codestream";
+        } else if (spec.has_samples_per_pixel
+                   && spec.samples_per_pixel != samples) {
+            mismatch = "sample count conflicts with the JPEG XL codestream";
+        } else if (spec.bits_per_sample_count != 0U
+                   && !encoded_sample_values_match(
+                       actual.bits_per_sample, samples, spec.bits_per_sample,
+                       spec.bits_per_sample_count, samples,
+                       spec.has_samples_per_pixel)) {
+            mismatch = "sample depth conflicts with the JPEG XL codestream";
+        } else if (spec.sample_format_count != 0U
+                   && !encoded_sample_values_match(
+                       actual.sample_format, samples, spec.sample_format,
+                       spec.sample_format_count, samples,
+                       spec.has_samples_per_pixel)) {
+            mismatch = "sample format conflicts with the JPEG XL codestream";
+        }
+        if (mismatch) {
+            if (out_message) {
+                *out_message = mismatch;
+            }
+            return TransferStatus::InvalidArgument;
+        }
+        return TransferStatus::Ok;
     }
 
     static TransferStatus validate_encoded_target_raster_facts(
@@ -10777,6 +10846,9 @@ namespace {
         }
         if (target == TransferTargetFormat::Jp2) {
             return validate_jp2_raster_facts(input, spec, out_message);
+        }
+        if (target == TransferTargetFormat::Jxl) {
+            return validate_jxl_raster_facts(input, spec, out_message);
         }
         if (target == TransferTargetFormat::Jpeg) {
             EncodedJpegRasterFacts actual;
@@ -33099,6 +33171,71 @@ namespace {
                && magic == 0x0D0A870AU;
     }
 
+    static TransferStatus read_jxl_encoded_raster_facts(
+        std::span<const std::byte> input, detail::JxlRasterFacts* actual) noexcept
+    {
+        if (!is_supported_jxl_container(input)) {
+            return TransferStatus::Malformed;
+        }
+
+        // The supported JPEG XL basic header fits in this prefix, including
+        // the longest single alpha-channel name. Skip the encoded image data.
+        std::array<std::byte, 1152> prefix;
+        size_t prefix_size = 0U;
+        uint32_t next_part = 0U;
+        uint32_t boxes = 0U;
+        bool codestream_complete = false;
+        for (uint64_t offset = 12U; offset < input.size();) {
+            if (++boxes > 65536U) {
+                return TransferStatus::LimitExceeded;
+            }
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(input, offset, input.size(), &box)
+                || box.type == fourcc('J', 'X', 'L', ' ')) {
+                return TransferStatus::Malformed;
+            }
+            offset += box.size;
+            const bool partial = box.type == fourcc('j', 'x', 'l', 'p');
+            if (!partial && box.type != fourcc('j', 'x', 'l', 'c')) {
+                continue;
+            }
+            if (codestream_complete) {
+                return TransferStatus::Malformed;
+            }
+            uint64_t data_offset = box.offset + box.header_size;
+            uint64_t data_size   = box.size - box.header_size;
+            if (partial) {
+                uint32_t sequence = 0U;
+                if (data_size < 4U || !read_u32be(input, data_offset, &sequence)
+                    || (sequence & 0x7fffffffU) != next_part) {
+                    return TransferStatus::Malformed;
+                }
+                codestream_complete = (sequence & 0x80000000U) != 0U;
+                ++next_part;
+                data_offset += 4U;
+                data_size -= 4U;
+            } else {
+                if (next_part != 0U) {
+                    return TransferStatus::Malformed;
+                }
+                codestream_complete = true;
+            }
+            const size_t copy_size = std::min(
+                static_cast<size_t>(data_size), prefix.size() - prefix_size);
+            if (copy_size != 0U) {
+                std::memcpy(prefix.data() + prefix_size,
+                            input.data() + static_cast<size_t>(data_offset),
+                            copy_size);
+                prefix_size += copy_size;
+            }
+        }
+        if (!codestream_complete || prefix_size == 0U) {
+            return TransferStatus::Malformed;
+        }
+        return detail::parse_jxl_raster_header(
+            std::span<const std::byte>(prefix.data(), prefix_size), actual);
+    }
+
     static JxlRewritePolicy
     collect_jxl_rewrite_policy(const PreparedTransferBundle& bundle,
                                bool strip_existing_xmp) noexcept
@@ -33239,11 +33376,15 @@ namespace {
 
     static bool jxl_source_box_matches_rewrite_policy(
         std::span<const std::byte> bytes, const TransferBmffBox& box,
-        const JxlRewritePolicy& policy) noexcept
+        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata) noexcept
     {
         switch (classify_source_jxl_rewrite_family(bytes, box)) {
-        case JxlRewriteFamily::Exif: return policy.exif;
-        case JxlRewriteFamily::Xmp: return policy.xmp;
+        case JxlRewriteFamily::Exif:
+            *changed_jpeg_metadata |= policy.exif;
+            return policy.exif;
+        case JxlRewriteFamily::Xmp:
+            *changed_jpeg_metadata |= policy.xmp;
+            return policy.xmp;
         case JxlRewriteFamily::Jumbf: return policy.jumbf;
         case JxlRewriteFamily::C2pa: return policy.c2pa;
         default: return false;
@@ -42787,6 +42928,8 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
 
     uint32_t removed_boxes = 0U;
     uint64_t offset        = 0U;
+    bool changed_jpeg_metadata = false;
+    size_t reconstruction_chunk = SIZE_MAX;
     while (offset < input_jxl.size()) {
         TransferBmffBox box;
         if (!parse_transfer_bmff_box(input_jxl, offset, input_jxl.size(),
@@ -42798,9 +42941,20 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
             return out;
         }
 
-        if (jxl_source_box_matches_rewrite_policy(input_jxl, box, policy)) {
+        if (jxl_source_box_matches_rewrite_policy(input_jxl, box, policy,
+                                                   &changed_jpeg_metadata)) {
             removed_boxes += 1U;
         } else {
+            if (box.type == fourcc('j', 'b', 'r', 'd')) {
+                if (reconstruction_chunk != SIZE_MAX) {
+                    out.status  = TransferStatus::Malformed;
+                    out.code    = EmitTransferCode::InvalidPayload;
+                    out.errors  = 1U;
+                    out.message = "multiple JPEG reconstruction boxes";
+                    return out;
+                }
+                reconstruction_chunk = plan.chunks.size();
+            }
             append_package_source_chunk(&plan, box.offset, box.size);
         }
 
@@ -42851,6 +43005,8 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
 
         append_package_prepared_block_chunk(
             &plan, i, 8U + static_cast<uint64_t>(block.payload.size()));
+        changed_jpeg_metadata |= block.route == "jxl:box-exif"
+                                 || block.route == "jxl:box-xml";
         appended_boxes += 1U;
     }
 
@@ -42862,6 +43018,18 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
         return out;
     }
 
+    const bool dropped_reconstruction
+        = changed_jpeg_metadata && reconstruction_chunk != SIZE_MAX;
+    if (dropped_reconstruction) {
+        // JPEG reconstruction can depend on the original EXIF or XMP bytes.
+        const uint64_t removed_size = plan.chunks[reconstruction_chunk].size;
+        plan.chunks.erase(plan.chunks.begin()
+                          + static_cast<std::ptrdiff_t>(reconstruction_chunk));
+        for (size_t i = reconstruction_chunk; i < plan.chunks.size(); ++i) {
+            plan.chunks[i].output_offset -= removed_size;
+        }
+        removed_boxes += 1U;
+    }
     plan.output_size = package_plan_next_output_offset(plan);
     *out_plan        = std::move(plan);
 
@@ -42880,6 +43048,9 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
         out.message = "appended prepared jxl metadata boxes";
     } else {
         out.message = "replaced prior matching jxl metadata boxes";
+    }
+    if (dropped_reconstruction) {
+        out.message.append("; removed JPEG bitstream reconstruction data");
     }
     return out;
 }
@@ -44476,10 +44647,11 @@ validate_transfer_target_image_spec_for_edit(
         && target != TransferTargetFormat::Tiff
         && target != TransferTargetFormat::Png
         && target != TransferTargetFormat::Webp
-        && target != TransferTargetFormat::Jp2) {
+        && target != TransferTargetFormat::Jp2
+        && target != TransferTargetFormat::Jxl) {
         if (out_message) {
             *out_message
-                = "encoded target fact validation supports JPEG, TIFF, PNG, WebP, and JP2/JPH";
+                = "encoded target fact validation supports JPEG, TIFF, PNG, WebP, JP2/JPH, and JPEG XL";
         }
         return TransferStatus::Unsupported;
     }

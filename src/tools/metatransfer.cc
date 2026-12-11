@@ -3650,11 +3650,14 @@ main(int argc, char** argv)
               || image_spec.sample_format_count > 0U
               || image_spec.has_photometric_interpretation
               || image_spec.has_planar_configuration
-              || image_spec.has_compression;
+              || image_spec.has_compression
+              || (need_jxl_edit
+                  && (image_spec.has_orientation
+                      || image_spec.has_exif_color_space));
         const bool preflight_edit_target
             = has_raster_claim
               && (need_jpeg_edit || need_png_edit || need_webp_edit
-                  || need_jp2_edit
+                  || need_jp2_edit || need_jxl_edit
                   || (need_tiff_edit
                       && options.prepare.target_format
                              == TransferTargetFormat::Tiff));

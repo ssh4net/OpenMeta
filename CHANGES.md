@@ -1,5 +1,14 @@
 # OpenMeta Changes
 
+## 0.8.39 - 2026-12-11
+
+- Check host-supplied raster facts against supported boxed JPEG XL
+  still-image codestream headers before publishing metadata edits.
+- Use stored dimensions and codestream orientation for those checks.
+  The existing JPEG XL codestream and its color signaling are preserved.
+- Remove JPEG bitstream reconstruction data when a JPEG XL edit changes
+  EXIF or XMP, since reconstructing the original JPEG can require those bytes.
+
 ## 0.8.38 - 2026-12-02
 
 - Check supplied raster facts against both the boxed JP2 or JPH image header

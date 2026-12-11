@@ -695,10 +695,12 @@ function(_om_transfer_and_check format extension width height samples bits
     --target-samples-per-pixel "${samples}"
     --target-bits-per-sample "${bits}"
     --target-sample-format "${sample_format}"
-    --target-exif-color-space "${color_space}"
     --output "${_output}"
     --force)
-  if(NOT "${format}" MATCHES "^(png|webp|jp2)$")
+  if(NOT "${format}" STREQUAL "jxl")
+    list(APPEND _common --target-exif-color-space "${color_space}")
+  endif()
+  if(NOT "${format}" MATCHES "^(png|webp|jp2|jxl)$")
     list(APPEND _common --target-photometric "${photometric}"
       --target-planar-configuration "${planar}")
   endif()
@@ -762,10 +764,12 @@ function(_om_transfer_makernote_and_check format extension safety expect_present
     --target-samples-per-pixel "${samples}"
     --target-bits-per-sample "${bits}"
     --target-sample-format "${sample_format}"
-    --target-exif-color-space "${color_space}"
     --output "${_output}"
     --force)
-  if(NOT "${format}" MATCHES "^(png|webp|jp2)$")
+  if(NOT "${format}" STREQUAL "jxl")
+    list(APPEND _common --target-exif-color-space "${color_space}")
+  endif()
+  if(NOT "${format}" MATCHES "^(png|webp|jp2|jxl)$")
     list(APPEND _common --target-photometric "${photometric}"
       --target-planar-configuration "${planar}")
   endif()

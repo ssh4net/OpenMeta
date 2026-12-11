@@ -4619,6 +4619,44 @@ make_minimal_jxl_file()
     return out;
 }
 
+static std::vector<std::byte>
+make_test_jxl_with_primary_raster_facts(bool multipart = false,
+                                        uint32_t last_index = 0x80000001U)
+{
+    // Header prefix from a 12 x 8 RGB8 JPEG transcode with orientation 6.
+    // The raster preflight reads only the headers.
+    constexpr std::array<uint8_t, 20> kHeader = {
+        0xff, 0x0a, 0x01, 0x2d, 0x10, 0x13, 0xe0, 0xdb, 0x1f, 0x10,
+        0x00, 0x2c, 0x03, 0x08, 0x70, 0x08, 0x70, 0x08, 0x70, 0xfe,
+    };
+    std::vector<std::byte> out;
+    append_u32be(&out, 12U);
+    append_fourcc(&out, openmeta::fourcc('J', 'X', 'L', ' '));
+    append_u32be(&out, 0x0D0A870AU);
+    append_u32be(&out, 20U);
+    append_fourcc(&out, openmeta::fourcc('f', 't', 'y', 'p'));
+    append_fourcc(&out, openmeta::fourcc('j', 'x', 'l', ' '));
+    append_u32be(&out, 0U);
+    append_fourcc(&out, openmeta::fourcc('j', 'x', 'l', ' '));
+
+    const auto header = std::as_bytes(std::span(kHeader));
+    if (multipart) {
+        std::vector<std::byte> fragment;
+        append_u32be(&fragment, 0U);
+        fragment.push_back(header.front());
+        append_bmff_box(&out, openmeta::fourcc('j', 'x', 'l', 'p'), fragment);
+        append_bmff_box(&out, openmeta::fourcc('f', 'r', 'e', 'e'), {});
+        fragment.clear();
+        append_u32be(&fragment, last_index);
+        const auto remainder = header.subspan(1U);
+        fragment.insert(fragment.end(), remainder.begin(), remainder.end());
+        append_bmff_box(&out, openmeta::fourcc('j', 'x', 'l', 'p'), fragment);
+    } else {
+        append_bmff_box(&out, openmeta::fourcc('j', 'x', 'l', 'c'), header);
+    }
+    return out;
+}
+
 #if defined(OPENMETA_HAS_BROTLI) && OPENMETA_HAS_BROTLI \
     && defined(OPENMETA_HAS_BROTLI_ENCODER) && OPENMETA_HAS_BROTLI_ENCODER
 static std::vector<std::byte>
@@ -7350,7 +7388,8 @@ decoded_transfer_roundtrip_has_expected_fields(
 
 static bool
 decoded_transfer_roundtrip_has_target_image_spec_fields(
-    std::span<const std::byte> bytes, bool has_tiff_layout_claims) noexcept
+    std::span<const std::byte> bytes,
+    const openmeta::TransferTargetImageSpec& spec) noexcept
 {
     openmeta::MetaStore decoded;
     if (!decode_transfer_roundtrip_store(bytes, &decoded)) {
@@ -7362,24 +7401,31 @@ decoded_transfer_roundtrip_has_target_image_spec_fields(
     const openmeta::MetaKeyView photometric = exif_key_view("ifd0", 0x0106U);
     const openmeta::MetaKeyView planar      = exif_key_view("ifd0", 0x011CU);
     const bool layout_matches
-        = has_tiff_layout_claims
+        = spec.has_photometric_interpretation
               ? store_has_u16_scalar_entry(decoded, photometric, 2U)
                     && store_has_u16_scalar_entry(decoded, planar, 1U)
               : decoded.find_all(photometric).empty()
                     && decoded.find_all(planar).empty();
-    return layout_matches
+    const openmeta::MetaKeyView color_space = exif_key_view("exififd", 0xA001U);
+    const bool color_matches
+        = spec.has_exif_color_space
+              ? store_has_u16_scalar_entry(decoded, color_space,
+                                             spec.exif_color_space)
+              : decoded.find_all(color_space).empty();
+    return layout_matches && color_matches
            && store_has_u32_scalar_entry(decoded,
-                                         exif_key_view("ifd0", 0x0100U), 320U)
+                                         exif_key_view("ifd0", 0x0100U), spec.width)
            && store_has_u32_scalar_entry(decoded,
-                                         exif_key_view("ifd0", 0x0101U), 240U)
+                                         exif_key_view("ifd0", 0x0101U), spec.height)
            && store_has_u32_scalar_entry(decoded,
                                          exif_key_view("exififd", 0xA002U),
-                                         320U)
+                                         spec.width)
            && store_has_u32_scalar_entry(decoded,
                                          exif_key_view("exififd", 0xA003U),
-                                         240U)
+                                         spec.height)
            && store_has_u16_scalar_entry(decoded,
-                                         exif_key_view("ifd0", 0x0112U), 1U)
+                                         exif_key_view("ifd0", 0x0112U),
+                                         spec.orientation)
            && store_has_u16_scalar_entry(decoded,
                                          exif_key_view("ifd0", 0x0115U), 3U)
            && store_has_u16_array_entry(decoded, exif_key_view("ifd0", 0x0102U),
@@ -7388,9 +7434,7 @@ decoded_transfer_roundtrip_has_target_image_spec_fields(
            && store_has_u16_array_entry(
                decoded, exif_key_view("ifd0", 0x0153U),
                std::span<const uint16_t>(sample_format.data(),
-                                         sample_format.size()))
-           && store_has_u16_scalar_entry(decoded,
-                                         exif_key_view("exififd", 0xA001U), 1U);
+                                         sample_format.size()));
 }
 
 static bool
@@ -51058,8 +51102,9 @@ TEST(MetadataTransferApi,
                              std::span<const std::byte>(source_jpeg.data(),
                                                         source_jpeg.size())));
 
+        const bool jxl = kCases[i].format == openmeta::TransferTargetFormat::Jxl;
         const bool has_tiff_layout_claims
-            = kCases[i].format != openmeta::TransferTargetFormat::Png
+            = !jxl && kCases[i].format != openmeta::TransferTargetFormat::Png
               && kCases[i].format != openmeta::TransferTargetFormat::Webp
               && kCases[i].format != openmeta::TransferTargetFormat::Jp2;
         std::vector<std::byte> target_bytes;
@@ -51080,6 +51125,8 @@ TEST(MetadataTransferApi,
             target_bytes = make_test_webp_with_frame(
                 openmeta::fourcc('V', 'P', '8', ' '), 320U, 240U, true, 320U,
                 240U);
+        } else if (jxl) {
+            target_bytes = make_test_jxl_with_primary_raster_facts();
         } else {
             ASSERT_TRUE(
                 build_minimal_transfer_target_for_format(kCases[i].format,
@@ -51096,10 +51143,10 @@ TEST(MetadataTransferApi,
         options.prepare.prepare.include_icc_app2   = false;
         options.prepare.prepare.include_iptc_app13 = false;
         options.prepare.prepare.target_image_spec.has_dimensions        = true;
-        options.prepare.prepare.target_image_spec.width                 = 320U;
-        options.prepare.prepare.target_image_spec.height                = 240U;
+        options.prepare.prepare.target_image_spec.width = jxl ? 12U : 320U;
+        options.prepare.prepare.target_image_spec.height = jxl ? 8U : 240U;
         options.prepare.prepare.target_image_spec.has_orientation       = true;
-        options.prepare.prepare.target_image_spec.orientation           = 1U;
+        options.prepare.prepare.target_image_spec.orientation = jxl ? 6U : 1U;
         options.prepare.prepare.target_image_spec.has_samples_per_pixel = true;
         options.prepare.prepare.target_image_spec.samples_per_pixel     = 3U;
         options.prepare.prepare.target_image_spec.bits_per_sample_count = 1U;
@@ -51113,7 +51160,7 @@ TEST(MetadataTransferApi,
         options.prepare.prepare.target_image_spec.has_planar_configuration
             = has_tiff_layout_claims;
         options.prepare.prepare.target_image_spec.planar_configuration = 1U;
-        options.prepare.prepare.target_image_spec.has_exif_color_space = true;
+        options.prepare.prepare.target_image_spec.has_exif_color_space = !jxl;
         options.prepare.prepare.target_image_spec.exif_color_space     = 1U;
         options.edit_target_path   = target_path;
         options.execute.edit_apply = true;
@@ -51138,7 +51185,7 @@ TEST(MetadataTransferApi,
         EXPECT_TRUE(decoded_transfer_roundtrip_has_target_image_spec_fields(
             std::span<const std::byte>(result.execute.edited_output.data(),
                                        result.execute.edited_output.size()),
-            has_tiff_layout_claims));
+            options.prepare.prepare.target_image_spec));
     }
 }
 
@@ -51801,6 +51848,60 @@ TEST(MetadataTransferApi,
               openmeta::TransferStatus::Unsupported);
 }
 
+TEST(MetadataTransferApi, EncodedJxlRasterFactsUseStoredDimensionsAndOrientation)
+{
+    using openmeta::TransferStatus;
+    constexpr auto kFormat = openmeta::TransferTargetFormat::Jxl;
+    openmeta::TransferTargetImageSpec spec
+        = make_test_transfer_target_image_spec(12U, 8U, 3U, 8U);
+    spec.has_orientation = true;
+    spec.orientation = 6U;
+
+    std::string message;
+    for (bool multipart : { false, true }) {
+        const auto target = make_test_jxl_with_primary_raster_facts(multipart);
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      kFormat, target, spec, &message), TransferStatus::Ok)
+            << message;
+
+        openmeta::TransferTargetImageSpec display_dimensions = spec;
+        display_dimensions.width = 8U;
+        display_dimensions.height = 12U;
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      kFormat, target, display_dimensions, &message),
+                  TransferStatus::InvalidArgument);
+
+        openmeta::TransferTargetImageSpec upright;
+        upright.has_orientation = true;
+        upright.orientation = 1U;
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      kFormat, target, upright, &message),
+                  TransferStatus::InvalidArgument);
+
+        openmeta::TransferTargetImageSpec wrong_depth = spec;
+        wrong_depth.bits_per_sample[0] = 16U;
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      kFormat, target, wrong_depth, &message),
+                  TransferStatus::InvalidArgument);
+
+        openmeta::TransferTargetImageSpec color_claim;
+        color_claim.has_exif_color_space = true;
+        color_claim.exif_color_space = 1U;
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      kFormat, target, color_claim, &message),
+                  TransferStatus::Unsupported);
+    }
+
+    const auto bad_index
+        = make_test_jxl_with_primary_raster_facts(true, 0x80000002U);
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  kFormat, bad_index, spec, &message), TransferStatus::Malformed);
+
+    const auto no_last_index = make_test_jxl_with_primary_raster_facts(true, 1U);
+    EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                  kFormat, no_last_index, spec, &message), TransferStatus::Malformed);
+}
+
 TEST(MetadataTransferApi,
      EncodedStillImageRasterPreflightRollsBackSnapshotAndFileOutputs)
 {
@@ -51837,6 +51938,7 @@ TEST(MetadataTransferApi,
         { openmeta::TransferTargetFormat::Png, ".png", 3U },
         { openmeta::TransferTargetFormat::Webp, ".webp", 3U },
         { openmeta::TransferTargetFormat::Jp2, ".jp2", 3U },
+        { openmeta::TransferTargetFormat::Jxl, ".jxl", 3U },
     };
 
     for (size_t case_index = 0U; case_index < std::size(kCases);
@@ -51851,6 +51953,9 @@ TEST(MetadataTransferApi,
                    == openmeta::TransferTargetFormat::Webp) {
             target_bytes = make_test_webp_with_frame(
                 openmeta::fourcc('V', 'P', '8', ' '), 12U, 8U, true, 12U, 8U);
+        } else if (kCases[case_index].format
+                   == openmeta::TransferTargetFormat::Jxl) {
+            target_bytes = make_test_jxl_with_primary_raster_facts();
         } else {
             target_bytes = build_test_jp2_with_primary_raster_facts(
                 12U, 8U, 0U, 0U, kTestJp2Rgb8);
@@ -55099,6 +55204,9 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditPreservesUnrelatedBoxes)
     bundle.blocks.push_back(jumbf);
 
     std::vector<std::byte> input = make_minimal_jxl_file();
+    constexpr std::array<std::byte, 1> kReconstruction = { std::byte { 0x5a } };
+    append_bmff_box(&input, openmeta::fourcc('j', 'b', 'r', 'd'),
+                    kReconstruction);
     const std::vector<std::byte> exif_payload = make_test_jxl_exif_box_payload();
     append_bmff_box(&input, openmeta::fourcc('E', 'x', 'i', 'f'),
                     std::span<const std::byte>(exif_payload.data(),
@@ -55120,7 +55228,9 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditPreservesUnrelatedBoxes)
 
     EXPECT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok);
     EXPECT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok);
-    ASSERT_FALSE(result.edited_output.empty());
+    ASSERT_GT(result.edited_output.size(), input.size());
+    EXPECT_TRUE(std::equal(input.begin(), input.end(),
+                           result.edited_output.begin()));
 
     std::array<openmeta::ContainerBlockRef, 8> blocks {};
     const openmeta::ScanResult scan = openmeta::scan_jxl(
@@ -55277,6 +55387,9 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditReplacesMatchingBoxes)
     bundle.blocks.push_back(exif);
 
     std::vector<std::byte> input          = make_minimal_jxl_file();
+    constexpr std::array<std::byte, 1> kReconstruction = { std::byte { 0x5a } };
+    append_bmff_box(&input, openmeta::fourcc('j', 'b', 'r', 'd'),
+                    kReconstruction);
     const std::vector<std::byte> old_exif = make_test_jxl_exif_box_payload();
     append_bmff_box(&input, openmeta::fourcc('E', 'x', 'i', 'f'),
                     std::span<const std::byte>(old_exif.data(),
@@ -55298,7 +55411,10 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditReplacesMatchingBoxes)
 
     EXPECT_EQ(result.edit_plan_status, openmeta::TransferStatus::Ok);
     EXPECT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok);
-    ASSERT_FALSE(result.edited_output.empty());
+    std::vector<std::byte> expected = make_minimal_jxl_file();
+    append_bmff_box(&expected, openmeta::fourcc('x', 'm', 'l', ' '), kXml);
+    append_bmff_box(&expected, openmeta::fourcc('E', 'x', 'i', 'f'), exif.payload);
+    EXPECT_EQ(result.edited_output, expected);
 
     std::array<openmeta::ContainerBlockRef, 8> blocks {};
     const openmeta::ScanResult scan = openmeta::scan_jxl(

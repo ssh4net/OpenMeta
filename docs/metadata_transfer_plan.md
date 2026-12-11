@@ -4,6 +4,20 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## Boxed JPEG XL raster validation (0.8.39)
+
+File, snapshot and CLI edits check explicit raster facts against the basic
+JPEG XL codestream header before writing. The bounded still-image profile
+checks stored dimensions, orientation, and gray or RGB sample facts with
+optional full-resolution alpha. The edit preserves the encoded raster and its
+orientation and color. EXIF and XMP edits remove dependent JPEG bitstream
+reconstruction data.
+
+The RAW to JPEG XL qualification compares selected capture fields, target
+aliases, ICC and decoded pixels across 15 source/target combinations. See
+the [pair matrix](design/metadata_transfer_pair_spec.md#current-pair-coverage)
+for coverage and the still-image acceptance criteria.
+
 ## Boxed JP2 and JPH raster validation (0.8.38)
 
 File, snapshot, and CLI edits with explicit raster facts check the box
