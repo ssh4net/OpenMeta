@@ -4,6 +4,23 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## Direct HEIC and AVIF raster validation (0.8.40)
+
+When hosts supply raster facts for an existing HEIC or AVIF, the file,
+snapshot and CLI paths check the directly coded primary item before
+publishing the edit. The coded image must agree with its associated
+dimensions and pixel information. Stored dimensions precede the clean
+aperture and orientation transforms. Unsupported profiles return a status
+before output publication. Metadata-only edits without raster claims can
+use the existing bounded item-graph writer.
+
+The Camera RAW pair replay covers 18 combinations from NEF, ARW, and DNG.
+It checks primary EXIF and XMP links, retained secondary metadata and color
+properties, and decoded samples including alpha and 10-bit output. A separate
+HEIC grid checks the metadata-only route. See the
+[pair matrix](design/metadata_transfer_pair_spec.md#current-pair-coverage)
+for the evaluated profiles.
+
 ## Boxed JPEG XL raster validation (0.8.39)
 
 File, snapshot and CLI edits check explicit raster facts against the basic

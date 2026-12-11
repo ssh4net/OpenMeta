@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "bmff_fields_decode_internal.h"
+#include "bmff_raster_codec_internal.h"
+#include "crt_file_compat.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
-#include "crt_file_compat.h"
 
 #include "openmeta/metadata_transfer.h"
 
@@ -10670,7 +10671,9 @@ namespace {
         TransferTargetFormat target,
         const TransferTargetImageSpec& spec) noexcept
     {
-        if (target == TransferTargetFormat::Jxl
+        const bool bmff_still = target == TransferTargetFormat::Heif
+                                || target == TransferTargetFormat::Avif;
+        if ((target == TransferTargetFormat::Jxl || bmff_still)
             && (spec.has_orientation || spec.has_exif_color_space)) {
             return true;
         }
@@ -10683,7 +10686,7 @@ namespace {
             || target == TransferTargetFormat::Png
             || target == TransferTargetFormat::Webp
             || target == TransferTargetFormat::Jp2
-            || target == TransferTargetFormat::Jxl) {
+            || target == TransferTargetFormat::Jxl || bmff_still) {
             return spec.has_dimensions || spec.has_samples_per_pixel
                    || spec.bits_per_sample_count > 0U
                    || spec.sample_format_count > 0U
@@ -10755,6 +10758,10 @@ namespace {
         }
         return TransferStatus::Ok;
     }
+
+    static TransferStatus validate_bmff_still_raster_facts(
+        TransferTargetFormat target, std::span<const std::byte> input,
+        const TransferTargetImageSpec& spec, std::string* out_message) noexcept;
 
     static TransferStatus validate_encoded_target_raster_facts(
         TransferTargetFormat target, std::span<const std::byte> input,
@@ -10849,6 +10856,11 @@ namespace {
         }
         if (target == TransferTargetFormat::Jxl) {
             return validate_jxl_raster_facts(input, spec, out_message);
+        }
+        if (target == TransferTargetFormat::Heif
+            || target == TransferTargetFormat::Avif) {
+            return validate_bmff_still_raster_facts(target, input, spec,
+                                                    out_message);
         }
         if (target == TransferTargetFormat::Jpeg) {
             EncodedJpegRasterFacts actual;
@@ -33827,7 +33839,7 @@ namespace {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::LimitExceeded,
                     EmitTransferCode::InvalidPayload,
-                    "meta child count exceeds ICC removal limit");
+                    "meta child count exceeds still-image edit limit");
             }
             TransferBmffBox child;
             if (!parse_transfer_bmff_box(bytes, off, payload_end, &child)) {
@@ -35496,11 +35508,122 @@ namespace {
         return false;
     }
 
+    struct BmffIrefRecord final {
+        uint32_t from_id = 0U;
+        uint16_t count   = 0U;
+        size_t targets   = 0U;
+    };
+
+    static const char* bmff_read_iref_record(std::span<const std::byte> bytes,
+                                             size_t id_width, size_t end,
+                                             size_t* cursor,
+                                             BmffIrefRecord* record) noexcept
+    {
+        uint64_t from_id = 0U;
+        if (*cursor > end || end - *cursor < id_width
+            || !read_bmff_u_nbe(bytes, *cursor, id_width, &from_id)) {
+            return "iref from_item_id is not supported";
+        }
+        if (end - *cursor - id_width < 2U) {
+            return "iref reference count is truncated";
+        }
+        record->from_id           = static_cast<uint32_t>(from_id);
+        record->count             = read_u16be(bytes, *cursor + id_width);
+        record->targets           = *cursor + id_width + 2U;
+        const size_t target_bytes = record->count * id_width;
+        if (target_bytes > end - record->targets) {
+            return "iref reference targets are truncated";
+        }
+        *cursor = record->targets + target_bytes;
+        return nullptr;
+    }
+
+    enum : uint8_t { kCdscPrimary = 1U, kCdscOther = 2U };
+
+    static bool bmff_collect_metadata_cdsc_scope(
+        std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
+        std::unordered_map<uint32_t, uint8_t>* metadata_scope,
+        EmitTransferResult* out) noexcept
+    {
+        if (!ctx.has_iref || metadata_scope->empty()) {
+            return true;
+        }
+        const uint64_t start = ctx.iref.offset + ctx.iref.header_size;
+        const uint64_t end   = ctx.iref.offset + ctx.iref.size;
+        if (end - start < 4U) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Malformed,
+                EmitTransferCode::InvalidPayload,
+                "iref fullbox header is truncated");
+        }
+        const uint8_t version = std::to_integer<uint8_t>(bytes[start]);
+        if (version > 1U) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "iref version is not supported");
+        }
+        const size_t id_width = version == 0U ? 2U : 4U;
+        for (uint64_t off = start + 4U; off < end;) {
+            if (end - off < 8U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "iref child box header is truncated");
+            }
+            TransferBmffBox child;
+            if (!parse_transfer_bmff_box(bytes, off, end, &child)) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "failed to parse iref child");
+            }
+            off += child.size;
+            if (child.type != fourcc('c', 'd', 's', 'c')) {
+                continue;
+            }
+            size_t cursor          = static_cast<size_t>(child.offset
+                                                         + child.header_size);
+            const size_t child_end = static_cast<size_t>(off);
+            while (cursor < child_end) {
+                BmffIrefRecord record;
+                if (const char* diagnostic
+                    = bmff_read_iref_record(bytes, id_width, child_end, &cursor,
+                                            &record)) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload, diagnostic);
+                }
+                const auto found = metadata_scope->find(record.from_id);
+                if (found == metadata_scope->end()) {
+                    continue;
+                }
+                for (size_t target = record.targets; target < cursor;
+                     target += id_width) {
+                    uint64_t to_id = 0U;
+                    if (!read_bmff_u_nbe(bytes, target, id_width, &to_id)) {
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "cdsc target is truncated");
+                    }
+                    if (to_id != 0U) {
+                        found->second |= to_id == ctx.primary_item_id
+                                             ? kCdscPrimary
+                                             : kCdscOther;
+                    }
+                }
+            }
+        }
+        return true;
+    }
+
     static bool build_bmff_foreign_merge_iref_box(
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
         const std::vector<uint32_t>& removed_item_ids,
         const std::vector<BmffForeignManagedItemReplacement>& replacements,
         const std::vector<BmffRewriteItemSource>& items,
+        const std::unordered_map<uint32_t, uint8_t>& metadata_scope,
         std::vector<std::byte>* out_box, EmitTransferResult* out) noexcept
     {
         if (!out_box) {
@@ -35570,50 +35693,28 @@ namespace {
                 size_t cursor = static_cast<size_t>(child_payload_begin);
                 std::vector<std::byte> child_payload;
                 while (cursor < child_payload_end) {
-                    uint64_t from_id64 = 0U;
-                    if (static_cast<uint64_t>(cursor) > child_payload_end
-                        || child_payload_end - static_cast<uint64_t>(cursor)
-                               < input_id_width
-                        || !read_bmff_u_nbe(bytes, cursor, input_id_width,
-                                            &from_id64)
-                        || from_id64 > std::numeric_limits<uint32_t>::max()) {
+                    BmffIrefRecord record;
+                    if (const char* diagnostic = bmff_read_iref_record(
+                            bytes, input_id_width,
+                            static_cast<size_t>(child_payload_end), &cursor,
+                            &record)) {
                         return fail_bmff_foreign_meta_merge(
                             out, TransferStatus::Malformed,
-                            EmitTransferCode::InvalidPayload,
-                            "iref from_item_id is not supported");
+                            EmitTransferCode::InvalidPayload, diagnostic);
                     }
-                    cursor += input_id_width;
-                    if (static_cast<uint64_t>(cursor) > child_payload_end
-                        || child_payload_end - static_cast<uint64_t>(cursor)
-                               < 2U) {
-                        return fail_bmff_foreign_meta_merge(
-                            out, TransferStatus::Malformed,
-                            EmitTransferCode::InvalidPayload,
-                            "iref reference count is truncated");
-                    }
-                    const uint32_t input_from_id = static_cast<uint32_t>(
-                        from_id64);
                     const uint32_t from_id = bmff_remap_managed_item_id(
-                        removed_item_ids, replacements, input_from_id);
-                    const uint16_t ref_count = read_u16be(bytes, cursor);
-                    cursor += 2U;
-
-                    const uint64_t target_bytes
-                        = static_cast<uint64_t>(ref_count)
-                          * static_cast<uint64_t>(input_id_width);
-                    if (target_bytes
-                        > child_payload_end - static_cast<uint64_t>(cursor)) {
-                        return fail_bmff_foreign_meta_merge(
-                            out, TransferStatus::Malformed,
-                            EmitTransferCode::InvalidPayload,
-                            "iref reference targets are truncated");
-                    }
-
+                        removed_item_ids, replacements, record.from_id);
+                    const auto scope = metadata_scope.find(record.from_id);
+                    const bool detach_primary
+                        = child.type == fourcc('c', 'd', 's', 'c')
+                          && scope != metadata_scope.end()
+                          && scope->second == (kCdscPrimary | kCdscOther);
                     std::vector<uint32_t> kept_to_ids;
-                    kept_to_ids.reserve(ref_count);
-                    for (uint16_t i = 0U; i < ref_count; ++i) {
+                    kept_to_ids.reserve(record.count);
+                    for (size_t target = record.targets; target < cursor;
+                         target += input_id_width) {
                         uint64_t to_id64 = 0U;
-                        if (!read_bmff_u_nbe(bytes, cursor, input_id_width,
+                        if (!read_bmff_u_nbe(bytes, target, input_id_width,
                                              &to_id64)
                             || to_id64 > std::numeric_limits<uint32_t>::max()) {
                             return fail_bmff_foreign_meta_merge(
@@ -35621,9 +35722,12 @@ namespace {
                                 EmitTransferCode::InvalidPayload,
                                 "iref to_item_id is not supported");
                         }
-                        cursor += input_id_width;
                         const uint32_t input_to_id = static_cast<uint32_t>(
                             to_id64);
+                        if (detach_primary
+                            && input_to_id == ctx.primary_item_id) {
+                            continue;
+                        }
                         const uint32_t to_id = bmff_remap_managed_item_id(
                             removed_item_ids, replacements, input_to_id);
                         if (child.type == fourcc('d', 'i', 'm', 'g')
@@ -36249,7 +36353,7 @@ namespace {
         return true;
     }
 
-    struct BmffForeignIccLayout final {
+    struct BmffForeignPropertyLayout final {
         std::vector<TransferBmffBox> properties;
         std::vector<TransferBmffBox> ipma_boxes;
         std::vector<BmffForeignIpmaEntry> entries;
@@ -36259,14 +36363,14 @@ namespace {
         bool has_primary_icc                = false;
     };
 
-    static bool bmff_collect_foreign_icc_layout(
+    static bool bmff_collect_foreign_property_layout(
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
-        BmffForeignIccLayout* layout, EmitTransferResult* out) noexcept
+        BmffForeignPropertyLayout* layout, EmitTransferResult* out) noexcept
     {
         if (!layout) {
             return false;
         }
-        *layout = BmffForeignIccLayout {};
+        *layout = BmffForeignPropertyLayout {};
         if (!ctx.has_iprp) {
             return true;
         }
@@ -36289,7 +36393,7 @@ namespace {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::LimitExceeded,
                     EmitTransferCode::InvalidPayload,
-                    "iprp child count exceeds ICC removal limit");
+                    "iprp child count exceeds still-image edit limit");
             }
             TransferBmffBox child;
             if (!parse_transfer_bmff_box(bytes, off, iprp_payload_end, &child)) {
@@ -36303,7 +36407,7 @@ namespace {
                     return fail_bmff_foreign_meta_merge(
                         out, TransferStatus::Unsupported,
                         EmitTransferCode::InvalidArgument,
-                        "multiple ipco boxes are not supported for ICC removal");
+                        "multiple ipco boxes are not supported for still-image edits");
                 }
                 has_ipco                      = true;
                 const uint64_t property_begin = child.offset
@@ -36330,7 +36434,7 @@ namespace {
                         return fail_bmff_foreign_meta_merge(
                             out, TransferStatus::LimitExceeded,
                             EmitTransferCode::InvalidPayload,
-                            "ipco property table exceeds ICC removal limit");
+                            "ipco property table exceeds still-image edit limit");
                     }
                     layout->properties.push_back(property);
                     if (property.size == 0U) {
@@ -36386,7 +36490,7 @@ namespace {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::Unsupported,
                     EmitTransferCode::InvalidArgument,
-                    "ipma flags are not supported for ICC removal");
+                    "ipma flags are not supported for still-image edits");
             }
             if (input_entries.size()
                 > kMaxBmffForeignIpmaEntries - source_entry_count) {
@@ -36434,6 +36538,19 @@ namespace {
             layout->ipma_flags |= flags;
         }
 
+        if (ctx.primary_item_id > 0xFFFFU) {
+            layout->ipma_version = 1U;
+        }
+        return true;
+    }
+
+    static bool bmff_collect_foreign_icc_layout(
+        std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
+        BmffForeignPropertyLayout* layout, EmitTransferResult* out) noexcept
+    {
+        if (!bmff_collect_foreign_property_layout(bytes, ctx, layout, out)) {
+            return false;
+        }
         size_t primary_nclx_index = 0U;
         for (size_t i = 0U; i < layout->entries.size(); ++i) {
             const BmffForeignIpmaEntry& entry = layout->entries[i];
@@ -36509,9 +36626,6 @@ namespace {
                     }
                 }
             }
-        }
-        if (ctx.primary_item_id > 0xFFFFU) {
-            layout->ipma_version = 1U;
         }
         return true;
     }
@@ -37055,7 +37169,7 @@ namespace {
 
     static bool build_bmff_foreign_remove_primary_icc_iprp_box(
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
-        const BmffForeignIccLayout& layout,
+        const BmffForeignPropertyLayout& layout,
         const std::vector<uint32_t>& removed_item_ids,
         const std::vector<BmffForeignManagedItemReplacement>& replacements,
         std::vector<std::byte>* out_box, EmitTransferResult* out) noexcept
@@ -37363,7 +37477,7 @@ namespace {
             return false;
         }
 
-        BmffForeignIccLayout icc_layout;
+        BmffForeignPropertyLayout icc_layout;
         if (bundle.remove_existing_icc) {
             size_t primary_item_matches = 0U;
             for (size_t i = 0U; i < entries.size(); ++i) {
@@ -37397,11 +37511,33 @@ namespace {
             policy.xmp = true;
         }
 
+        std::unordered_map<uint32_t, uint8_t> metadata_scope;
+        const bool scope_to_primary
+            = bundle.target_format == TransferTargetFormat::Heif
+              || bundle.target_format == TransferTargetFormat::Avif;
+        if (scope_to_primary && ctx.has_iref) {
+            for (const auto& entry : entries) {
+                const auto family = bmff_managed_item_family(entry.item_type,
+                                                             entry.mime_xmp);
+                if ((family == BmffManagedItemFamily::Exif
+                     || family == BmffManagedItemFamily::Xmp)
+                    && bmff_item_matches_rewrite_policy(entry, policy)) {
+                    metadata_scope.emplace(entry.item_id, 0U);
+                }
+            }
+            if (!bmff_collect_metadata_cdsc_scope(bytes, ctx, &metadata_scope,
+                                                  out)) {
+                return false;
+            }
+        }
+
         std::vector<uint32_t> removed_item_ids;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (bmff_item_matches_rewrite_policy(entries[i], policy)) {
-                bmff_append_removed_item_id(&removed_item_ids,
-                                            entries[i].item_id);
+        for (const auto& entry : entries) {
+            const auto scope = metadata_scope.find(entry.item_id);
+            if (bmff_item_matches_rewrite_policy(entry, policy)
+                && (scope == metadata_scope.end()
+                    || (scope->second & kCdscOther) == 0U)) {
+                bmff_append_removed_item_id(&removed_item_ids, entry.item_id);
             }
         }
 
@@ -37467,7 +37603,8 @@ namespace {
         if (write_iref_box) {
             if (!build_bmff_foreign_merge_iref_box(bytes, ctx, removed_item_ids,
                                                    replacements, items,
-                                                   &iref_box, out)) {
+                                                   metadata_scope, &iref_box,
+                                                   out)) {
                 return false;
             }
         }
@@ -37762,20 +37899,11 @@ namespace {
         return false;
     }
 
-    static bool bmff_validate_primary_icc_removal_input(
-        std::span<const std::byte> bytes, TransferTargetFormat target,
-        bool* out_has_primary_icc, EmitTransferResult* out) noexcept
+    static bool bmff_find_still_image_meta(std::span<const std::byte> bytes,
+                                           TransferTargetFormat target,
+                                           TransferBmffBox* meta,
+                                           EmitTransferResult* out) noexcept
     {
-        if (!out_has_primary_icc || !out
-            || (target != TransferTargetFormat::Heif
-                && target != TransferTargetFormat::Avif)) {
-            return fail_bmff_foreign_meta_merge(
-                out, TransferStatus::Unsupported,
-                EmitTransferCode::InvalidArgument,
-                "primary ICC removal supports only HEIF and AVIF targets");
-        }
-
-        *out_has_primary_icc        = false;
         bool found_ftyp             = false;
         uint32_t meta_count         = 0U;
         uint32_t foreign_meta_count = 0U;
@@ -37788,7 +37916,7 @@ namespace {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::LimitExceeded,
                     EmitTransferCode::InvalidPayload,
-                    "BMFF input exceeds ICC removal box limit");
+                    "BMFF input exceeds still-image box limit");
             }
             TransferBmffBox box;
             if (!parse_transfer_bmff_box(bytes, offset, bytes.size(), &box)
@@ -37807,14 +37935,14 @@ namespace {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::Unsupported,
                     EmitTransferCode::InvalidArgument,
-                    "still-image ICC removal does not support timed BMFF boxes");
+                    "still-image edits do not support timed BMFF boxes");
             }
             if (box.type == fourcc('f', 't', 'y', 'p')) {
                 if (found_ftyp) {
                     return fail_bmff_foreign_meta_merge(
                         out, TransferStatus::Unsupported,
                         EmitTransferCode::InvalidArgument,
-                        "multiple ftyp boxes are not supported for ICC removal");
+                        "multiple ftyp boxes are not supported for still-image edits");
                 }
                 found_ftyp                      = true;
                 const uint64_t payload_begin    = box.offset + box.header_size;
@@ -37869,9 +37997,432 @@ namespace {
             return fail_bmff_foreign_meta_merge(
                 out, TransferStatus::Unsupported,
                 EmitTransferCode::InvalidArgument,
-                "ICC removal requires one foreign meta box and no additional meta boxes");
+                "still-image edits require one foreign meta box and no additional meta boxes");
         }
 
+        *meta = foreign_meta;
+        return true;
+    }
+
+    struct BmffPrimaryRasterProperties final {
+        std::span<const std::byte> codec;
+        std::span<const std::byte> ispe;
+        std::span<const std::byte> pixi;
+        std::span<const std::byte> clap;
+        std::span<const std::byte> irot;
+        std::span<const std::byte> imir;
+    };
+
+    static TransferStatus bmff_raster_error(TransferStatus status,
+                                            const char* reason,
+                                            std::string* message) noexcept
+    {
+        if (message) {
+            *message = reason;
+        }
+        return status;
+    }
+
+    static TransferStatus bmff_collect_primary_raster_properties(
+        std::span<const std::byte> bytes,
+        const BmffForeignPropertyLayout& layout, uint32_t primary_id,
+        uint32_t codec_type, BmffPrimaryRasterProperties* props,
+        std::string* message) noexcept
+    {
+        enum : uint8_t { Crop = 1U, Rotate, Mirror };
+        uint8_t last_transform = 0U;
+        for (const BmffForeignIpmaEntry& entry : layout.entries) {
+            if (entry.item_id != primary_id) {
+                continue;
+            }
+            for (const uint16_t association : entry.associations) {
+                const uint16_t index = association & 0x7FFFU;
+                if (index == 0U) {
+                    continue;
+                }
+                const auto& box    = layout.properties[index - 1U];
+                const auto payload = bytes.subspan(
+                    static_cast<size_t>(box.offset + box.header_size),
+                    static_cast<size_t>(box.size - box.header_size));
+                std::span<const std::byte>* property = nullptr;
+                uint8_t transform                    = 0U;
+                switch (box.type) {
+                case fourcc('i', 's', 'p', 'e'): property = &props->ispe; break;
+                case fourcc('p', 'i', 'x', 'i'): property = &props->pixi; break;
+                case fourcc('c', 'l', 'a', 'p'):
+                    property  = &props->clap;
+                    transform = Crop;
+                    break;
+                case fourcc('i', 'r', 'o', 't'):
+                    property  = &props->irot;
+                    transform = Rotate;
+                    break;
+                case fourcc('i', 'm', 'i', 'r'):
+                    property  = &props->imir;
+                    transform = Mirror;
+                    break;
+                case fourcc('c', 'o', 'l', 'r'):
+                case fourcc('p', 'a', 's', 'p'): break;
+                case fourcc('a', '1', 'l', 'x'):
+                case fourcc('a', '1', 'o', 'p'):
+                case fourcc('l', 's', 'e', 'l'):
+                    return bmff_raster_error(
+                        TransferStatus::Unsupported,
+                        "HEIC/AVIF raster preflight does not support layer or operating point selection",
+                        message);
+                default:
+                    if (box.type == codec_type) {
+                        property = &props->codec;
+                    } else if ((association & 0x8000U) != 0U) {
+                        return bmff_raster_error(
+                            TransferStatus::Unsupported,
+                            "unsupported essential primary-image property",
+                            message);
+                    }
+                    break;
+                }
+
+                if (property) {
+                    if (payload.empty() || !property->empty()) {
+                        return bmff_raster_error(
+                            TransferStatus::Malformed,
+                            "empty or competing primary-image raster property",
+                            message);
+                    }
+                    *property = payload;
+                }
+                if (transform != 0U) {
+                    if (transform <= last_transform) {
+                        return bmff_raster_error(
+                            TransferStatus::Unsupported,
+                            "primary-image transform order is outside the raster preflight profile",
+                            message);
+                    }
+                    last_transform = transform;
+                }
+            }
+            break;
+        }
+        if (props->ispe.empty() || props->codec.empty()) {
+            return bmff_raster_error(
+                TransferStatus::Malformed,
+                "primary image lacks ispe or its codec configuration", message);
+        }
+        return TransferStatus::Ok;
+    }
+
+    static TransferStatus bmff_primary_coded_extent(
+        std::span<const std::byte> bytes, BmffForeignMetaContext* ctx,
+        std::span<const std::byte>* item, EmitTransferResult* out) noexcept
+    {
+        std::vector<BmffForeignIlocRecord> locations;
+        if (!bmff_collect_foreign_iloc_records(bytes, ctx, &locations, out)) {
+            return out->status;
+        }
+        const BmffForeignIlocRecord* primary = nullptr;
+        for (const BmffForeignIlocRecord& record : locations) {
+            if (record.item_id == ctx->primary_item_id) {
+                if (primary) {
+                    return TransferStatus::Malformed;
+                }
+                primary = &record;
+            }
+        }
+        if (!primary) {
+            return TransferStatus::Malformed;
+        }
+        if (primary->extents.size() != 1U || primary->data_reference_index != 0U
+            || primary->construction_method > 1U) {
+            return TransferStatus::Unsupported;
+        }
+
+        const BmffForeignIlocExtent& extent = primary->extents.front();
+        if (primary->construction_method == 1U) {
+            const TransferBmffBox& idat = ctx->idat;
+            if (!ctx->has_idat
+                || !bmff_foreign_iloc_range_fits(primary->base_offset,
+                                                 extent.offset, extent.length,
+                                                 idat.size - idat.header_size)) {
+                return TransferStatus::Malformed;
+            }
+            *item = bytes.subspan(static_cast<size_t>(
+                                      idat.offset + idat.header_size
+                                      + primary->base_offset + extent.offset),
+                                  static_cast<size_t>(extent.length));
+            return TransferStatus::Ok;
+        }
+        if (!bmff_foreign_iloc_range_fits(primary->base_offset, extent.offset,
+                                          extent.length, bytes.size())) {
+            return TransferStatus::Malformed;
+        }
+        const uint64_t begin = primary->base_offset + extent.offset;
+        for (uint64_t off = 0U; off <= begin;) {
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(bytes, off, bytes.size(), &box)) {
+                return TransferStatus::Malformed;
+            }
+            if (box.type == fourcc('m', 'd', 'a', 't')
+                && begin >= box.offset + box.header_size
+                && begin + extent.length <= box.offset + box.size) {
+                *item = bytes.subspan(static_cast<size_t>(begin),
+                                      static_cast<size_t>(extent.length));
+                return TransferStatus::Ok;
+            }
+            off += box.size;
+        }
+        return TransferStatus::Malformed;
+    }
+
+    static TransferStatus
+    bmff_validate_clean_aperture(std::span<const std::byte> clap,
+                                 uint32_t width, uint32_t height) noexcept
+    {
+        if (clap.empty()) {
+            return TransferStatus::Ok;
+        }
+        if (clap.size() != 32U) {
+            return TransferStatus::Malformed;
+        }
+        const uint32_t dimensions[] = { width, height };
+        for (size_t axis = 0U; axis < std::size(dimensions); ++axis) {
+            uint32_t size_num = 0U, size_den = 0U;
+            uint32_t offset_num = 0U, offset_den = 0U;
+            if (!read_u32be(clap, axis * 8U, &size_num)
+                || !read_u32be(clap, axis * 8U + 4U, &size_den)
+                || !read_u32be(clap, axis * 8U + 16U, &offset_num)
+                || !read_u32be(clap, axis * 8U + 20U, &offset_den)
+                || size_num == 0U || size_den == 0U || offset_den == 0U) {
+                return TransferStatus::Malformed;
+            }
+            const int64_t offset_twice_num
+                = 2LL * std::bit_cast<int32_t>(offset_num);
+            if (size_num % size_den != 0U
+                || offset_twice_num % offset_den != 0) {
+                return TransferStatus::Unsupported;
+            }
+            const int64_t size   = size_num / size_den;
+            const int64_t margin = static_cast<int64_t>(dimensions[axis])
+                                   - size;
+            const int64_t offset_twice = offset_twice_num / offset_den;
+            if (margin < 0 || offset_twice < -margin || offset_twice > margin
+                || (margin + offset_twice) % 2 != 0) {
+                return TransferStatus::Malformed;
+            }
+        }
+        return TransferStatus::Ok;
+    }
+
+    static TransferStatus validate_bmff_still_raster_facts(
+        TransferTargetFormat target, std::span<const std::byte> input,
+        const TransferTargetImageSpec& spec, std::string* message) noexcept
+    {
+        if (spec.has_photometric_interpretation || spec.has_planar_configuration
+            || spec.has_compression || spec.has_exif_color_space) {
+            return bmff_raster_error(
+                TransferStatus::Unsupported,
+                "HEIC/AVIF raster preflight does not support TIFF layout or EXIF ColorSpace claims",
+                message);
+        }
+
+        TransferBmffBox meta;
+        BmffForeignMetaContext ctx;
+        EmitTransferResult parsed;
+        if (!bmff_find_still_image_meta(input, target, &meta, &parsed)
+            || !bmff_collect_foreign_meta_context(input, meta, &ctx, &parsed,
+                                                  kMaxPrimaryIccScanItems)) {
+            if (message) {
+                *message = parsed.message;
+            }
+            return parsed.status;
+        }
+        // Keep item table work independent of the size of the encoded media.
+        constexpr uint64_t kMaxItemTableBytes     = 256U * 1024U;
+        constexpr uint64_t kMaxPropertyTableBytes = 16U * 1024U * 1024U;
+        if (ctx.iinf.size > kMaxItemTableBytes
+            || ctx.iloc.size > kMaxItemTableBytes
+            || ctx.iprp.size > kMaxPropertyTableBytes) {
+            return bmff_raster_error(
+                TransferStatus::LimitExceeded,
+                "HEIC/AVIF raster preflight item tables exceed limits",
+                message);
+        }
+        const bool avif           = target == TransferTargetFormat::Avif;
+        const uint32_t item_type  = avif ? fourcc('a', 'v', '0', '1')
+                                         : fourcc('h', 'v', 'c', '1');
+        const uint32_t codec_type = avif ? fourcc('a', 'v', '1', 'C')
+                                         : fourcc('h', 'v', 'c', 'C');
+        std::vector<BmffForeignIinfEntry> entries;
+        if (!bmff_collect_foreign_iinf_entries(input, &ctx, &entries, &parsed)) {
+            if (message) {
+                *message = parsed.message;
+            }
+            return parsed.status;
+        }
+        const BmffForeignIinfEntry* primary = nullptr;
+        for (const auto& entry : entries) {
+            if (entry.item_id == ctx.primary_item_id) {
+                if (primary) {
+                    return bmff_raster_error(TransferStatus::Malformed,
+                                             "primary item ID is ambiguous",
+                                             message);
+                }
+                primary = &entry;
+            }
+        }
+        if (!primary || primary->item_type != item_type) {
+            return bmff_raster_error(
+                TransferStatus::Unsupported,
+                "HEIC/AVIF raster preflight requires a directly coded primary image",
+                message);
+        }
+        BmffForeignPropertyLayout layout;
+        if (!bmff_collect_foreign_property_layout(input, ctx, &layout,
+                                                  &parsed)) {
+            if (message) {
+                *message = parsed.message;
+            }
+            return parsed.status;
+        }
+        BmffPrimaryRasterProperties props;
+        TransferStatus status = bmff_collect_primary_raster_properties(
+            input, layout, ctx.primary_item_id, codec_type, &props, message);
+        if (status != TransferStatus::Ok) {
+            return status;
+        }
+
+        std::span<const std::byte> coded_item;
+        status = bmff_primary_coded_extent(input, &ctx, &coded_item, &parsed);
+        if (status != TransferStatus::Ok) {
+            return bmff_raster_error(
+                status, "unsupported or malformed primary-image extent",
+                message);
+        }
+        detail::BmffCodedRasterFacts actual {};
+        status = avif ? detail::parse_av1_still_raster(props.codec, coded_item,
+                                                       &actual)
+                      : detail::parse_hevc_still_raster(props.codec, &actual);
+        if (status != TransferStatus::Ok) {
+            const char* reason
+                = "unsupported HEIC/AVIF primary-image codec profile";
+            if (status == TransferStatus::Malformed) {
+                reason
+                    = "primary-image codec headers are malformed or contradictory";
+            } else if (status == TransferStatus::LimitExceeded) {
+                reason
+                    = "primary-image codec headers exceed raster preflight limits";
+            }
+            return bmff_raster_error(status, reason, message);
+        }
+
+        uint32_t full_box = 0U;
+        uint32_t width = 0U, height = 0U;
+        if (props.ispe.size() != 12U || !read_u32be(props.ispe, 0U, &full_box)
+            || full_box != 0U || !read_u32be(props.ispe, 4U, &width)
+            || !read_u32be(props.ispe, 8U, &height) || width != actual.width
+            || height != actual.height) {
+            return bmff_raster_error(
+                TransferStatus::Malformed,
+                "primary-image ispe conflicts with coded dimensions", message);
+        }
+        const uint16_t samples = actual.color_components;
+        if (!props.pixi.empty()) {
+            const bool valid_pixi = props.pixi.size() == size_t { 5U } + samples
+                                    && read_u32be(props.pixi, 0U, &full_box)
+                                    && full_box == 0U
+                                    && std::to_integer<uint8_t>(props.pixi[4U])
+                                           == samples;
+            if (!valid_pixi
+                || !std::all_of(props.pixi.begin() + 5U, props.pixi.end(),
+                                [depth = actual.bit_depth](std::byte value) {
+                                    return std::to_integer<uint8_t>(value)
+                                           == depth;
+                                })) {
+                return bmff_raster_error(
+                    TransferStatus::Malformed,
+                    "primary-image pixi conflicts with coded sample count or depth",
+                    message);
+            }
+        }
+
+        status = bmff_validate_clean_aperture(props.clap, width, height);
+        if (status != TransferStatus::Ok) {
+            return bmff_raster_error(
+                status, "invalid or unsupported primary-image clean aperture",
+                message);
+        }
+        if ((!props.irot.empty()
+             && (props.irot.size() != 1U
+                 || std::to_integer<uint8_t>(props.irot[0U]) > 3U))
+            || (!props.imir.empty()
+                && (props.imir.size() != 1U
+                    || std::to_integer<uint8_t>(props.imir[0U]) > 1U))) {
+            return bmff_raster_error(TransferStatus::Malformed,
+                                     "invalid primary-image rotation or mirror",
+                                     message);
+        }
+        // ISO/IEC 23008-12 applies the counterclockwise rotation before
+        // mirroring. Mirror axis zero flips top and bottom.
+        constexpr uint16_t kOrientation[3][4] = {
+            { 1U, 8U, 3U, 6U },
+            { 4U, 5U, 2U, 7U },
+            { 2U, 7U, 4U, 5U },
+        };
+        const uint8_t angle = props.irot.empty()
+                                  ? 0U
+                                  : std::to_integer<uint8_t>(props.irot[0U]);
+        const size_t mirror
+            = props.imir.empty()
+                  ? 0U
+                  : 1U + std::to_integer<uint8_t>(props.imir[0U]);
+        const char* mismatch = nullptr;
+        if (spec.has_dimensions
+            && (spec.width != width || spec.height != height)) {
+            mismatch
+                = "target image spec width/height conflicts with the primary image";
+        } else if (spec.has_orientation
+                   && spec.orientation != kOrientation[mirror][angle]) {
+            mismatch
+                = "target image spec orientation conflicts with primary-image transforms";
+        } else if (spec.has_samples_per_pixel
+                   && spec.samples_per_pixel != samples) {
+            mismatch
+                = "target image spec sample count conflicts with the coded primary image";
+        } else if (spec.bits_per_sample_count > 0U
+                   && !encoded_uniform_sample_values_match(
+                       spec.bits_per_sample, spec.bits_per_sample_count,
+                       actual.bit_depth, samples, spec.has_samples_per_pixel)) {
+            mismatch
+                = "target image spec sample depth conflicts with the coded primary image";
+        } else if (spec.sample_format_count > 0U
+                   && !encoded_uniform_sample_values_match(
+                       spec.sample_format, spec.sample_format_count, 1U,
+                       samples, spec.has_samples_per_pixel)) {
+            mismatch
+                = "target image spec sample format conflicts with the coded primary image";
+        }
+        return mismatch ? bmff_raster_error(TransferStatus::InvalidArgument,
+                                            mismatch, message)
+                        : TransferStatus::Ok;
+    }
+
+    static bool bmff_validate_primary_icc_removal_input(
+        std::span<const std::byte> bytes, TransferTargetFormat target,
+        bool* out_has_primary_icc, EmitTransferResult* out) noexcept
+    {
+        if (!out_has_primary_icc || !out
+            || (target != TransferTargetFormat::Heif
+                && target != TransferTargetFormat::Avif)) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Unsupported,
+                EmitTransferCode::InvalidArgument,
+                "primary ICC removal supports only HEIF and AVIF targets");
+        }
+
+        *out_has_primary_icc = false;
+        TransferBmffBox foreign_meta;
+        if (!bmff_find_still_image_meta(bytes, target, &foreign_meta, out)) {
+            return false;
+        }
         BmffForeignMetaContext ctx;
         if (!bmff_collect_foreign_meta_context(bytes, foreign_meta, &ctx, out,
                                                kMaxPrimaryIccScanItems)) {
@@ -37892,7 +38443,7 @@ namespace {
                 EmitTransferCode::InvalidArgument,
                 "ICC removal requires one existing primary iinf item");
         }
-        BmffForeignIccLayout layout;
+        BmffForeignPropertyLayout layout;
         if (!bmff_collect_foreign_icc_layout(bytes, ctx, &layout, out)) {
             return false;
         }
@@ -44648,10 +45199,12 @@ validate_transfer_target_image_spec_for_edit(
         && target != TransferTargetFormat::Png
         && target != TransferTargetFormat::Webp
         && target != TransferTargetFormat::Jp2
-        && target != TransferTargetFormat::Jxl) {
+        && target != TransferTargetFormat::Jxl
+        && target != TransferTargetFormat::Heif
+        && target != TransferTargetFormat::Avif) {
         if (out_message) {
             *out_message
-                = "encoded target fact validation supports JPEG, TIFF, PNG, WebP, JP2/JPH, and JPEG XL";
+                = "encoded target fact validation supports JPEG, TIFF, PNG, WebP, JP2/JPH, JPEG XL, HEIC, and AVIF";
         }
         return TransferStatus::Unsupported;
     }

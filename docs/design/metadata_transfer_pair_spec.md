@@ -1,6 +1,6 @@
 # Still-image metadata transfer by source and destination
 
-Draft product specification and coverage estimates for OpenMeta C++ 0.8.39.
+Draft product specification and coverage estimates for OpenMeta C++ 0.8.40.
 The contract below defines acceptance for each pair. Evidence also records
 the 0.8.35 baseline at commit `1acd1c3`.
 
@@ -159,8 +159,8 @@ retention and independent profile qualification have their own checks below.
 | JPEG XL | 70% | 60% | 0% | 0% | 70% | Boxed still-image edit with codestream checks and a separate encoder ICC handoff |
 | BMP | 0% | 0% | 0% | 0% | 0% | Embedded BMP V5 ICC integration needed. Sidecar for portable descriptions. |
 | Netpbm | 0% | 0% | 0% | 0% | 0% | Host-managed sidecar profile |
-| HEIC | 60% | 60% | 0% | 0% | 70% | Bounded still-image item graph edit |
-| AVIF | 60% | 60% | 0% | 0% | 60% | Bounded still-image item graph edit |
+| HEIC | 70% | 60% | 0% | 0% | 70% | Direct HEVC primary raster checks and bounded item-graph edits |
+| AVIF | 70% | 60% | 0% | 0% | 60% | Direct AV1 primary raster checks and bounded item-graph edits |
 | DNG | 70% | 70% | 0% | 0% | 80% | Bounded TIFF-family edit of an existing DNG |
 
 The 0.8.36 CR2 and RAF checks raise the JPEG and TIFF Camera RAW estimates
@@ -185,6 +185,17 @@ confirmed the selected capture fields and target raster values. The JPEG XL
 codestream and independently decoded pixels matched before and after editing.
 This earns 10 points for direct Camera RAW to JPEG XL evidence.
 
+In 0.8.40, the same three RAW sources transferred to three directly coded
+HEIC and three directly coded AVIF targets in 18 combinations. The checks
+covered 8- and 10-bit samples, rotation, HEIC clean apertures, primary ICC
+and nclx, and alpha or thumbnail items. ExifTool confirmed the selected
+capture fields and target raster values in EXIF and XMP. Media payloads,
+item properties, secondary metadata, ICC bytes and decoded pixels matched.
+Additional controls rejected incorrect host raster claims, verified the
+actual AV1 frame size below its sequence limits, and preserved a HEIC grid
+through a metadata-only edit. Each direct Camera RAW pair earns 10 points
+for this evidence.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -196,9 +207,9 @@ file, one wrapper, or one group of fields earns partial credit.
 | --- | --- |
 | Source | 20 for the established RAW, TIFF, and JPEG read paths within the source profiles above. 10 for EXR native attributes feeding the EXR host path. RAW file support and metadata contents vary by camera family. |
 | Carriers | 20 for JPEG, TIFF, and DNG with native EXIF, IIM, XMP, and ICC routes. 10 for the other supported destinations, where the active set or the host delivery is narrower. |
-| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, WebP still frames, and agreement between boxed JP2/JPH headers and codestream SIZ. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
-| Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The AVIF encoded evidence covers primary ICC removal. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH/JXL, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
+| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, WebP still frames, agreement between boxed JP2/JPH headers and codestream SIZ, and directly coded HEIC/AVIF primary raster checks. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
+| Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The DNG row covers the portable metadata edit path. |
+| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH/JXL/HEIC/AVIF, TIFF to JPEG/TIFF, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
@@ -306,9 +317,8 @@ the tested profile regardless of its metadata retention score.
 
 ### Next qualification batches
 
-1. Extend the paired tests to HEIC and AVIF with primary-item, orientation and
-   color association checks. For compatible DNG, verify decoded RAW-plane
-   identity and the storage and calibration values that depend on that plane.
+1. For compatible DNG, verify decoded RAW-plane identity and the storage
+   and calibration values that depend on that plane.
 2. Add a narrow, typed EXR-to-portable mapping and qualify the EXR host route
    with real header readback. For PSD, build the standalone resource reader
    on the IRB decoder first, then qualify its own destination writer. Use the

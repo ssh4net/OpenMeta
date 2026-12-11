@@ -972,12 +972,15 @@ struct TransferTargetImageSpec final {
  * For JP2 and JPH, orientation and EXIF ColorSpace follow the edit policy.
  * Boxed JPEG XL checks stored dimensions, orientation, sample count, depth,
  * and sample format for supported still-image codestream headers.
- * A fact left unset in \p spec is not checked.
+ * HEIC and AVIF check the stored dimensions, integer sample format, color
+ * component count, and depth of a directly coded primary image. Clean aperture
+ * and orientation use the primary item's transformative properties.
+ * A fact left unset in \p spec is not checked against the target.
  *
- * Unsupported target formats, animated raster checks, and TIFF-only layout
- * claims on PNG, WebP, JP2, JPH, and JPEG XL return
- * \ref TransferStatus::Unsupported. An EXIF ColorSpace claim on an existing
- * JPEG XL image also returns \ref TransferStatus::Unsupported.
+ * Unsupported target formats, animated raster checks, derived HEIC or AVIF
+ * primary images, and TIFF-only layout claims on PNG, WebP, JP2, JPH, JPEG XL,
+ * HEIC, and AVIF return \ref TransferStatus::Unsupported. EXIF ColorSpace
+ * claims on existing JPEG XL, HEIC, or AVIF images also return Unsupported.
  */
 TransferStatus
 validate_transfer_target_image_spec_for_edit(

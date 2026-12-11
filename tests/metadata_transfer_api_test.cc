@@ -2792,7 +2792,8 @@ make_bmff_foreign_meta_nested_method2_target(
 static std::vector<std::byte>
 make_bmff_foreign_meta_existing_exif_xmp_target(bool include_graph_extensions
                                                 = false,
-                                                uint8_t grpl_version = 0U)
+                                                uint8_t grpl_version = 0U,
+                                                bool second_image    = false)
 {
     std::vector<std::byte> out = make_minimal_bmff_file();
 
@@ -2860,13 +2861,18 @@ make_bmff_foreign_meta_existing_exif_xmp_target(bool include_graph_extensions
 
     std::vector<std::byte> iinf_payload;
     append_bmff_fullbox_header(&iinf_payload, 0U);
-    append_u16be(&iinf_payload, 3U);
+    append_u16be(&iinf_payload, second_image ? 4U : 3U);
     iinf_payload.insert(iinf_payload.end(), primary_infe_box.begin(),
                         primary_infe_box.end());
     iinf_payload.insert(iinf_payload.end(), exif_infe_box.begin(),
                         exif_infe_box.end());
     iinf_payload.insert(iinf_payload.end(), xmp_infe_box.begin(),
                         xmp_infe_box.end());
+    if (second_image) {
+        primary_infe_payload[5U] = std::byte { 4U };
+        append_bmff_box(&iinf_payload, openmeta::fourcc('i', 'n', 'f', 'e'),
+                        primary_infe_payload);
+    }
     std::vector<std::byte> iinf_box;
     append_bmff_box(&iinf_box, openmeta::fourcc('i', 'i', 'n', 'f'),
                     std::span<const std::byte>(iinf_payload.data(),
@@ -2876,15 +2882,17 @@ make_bmff_foreign_meta_existing_exif_xmp_target(bool include_graph_extensions
     append_bmff_fullbox_header(&iloc_payload, 1U);
     iloc_payload.push_back(std::byte { 0x44 });
     iloc_payload.push_back(std::byte { 0x40 });
-    append_u16be(&iloc_payload, 3U);
-    const uint16_t item_ids[] = { 1U, 2U, 3U };
-    const uint32_t offsets[]  = { 0U, exif_offset, xmp_offset };
+    append_u16be(&iloc_payload, second_image ? 4U : 3U);
+    const uint16_t item_ids[] = { 1U, 2U, 3U, 4U };
+    const uint32_t offsets[]  = { 0U, exif_offset, xmp_offset, 0U };
     const uint32_t lengths[]  = {
         1U,
         static_cast<uint32_t>(old_exif.size()),
         static_cast<uint32_t>(old_xmp.size()),
+        1U,
     };
-    for (size_t i = 0; i < 3U; ++i) {
+    const size_t item_count = second_image ? 4U : 3U;
+    for (size_t i = 0; i < item_count; ++i) {
         append_u16be(&iloc_payload, item_ids[i]);
         append_u16be(&iloc_payload, 0x0001U);
         append_u16be(&iloc_payload, 0U);
@@ -51071,6 +51079,80 @@ TEST(MetadataTransferApi,
                                    result.execute.edited_output.size())));
 }
 
+static std::vector<std::byte>
+make_test_bmff_with_primary_raster_facts(bool avif)
+{
+    // Encoded from an oiiotool 64x32 RGB checker. libheif/x265 produced a
+    // 64x64 HEIC with a clean aperture, rotation and mirror (EXIF 5 input).
+    // FFmpeg/libaom produced a reduced-header 64x32 AVIF with its sequence
+    // header in the item data and an empty av1C configOBUs array.
+    static constexpr char kHeic[]
+        = "\x00\x00\x00\x1c\x66\x74\x79\x70\x68\x65\x69\x63\x00\x00\x00\x00\x6d\x69"
+          "\x66\x31\x68\x65\x69\x63\x6d\x69\x61\x66\x00\x00\x01\xcf\x6d\x65\x74\x61"
+          "\x00\x00\x00\x00\x00\x00\x00\x21\x68\x64\x6c\x72\x00\x00\x00\x00\x00\x00"
+          "\x00\x00\x70\x69\x63\x74\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+          "\x00\x00\x00\x00\x0e\x70\x69\x74\x6d\x00\x00\x00\x00\x00\x01\x00\x00\x00"
+          "\x34\x69\x6c\x6f\x63\x00\x00\x00\x00\x44\x40\x00\x02\x00\x01\x00\x00\x00"
+          "\x00\x01\xf3\x00\x01\x00\x00\x00\x00\x00\x00\x00\x6c\x00\x02\x00\x00\x00"
+          "\x00\x02\x5f\x00\x01\x00\x00\x00\x00\x00\x00\x00\x6c\x00\x00\x00\x38\x69"
+          "\x69\x6e\x66\x00\x00\x00\x00\x00\x02\x00\x00\x00\x15\x69\x6e\x66\x65\x02"
+          "\x00\x00\x00\x00\x01\x00\x00\x68\x76\x63\x31\x00\x00\x00\x00\x15\x69\x6e"
+          "\x66\x65\x02\x00\x00\x01\x00\x02\x00\x00\x45\x78\x69\x66\x00\x00\x00\x01"
+          "\x0e\x69\x70\x72\x70\x00\x00\x00\xec\x69\x70\x63\x6f\x00\x00\x00\x73\x68"
+          "\x76\x63\x43\x01\x03\x70\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1e\xf0\x00"
+          "\xfc\xfd\xf8\xf8\x00\x00\x0f\x03\x60\x00\x01\x00\x18\x40\x01\x0c\x01\xff"
+          "\xff\x03\x70\x00\x00\x03\x00\x90\x00\x00\x03\x00\x00\x03\x00\x1e\xba\x02"
+          "\x40\x61\x00\x01\x00\x27\x42\x01\x01\x03\x70\x00\x00\x03\x00\x90\x00\x00"
+          "\x03\x00\x00\x03\x00\x1e\xa0\x20\x81\x05\x96\xea\xe4\xa6\xb9\xb0\x20\x00"
+          "\x00\x03\x03\x20\x00\x00\x03\x00\x21\x62\x00\x01\x00\x06\x44\x01\xc1\x73"
+          "\xc0\x89\x00\x00\x00\x13\x63\x6f\x6c\x72\x6e\x63\x6c\x78\x00\x01\x00\x0d"
+          "\x00\x06\x80\x00\x00\x00\x14\x69\x73\x70\x65\x00\x00\x00\x00\x00\x00\x00"
+          "\x40\x00\x00\x00\x40\x00\x00\x00\x28\x63\x6c\x61\x70\x00\x00\x00\x40\x00"
+          "\x00\x00\x01\x00\x00\x00\x20\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"
+          "\x02\xff\xff\xff\xe0\x00\x00\x00\x02\x00\x00\x00\x10\x70\x69\x78\x69\x00"
+          "\x00\x00\x00\x03\x08\x08\x08\x00\x00\x00\x09\x69\x72\x6f\x74\x03\x00\x00"
+          "\x00\x09\x69\x6d\x69\x72\x01\x00\x00\x00\x1a\x69\x70\x6d\x61\x00\x00\x00"
+          "\x00\x00\x00\x00\x01\x00\x01\x07\x81\x02\x03\x05\x84\x86\x87\x00\x00\x00"
+          "\x1a\x69\x72\x65\x66\x00\x00\x00\x00\x00\x00\x00\x0e\x63\x64\x73\x63\x00"
+          "\x02\x00\x01\x00\x01\x00\x00\x00\xe0\x6d\x64\x61\x74\x00\x00\x00\x68\x28"
+          "\x01\xaf\x13\x80\xdb\xec\x88\x47\xfd\x7a\x4b\xd5\xb0\x71\xfa\x09\x75\x3b"
+          "\xdb\xf8\x44\x49\x1f\xa6\xf4\xa0\xee\x90\x59\xac\x20\x81\xce\xe2\xd7\xf8"
+          "\x7b\x2b\x0f\x79\x82\x30\xbe\x65\x1c\x4d\xd3\xe0\x37\xcb\xc7\x62\xc9\x33"
+          "\xae\xe6\xf5\x33\x4c\x65\x30\xc5\xce\x47\x1a\x97\x01\xfe\xb3\x92\x3c\x9d"
+          "\x44\x72\x75\x30\xbe\x58\xd6\x8e\xa7\x46\x47\xf7\xb1\x7e\x50\x58\x1c\xbb"
+          "\xdc\x3a\x37\x1a\xb5\xd2\x30\xcf\xec\x9e\xcb\x65\x78\x00\x00\x00\x00\x49"
+          "\x49\x2a\x00\x08\x00\x00\x00\x02\x00\x12\x01\x03\x00\x01\x00\x00\x00\x05"
+          "\x00\x00\x00\x31\x01\x02\x00\x42\x00\x00\x00\x26\x00\x00\x00\x00\x00\x00"
+          "\x00\x4f\x70\x65\x6e\x49\x6d\x61\x67\x65\x49\x4f\x20\x33\x2e\x32\x2e\x30"
+          "\x2e\x30\x64\x65\x76\x20\x3a\x20\x39\x30\x43\x33\x39\x44\x43\x41\x36\x35"
+          "\x46\x39\x34\x34\x43\x35\x36\x30\x31\x37\x44\x36\x42\x34\x39\x43\x30\x46"
+          "\x43\x46\x38\x38\x45\x38\x30\x31\x44\x46\x31\x38\x00";
+    static constexpr char kAvif[]
+        = "\x00\x00\x00\x20\x66\x74\x79\x70\x61\x76\x69\x66\x00\x00\x00\x00\x61\x76"
+          "\x69\x66\x6d\x69\x66\x31\x6d\x69\x61\x66\x4d\x41\x31\x42\x00\x00\x00\xf9"
+          "\x6d\x65\x74\x61\x00\x00\x00\x00\x00\x00\x00\x2f\x68\x64\x6c\x72\x00\x00"
+          "\x00\x00\x00\x00\x00\x00\x70\x69\x63\x74\x00\x00\x00\x00\x00\x00\x00\x00"
+          "\x00\x00\x00\x00\x50\x69\x63\x74\x75\x72\x65\x48\x61\x6e\x64\x6c\x65\x72"
+          "\x00\x00\x00\x00\x0e\x70\x69\x74\x6d\x00\x00\x00\x00\x00\x01\x00\x00\x00"
+          "\x1e\x69\x6c\x6f\x63\x00\x00\x00\x00\x44\x00\x00\x01\x00\x01\x00\x00\x00"
+          "\x01\x00\x00\x01\x21\x00\x00\x00\x25\x00\x00\x00\x28\x69\x69\x6e\x66\x00"
+          "\x00\x00\x00\x00\x01\x00\x00\x00\x1a\x69\x6e\x66\x65\x02\x00\x00\x00\x00"
+          "\x01\x00\x00\x61\x76\x30\x31\x43\x6f\x6c\x6f\x72\x00\x00\x00\x00\x6a\x69"
+          "\x70\x72\x70\x00\x00\x00\x4b\x69\x70\x63\x6f\x00\x00\x00\x14\x69\x73\x70"
+          "\x65\x00\x00\x00\x00\x00\x00\x00\x40\x00\x00\x00\x20\x00\x00\x00\x10\x70"
+          "\x69\x78\x69\x00\x00\x00\x00\x03\x08\x08\x08\x00\x00\x00\x0c\x61\x76\x31"
+          "\x43\x81\x00\x0c\x00\x00\x00\x00\x13\x63\x6f\x6c\x72\x6e\x63\x6c\x78\x00"
+          "\x01\x00\x0d\x00\x02\x00\x00\x00\x00\x17\x69\x70\x6d\x61\x00\x00\x00\x00"
+          "\x00\x00\x00\x01\x00\x01\x04\x01\x02\x83\x04\x00\x00\x00\x2d\x6d\x64\x61"
+          "\x74\x0a\x09\x18\x15\x3f\xfb\x64\x04\x34\x08\x10\x32\x18\x46\x00\x00\x00"
+          "\x14\x00\x00\x10\x38\x29\x7b\xe8\xe1\x1e\x8a\x25\x48\xcc\x8d\x16\x5c\xf5"
+          "\x85\x40";
+    const auto bytes
+        = avif ? std::as_bytes(std::span(kAvif, sizeof(kAvif) - 1U))
+               : std::as_bytes(std::span(kHeic, sizeof(kHeic) - 1U));
+    return { bytes.begin(), bytes.end() };
+}
+
 TEST(MetadataTransferApi,
      ExecutePreparedTransferFileTargetImageSpecRoundTripsForAllEditTargets)
 {
@@ -51103,8 +51185,13 @@ TEST(MetadataTransferApi,
                                                         source_jpeg.size())));
 
         const bool jxl = kCases[i].format == openmeta::TransferTargetFormat::Jxl;
+        const bool avif = kCases[i].format
+                          == openmeta::TransferTargetFormat::Avif;
+        const bool heic = kCases[i].format
+                          == openmeta::TransferTargetFormat::Heif;
         const bool has_tiff_layout_claims
-            = !jxl && kCases[i].format != openmeta::TransferTargetFormat::Png
+            = !jxl && !heic && !avif
+              && kCases[i].format != openmeta::TransferTargetFormat::Png
               && kCases[i].format != openmeta::TransferTargetFormat::Webp
               && kCases[i].format != openmeta::TransferTargetFormat::Jp2;
         std::vector<std::byte> target_bytes;
@@ -51127,6 +51214,8 @@ TEST(MetadataTransferApi,
                 240U);
         } else if (jxl) {
             target_bytes = make_test_jxl_with_primary_raster_facts();
+        } else if (heic || avif) {
+            target_bytes = make_test_bmff_with_primary_raster_facts(avif);
         } else {
             ASSERT_TRUE(
                 build_minimal_transfer_target_for_format(kCases[i].format,
@@ -51142,17 +51231,19 @@ TEST(MetadataTransferApi,
         options.prepare.prepare.target_format      = kCases[i].format;
         options.prepare.prepare.include_icc_app2   = false;
         options.prepare.prepare.include_iptc_app13 = false;
-        options.prepare.prepare.target_image_spec.has_dimensions        = true;
-        options.prepare.prepare.target_image_spec.width = jxl ? 12U : 320U;
-        options.prepare.prepare.target_image_spec.height = jxl ? 8U : 240U;
-        options.prepare.prepare.target_image_spec.has_orientation       = true;
-        options.prepare.prepare.target_image_spec.orientation = jxl ? 6U : 1U;
-        options.prepare.prepare.target_image_spec.has_samples_per_pixel = true;
-        options.prepare.prepare.target_image_spec.samples_per_pixel     = 3U;
-        options.prepare.prepare.target_image_spec.bits_per_sample_count = 1U;
-        options.prepare.prepare.target_image_spec.bits_per_sample[0]    = 8U;
-        options.prepare.prepare.target_image_spec.sample_format_count   = 1U;
-        options.prepare.prepare.target_image_spec.sample_format[0]      = 1U;
+        auto& spec = options.prepare.prepare.target_image_spec;
+        spec       = make_test_transfer_target_image_spec(320U, 240U, 3U, 8U);
+        spec.has_orientation = true;
+        spec.orientation     = 1U;
+        if (jxl) {
+            spec.width       = 12U;
+            spec.height      = 8U;
+            spec.orientation = 6U;
+        } else if (heic || avif) {
+            spec.width       = 64U;
+            spec.height      = heic ? 64U : 32U;
+            spec.orientation = heic ? 5U : 1U;
+        }
         options.prepare.prepare.target_image_spec.has_photometric_interpretation
             = has_tiff_layout_claims;
         options.prepare.prepare.target_image_spec.photometric_interpretation
@@ -51160,7 +51251,8 @@ TEST(MetadataTransferApi,
         options.prepare.prepare.target_image_spec.has_planar_configuration
             = has_tiff_layout_claims;
         options.prepare.prepare.target_image_spec.planar_configuration = 1U;
-        options.prepare.prepare.target_image_spec.has_exif_color_space = !jxl;
+        options.prepare.prepare.target_image_spec.has_exif_color_space
+            = !jxl && !heic && !avif;
         options.prepare.prepare.target_image_spec.exif_color_space     = 1U;
         options.edit_target_path   = target_path;
         options.execute.edit_apply = true;
@@ -51902,6 +51994,90 @@ TEST(MetadataTransferApi, EncodedJxlRasterFactsUseStoredDimensionsAndOrientation
                   kFormat, no_last_index, spec, &message), TransferStatus::Malformed);
 }
 
+TEST(MetadataTransferApi, BmffPreflightChecksStoredFactsAndPrimaryTransforms)
+{
+    using openmeta::TransferStatus;
+    using openmeta::TransferTargetFormat;
+    for (const bool avif : { false, true }) {
+        SCOPED_TRACE(avif);
+        const auto format = avif ? TransferTargetFormat::Avif
+                                 : TransferTargetFormat::Heif;
+        const auto target = make_test_bmff_with_primary_raster_facts(avif);
+        auto spec = make_test_transfer_target_image_spec(64U, avif ? 32U : 64U,
+                                                         3U, 8U);
+        spec.has_orientation = true;
+        spec.orientation     = avif ? 1U : 5U;
+        std::string message;
+        ASSERT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      format, target, spec, &message),
+                  TransferStatus::Ok)
+            << message;
+
+        auto false_depth               = spec;
+        false_depth.bits_per_sample[0] = 10U;
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      format, target, false_depth, &message),
+                  TransferStatus::InvalidArgument);
+        auto false_orientation        = spec;
+        false_orientation.orientation = 6U;
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      format, target, false_orientation, &message),
+                  TransferStatus::InvalidArgument);
+        auto color_space                 = spec;
+        color_space.has_exif_color_space = true;
+        color_space.exif_color_space     = 1U;
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      format, target, color_space, &message),
+                  TransferStatus::Unsupported);
+
+        size_t meta = 0U, meta_size = 0U, iprp = 0U, iprp_size = 0U;
+        size_t ipco = 0U, ipco_size = 0U, property = 0U, property_size = 0U;
+        ASSERT_TRUE(
+            find_test_bmff_child_box(target, 0U, target.size(),
+                                     openmeta::fourcc('m', 'e', 't', 'a'),
+                                     &meta, &meta_size));
+        ASSERT_TRUE(
+            find_test_bmff_child_box(target, meta + 12U, meta + meta_size,
+                                     openmeta::fourcc('i', 'p', 'r', 'p'),
+                                     &iprp, &iprp_size));
+        ASSERT_TRUE(
+            find_test_bmff_child_box(target, iprp + 8U, iprp + iprp_size,
+                                     openmeta::fourcc('i', 'p', 'c', 'o'),
+                                     &ipco, &ipco_size));
+        ASSERT_TRUE(
+            find_test_bmff_child_box(target, ipco + 8U, ipco + ipco_size,
+                                     openmeta::fourcc('i', 's', 'p', 'e'),
+                                     &property, &property_size));
+
+        auto conflicting_ispe            = target;
+        conflicting_ispe[property + 15U] = std::byte { 63U };
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      format, conflicting_ispe, spec, &message),
+                  TransferStatus::Malformed);
+        EXPECT_NE(message.find("ispe"), std::string::npos);
+
+        ASSERT_TRUE(
+            find_test_bmff_child_box(target, ipco + 8U, ipco + ipco_size,
+                                     openmeta::fourcc('p', 'i', 'x', 'i'),
+                                     &property, &property_size));
+        auto conflicting_pixi            = target;
+        conflicting_pixi[property + 13U] = std::byte { 10U };
+        EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                      format, conflicting_pixi, spec, &message),
+                  TransferStatus::Malformed);
+        EXPECT_NE(message.find("pixi"), std::string::npos);
+
+        if (!avif) {
+            // The display crop is shorter than the stored HEVC extent.
+            auto displayed_size   = spec;
+            displayed_size.height = 32U;
+            EXPECT_EQ(openmeta::validate_transfer_target_image_spec_for_edit(
+                          format, target, displayed_size, &message),
+                      TransferStatus::InvalidArgument);
+        }
+    }
+}
+
 TEST(MetadataTransferApi,
      EncodedStillImageRasterPreflightRollsBackSnapshotAndFileOutputs)
 {
@@ -51939,6 +52115,8 @@ TEST(MetadataTransferApi,
         { openmeta::TransferTargetFormat::Webp, ".webp", 3U },
         { openmeta::TransferTargetFormat::Jp2, ".jp2", 3U },
         { openmeta::TransferTargetFormat::Jxl, ".jxl", 3U },
+        { openmeta::TransferTargetFormat::Heif, ".heic", 3U },
+        { openmeta::TransferTargetFormat::Avif, ".avif", 3U },
     };
 
     for (size_t case_index = 0U; case_index < std::size(kCases);
@@ -51956,6 +52134,13 @@ TEST(MetadataTransferApi,
         } else if (kCases[case_index].format
                    == openmeta::TransferTargetFormat::Jxl) {
             target_bytes = make_test_jxl_with_primary_raster_facts();
+        } else if (kCases[case_index].format
+                       == openmeta::TransferTargetFormat::Heif
+                   || kCases[case_index].format
+                          == openmeta::TransferTargetFormat::Avif) {
+            target_bytes = make_test_bmff_with_primary_raster_facts(
+                kCases[case_index].format
+                == openmeta::TransferTargetFormat::Avif);
         } else {
             target_bytes = build_test_jp2_with_primary_raster_facts(
                 12U, 8U, 0U, 0U, kTestJp2Rgb8);
@@ -60926,6 +61111,78 @@ TEST(MetadataTransferApi,
     ASSERT_EQ(scan.status, openmeta::ScanStatus::Ok);
     ASSERT_EQ(scan.written, 1U);
     EXPECT_EQ(blocks[0].kind, openmeta::ContainerBlockKind::Exif);
+}
+
+TEST(MetadataTransferApi, BmffTransferKeepsSecondaryImageMetadata)
+{
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format = openmeta::TransferTargetFormat::Heif;
+    openmeta::PreparedTransferBlock exif;
+    exif.route   = "bmff:item-exif";
+    exif.payload = make_test_bmff_exif_item_payload();
+    bundle.blocks.push_back(exif);
+    openmeta::PreparedTransferBlock xmp;
+    xmp.route = "bmff:item-xmp";
+    append_bytes(&xmp.payload, "<primary-xmp/>");
+    bundle.blocks.push_back(xmp);
+
+    constexpr uint32_t kCdsc             = openmeta::fourcc('c', 'd', 's', 'c');
+    const std::array<uint32_t, 2> shared = { 1U, 4U };
+    const std::array<uint32_t, 1> secondary               = { 4U };
+    const std::array<std::vector<std::byte>, 2> relations = {
+        make_test_bmff_iref_relation_child_box(0U, kCdsc, 2U, shared),
+        make_test_bmff_iref_relation_child_box(0U, kCdsc, 3U, secondary),
+    };
+    auto input = make_bmff_foreign_meta_existing_exif_xmp_target(false, 0U,
+                                                                 true);
+    ASSERT_TRUE(replace_test_bmff_meta_iref_box(
+        &input, make_test_bmff_iref_box(0U, relations)));
+
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const auto result      = openmeta::execute_prepared_transfer(&bundle, input,
+                                                                 options);
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok)
+        << result.edit_apply.message;
+    const auto& edited = result.edited_output;
+    size_t input_idat = 0U, input_idat_size = 0U;
+    size_t output_idat = 0U, output_idat_size = 0U;
+    constexpr uint32_t kIdat = openmeta::fourcc('i', 'd', 'a', 't');
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(input, kIdat, &input_idat,
+                                                   &input_idat_size));
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(edited, kIdat, &output_idat,
+                                                   &output_idat_size));
+    ASSERT_GE(output_idat_size, input_idat_size);
+    const auto original_payload
+        = std::span(input).subspan(input_idat + 8U, input_idat_size - 8U);
+    const auto retained_payload
+        = std::span(edited).subspan(output_idat + 8U, original_payload.size());
+    EXPECT_TRUE(std::equal(original_payload.begin(), original_payload.end(),
+                           retained_payload.begin()));
+    for (const uint32_t item_id : { 2U, 3U }) {
+        TestBmffIlocRecordInfo before, after;
+        ASSERT_TRUE(read_test_bmff_iloc_record(input, item_id, &before));
+        ASSERT_TRUE(read_test_bmff_iloc_record(edited, item_id, &after));
+        EXPECT_EQ(after.construction_method, before.construction_method);
+        EXPECT_EQ(after.extent_offset, before.extent_offset);
+        EXPECT_EQ(after.extent_length, before.extent_length);
+
+        uint32_t count = 0U;
+        std::vector<uint32_t> targets;
+        ASSERT_TRUE(count_test_bmff_iref_relations(edited, kCdsc, true, item_id,
+                                                   4U, &count, &targets));
+        EXPECT_EQ(count, 1U);
+        EXPECT_EQ(targets, (std::vector<uint32_t> { 4U }));
+    }
+    for (const uint32_t item_id : { 5U, 6U }) {
+        uint32_t count = 0U;
+        std::vector<uint32_t> targets;
+        ASSERT_TRUE(count_test_bmff_iref_relations(edited, kCdsc, true, item_id,
+                                                   1U, &count, &targets));
+        EXPECT_EQ(count, 1U);
+        EXPECT_EQ(targets, (std::vector<uint32_t> { 1U }));
+    }
 }
 
 TEST(MetadataTransferApi,

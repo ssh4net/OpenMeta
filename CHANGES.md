@@ -1,5 +1,16 @@
 # OpenMeta Changes
 
+## 0.8.40 - 2026-12-11
+
+- Check host raster facts against directly coded HEIC and AVIF primary
+  items before publishing an existing-file metadata edit.
+- Verify agreement between the encoded image and its spatial extent and
+  pixel information. Check bounded clean apertures, rotations and mirrors.
+- Preserve HEIC and AVIF EXIF/XMP items that describe secondary images.
+  A shared metadata item keeps its other image links after primary replacement.
+- Keep ABI 4 and retain the metadata edit path for derived primary images
+  when the host supplies no raster facts.
+
 ## 0.8.39 - 2026-12-11
 
 - Check host-supplied raster facts against supported boxed JPEG XL

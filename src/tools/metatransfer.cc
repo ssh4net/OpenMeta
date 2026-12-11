@@ -3644,6 +3644,11 @@ main(int argc, char** argv)
         }
         const TransferTargetImageSpec& image_spec
             = options.prepare.target_image_spec;
+        const bool need_bmff_still_raster
+            = need_bmff_edit
+              && (options.prepare.target_format == TransferTargetFormat::Heif
+                  || options.prepare.target_format
+                         == TransferTargetFormat::Avif);
         const bool has_raster_claim
             = image_spec.has_dimensions || image_spec.has_samples_per_pixel
               || image_spec.bits_per_sample_count > 0U
@@ -3651,13 +3656,13 @@ main(int argc, char** argv)
               || image_spec.has_photometric_interpretation
               || image_spec.has_planar_configuration
               || image_spec.has_compression
-              || (need_jxl_edit
+              || ((need_jxl_edit || need_bmff_still_raster)
                   && (image_spec.has_orientation
                       || image_spec.has_exif_color_space));
         const bool preflight_edit_target
             = has_raster_claim
               && (need_jpeg_edit || need_png_edit || need_webp_edit
-                  || need_jp2_edit || need_jxl_edit
+                  || need_jp2_edit || need_jxl_edit || need_bmff_still_raster
                   || (need_tiff_edit
                       && options.prepare.target_format
                              == TransferTargetFormat::Tiff));

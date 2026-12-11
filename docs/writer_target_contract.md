@@ -392,6 +392,27 @@ metadata bytes. The edited file retains the JPEG XL codestream for decoding.
 
 ## HEIF / AVIF / CR3
 
+For an existing HEIC or AVIF with supplied raster facts, resolve the primary
+item and its associated properties before publishing an edit. The directly
+coded profile uses one local image extent and an HEVC `hvc1` or AV1 `av01`
+item. Stored width and height agree with `ispe` and describe the raster
+before the clean aperture, rotation, and mirror. A supported clean aperture
+has integer dimensions and lies on the pixel grid within the stored raster.
+EXIF orientation claims must agree with the primary item's rotation and
+mirror, in property association order.
+
+Sample count and unsigned integer depth describe the coded primary item.
+An auxiliary alpha item retains its own sample properties. If present,
+`pixi` must agree with the coded samples. The preflight returns Unsupported
+for a derived primary, a layer-selected image, TIFF layout claims, or an
+explicit EXIF ColorSpace claim. The existing metadata-only writer remains
+available for supported item graphs when the host supplies no raster facts.
+Hosts should retain destination color signaling for rendered-image transfer.
+
+An HEIC or AVIF EXIF/XMP replacement keeps items whose `cdsc` references
+describe secondary images. A shared item keeps its payload and secondary
+references while the replacement describes the primary image.
+
 The bounded BMFF edit path preserves non-`meta` top-level boxes as source
 ranges.
 

@@ -319,6 +319,7 @@ import sys
 exiftool = sys.argv[1]
 oiiotool = sys.argv[2]
 path = sys.argv[3]
+bmff_still = sys.argv[4] in ("heif", "avif")
 
 
 def first_int(value):
@@ -376,8 +377,8 @@ if proc.returncode == 0:
         oiio_samples = int(match.group(3))
         oiio_type = match.group(4)
 
-width = first_int(tags.get("ExifImageWidth"))
-height = first_int(tags.get("ExifImageHeight"))
+width = first_int(tags.get("ImageWidth" if bmff_still else "ExifImageWidth"))
+height = first_int(tags.get("ImageHeight" if bmff_still else "ExifImageHeight"))
 if width is None:
     width = first_int(tags.get("ImageWidth"))
 if height is None:
@@ -430,7 +431,7 @@ print("EXIF_COLOR_SPACE=1")
 print("FINITE_COUNT=")
 print("STRICT_OIIO=FALSE")
 ]=]
-      "${_exiftool_arg}" "${OIIOTOOL_BIN}" "${path}"
+      "${_exiftool_arg}" "${OIIOTOOL_BIN}" "${path}" "${format}"
     RESULT_VARIABLE _rv
     OUTPUT_VARIABLE _out
     ERROR_VARIABLE _err
@@ -691,16 +692,18 @@ function(_om_transfer_and_check format extension width height samples bits
     --source-meta "${_source_jpg}"
     --target-width "${width}"
     --target-height "${height}"
-    --target-orientation 1
     --target-samples-per-pixel "${samples}"
     --target-bits-per-sample "${bits}"
     --target-sample-format "${sample_format}"
     --output "${_output}"
     --force)
-  if(NOT "${format}" STREQUAL "jxl")
+  if(NOT "${format}" MATCHES "^(heif|avif)$")
+    list(APPEND _common --target-orientation 1)
+  endif()
+  if(NOT "${format}" MATCHES "^(jxl|heif|avif)$")
     list(APPEND _common --target-exif-color-space "${color_space}")
   endif()
-  if(NOT "${format}" MATCHES "^(png|webp|jp2|jxl)$")
+  if(NOT "${format}" MATCHES "^(png|webp|jp2|jxl|heif|avif)$")
     list(APPEND _common --target-photometric "${photometric}"
       --target-planar-configuration "${planar}")
   endif()
@@ -760,16 +763,18 @@ function(_om_transfer_makernote_and_check format extension safety expect_present
     --source-meta "${_source_makernote_jpg}"
     --target-width "${width}"
     --target-height "${height}"
-    --target-orientation 1
     --target-samples-per-pixel "${samples}"
     --target-bits-per-sample "${bits}"
     --target-sample-format "${sample_format}"
     --output "${_output}"
     --force)
-  if(NOT "${format}" STREQUAL "jxl")
+  if(NOT "${format}" MATCHES "^(heif|avif)$")
+    list(APPEND _common --target-orientation 1)
+  endif()
+  if(NOT "${format}" MATCHES "^(jxl|heif|avif)$")
     list(APPEND _common --target-exif-color-space "${color_space}")
   endif()
-  if(NOT "${format}" MATCHES "^(png|webp|jp2|jxl)$")
+  if(NOT "${format}" MATCHES "^(png|webp|jp2|jxl|heif|avif)$")
     list(APPEND _common --target-photometric "${photometric}"
       --target-planar-configuration "${planar}")
   endif()
@@ -836,6 +841,9 @@ function(_om_transfer_bmff_makernote_if_available format extension)
     endif()
   else()
     _om_set_default_image_spec(_spec)
+    if("${format}" MATCHES "^(heif|avif)$")
+      set(_spec_HEIGHT 64)
+    endif()
   endif()
 
   set("TARGET_${format}" "${_target}")
@@ -863,6 +871,10 @@ function(_om_transfer_bmff_if_available format extension)
     endif()
   else()
     _om_set_default_image_spec(_spec)
+    if("${format}" MATCHES "^(heif|avif)$")
+      set(_spec_HEIGHT 64)
+      set(_spec_FINITE_COUNT 4096)
+    endif()
   endif()
 
   set("TARGET_${format}" "${_target}")
@@ -900,8 +912,12 @@ function(_om_prepare_bmff_target_if_available format extension suffix label
   endif()
 
   set(_target "${WORK_DIR}/target${suffix}.${extension}")
+  set(_size 64x32)
+  if("${format}" MATCHES "^(heif|avif)$")
+    set(_size 64x64)
+  endif()
   execute_process(
-    COMMAND "${OIIOTOOL_BIN}" --pattern checker 64x32 3 -d uint8 -o "${_target}"
+    COMMAND "${OIIOTOOL_BIN}" --pattern checker "${_size}" 3 -d uint8 -o "${_target}"
     RESULT_VARIABLE _rv_create
     OUTPUT_VARIABLE _out_create
     ERROR_VARIABLE _err_create
