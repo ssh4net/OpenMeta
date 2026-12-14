@@ -8,6 +8,7 @@
 #include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
+#include "psd_edit_internal.h"
 
 #include "openmeta/metadata_transfer.h"
 
@@ -1455,6 +1456,7 @@ namespace {
     {
         return target == TransferTargetFormat::Jpeg
                || transfer_target_is_tiff_family(target)
+               || target == TransferTargetFormat::Psd
                || target == TransferTargetFormat::Png
                || target == TransferTargetFormat::Webp
                || target == TransferTargetFormat::Jp2
@@ -3887,6 +3889,7 @@ namespace {
         TransferTargetFormat target_format) noexcept
     {
         return target_format == TransferTargetFormat::Jpeg
+               || target_format == TransferTargetFormat::Psd
                || transfer_target_is_tiff_family(target_format);
     }
 
@@ -8890,9 +8893,18 @@ namespace {
 
         if (native_icc_entry_count != 1U || !native_icc_entry
             || any(native_icc_entry->flags, kUncleanIccFlags)
-            || native_icc_entry->origin.wire_type.family != WireFamily::Tiff
-            || native_icc_entry->origin.wire_type.code != 7U
-            || native_icc_entry->value.kind != MetaValueKind::Bytes) {
+            || native_icc_entry->origin.wire_type.family != WireFamily::Tiff) {
+            return false;
+        }
+        // TIFF readers expose an UNDEFINED carrier as bytes and a BYTE
+        // carrier as an unsigned array. Both have one byte per element.
+        const MetaValue& value = native_icc_entry->value;
+        const bool undefined   = native_icc_entry->origin.wire_type.code == 7U
+                               && value.kind == MetaValueKind::Bytes;
+        const bool byte_array = native_icc_entry->origin.wire_type.code == 1U
+                                && value.kind == MetaValueKind::Array
+                                && value.elem_type == MetaElementType::U8;
+        if (!undefined && !byte_array) {
             return false;
         }
 
@@ -9007,6 +9019,18 @@ namespace {
             if ((entry.key.kind == MetaKeyKind::IccHeaderField
                  || entry.key.kind == MetaKeyKind::IccTag)
                 && any(entry.flags, EntryFlags::Dirty)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool has_photoshop_iptc_resource(const MetaStore& store) noexcept
+    {
+        for (const Entry& e : store.entries()) {
+            if (e.key.kind == MetaKeyKind::PhotoshopIrb
+                && e.key.data.photoshop_irb.resource_id == 0x0404U
+                && !any(e.flags, EntryFlags::Deleted)) {
                 return true;
             }
         }
@@ -10888,6 +10912,9 @@ namespace {
     {
         const bool bmff_still = target == TransferTargetFormat::Heif
                                 || target == TransferTargetFormat::Avif;
+        if (target == TransferTargetFormat::Psd) {
+            return true;
+        }
         if ((target == TransferTargetFormat::Jxl || bmff_still)
             && (spec.has_orientation || spec.has_exif_color_space)) {
             return true;
@@ -10983,6 +11010,9 @@ namespace {
         TransferTargetFormat target, std::span<const std::byte> input,
         const TransferTargetImageSpec& spec, std::string* out_message) noexcept
     {
+        if (target == TransferTargetFormat::Psd) {
+            return psd_edit_internal::validate(input, spec, out_message);
+        }
         if (!encoded_target_spec_has_raster_facts(target, spec)) {
             return TransferStatus::Ok;
         }
@@ -11854,6 +11884,17 @@ namespace {
                                                      bool rendered) noexcept
     {
         const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd);
+        // The target serializer builds new directory pointers. The donor's
+        // interoperability directory describes its encoding and related file.
+        if (rendered
+            && (ifd_ref.slot == ExifIfdSlot::InteropIfd
+                || ifd.ends_with("_interopifd")
+                || ((ifd_ref.slot == ExifIfdSlot::Ifd0
+                     || ifd_ref.slot == ExifIfdSlot::ExifIfd || ifd_ref.is_page
+                     || ifd_ref.is_subifd || ifd.ends_with("_exififd"))
+                    && is_standard_tiff_ifd_pointer_tag(tag)))) {
+            return true;
+        }
         if (ifd_ref.slot == ExifIfdSlot::Ifd0) {
             return detail::is_tiff_image_layout_tag(tag);
         }
@@ -12246,6 +12287,28 @@ namespace {
             const std::string_view path
                 = arena_string(store.arena(),
                                entry.key.data.xmp_property.property_path);
+            if (rendered) {
+                const std::string_view name = xmp_transfer_property_base(path);
+                if (ns == "http://purl.org/dc/elements/1.1/"
+                    && name == "format") {
+                    return true;
+                }
+                if (ns == "http://ns.adobe.com/tiff/1.0/"
+                    && (name == "ExifTag" || name == "GPSTag"
+                        || name == "SubIFDs" || name == "ExifIFDPointer"
+                        || name == "GPSInfoIFDPointer")) {
+                    return true;
+                }
+                if (ns == "http://ns.adobe.com/exif/1.0/"
+                    && (name == "InteroperabilityTag"
+                        || name == "InteroperabilityIFDPointer"
+                        || name == "InteroperabilityIndex"
+                        || name == "InteroperabilityVersion"
+                        || name == "RelatedImageFileFormat"
+                        || name == "RelatedImageHeight")) {
+                    return true;
+                }
+            }
             return is_xmp_image_dependent_transfer_property(ns, path);
         }
 
@@ -12447,7 +12510,8 @@ namespace {
         const MetaStore& src, TransferSafetyMode safety,
         const MetadataRawDataDescriptor* raw_descriptor,
         std::span<const uint8_t> raw_inapplicable_entries, MetaStore* dst,
-        TransferSafetyFilterCounts* out_counts, bool dng = false) noexcept
+        TransferSafetyFilterCounts* out_counts, bool dng,
+        bool project_exr_capture) noexcept
     {
         if (!dst) {
             return false;
@@ -12470,7 +12534,16 @@ namespace {
             = should_filter_raw_processing_for_transfer(safety, raw_descriptor);
         for (size_t i = 0U; i < src.entries().size(); ++i) {
             const Entry& entry = src.entries()[i];
-            if (any(entry.flags, EntryFlags::Deleted)) {
+            // Keep explicit provider deletions in the scratch store. Otherwise
+            // EXR projection, editorial fallback or a saved IIM block can
+            // restore values the caller explicitly removed.
+            const bool provider_deletion
+                = any(entry.flags, EntryFlags::Dirty)
+                  && (entry.key.kind == MetaKeyKind::XmpProperty
+                      || entry.key.kind == MetaKeyKind::IptcDataset
+                      || (project_exr_capture
+                          && entry.key.kind == MetaKeyKind::ExifTag));
+            if (any(entry.flags, EntryFlags::Deleted) && !provider_deletion) {
                 continue;
             }
             if (entry_is_image_dependent_for_target_transfer(src, entry,
@@ -13258,6 +13331,7 @@ namespace {
             return false;
         }
         if (target_format == TransferTargetFormat::Png
+            || target_format == TransferTargetFormat::Psd
             || target_format == TransferTargetFormat::Webp) {
             return true;
         }
@@ -13440,8 +13514,7 @@ namespace {
             return true;
         }
         if ((bundle.remove_existing_iptc
-             && bundle.target_format != TransferTargetFormat::Jpeg
-             && !transfer_target_is_tiff_family(bundle.target_format))
+             && !transfer_target_has_native_iptc_carrier(bundle.target_format))
             || (bundle.remove_existing_icc
                 && !target_supports_primary_icc_removal(bundle.target_format))) {
             return false;
@@ -15713,6 +15786,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     if (request.target_format != TransferTargetFormat::Jpeg
         && !transfer_target_is_tiff_family(request.target_format)
         && request.target_format != TransferTargetFormat::Exr
+        && request.target_format != TransferTargetFormat::Psd
         && request.target_format != TransferTargetFormat::Png
         && request.target_format != TransferTargetFormat::Jp2
         && request.target_format != TransferTargetFormat::Jxl
@@ -15722,7 +15796,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         r.code   = PrepareTransferCode::UnsupportedTargetFormat;
         r.errors = 1U;
         r.message
-            = "prepare currently supports jpeg, tiff, dng, exr, png, jxl, webp, and bmff targets";
+            = "prepare currently supports jpeg, tiff, dng, exr, psd, png, jp2, jxl, webp, and bmff targets";
         *out_bundle = std::move(bundle);
         return r;
     }
@@ -15733,7 +15807,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
         r.errors = 1U;
         r.message
-            = "primary ICC removal requires a JPEG, TIFF/DNG, PNG, WebP, JP2/JPH, HEIF or AVIF edit";
+            = "primary ICC removal requires a JPEG, TIFF/DNG, PSD, PNG, WebP, JP2/JPH, HEIF or AVIF edit";
         *out_bundle = std::move(bundle);
         return r;
     }
@@ -15808,14 +15882,20 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     const bool backing_dng = request.target_format == TransferTargetFormat::Dng
                              && request.dng_target_mode
                                     != DngTargetMode::MinimalFreshScaffold;
+    const bool psd = request.target_format == TransferTargetFormat::Psd;
+    // A PSD document owns its composite and layer layout even when the host
+    // elects to transfer a compatible profile.
+    const TransferSafetyMode raster_safety
+        = psd ? TransferSafetyMode::RenderedImage : effective_profile.safety;
     const bool project_exr_capture
-        = (request.target_format == TransferTargetFormat::Jpeg
-           || request.target_format == TransferTargetFormat::Tiff)
+        = request.target_format != TransferTargetFormat::Exr
+          && request.target_format != TransferTargetFormat::Dng
+          && request.target_format != TransferTargetFormat::Cr3
           && has_kind(store, MetaKeyKind::ExrAttribute);
     const std::vector<uint8_t> raw_inapplicable_entries
         = raw_inapplicable_entry_mask(store, source_raw_descriptor,
                                       custom_entries);
-    count_transfer_safety_filter_entries(store, effective_profile.safety,
+    count_transfer_safety_filter_entries(store, raster_safety,
                                          source_raw_descriptor,
                                          raw_inapplicable_entries,
                                          &filter_counts, backing_dng);
@@ -15825,9 +15905,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         || project_exr_capture) {
         TransferSafetyFilterCounts built_filter_counts;
         if (!build_target_safe_transfer_store(
-                store, effective_profile.safety, source_raw_descriptor,
+                store, raster_safety, source_raw_descriptor,
                 raw_inapplicable_entries, &target_safe_store,
-                &built_filter_counts, backing_dng)) {
+                &built_filter_counts, backing_dng, project_exr_capture)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -15871,10 +15951,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     }
     if (filter_counts.raw_color_calibration > 0U) {
         const TransferPolicyReason reason
-            = backing_dng
-                  ? TransferPolicyReason::TargetImageProperties
-                  : raw_processing_filter_reason(effective_profile.safety,
-                                                 source_raw_descriptor);
+            = backing_dng ? TransferPolicyReason::TargetImageProperties
+                          : raw_processing_filter_reason(raster_safety,
+                                                         source_raw_descriptor);
         append_policy_decision(
             &bundle, TransferPolicySubject::RawColorCalibration,
             TransferPolicyAction::Keep, TransferPolicyAction::Drop, reason,
@@ -15890,7 +15969,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     }
     if (filter_counts.camera_raw_settings > 0U) {
         const TransferPolicyReason reason
-            = raw_processing_filter_reason(effective_profile.safety,
+            = raw_processing_filter_reason(raster_safety,
                                            source_raw_descriptor);
         append_policy_decision(
             &bundle, TransferPolicySubject::CameraRawSettings,
@@ -15908,8 +15987,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     const uint32_t iptc_dataset_count
         = count_kind_entries(prepared_store, MetaKeyKind::IptcDataset);
     const bool native_iptc_carrier_target
-        = request.target_format == TransferTargetFormat::Jpeg
-          || transfer_target_is_tiff_family(request.target_format);
+        = transfer_target_has_native_iptc_carrier(request.target_format);
     bundle.remove_existing_iptc
         = request.include_iptc_app13 && native_iptc_carrier_target
           && count_kind_entries(store, MetaKeyKind::IptcDataset) == 0U
@@ -15924,8 +16002,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     const bool has_exif = exif_entry_count > 0U || explicit_empty_exif_ifd
                           || request.target_format == TransferTargetFormat::Dng;
     const bool has_iptc = iptc_dataset_count > 0U
-                          || has_kind(prepared_store,
-                                      MetaKeyKind::PhotoshopIrb);
+                          || has_photoshop_iptc_resource(prepared_store);
     const bool has_icc = has_kind(prepared_store, MetaKeyKind::IccHeaderField)
                          || has_kind(prepared_store, MetaKeyKind::IccTag)
                          || dirty_icc_input;
@@ -15982,14 +16059,15 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                makernote_reason, makernote_count,
                                "maker notes require EXIF transfer; EXIF output "
                                "is disabled");
-    } else if (backing_dng) {
+    } else if (backing_dng || psd) {
         effective_makernote = TransferPolicyAction::Drop;
         makernote_reason    = TransferPolicyReason::TargetImageProperties;
         append_policy_decision(
             &bundle, TransferPolicySubject::MakerNote,
             requested_profile.makernote, effective_makernote, makernote_reason,
             makernote_count,
-            "DNG transfer keeps maker notes with their backing RAW");
+            psd ? "PSD resource edits omit source maker notes"
+                : "DNG transfer keeps maker notes with their backing RAW");
     } else if (raw_makernote_count == 0U) {
         effective_makernote = TransferPolicyAction::Drop;
         if (requested_profile.makernote == TransferPolicyAction::Drop) {
@@ -16442,10 +16520,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             inject_minimal_dng_version, true, kMaxJpegExifTiffBytes, false,
             false, explicit_empty_exif_ifd, bundle.tiff_merge_existing_gps,
             has_dirty_tiff_native_gps_update(store), skip_clean_dng_version,
-            transfer_safety_mode_is_rendered(effective_profile.safety)
+            transfer_safety_mode_is_rendered(raster_safety)
                 ? &request.target_format
                 : nullptr,
-            request.target_format == TransferTargetFormat::Jp2);
+            psd || request.target_format == TransferTargetFormat::Jp2);
         if (exif_build.produced && !exif_build.tiff_payload.empty()) {
             const uint32_t block_index = static_cast<uint32_t>(
                 bundle.blocks.size());
@@ -16462,8 +16540,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 // and materialize ExifIFD pointers/entries natively.
                 b.route = "tiff:ifd-exif-app1";
                 append_exif_app1_payload_from_tiff(tiff, &b.payload);
-            } else if (request.target_format == TransferTargetFormat::Png) {
-                b.route   = "png:chunk-exif";
+            } else if (psd
+                       || request.target_format == TransferTargetFormat::Png) {
+                b.route   = psd ? "psd:exif" : "png:chunk-exif";
                 b.payload = std::move(exif_build.tiff_payload);
             } else if (request.target_format == TransferTargetFormat::Jp2) {
                 b.route    = "jp2:box-exif";
@@ -16597,8 +16676,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 b.payload.push_back(std::byte { 0x00 });
                 b.payload.insert(b.payload.end(), xmp_packet.begin(),
                                  xmp_packet.end());
-            } else if (transfer_target_is_tiff_family(request.target_format)) {
-                b.route   = "tiff:tag-700-xmp";
+            } else if (psd
+                       || transfer_target_is_tiff_family(
+                           request.target_format)) {
+                b.route   = psd ? "psd:xmp" : "tiff:tag-700-xmp";
                 b.payload = std::move(xmp_packet);
             } else if (request.target_format == TransferTargetFormat::Png) {
                 b.route = "png:chunk-xmp";
@@ -16680,16 +16761,25 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                "icc app2 packer could not serialize current "
                                "icc set");
             }
-        } else if (transfer_target_is_tiff_family(request.target_format)) {
+        } else if (psd
+                   || transfer_target_is_tiff_family(request.target_format)) {
             std::vector<std::byte> icc_profile;
             uint32_t skipped_icc = 0U;
-            if (build_icc_profile_bytes(prepared_store, dirty_icc_input,
-                                        &icc_profile, &skipped_icc)
-                && !icc_profile.empty()) {
+            std::span<const std::byte> native;
+            // PSD raster filtering removes IFD0 InterColorProfile. Check the
+            // original carrier against its typed fields before borrowing it.
+            if (psd && !dirty_icc_input
+                && clean_native_ifd0_icc_matches_typed_entries(store, &native)) {
+                icc_profile.assign(native.begin(), native.end());
+            } else if (!build_icc_profile_bytes(prepared_store, dirty_icc_input,
+                                                &icc_profile, &skipped_icc)) {
+                icc_profile.clear();
+            }
+            if (!icc_profile.empty()) {
                 PreparedTransferBlock b;
                 b.kind    = TransferBlockKind::Icc;
                 b.order   = 120U;
-                b.route   = "tiff:tag-34675-icc";
+                b.route   = psd ? "psd:icc" : "tiff:tag-34675-icc";
                 b.payload = std::move(icc_profile);
                 bundle.blocks.push_back(std::move(b));
                 if (skipped_icc > 0U) {
@@ -16706,7 +16796,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 }
                 r.warnings += 1U;
                 append_message(&r.message,
-                               "tiff icc packer could not serialize current "
+                               "ICC packer could not serialize current "
                                "icc set");
             }
         } else if (request.target_format == TransferTargetFormat::Png) {
@@ -16929,7 +17019,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                     &r.message,
                     "iptc app13 packer could not serialize current iptc set");
             }
-        } else if (transfer_target_is_tiff_family(request.target_format)) {
+        } else if (psd
+                   || transfer_target_is_tiff_family(request.target_format)) {
             std::vector<std::byte> iptc_iim;
             uint32_t skipped_iptc = 0U;
             if (has_dirty_iptc_dataset(prepared_store)
@@ -16947,7 +17038,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 PreparedTransferBlock b;
                 b.kind    = TransferBlockKind::IptcIim;
                 b.order   = 130U;
-                b.route   = "tiff:tag-33723-iptc";
+                b.route   = psd ? "psd:iptc" : "tiff:tag-33723-iptc";
                 b.payload = std::move(iptc_iim);
                 bundle.blocks.push_back(std::move(b));
                 if (skipped_iptc > 0U) {
@@ -16965,7 +17056,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 r.warnings += 1U;
                 append_message(
                     &r.message,
-                    "tiff iptc packer could not serialize current iptc set");
+                    "IPTC packer could not serialize current iptc set");
             }
         } else {
             if (!request.include_xmp_app1 && request.xmp_project_iptc) {
@@ -42027,6 +42118,103 @@ namespace {
         return out;
     }
 
+    static TransferStatus
+    collect_psd_edits(const PreparedTransferBundle& bundle, bool strip_xmp,
+                      psd_edit_internal::Edits* edits,
+                      std::string* message) noexcept
+    {
+        if (bundle.contract_version != kMetadataTransferContractVersion) {
+            *message = "unsupported PSD transfer contract version";
+            return TransferStatus::Unsupported;
+        }
+        edits->xmp.remove  = strip_xmp;
+        edits->icc.remove  = bundle.remove_existing_icc;
+        edits->iptc.remove = bundle.remove_existing_iptc;
+        for (const PreparedTransferBlock& block : bundle.blocks) {
+            psd_edit_internal::ResourceEdit* edit = nullptr;
+            bool remove                           = false;
+            if (block.kind == TransferBlockKind::Exif
+                && (block.route == "psd:exif"
+                    || block.route == "psd:remove-exif")) {
+                edit   = &edits->exif;
+                remove = block.route == "psd:remove-exif";
+            } else if (block.kind == TransferBlockKind::Xmp
+                       && block.route == "psd:xmp") {
+                edit = &edits->xmp;
+            } else if (block.kind == TransferBlockKind::IptcIim
+                       && block.route == "psd:iptc") {
+                edit = &edits->iptc;
+            } else if (block.kind == TransferBlockKind::Icc
+                       && block.route == "psd:icc") {
+                edit = &edits->icc;
+            } else {
+                *message = "unsupported PSD image resource route or block kind";
+                return TransferStatus::Unsupported;
+            }
+            if (edit->remove || !edit->payload.empty()
+                || block.payload.empty() != remove) {
+                *message = "conflicting or empty PSD image resource edit";
+                return TransferStatus::InvalidArgument;
+            }
+            if (block.kind == TransferBlockKind::Exif && !remove) {
+                const ScanResult scan = scan_tiff(block.payload, {});
+                if (scan.status != ScanStatus::Ok
+                    && scan.status != ScanStatus::OutputTruncated) {
+                    *message = "PSD EXIF requires a bare TIFF payload";
+                    return TransferStatus::Malformed;
+                }
+            }
+            edit->payload = block.payload;
+            edit->remove  = remove;
+        }
+        return TransferStatus::Ok;
+    }
+
+    static void execute_psd_edit(std::span<const std::byte> input,
+                                 const PreparedTransferBundle& bundle,
+                                 const ExecutePreparedTransferOptions& options,
+                                 ExecutePreparedTransferResult* out) noexcept
+    {
+        psd_edit_internal::Edits edits;
+        out->edit_plan_status
+            = collect_psd_edits(bundle, options.strip_existing_xmp, &edits,
+                                &out->edit_plan_message);
+        std::vector<std::byte> image;
+        if (out->edit_plan_status == TransferStatus::Ok) {
+            out->edit_plan_status = psd_edit_internal::rewrite(
+                input, edits, options.edit_apply ? &image : nullptr,
+                &out->edit_plan_message, &out->edit_output_size);
+        }
+        if (out->edit_plan_status != TransferStatus::Ok) {
+            out->edit_apply.status  = out->edit_plan_status;
+            out->edit_apply.code    = EmitTransferCode::InvalidPayload;
+            out->edit_apply.errors  = 1U;
+            out->edit_apply.message = out->edit_plan_message;
+            return;
+        }
+        if (!options.edit_apply) {
+            return;
+        }
+        out->edit_apply = {};
+        if (options.edit_output_writer) {
+            TransferByteWriter& writer = *options.edit_output_writer;
+            if (image.size() > writer.remaining_capacity_hint()) {
+                out->edit_apply.status  = TransferStatus::LimitExceeded;
+                out->edit_apply.code    = EmitTransferCode::BackendWriteFailed;
+                out->edit_apply.errors  = 1U;
+                out->edit_apply.message = "PSD output exceeds writer capacity";
+                return;
+            }
+            if (!write_transfer_bytes(writer, image, &out->edit_apply,
+                                      "PSD output write failed")) {
+                return;
+            }
+        } else {
+            out->edited_output = std::move(image);
+        }
+        out->edit_apply.emitted = static_cast<uint32_t>(bundle.blocks.size());
+    }
+
     static ExecutePreparedTransferResult execute_prepared_transfer_impl(
         PreparedTransferBundle* bundle,
         const PreparedTransferExecutionPlan* compiled_plan,
@@ -42085,13 +42273,14 @@ namespace {
             = (has_tiff_edit_only_intent
                && !transfer_target_is_tiff_family(bundle->target_format))
               || (has_iptc_edit_only_intent
-                  && bundle->target_format != TransferTargetFormat::Jpeg
-                  && !transfer_target_is_tiff_family(bundle->target_format))
+                  && !transfer_target_has_native_iptc_carrier(
+                      bundle->target_format))
               || (has_icc_edit_only_intent
                   && !target_supports_primary_icc_removal(
                       bundle->target_format));
+        const bool psd = bundle->target_format == TransferTargetFormat::Psd;
         if ((has_tiff_edit_only_intent || has_iptc_edit_only_intent
-             || has_icc_edit_only_intent)
+             || has_icc_edit_only_intent || psd)
             && options.edit_requested
             && (invalid_edit_target || options.emit_output_writer
                 || compiled_plan)) {
@@ -42151,7 +42340,7 @@ namespace {
         const PreparedTransferExecutionPlan* effective_plan = compiled_plan;
         const bool destination_edit_only = (has_tiff_edit_only_intent
                                             || has_iptc_edit_only_intent
-                                            || has_icc_edit_only_intent)
+                                            || has_icc_edit_only_intent || psd)
                                            && options.edit_requested;
         if (destination_edit_only) {
             out.compile.status = TransferStatus::Ok;
@@ -42651,6 +42840,10 @@ namespace {
         }
 
         out.edit_input_size = static_cast<uint64_t>(edit_input.size());
+        if (psd) {
+            execute_psd_edit(edit_input, *bundle, options, &out);
+            return out;
+        }
         if (bundle->target_format == TransferTargetFormat::Jpeg) {
             PlanJpegEditOptions jpeg_edit = options.jpeg_edit;
             if (options.strip_existing_xmp) {
@@ -45405,6 +45598,7 @@ namespace {
                   && (target_format == TransferTargetFormat::Jpeg
                       || transfer_target_is_tiff_family(target_format)
                       || target_format == TransferTargetFormat::Png
+                      || target_format == TransferTargetFormat::Psd
                       || target_format == TransferTargetFormat::Webp
                       || target_format == TransferTargetFormat::Jp2
                       || target_format == TransferTargetFormat::Jxl
@@ -45412,7 +45606,7 @@ namespace {
             if (!supported_strip_mode) {
                 const char* const message
                     = "destination embedded xmp strip mode is currently "
-                      "supported only for jpeg, tiff, dng, png, webp, jp2, jxl, "
+                      "supported only for jpeg, tiff, dng, psd, png, webp, jp2, jxl, "
                       "and bmff sidecar-only writeback";
                 out.execute.compile = skipped_emit_result(
                     "skipped emit due to unsupported destination embedded xmp "
@@ -45629,6 +45823,7 @@ validate_transfer_target_image_spec_for_edit(
     if (target != TransferTargetFormat::Jpeg
         && target != TransferTargetFormat::Tiff
         && target != TransferTargetFormat::Dng
+        && target != TransferTargetFormat::Psd
         && target != TransferTargetFormat::Png
         && target != TransferTargetFormat::Webp
         && target != TransferTargetFormat::Jp2
@@ -45637,7 +45832,7 @@ validate_transfer_target_image_spec_for_edit(
         && target != TransferTargetFormat::Avif) {
         if (out_message) {
             *out_message
-                = "encoded target fact validation supports JPEG, TIFF/DNG, PNG, WebP, JP2/JPH, JPEG XL, HEIC, and AVIF";
+                = "encoded target fact validation supports JPEG, TIFF/DNG, PSD, PNG, WebP, JP2/JPH, JPEG XL, HEIC, and AVIF";
         }
         return TransferStatus::Unsupported;
     }

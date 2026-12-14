@@ -414,6 +414,22 @@ Use the same pattern for other file-backed targets:
 - `TransferTargetFormat::Jxl`
 - bounded BMFF targets such as `Heif`, `Avif`, and `Cr3`
 
+### Edit an existing Photoshop document
+
+Use a rendered transfer to keep the PSD's own color profile. The first
+command prepares metadata from a camera file and writes a separate PSD.
+The second removes only the EXIF and XMP resources from that result.
+
+```sh
+./build/metatransfer --target-psd --source-meta capture.nef --transfer-safety rendered --output tagged.psd original.psd
+./build/metatransfer --target-psd --psd-remove exif --psd-remove xmp --output stripped.psd tagged.psd
+```
+
+Use `--dry-run` to plan the edit. Each `--psd-remove` selects one of
+`exif`, `xmp`, `iptc` and `icc`. Unselected resources can also contain
+personal data. See the [PSD writer contract](writer_target_contract.md#photoshop-psd-v1)
+for supported documents and replacement behavior.
+
 ### Read Once And Reuse Later
 
 If your application already decoded source metadata earlier, keep a decoded

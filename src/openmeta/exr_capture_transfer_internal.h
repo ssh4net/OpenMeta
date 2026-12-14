@@ -18,6 +18,8 @@ struct ExrCaptureTransferResult final {
     uint32_t preserved_existing = 0U;
 };
 
+// Appends to a caller-owned scratch store. Discard that store when append_ok is
+// false because a resource failure can occur after earlier entries were added.
 ExrCaptureTransferResult
 append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
                             MetaStore* destination) noexcept;

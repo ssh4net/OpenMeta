@@ -229,6 +229,7 @@ namespace {
         case TransferTargetFormat::Cr3: return "cr3";
         case TransferTargetFormat::Exr: return "exr";
         case TransferTargetFormat::Png: return "png";
+        case TransferTargetFormat::Psd: return "psd";
         case TransferTargetFormat::Jp2: return "jp2";
         case TransferTargetFormat::Dng: return "dng";
         }

@@ -180,26 +180,35 @@ make_icc_profile_with_reversed_tag_table()
 static bool
 add_exif_bytes(openmeta::MetaStore* store, openmeta::BlockId block,
                std::string_view ifd, uint16_t tag,
-               std::span<const std::byte> value, uint32_t order) noexcept
+               std::span<const std::byte> value, uint32_t order,
+               bool byte_array = false) noexcept
 {
     if (!store || value.size() > UINT32_MAX) {
         return false;
     }
     openmeta::Entry entry;
     entry.key = openmeta::make_exif_tag_key(store->arena(), ifd, tag);
-    entry.value = openmeta::make_bytes(store->arena(), value);
+    entry.value        = byte_array
+                             ? openmeta::make_array(store->arena(),
+                                                    openmeta::MetaElementType::U8,
+                                                    value, 1U)
+                             : openmeta::make_bytes(store->arena(), value);
     entry.origin.block = block;
     entry.origin.order_in_block = order;
     entry.origin.wire_type
         = openmeta::WireType { openmeta::WireFamily::Tiff, 7U };
+    if (byte_array) {
+        entry.origin.wire_type.code = 1U;
+    }
     entry.origin.wire_count = static_cast<uint32_t>(value.size());
     return store->add_entry(entry) != openmeta::kInvalidEntryId;
 }
 
 static bool
 make_icc_source_store(std::span<const std::byte> profile,
-                     openmeta::MetaStore* out,
-                     std::span<const std::byte> second_profile = {})
+                      openmeta::MetaStore* out,
+                      std::span<const std::byte> second_profile = {},
+                      bool byte_array                           = false)
 {
     if (!out || profile.empty()) {
         return false;
@@ -207,7 +216,8 @@ make_icc_source_store(std::span<const std::byte> profile,
     openmeta::MetaStore store;
     const openmeta::BlockId native_block = store.add_block(openmeta::BlockInfo {});
     if (native_block == openmeta::kInvalidBlockId
-        || !add_exif_bytes(&store, native_block, "ifd0", 34675U, profile, 0U)) {
+        || !add_exif_bytes(&store, native_block, "ifd0", 34675U, profile, 0U,
+                           byte_array)) {
         return false;
     }
     const std::array<std::byte, 4U> auxiliary = {
@@ -484,6 +494,38 @@ TEST(Jp2Rewrite,
                             edited_profile.begin(), edited_profile.end()));
     EXPECT_EQ(read_u32be(edited_profile, 80U), 0x4E455721U);
     expect_exif_icc_scopes(edited_bundle, "jp2:box-exif", true, false);
+
+    // PSD strips IFD0 ICC during raster filtering. The resource should still
+    // carry the verified original unless the typed profile has been edited.
+    openmeta::PrepareTransferRequest psd;
+    psd.target_format = openmeta::TransferTargetFormat::Psd;
+    openmeta::MetaStore byte_store;
+    ASSERT_TRUE(make_icc_source_store(source_profile, &byte_store, {}, true));
+    openmeta::PreparedTransferBundle byte_bundle;
+    ASSERT_EQ(openmeta::prepare_metadata_for_target(byte_store, psd,
+                                                    &byte_bundle)
+                  .status,
+              openmeta::TransferStatus::Ok);
+    const auto* byte_icc = find_prepared_route(byte_bundle, "psd:icc");
+    ASSERT_NE(byte_icc, nullptr);
+    EXPECT_EQ(byte_icc->payload, source_profile);
+    for (bool dirty : { false, true }) {
+        SCOPED_TRACE(dirty);
+        const auto& donor = dirty ? edited_store : source_store;
+        openmeta::PreparedTransferBundle bundle;
+        const auto prepared = openmeta::prepare_metadata_for_target(donor, psd,
+                                                                    &bundle);
+        ASSERT_EQ(prepared.status, openmeta::TransferStatus::Ok)
+            << prepared.message;
+        const auto* block = find_prepared_route(bundle, "psd:icc");
+        ASSERT_NE(block, nullptr);
+        ASSERT_GE(block->payload.size(), 84U);
+        if (dirty) {
+            EXPECT_EQ(read_u32be(block->payload, 80U), 0x4E455721U);
+        } else {
+            EXPECT_EQ(block->payload, source_profile);
+        }
+    }
 
     openmeta::PrepareTransferRequest omitted_request = jp2_request;
     omitted_request.include_icc_app2 = false;

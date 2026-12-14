@@ -52,13 +52,14 @@ Canonical Value Mapping
 Photographic transfer
 ---------------------
 
-JPEG and TIFF preparation selects part 0 for a single rendered destination.
+For one rendered image, preparation selects part 0. Destinations include
+JPEG, TIFF, PSD, PNG, WebP, JP2/JPH, JPEG XL, HEIC and AVIF.
 
 .. list-table::
    :header-rows: 1
 
    * - EXR attribute
-     - EXIF field
+     - Portable field
    * - ``expTime`` (float, seconds)
      - ExposureTime, positive unsigned rational
    * - ``aperture`` (float, f-number)
@@ -69,10 +70,25 @@ JPEG and TIFF preparation selects part 0 for a single rendered destination.
      - DateTimeOriginal
    * - ``utcOffset`` (float, seconds to UTC)
      - OffsetTimeOriginal, whole minutes with the opposite sign
+   * - ``latitude`` and ``longitude`` (float, degrees)
+     - EXIF GPS coordinates and hemisphere references, as a pair
+   * - ``altitude`` (float, metres)
+     - GPS altitude magnitude and reference
+   * - ``comments`` (string)
+     - ImageDescription and portable description when available
+   * - ``owner`` (string)
+     - XMP Rights Owner. Authorship and copyright remain separate.
 
 The offset requires a validated local capture date. Native EXIF values in the
-transfer source take precedence. Conflicting EXR values, invalid dates and
-unrepresentable values are omitted. The host retains authority over pixel
+transfer source take precedence. An existing or explicitly removed coordinate
+blocks projection of the coordinate pair. Altitude has its own reference and
+magnitude. Choose whether to export location data before preparing the transfer.
+
+Comments and owner strings must be valid text of at most 65,536 bytes each.
+An existing XMP Rights Owner takes precedence. Include XMP properties to
+export the owner, for example with ``xmp_include_existing=True`` in Python.
+Conflicting EXR values, invalid dates and unrepresentable values are omitted.
+The host retains authority over pixel
 layout and output color. Same-format transfer uses the native EXR host
 adapter for its supported attributes and preserves their part association.
 

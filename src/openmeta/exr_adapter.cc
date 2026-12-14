@@ -2,6 +2,7 @@
 
 #include "openmeta/exr_adapter.h"
 #include "exr_capture_transfer_internal.h"
+#include "metadata_text_fields_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -293,6 +294,11 @@ namespace {
         CaptureDate,
         UtcOffset,
         Aperture,
+        Comments,
+        Owner,
+        Longitude,
+        Latitude,
+        Altitude,
         Count,
     };
 
@@ -310,6 +316,10 @@ namespace {
         Iso,
         Date,
         Offset,
+        ImageDescription,
+        RightsOwner,
+        GpsCoordinate,
+        GpsAltitude,
     };
 
     struct ExrCaptureMapping final {
@@ -320,20 +330,38 @@ namespace {
         uint16_t exif_tag = 0U;
         uint16_t exif_type = 0U;
         ExrCaptureConversion conversion = ExrCaptureConversion::Rational;
+        std::string_view exif_ifd       = "exififd";
     };
 
-    static constexpr std::array<ExrCaptureMapping, 5U> kExrCaptureMappings = {{
-        { ExrCaptureField::ExposureTime, "expTime", "float", 9U, 0x829AU, 5U,
-          ExrCaptureConversion::Rational },
-        { ExrCaptureField::IsoSpeed, "isoSpeed", "float", 9U, 0x8827U, 3U,
-          ExrCaptureConversion::Iso },
-        { ExrCaptureField::CaptureDate, "capDate", "string", 20U, 0x9003U, 2U,
-          ExrCaptureConversion::Date },
-        { ExrCaptureField::UtcOffset, "utcOffset", "float", 9U, 0x9011U, 2U,
-          ExrCaptureConversion::Offset },
-        { ExrCaptureField::Aperture, "aperture", "float", 9U, 0x829DU, 5U,
-          ExrCaptureConversion::Rational },
-    }};
+    static constexpr std::array<ExrCaptureMapping, kExrCaptureFieldCount>
+        kExrCaptureMappings = { {
+            { ExrCaptureField::ExposureTime, "expTime", "float", 9U, 0x829AU,
+              5U, ExrCaptureConversion::Rational },
+            { ExrCaptureField::IsoSpeed, "isoSpeed", "float", 9U, 0x8827U, 3U,
+              ExrCaptureConversion::Iso },
+            { ExrCaptureField::CaptureDate, "capDate", "string", 20U, 0x9003U,
+              2U, ExrCaptureConversion::Date },
+            { ExrCaptureField::UtcOffset, "utcOffset", "float", 9U, 0x9011U, 2U,
+              ExrCaptureConversion::Offset },
+            { ExrCaptureField::Aperture, "aperture", "float", 9U, 0x829DU, 5U,
+              ExrCaptureConversion::Rational },
+            { ExrCaptureField::Comments, "comments", "string", 20U, 0x010EU, 2U,
+              ExrCaptureConversion::ImageDescription, "ifd0" },
+            { ExrCaptureField::Owner,
+              "owner",
+              "string",
+              20U,
+              0U,
+              0U,
+              ExrCaptureConversion::RightsOwner,
+              {} },
+            { ExrCaptureField::Longitude, "longitude", "float", 9U, 0x0004U, 5U,
+              ExrCaptureConversion::GpsCoordinate, "gpsifd" },
+            { ExrCaptureField::Latitude, "latitude", "float", 9U, 0x0002U, 5U,
+              ExrCaptureConversion::GpsCoordinate, "gpsifd" },
+            { ExrCaptureField::Altitude, "altitude", "float", 9U, 0x0006U, 5U,
+              ExrCaptureConversion::GpsAltitude, "gpsifd" },
+        } };
 
     struct ExrCaptureCandidate final {
         const Entry* entry = nullptr;
@@ -346,12 +374,27 @@ namespace {
         BlockId source_block = kInvalidBlockId;
         uint32_t source_order = 0U;
         std::array<char, 19U> text {};
+        std::string_view source_text;
+        std::array<URational, 3U> coordinate {};
+        URational altitude {};
         uint32_t text_size = 0U;
+        char gps_reference   = 'N';
+        uint8_t altitude_ref = 0U;
         bool ready = false;
     };
 
     using ExrCaptureCandidates
         = std::array<ExrCaptureCandidate, kExrCaptureFieldCount>;
+
+    struct ExistingExifGpsTags final {
+        bool coordinates_present   = false;
+        bool altitude_present      = false;
+        bool version_present       = false;
+        bool version_deleted       = false;
+        bool version_valid         = false;
+        bool version_ambiguous     = false;
+        bool altitude_reference_24 = false;
+    };
 
     struct ExistingExifCaptureTags final {
         std::array<bool, kExrCaptureFieldCount> present {};
@@ -391,13 +434,11 @@ namespace {
                    != exr_capture_wire_type_matches(arena, b, mapping)
             || a.value.kind != b.value.kind
             || a.value.elem_type != b.value.elem_type
+            || a.value.text_encoding != b.value.text_encoding
             || a.value.count != b.value.count) {
             return false;
         }
-        if (mapping.conversion == ExrCaptureConversion::Date) {
-            if (a.value.kind != MetaValueKind::Text) {
-                return true;
-            }
+        if (a.value.kind == MetaValueKind::Text) {
             const std::span<const std::byte> a_bytes
                 = arena.span(a.value.data.span);
             const std::span<const std::byte> b_bytes
@@ -454,6 +495,131 @@ namespace {
                 candidate.entry = &entry;
             }
         }
+    }
+
+    static bool exr_f32_to_urational(float value, URational* out) noexcept;
+
+    static bool exr_gps_nonnegative_to_urational(double value,
+                                                 URational* out) noexcept
+    {
+        if (!out || !std::isfinite(value) || value < 0.0) {
+            return false;
+        }
+        if (value == 0.0) {
+            *out = { 0U, 1U };
+            return true;
+        }
+        const float as_float = static_cast<float>(value);
+        return std::isfinite(as_float) && exr_f32_to_urational(as_float, out);
+    }
+
+    static bool exr_gps_coordinate_to_dms(float value, bool latitude,
+                                          std::array<URational, 3U>* out,
+                                          char* out_reference) noexcept
+    {
+        if (!out || !out_reference || !std::isfinite(value)) {
+            return false;
+        }
+        const double coordinate = static_cast<double>(value);
+        const double maximum    = latitude ? 90.0 : 180.0;
+        if (coordinate < -maximum || coordinate > maximum) {
+            return false;
+        }
+
+        const double magnitude = std::fabs(coordinate);
+        uint32_t degrees       = static_cast<uint32_t>(std::floor(magnitude));
+        const double minute_value = (magnitude - static_cast<double>(degrees))
+                                    * 60.0;
+        uint32_t minutes = static_cast<uint32_t>(std::floor(minute_value));
+        const double seconds_value
+            = (minute_value - static_cast<double>(minutes)) * 60.0;
+        URational seconds { 0U, 1U };
+        if (!exr_gps_nonnegative_to_urational(seconds_value, &seconds)) {
+            return false;
+        }
+        if (static_cast<uint64_t>(seconds.numer)
+            >= static_cast<uint64_t>(seconds.denom) * 60U) {
+            seconds = { 0U, 1U };
+            ++minutes;
+        }
+        if (minutes >= 60U) {
+            minutes = 0U;
+            ++degrees;
+        }
+        if (degrees > static_cast<uint32_t>(maximum)) {
+            return false;
+        }
+
+        (*out)[0]           = { degrees, 1U };
+        (*out)[1]           = { minutes, 1U };
+        (*out)[2]           = seconds;
+        const bool negative = std::signbit(value);
+        *out_reference      = latitude ? (negative ? 'S' : 'N')
+                                       : (negative ? 'W' : 'E');
+        return true;
+    }
+
+    static ExistingExifGpsTags
+    collect_existing_exif_gps_tags(const MetaStore& destination) noexcept
+    {
+        ExistingExifGpsTags tags;
+        const ByteArena& arena = destination.arena();
+        bool has_version_value = false;
+        std::array<uint8_t, 4U> first_version {};
+        for (const Entry& entry : destination.entries()) {
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || arena_string(arena, entry.key.data.exif_tag.ifd)
+                       != "gpsifd") {
+                continue;
+            }
+            const uint16_t tag = entry.key.data.exif_tag.tag;
+            if (tag >= 0x0001U && tag <= 0x0004U) {
+                tags.coordinates_present = true;
+                continue;
+            }
+            if (tag == 0x0005U || tag == 0x0006U) {
+                tags.altitude_present = true;
+                continue;
+            }
+            if (tag != 0x0000U) {
+                continue;
+            }
+            tags.version_present = true;
+            if (any(entry.flags, EntryFlags::Deleted)) {
+                tags.version_deleted = true;
+                continue;
+            }
+            if (entry.value.kind != MetaValueKind::Array
+                || entry.value.elem_type != MetaElementType::U8
+                || entry.value.count != 4U) {
+                tags.version_ambiguous = true;
+                continue;
+            }
+            const std::span<const std::byte> bytes = arena.span(
+                entry.value.data.span);
+            if (bytes.size() != 4U) {
+                tags.version_ambiguous = true;
+                continue;
+            }
+            std::array<uint8_t, 4U> version {};
+            for (size_t i = 0U; i < version.size(); ++i) {
+                version[i] = std::to_integer<uint8_t>(bytes[i]);
+            }
+            if (has_version_value) {
+                tags.version_ambiguous = true;
+            } else {
+                first_version     = version;
+                has_version_value = true;
+            }
+        }
+        if (tags.version_present && !tags.version_deleted
+            && !tags.version_ambiguous && has_version_value
+            && first_version[0] == 2U && first_version[1] <= 4U
+            && first_version[2] == 0U && first_version[3] == 0U) {
+            tags.version_valid         = true;
+            tags.altitude_reference_24 = first_version[1] >= 4U;
+        }
+        return tags;
     }
 
     static bool is_ascii_digit(char value) noexcept
@@ -565,16 +731,60 @@ namespace {
         return true;
     }
 
+    static bool exr_text_value(const MetaStore& source, const Entry& entry,
+                               std::string_view* out_text,
+                               bool* out_too_long) noexcept
+    {
+        if (!out_text || !out_too_long) {
+            return false;
+        }
+        *out_too_long = false;
+        if (entry.value.kind != MetaValueKind::Text
+            || (entry.value.text_encoding != TextEncoding::Ascii
+                && entry.value.text_encoding != TextEncoding::Utf8)) {
+            return false;
+        }
+        const std::span<const std::byte> bytes = source.arena().span(
+            entry.value.data.span);
+        if (bytes.size() > 65536U) {
+            *out_too_long = true;
+            return false;
+        }
+        if (bytes.size() != entry.value.count) {
+            return false;
+        }
+        const std::string_view text
+            = bytes.empty() ? std::string_view {}
+                            : std::string_view(reinterpret_cast<const char*>(
+                                                   bytes.data()),
+                                               bytes.size());
+        size_t offset = 0U;
+        while (offset < text.size()) {
+            uint32_t code = 0U;
+            if (!detail::capture_utf8_next(text, &offset, &code)
+                || !detail::capture_xml_character(code)
+                || (entry.value.text_encoding == TextEncoding::Ascii
+                    && code >= 128U)) {
+                return false;
+            }
+        }
+        *out_text = text;
+        return true;
+    }
+
     static void prepare_exr_capture_plan(
         const MetaStore& source, const ExrCaptureCandidate& candidate,
         const ExrCaptureMapping& mapping, ExrCapturePlan* plan,
         ExrCaptureTransferResult* result) noexcept
     {
-        if (!plan || !result || !candidate.entry) {
+        if (!plan || !result) {
             return;
         }
         if (candidate.deleted || candidate.ambiguous) {
             result->skipped_ambiguous += 1U;
+            return;
+        }
+        if (!candidate.entry) {
             return;
         }
         const Entry& entry = *candidate.entry;
@@ -602,6 +812,22 @@ namespace {
             }
             std::memcpy(plan->text.data(), date.data(), date.size());
             plan->text_size = static_cast<uint32_t>(date.size());
+        } else if (mapping.conversion == ExrCaptureConversion::ImageDescription
+                   || mapping.conversion == ExrCaptureConversion::RightsOwner) {
+            bool too_long = false;
+            if (!exr_text_value(source, entry, &plan->source_text, &too_long)) {
+                if (too_long) {
+                    result->skipped_unrepresentable += 1U;
+                } else {
+                    result->skipped_invalid_value += 1U;
+                }
+                return;
+            }
+            if (mapping.conversion == ExrCaptureConversion::RightsOwner
+                && plan->source_text.empty()) {
+                result->skipped_invalid_value += 1U;
+                return;
+            }
         } else {
             if (entry.value.kind != MetaValueKind::Scalar
                 || entry.value.elem_type != MetaElementType::F32
@@ -610,14 +836,16 @@ namespace {
                 return;
             }
             const float value = std::bit_cast<float>(entry.value.data.f32_bits);
-            if (!std::isfinite(value)
-                || (mapping.conversion != ExrCaptureConversion::Offset
-                    && value <= 0.0F)) {
+            if (!std::isfinite(value)) {
                 result->skipped_invalid_value += 1U;
                 return;
             }
             switch (mapping.conversion) {
             case ExrCaptureConversion::Rational: {
+                if (value <= 0.0F) {
+                    result->skipped_invalid_value += 1U;
+                    return;
+                }
                 URational rational;
                 if (!exr_f32_to_urational(value, &rational)) {
                     result->skipped_unrepresentable += 1U;
@@ -627,6 +855,10 @@ namespace {
                 break;
             }
             case ExrCaptureConversion::Iso:
+                if (value <= 0.0F) {
+                    result->skipped_invalid_value += 1U;
+                    return;
+                }
                 if (value > static_cast<float>(UINT16_MAX)
                     || std::trunc(value) != value) {
                     result->skipped_unrepresentable += 1U;
@@ -645,6 +877,37 @@ namespace {
                 break;
             }
             case ExrCaptureConversion::Date: return;
+            case ExrCaptureConversion::GpsCoordinate: {
+                const bool latitude = mapping.field
+                                      == ExrCaptureField::Latitude;
+                if (!exr_gps_coordinate_to_dms(value, latitude,
+                                               &plan->coordinate,
+                                               &plan->gps_reference)) {
+                    const double maximum = latitude ? 90.0 : 180.0;
+                    if (static_cast<double>(value) < -maximum
+                        || static_cast<double>(value) > maximum) {
+                        result->skipped_invalid_value += 1U;
+                    } else {
+                        result->skipped_unrepresentable += 1U;
+                    }
+                    return;
+                }
+                break;
+            }
+            case ExrCaptureConversion::GpsAltitude: {
+                const double altitude = std::fabs(static_cast<double>(value));
+                if (!exr_gps_nonnegative_to_urational(altitude,
+                                                      &plan->altitude)) {
+                    result->skipped_unrepresentable += 1U;
+                    return;
+                }
+                plan->altitude_ref = std::signbit(value) ? 1U : 0U;
+                plan->value        = make_urational(plan->altitude.numer,
+                                                    plan->altitude.denom);
+                break;
+            }
+            case ExrCaptureConversion::ImageDescription:
+            case ExrCaptureConversion::RightsOwner: return;
             }
         }
         plan->source_block = entry.origin.block;
@@ -671,13 +934,20 @@ namespace {
         ExistingExifCaptureTags tags;
         const ByteArena& arena = destination.arena();
         for (const Entry& entry : destination.entries()) {
-            if (entry.key.kind != MetaKeyKind::ExifTag
-                || arena_string(arena, entry.key.data.exif_tag.ifd) != "exififd") {
+            if (entry.key.kind != MetaKeyKind::ExifTag) {
                 continue;
             }
+            const std::string_view ifd
+                = arena_string(arena, entry.key.data.exif_tag.ifd);
             const ExrCaptureMapping* mapping = nullptr;
             for (const ExrCaptureMapping& candidate : kExrCaptureMappings) {
-                if (candidate.exif_tag == entry.key.data.exif_tag.tag) {
+                if (candidate.exif_tag != 0U
+                    && candidate.exif_tag == entry.key.data.exif_tag.tag
+                    && candidate.exif_ifd == ifd
+                    && candidate.conversion
+                           != ExrCaptureConversion::GpsCoordinate
+                    && candidate.conversion
+                           != ExrCaptureConversion::GpsAltitude) {
                     mapping = &candidate;
                     break;
                 }
@@ -699,6 +969,29 @@ namespace {
             }
         }
         return tags;
+    }
+
+    static bool
+    existing_xmp_rights_owner_present(const MetaStore& destination) noexcept
+    {
+        static constexpr std::string_view kXmpRightsNamespace
+            = "http://ns.adobe.com/xap/1.0/rights/";
+        const ByteArena& arena = destination.arena();
+        for (const Entry& entry : destination.entries()) {
+            if (entry.key.kind != MetaKeyKind::XmpProperty) {
+                continue;
+            }
+            const std::string_view name_space
+                = arena_string(arena, entry.key.data.xmp_property.schema_ns);
+            const std::string_view path
+                = arena_string(arena,
+                               entry.key.data.xmp_property.property_path);
+            if (name_space == kXmpRightsNamespace
+                && (path == "Owner" || path.starts_with("Owner["))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     static void suppress_existing_exif_fields(
@@ -743,18 +1036,23 @@ namespace {
         MetaStore* destination, const ExrCaptureMapping& mapping,
         const ExrCapturePlan& plan) noexcept
     {
-        if (!destination || destination->is_finalized()) {
+        if (!destination) {
             return false;
         }
         Entry entry;
-        entry.key = make_exif_tag_key(destination->arena(), "exififd",
+        entry.key = make_exif_tag_key(destination->arena(), mapping.exif_ifd,
                                       mapping.exif_tag);
-        entry.value = plan.text_size == 0U
-                          ? plan.value
-                          : make_text(destination->arena(),
-                                      std::string_view(plan.text.data(),
-                                                       plan.text_size),
-                                      TextEncoding::Ascii);
+        if (mapping.conversion == ExrCaptureConversion::ImageDescription) {
+            entry.value = make_text(destination->arena(), plan.source_text,
+                                    TextEncoding::Utf8);
+        } else if (plan.text_size > 0U) {
+            entry.value
+                = make_text(destination->arena(),
+                            std::string_view(plan.text.data(), plan.text_size),
+                            TextEncoding::Ascii);
+        } else {
+            entry.value = plan.value;
+        }
         if (destination->arena().limit_exceeded()) {
             return false;
         }
@@ -762,11 +1060,115 @@ namespace {
         entry.origin.order_in_block = plan.source_order;
         entry.origin.wire_type.family = WireFamily::Tiff;
         entry.origin.wire_type.code = mapping.exif_type;
-        entry.origin.wire_count = mapping.exif_type == 2U
-                                      ? plan.text_size + 1U
-                                      : 1U;
+        const uint32_t text_size
+            = mapping.conversion == ExrCaptureConversion::ImageDescription
+                  ? static_cast<uint32_t>(plan.source_text.size())
+                  : plan.text_size;
+        entry.origin.wire_count = mapping.exif_type == 2U ? text_size + 1U : 1U;
         entry.flags = EntryFlags::Derived;
-        return destination->add_entry(entry) != kInvalidEntryId;
+        return destination->add_entry(entry) != kInvalidEntryId
+               && !destination->arena().limit_exceeded();
+    }
+
+    static bool append_exr_owner_xmp_entry(MetaStore* destination,
+                                           const ExrCapturePlan& plan) noexcept
+    {
+        static constexpr std::string_view kXmpRightsNamespace
+            = "http://ns.adobe.com/xap/1.0/rights/";
+        if (!destination || destination->is_finalized()) {
+            return false;
+        }
+        Entry entry;
+        entry.key   = make_xmp_property_key(destination->arena(),
+                                            kXmpRightsNamespace, "Owner[1]");
+        entry.value = make_text(destination->arena(), plan.source_text,
+                                TextEncoding::Utf8);
+        if (destination->arena().limit_exceeded()) {
+            return false;
+        }
+        entry.origin.block          = plan.source_block;
+        entry.origin.order_in_block = plan.source_order;
+        entry.flags                 = EntryFlags::Derived;
+        return destination->add_entry(entry) != kInvalidEntryId
+               && !destination->arena().limit_exceeded();
+    }
+
+    static bool append_exr_gps_entry(MetaStore* destination, uint16_t tag,
+                                     uint16_t type, uint32_t count,
+                                     const MetaValue& value,
+                                     BlockId source_block,
+                                     uint32_t source_order) noexcept
+    {
+        if (!destination) {
+            return false;
+        }
+        Entry entry;
+        entry.key   = make_exif_tag_key(destination->arena(), "gpsifd", tag);
+        entry.value = value;
+        if (destination->arena().limit_exceeded()) {
+            return false;
+        }
+        entry.origin.block            = source_block;
+        entry.origin.order_in_block   = source_order;
+        entry.origin.wire_type.family = WireFamily::Tiff;
+        entry.origin.wire_type.code   = type;
+        entry.origin.wire_count       = count;
+        entry.flags                   = EntryFlags::Derived;
+        return destination->add_entry(entry) != kInvalidEntryId
+               && !destination->arena().limit_exceeded();
+    }
+
+    static bool append_exr_gps_coordinate(MetaStore* destination,
+                                          uint16_t coordinate_tag,
+                                          uint16_t reference_tag,
+                                          const ExrCapturePlan& plan) noexcept
+    {
+        const char reference = plan.gps_reference;
+        const MetaValue reference_value
+            = make_text(destination->arena(), std::string_view(&reference, 1U),
+                        TextEncoding::Ascii);
+        if (destination->arena().limit_exceeded()
+            || !append_exr_gps_entry(destination, reference_tag, 2U, 2U,
+                                     reference_value, plan.source_block,
+                                     plan.source_order)) {
+            return false;
+        }
+        const MetaValue coordinate = make_urational_array(destination->arena(),
+                                                          plan.coordinate);
+        return !destination->arena().limit_exceeded()
+               && append_exr_gps_entry(destination, coordinate_tag, 5U, 3U,
+                                       coordinate, plan.source_block,
+                                       plan.source_order);
+    }
+
+    static bool append_exr_gps_altitude(MetaStore* destination,
+                                        const ExrCapturePlan& plan,
+                                        bool altitude_reference_24) noexcept
+    {
+        const uint8_t reference = altitude_reference_24
+                                      ? static_cast<uint8_t>(
+                                            plan.altitude_ref == 0U ? 2U : 3U)
+                                      : plan.altitude_ref;
+        if (!append_exr_gps_entry(destination, 0x0005U, 1U, 1U,
+                                  make_u8(reference), plan.source_block,
+                                  plan.source_order)) {
+            return false;
+        }
+        return append_exr_gps_entry(destination, 0x0006U, 5U, 1U,
+                                    make_urational(plan.altitude.numer,
+                                                   plan.altitude.denom),
+                                    plan.source_block, plan.source_order);
+    }
+
+    static bool append_exr_gps_version(MetaStore* destination,
+                                       const ExrCapturePlan& plan) noexcept
+    {
+        static constexpr std::array<uint8_t, 4U> kGpsVersion = { 2U, 3U, 0U,
+                                                                 0U };
+        return append_exr_gps_entry(destination, 0x0000U, 1U, 4U,
+                                    make_u8_array(destination->arena(),
+                                                  kGpsVersion),
+                                    plan.source_block, plan.source_order);
     }
 
     static bool encode_exr_attribute_value(const MetaStore& store,
@@ -1234,7 +1636,8 @@ append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
                             MetaStore* destination) noexcept
 {
     ExrCaptureTransferResult result;
-    if (!destination || destination->is_finalized()) {
+    // Text plans borrow source storage until the last property is appended.
+    if (!destination || destination == &source || destination->is_finalized()) {
         result.append_ok = false;
         return result;
     }
@@ -1250,6 +1653,46 @@ append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
         prepare_exr_capture_plan(source, candidate, mapping, &plan, &result);
     }
 
+    const size_t longitude_index = exr_capture_field_index(
+        ExrCaptureField::Longitude);
+    const size_t latitude_index = exr_capture_field_index(
+        ExrCaptureField::Latitude);
+    const size_t altitude_index = exr_capture_field_index(
+        ExrCaptureField::Altitude);
+    const ExrCaptureCandidate& longitude_candidate = candidates[longitude_index];
+    const ExrCaptureCandidate& latitude_candidate = candidates[latitude_index];
+    const bool source_coordinates_present         = longitude_candidate.entry
+                                            || longitude_candidate.deleted
+                                            || latitude_candidate.entry
+                                            || latitude_candidate.deleted;
+    bool coordinates_ready = plans[longitude_index].ready
+                             && plans[latitude_index].ready;
+    if (source_coordinates_present && !coordinates_ready
+        && (!(longitude_candidate.entry || longitude_candidate.deleted)
+            || !(latitude_candidate.entry || latitude_candidate.deleted))) {
+        ++result.skipped_ambiguous;
+    }
+    bool altitude_ready = plans[altitude_index].ready;
+
+    const ExistingExifGpsTags existing_gps = collect_existing_exif_gps_tags(
+        *destination);
+    if ((existing_gps.version_present
+         && (!existing_gps.version_valid || existing_gps.version_deleted
+             || existing_gps.version_ambiguous))
+        && (coordinates_ready || altitude_ready)) {
+        coordinates_ready = false;
+        altitude_ready    = false;
+        ++result.skipped_ambiguous;
+    }
+    if (coordinates_ready && existing_gps.coordinates_present) {
+        coordinates_ready = false;
+        ++result.preserved_existing;
+    }
+    if (altitude_ready && existing_gps.altitude_present) {
+        altitude_ready = false;
+        ++result.preserved_existing;
+    }
+
     const ExrCapturePlan& date_plan
         = plans[exr_capture_field_index(ExrCaptureField::CaptureDate)];
     const std::string_view source_date
@@ -1260,17 +1703,61 @@ append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
         = collect_existing_exif_capture_tags(*destination, source_date);
     suppress_existing_exif_fields(&plans, existing, &result);
 
+    const size_t owner_index = exr_capture_field_index(ExrCaptureField::Owner);
+    if (plans[owner_index].ready
+        && existing_xmp_rights_owner_present(*destination)) {
+        plans[owner_index].ready = false;
+        ++result.preserved_existing;
+    }
+
     for (const ExrCaptureMapping& mapping : kExrCaptureMappings) {
         const ExrCapturePlan& plan
             = plans[exr_capture_field_index(mapping.field)];
-        if (!plan.ready) {
+        if (!plan.ready
+            || mapping.conversion == ExrCaptureConversion::GpsCoordinate
+            || mapping.conversion == ExrCaptureConversion::GpsAltitude) {
             continue;
         }
-        if (!append_exr_capture_exif_entry(destination, mapping, plan)) {
+        const bool appended
+            = mapping.conversion == ExrCaptureConversion::RightsOwner
+                  ? append_exr_owner_xmp_entry(destination, plan)
+                  : append_exr_capture_exif_entry(destination, mapping, plan);
+        if (!appended) {
             result.append_ok = false;
             return result;
         }
-        result.entries_added += 1U;
+        ++result.entries_added;
+    }
+
+    const ExrCapturePlan* gps_version_source = nullptr;
+    if (coordinates_ready) {
+        gps_version_source = &plans[latitude_index];
+        if (!append_exr_gps_coordinate(destination, 0x0002U, 0x0001U,
+                                       plans[latitude_index])
+            || !append_exr_gps_coordinate(destination, 0x0004U, 0x0003U,
+                                          plans[longitude_index])) {
+            result.append_ok = false;
+            return result;
+        }
+        result.entries_added += 4U;
+    }
+    if (altitude_ready) {
+        if (!gps_version_source) {
+            gps_version_source = &plans[altitude_index];
+        }
+        if (!append_exr_gps_altitude(destination, plans[altitude_index],
+                                     existing_gps.altitude_reference_24)) {
+            result.append_ok = false;
+            return result;
+        }
+        result.entries_added += 2U;
+    }
+    if (gps_version_source && !existing_gps.version_present) {
+        if (!append_exr_gps_version(destination, *gps_version_source)) {
+            result.append_ok = false;
+            return result;
+        }
+        ++result.entries_added;
     }
     return result;
 }

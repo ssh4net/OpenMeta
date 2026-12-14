@@ -1,6 +1,6 @@
 # Still-image metadata transfer by source and destination
 
-Draft product specification and coverage estimates for OpenMeta C++ 0.8.40.
+Draft product specification and coverage estimates for OpenMeta C++ 0.8.42.
 The contract below defines acceptance for each pair. Evidence also records
 the 0.8.35 baseline at commit `1acd1c3`.
 
@@ -149,18 +149,18 @@ retention and independent profile qualification have their own checks below.
 | Destination | Camera RAW | TIFF | PSD | EXR | JPEG reference | Available destination route |
 | --- | ---: | ---: | ---: | ---: | ---: | --- |
 | JPEG | 80% | 80% | 70% | 60% | 80% | Embedded edit and metadata emission |
-| JP2 | 70% | 60% | 0% | 0% | 70% | Boxed edit with header and codestream checks. RGB and grayscale target readback. |
-| JPH | 70% | 60% | 0% | 0% | 70% | Boxed HTJ2K edit with capability, header and codestream checks. Grayscale and RGB target readback. |
-| PNG | 70% | 60% | 0% | 0% | 70% | Bounded chunk edit with still-image IHDR preflight |
+| JP2 | 70% | 70% | 60% | 60% | 70% | Boxed edit with header and codestream checks. RGB and grayscale target readback. |
+| JPH | 70% | 70% | 60% | 60% | 70% | Boxed HTJ2K edit with capability, header and codestream checks. Grayscale and RGB target readback. |
+| PNG | 70% | 70% | 60% | 60% | 70% | Bounded chunk edit with still-image IHDR preflight |
 | TIFF | 80% | 80% | 70% | 60% | 80% | Classic TIFF and BigTIFF metadata edits |
 | EXR | 50% | 50% | 0% | 50% | 50% | Host emission through the EXR adapter |
-| PSD | 0% | 0% | 0% | 0% | 0% | Standalone PSD destination integration needed |
-| WebP | 70% | 60% | 0% | 0% | 70% | Existing VP8X edit with still-image frame preflight |
-| JPEG XL | 70% | 60% | 0% | 0% | 70% | Boxed still-image edit with codestream checks and a separate encoder ICC handoff |
+| PSD | 80% | 80% | 70% | 60% | 80% | Existing PSD v1 document resource edit with raster and section checks |
+| WebP | 70% | 70% | 60% | 60% | 70% | Existing VP8X edit with still-image frame preflight |
+| JPEG XL | 70% | 70% | 60% | 60% | 70% | Boxed still-image edit with codestream checks and a separate encoder ICC handoff |
 | BMP | 0% | 0% | 0% | 0% | 0% | Embedded BMP V5 ICC integration needed. Sidecar for portable descriptions. |
 | Netpbm | 0% | 0% | 0% | 0% | 0% | Host-managed sidecar profile |
-| HEIC | 70% | 60% | 0% | 0% | 70% | Direct HEVC primary raster checks and bounded item-graph edits |
-| AVIF | 70% | 60% | 0% | 0% | 60% | Direct AV1 primary raster checks and bounded item-graph edits |
+| HEIC | 70% | 70% | 60% | 60% | 70% | Direct HEVC primary raster checks and bounded item-graph edits |
+| AVIF | 70% | 70% | 60% | 60% | 60% | Direct AV1 primary raster checks and bounded item-graph edits |
 | DNG | 80% | 70% | 0% | 0% | 80% | Bounded TIFF-family edit of an existing DNG, with primary RAW IFD validation |
 
 The 0.8.36 CR2 and RAF checks raise the JPEG and TIFF Camera RAW estimates
@@ -219,6 +219,32 @@ Three contradictory host claims and a two-primary control preserved the
 existing output through refusal. This earns 10 points for Camera RAW to DNG
 pair evidence.
 
+In 0.8.42, TIFF, PSD v1 and part 0 EXR metadata reached seven encoded
+destinations in 21 direct checks. Targets included 16-bit PNG, lossless WebP,
+JP2, 12-bit grayscale JPH, Display P3 JPEG XL and rotated HEIC and AVIF
+with alpha. Independent readers checked selected capture and editorial
+values, absence of stale source-encoding fields, retained color profiles
+and decoded samples. Every pair also rejected a width mismatch before
+replacing an existing output. TIFF earns 10 more points per destination
+for direct evidence. PSD and EXR earn 60 points each on these narrower
+carrier paths.
+
+The [PSD v1 edit profile](../writer_target_contract.md#photoshop-psd-v1)
+also received data from NEF, TIFF, PSD, EXR and JPEG. All five donors
+used both a layered 8-bit document and a 16-bit RGB document. Checks
+compared unselected resources, layer and mask data, composite bytes and
+decoded images. Separate controls exercised the four managed carriers,
+including exact replacement with a verified TIFF ICC profile. These
+results cover document resources. Layer edits and PSB remain outside
+the profile.
+
+The 0.8.42 replay used 24 original DNG targets with strips, tiles, JPEG, JPEG XL,
+uncompressed data, mosaic and linear samples, extra profiles and stored
+digests. An independent decoder verified unchanged samples. The replay
+recomputed the OnePlus RawImageDigest and compared stored NewRawImageDigest
+values byte for byte. The Camera RAW to DNG estimate stays at 80% pending
+broader semantic and profile qualification.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -229,18 +255,19 @@ file, one wrapper, or one group of fields earns partial credit.
 | Group | Current assignment |
 | --- | --- |
 | Source | 20 for established RAW, TIFF and JPEG read paths. 10 for PSD v1 document resources and the qualified EXR attribute paths. RAW file support and metadata contents vary by camera family. |
-| Carriers | 20 for transfers using the qualified JPEG, TIFF and DNG native EXIF, IIM, XMP and ICC routes. 10 for narrower paths, including EXR capture projection into EXIF and XMP and the native EXR host delivery. |
-| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PNG IHDR, WebP still frames, agreement between boxed JP2/JPH headers and codestream SIZ, and directly coded HEIC/AVIF primary raster checks. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
+| Carriers | 20 for transfers using the qualified JPEG, TIFF, PSD and DNG native EXIF, IIM, XMP and ICC routes. 10 for narrower paths, including EXR capture projection into EXIF and XMP and the native EXR host delivery. |
+| Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PSD v1 document header, PNG IHDR, WebP still frames, agreement between boxed JP2/JPH headers and codestream SIZ, and directly coded HEIC/AVIF primary raster checks. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
 | Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct pair readback on RAW to JPEG/TIFF/PNG/WebP/JP2/JPH/JXL/HEIC/AVIF/DNG, TIFF and PSD to JPEG/TIFF, EXR to JPEG/TIFF/EXR, and JPEG to JPEG/TIFF/DNG/PNG/WebP/JP2/JPH/JXL/HEIC. 0 for estimates composed from separate source and target evidence. Full credit requires the pair acceptance suite below. |
+| Pair evidence | 10 for direct checks from all five sources to JPEG, TIFF and PSD, and from RAW, TIFF, PSD and EXR to the seven other rendered destinations. JPEG reference checks also cover PNG, WebP, JP2, JPH, JPEG XL and HEIC. RAW and JPEG to DNG and EXR to EXR have direct evidence. Other estimates receive 0 in this group. Full credit requires the acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
 
 The Photoshop IRB decoder handles resources embedded in JPEG and TIFF and
 document resources in PSD v1. EXR has a native header reader and a same-format
-host route. The typed capture mapping applies to JPEG and TIFF. Hosts can
-also supply authored portable values for other supported fields.
+host route. Its part 0 capture mapping applies to the ten rendered
+destinations with direct EXR evidence. The host can also supply authored
+portable values for other supported fields.
 The public target set and host contracts are in
 [metadata_transfer.h](../../src/include/openmeta/metadata_transfer.h#L53),
 [the transfer roadmap](../metadata_transfer_plan.md), and
@@ -258,7 +285,7 @@ needs host framing for embedded metadata. [JP2/JPH qualification](../translation
 
 The standalone [XMP sidecar generator](../quick_start.md#6-export-xmp-from-metastore)
 is available to hosts. A host can prepare an output-bound portable sidecar for
-BMP, Netpbm, or PSD with an already selected and sanitized store. These routes
+BMP or Netpbm with an already selected and sanitized store. These routes
 earn embedded coverage when a supported workflow writes metadata into the
 destinations themselves. For Netpbm, the selected profile intentionally uses
 sidecar delivery for portable photographic metadata.
@@ -338,8 +365,10 @@ the tested profile regardless of its metadata retention score.
 
 ### Next qualification batches
 
-1. Extend compatible DNG qualification to more RAW compressions, layouts and
-   native profile and digest variants.
-2. Extend PSD and EXR source qualification to more rendered destinations and
-   output color profiles. Use the pair evidence to select further native
-   editing and destination writer work.
+1. Qualify portable descriptions, localized rights, multiple creators and
+   privacy removals across the existing rendered destinations. Compare
+   explicit edits with conflicting XMP, IIM, EXIF and EXR providers.
+2. Exercise destination-owned RAW identity and calibration when TIFF, PSD
+   or EXR supplies portable fields to an existing DNG.
+3. Define output-bound sidecar delivery and raster checks for BMP and
+   Netpbm. Qualify BMP V5 profile edits separately.

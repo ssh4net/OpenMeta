@@ -270,8 +270,63 @@ namespace {
         return nullptr;
     }
 
+    static const Entry* find_exif_tag_in_ifd(const MetaStore& store,
+                                             std::string_view ifd_name,
+                                             uint16_t tag)
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || entry.key.data.exif_tag.tag != tag) {
+                continue;
+            }
+            const std::span<const std::byte> ifd = store.arena().span(
+                entry.key.data.exif_tag.ifd);
+            if (std::string_view(reinterpret_cast<const char*>(ifd.data()),
+                                 ifd.size())
+                == ifd_name) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    static const Entry* find_xmp_property(const MetaStore& store,
+                                          std::string_view name_space,
+                                          std::string_view path)
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::XmpProperty) {
+                continue;
+            }
+            const std::span<const std::byte> schema = store.arena().span(
+                entry.key.data.xmp_property.schema_ns);
+            const std::span<const std::byte> property_path = store.arena().span(
+                entry.key.data.xmp_property.property_path);
+            if (std::string_view(reinterpret_cast<const char*>(schema.data()),
+                                 schema.size())
+                    == name_space
+                && std::string_view(reinterpret_cast<const char*>(
+                                        property_path.data()),
+                                    property_path.size())
+                       == path) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
 }  // namespace
 
+
+TEST(ExrCaptureTransfer, RequiresSeparateScratchStorage)
+{
+    MetaStore source;
+    const BlockId block = source.add_block(BlockInfo {});
+    add_exr_text_attribute(&source, block, 0U, "comments", "Document", 0U);
+    add_exr_text_attribute(&source, block, 0U, "owner", "Archive", 1U);
+    EXPECT_FALSE(append_exr_capture_metadata(source, 0U, &source).append_ok);
+    EXPECT_EQ(source.entries().size(), 2U);
+}
 
 TEST(ExrCaptureTransfer, ProjectsSelectedPartAndPreservesExistingExif)
 {
@@ -386,6 +441,433 @@ TEST(ExrCaptureTransfer, SkipsAmbiguousInvalidAndUnrepresentableAttributes)
     EXPECT_EQ(result.skipped_invalid_value, 2U);
     EXPECT_EQ(result.skipped_unsupported_type, 1U);
     EXPECT_EQ(destination.entries().size(), 0U);
+}
+
+
+TEST(ExrCaptureTransfer, ProjectsAtomicGpsGroupsWithPartProvenance)
+{
+    MetaStore source;
+    const BlockId source_block = source.add_block(BlockInfo {});
+    add_exr_float_attribute(&source, source_block, 0U, "latitude",
+                            35.7501220703125F, 4U);
+    add_exr_float_attribute(&source, source_block, 0U, "longitude",
+                            -139.5001220703125F, 5U);
+    add_exr_float_attribute(&source, source_block, 0U, "altitude", -12.5F, 6U);
+    add_exr_float_attribute(&source, source_block, 1U, "latitude", -1.0F, 7U);
+    add_exr_float_attribute(&source, source_block, 1U, "longitude", 2.0F, 8U);
+    add_exr_float_attribute(&source, source_block, 1U, "altitude", 12.5F, 9U);
+    source.finalize();
+
+    MetaStore destination;
+    (void)destination.add_block(BlockInfo {});
+    const ExrCaptureTransferResult result
+        = append_exr_capture_metadata(source, 0U, &destination);
+    ASSERT_TRUE(result.append_ok);
+    EXPECT_EQ(result.entries_added, 7U);
+
+    const Entry* version = find_exif_tag_in_ifd(destination, "gpsifd", 0x0000U);
+    ASSERT_NE(version, nullptr);
+    ASSERT_EQ(version->value.kind, MetaValueKind::Array);
+    EXPECT_EQ(version->value.elem_type, MetaElementType::U8);
+    EXPECT_EQ(version->value.count, 4U);
+    const std::span<const std::byte> version_bytes = destination.arena().span(
+        version->value.data.span);
+    ASSERT_EQ(version_bytes.size(), 4U);
+    EXPECT_EQ(std::to_integer<uint8_t>(version_bytes[0]), 2U);
+    EXPECT_EQ(std::to_integer<uint8_t>(version_bytes[1]), 3U);
+    EXPECT_EQ(std::to_integer<uint8_t>(version_bytes[2]), 0U);
+    EXPECT_EQ(std::to_integer<uint8_t>(version_bytes[3]), 0U);
+
+    const Entry* latitude = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                 0x0002U);
+    ASSERT_NE(latitude, nullptr);
+    ASSERT_EQ(latitude->value.kind, MetaValueKind::Array);
+    ASSERT_EQ(latitude->value.elem_type, MetaElementType::URational);
+    ASSERT_EQ(latitude->value.count, 3U);
+    std::array<URational, 3U> latitude_dms {};
+    const std::span<const std::byte> latitude_bytes = destination.arena().span(
+        latitude->value.data.span);
+    ASSERT_EQ(latitude_bytes.size(), sizeof(latitude_dms));
+    std::memcpy(latitude_dms.data(), latitude_bytes.data(),
+                sizeof(latitude_dms));
+    EXPECT_EQ(latitude_dms[0].numer, 35U);
+    EXPECT_EQ(latitude_dms[0].denom, 1U);
+    EXPECT_EQ(latitude_dms[1].numer, 45U);
+    EXPECT_EQ(latitude_dms[1].denom, 1U);
+    EXPECT_EQ(latitude_dms[2].numer, 439453U);
+    EXPECT_EQ(latitude_dms[2].denom, 1000000U);
+    EXPECT_EQ(latitude->origin.order_in_block, 4U);
+    EXPECT_EQ(latitude->origin.wire_type.code, 5U);
+    EXPECT_EQ(latitude->origin.wire_count, 3U);
+
+    const Entry* latitude_ref = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                     0x0001U);
+    ASSERT_NE(latitude_ref, nullptr);
+    EXPECT_EQ(
+        std::string_view(
+            reinterpret_cast<const char*>(
+                destination.arena().span(latitude_ref->value.data.span).data()),
+            latitude_ref->value.count),
+        "N");
+    EXPECT_EQ(latitude_ref->origin.order_in_block, 4U);
+
+    const Entry* longitude = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                  0x0004U);
+    ASSERT_NE(longitude, nullptr);
+    ASSERT_EQ(longitude->value.kind, MetaValueKind::Array);
+    ASSERT_EQ(longitude->value.elem_type, MetaElementType::URational);
+    ASSERT_EQ(longitude->value.count, 3U);
+    std::array<URational, 3U> longitude_dms {};
+    const std::span<const std::byte> longitude_bytes = destination.arena().span(
+        longitude->value.data.span);
+    ASSERT_EQ(longitude_bytes.size(), sizeof(longitude_dms));
+    std::memcpy(longitude_dms.data(), longitude_bytes.data(),
+                sizeof(longitude_dms));
+    EXPECT_EQ(longitude_dms[0].numer, 139U);
+    EXPECT_EQ(longitude_dms[1].numer, 30U);
+    EXPECT_EQ(longitude_dms[2].numer, 439453U);
+    EXPECT_EQ(longitude_dms[2].denom, 1000000U);
+    EXPECT_EQ(longitude->origin.order_in_block, 5U);
+
+    const Entry* longitude_ref = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                      0x0003U);
+    ASSERT_NE(longitude_ref, nullptr);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(
+                                   destination.arena()
+                                       .span(longitude_ref->value.data.span)
+                                       .data()),
+                               longitude_ref->value.count),
+              "W");
+    EXPECT_EQ(longitude_ref->origin.order_in_block, 5U);
+
+    const Entry* altitude = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                 0x0006U);
+    ASSERT_NE(altitude, nullptr);
+    EXPECT_EQ(altitude->value.kind, MetaValueKind::Scalar);
+    EXPECT_EQ(altitude->value.elem_type, MetaElementType::URational);
+    EXPECT_EQ(altitude->value.data.ur.numer, 25U);
+    EXPECT_EQ(altitude->value.data.ur.denom, 2U);
+    EXPECT_EQ(altitude->origin.order_in_block, 6U);
+    const Entry* altitude_ref = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                     0x0005U);
+    ASSERT_NE(altitude_ref, nullptr);
+    EXPECT_EQ(altitude_ref->value.data.u64, 1U);
+    EXPECT_EQ(altitude_ref->origin.order_in_block, 6U);
+
+    MetaStore second_destination;
+    (void)second_destination.add_block(BlockInfo {});
+    const ExrCaptureTransferResult second_result
+        = append_exr_capture_metadata(source, 1U, &second_destination);
+    ASSERT_TRUE(second_result.append_ok);
+    EXPECT_EQ(second_result.entries_added, 7U);
+    const Entry* second_latitude_ref  = find_exif_tag_in_ifd(second_destination,
+                                                             "gpsifd", 0x0001U);
+    const Entry* second_longitude_ref = find_exif_tag_in_ifd(second_destination,
+                                                             "gpsifd", 0x0003U);
+    const Entry* second_altitude_ref  = find_exif_tag_in_ifd(second_destination,
+                                                             "gpsifd", 0x0005U);
+    ASSERT_NE(second_latitude_ref, nullptr);
+    ASSERT_NE(second_longitude_ref, nullptr);
+    ASSERT_NE(second_altitude_ref, nullptr);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(
+                                   second_destination.arena()
+                                       .span(
+                                           second_latitude_ref->value.data.span)
+                                       .data()),
+                               second_latitude_ref->value.count),
+              "S");
+    EXPECT_EQ(
+        std::string_view(reinterpret_cast<const char*>(
+                             second_destination.arena()
+                                 .span(second_longitude_ref->value.data.span)
+                                 .data()),
+                         second_longitude_ref->value.count),
+        "E");
+    EXPECT_EQ(second_altitude_ref->value.data.u64, 0U);
+}
+
+
+TEST(ExrCaptureTransfer, SuppressesIncompleteInvalidAndConflictingGpsGroups)
+{
+    {
+        MetaStore source;
+        const BlockId source_block = source.add_block(BlockInfo {});
+        add_exr_float_attribute(&source, source_block, 0U, "latitude", 35.0F,
+                                0U);
+        source.finalize();
+        MetaStore destination;
+        (void)destination.add_block(BlockInfo {});
+        const ExrCaptureTransferResult result
+            = append_exr_capture_metadata(source, 0U, &destination);
+        ASSERT_TRUE(result.append_ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.skipped_ambiguous, 1U);
+        EXPECT_TRUE(destination.entries().empty());
+    }
+
+    {
+        MetaStore source;
+        const BlockId source_block = source.add_block(BlockInfo {});
+        add_exr_float_attribute(&source, source_block, 0U, "latitude", 91.0F,
+                                0U);
+        add_exr_float_attribute(&source, source_block, 0U, "longitude", 10.0F,
+                                1U);
+        source.finalize();
+        MetaStore destination;
+        (void)destination.add_block(BlockInfo {});
+        const ExrCaptureTransferResult result
+            = append_exr_capture_metadata(source, 0U, &destination);
+        ASSERT_TRUE(result.append_ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.skipped_invalid_value, 1U);
+        EXPECT_TRUE(destination.entries().empty());
+    }
+
+    {
+        MetaStore source;
+        const BlockId source_block = source.add_block(BlockInfo {});
+        add_exr_float_attribute(&source, source_block, 0U, "latitude", 35.0F,
+                                0U);
+        add_exr_float_attribute(&source, source_block, 0U, "longitude", 10.0F,
+                                1U);
+        source.finalize();
+
+        MetaStore destination;
+        const BlockId destination_block = destination.add_block(BlockInfo {});
+        Entry existing_reference;
+        existing_reference.key          = make_exif_tag_key(destination.arena(),
+                                                            "gpsifd", 0x0003U);
+        existing_reference.value        = make_text(destination.arena(), "E",
+                                                    TextEncoding::Ascii);
+        existing_reference.origin.block = destination_block;
+        existing_reference.origin.wire_type.family = WireFamily::Tiff;
+        existing_reference.origin.wire_type.code   = 2U;
+        existing_reference.origin.wire_count       = 2U;
+        ASSERT_NE(destination.add_entry(existing_reference), kInvalidEntryId);
+
+        const ExrCaptureTransferResult result
+            = append_exr_capture_metadata(source, 0U, &destination);
+        ASSERT_TRUE(result.append_ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.preserved_existing, 1U);
+        EXPECT_EQ(destination.entries().size(), 1U);
+        EXPECT_EQ(find_exif_tag_in_ifd(destination, "gpsifd", 0x0001U),
+                  nullptr);
+        EXPECT_EQ(find_exif_tag_in_ifd(destination, "gpsifd", 0x0002U),
+                  nullptr);
+        EXPECT_EQ(find_exif_tag_in_ifd(destination, "gpsifd", 0x0004U),
+                  nullptr);
+    }
+}
+
+
+TEST(ExrCaptureTransfer, UsesExistingGpsVersionForAltitudeReference)
+{
+    MetaStore source;
+    const BlockId source_block = source.add_block(BlockInfo {});
+    add_exr_float_attribute(&source, source_block, 0U, "altitude", -10.0F, 2U);
+    source.finalize();
+
+    MetaStore destination;
+    const BlockId destination_block = destination.add_block(BlockInfo {});
+    const std::array<uint8_t, 4U> version_bytes = { 2U, 4U, 0U, 0U };
+    Entry version;
+    version.key   = make_exif_tag_key(destination.arena(), "gpsifd", 0x0000U);
+    version.value = make_u8_array(destination.arena(), version_bytes);
+    version.origin.block            = destination_block;
+    version.origin.wire_type.family = WireFamily::Tiff;
+    version.origin.wire_type.code   = 1U;
+    version.origin.wire_count       = 4U;
+    ASSERT_NE(destination.add_entry(version), kInvalidEntryId);
+
+    const ExrCaptureTransferResult result
+        = append_exr_capture_metadata(source, 0U, &destination);
+    ASSERT_TRUE(result.append_ok);
+    EXPECT_EQ(result.entries_added, 2U);
+    const Entry* altitude_ref = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                     0x0005U);
+    ASSERT_NE(altitude_ref, nullptr);
+    EXPECT_EQ(altitude_ref->value.data.u64, 3U);
+    const Entry* preserved_version = find_exif_tag_in_ifd(destination, "gpsifd",
+                                                          0x0000U);
+    ASSERT_NE(preserved_version, nullptr);
+    const std::span<const std::byte> preserved_version_bytes
+        = destination.arena().span(preserved_version->value.data.span);
+    ASSERT_EQ(preserved_version_bytes.size(), 4U);
+    EXPECT_EQ(std::to_integer<uint8_t>(preserved_version_bytes[1]), 4U);
+}
+
+
+TEST(ExrCaptureTransfer, ProjectsCommentsAndOwnerWithoutCreatorInference)
+{
+    static constexpr std::string_view kRightsNamespace
+        = "http://ns.adobe.com/xap/1.0/rights/";
+    MetaStore source;
+    const BlockId source_block = source.add_block(BlockInfo {});
+    add_exr_text_attribute(&source, source_block, 0U, "comments",
+                           "Scene description", 4U);
+    add_exr_text_attribute(&source, source_block, 0U, "owner", "Image holder",
+                           5U);
+    source.finalize();
+
+    MetaStore destination;
+    (void)destination.add_block(BlockInfo {});
+    const ExrCaptureTransferResult result
+        = append_exr_capture_metadata(source, 0U, &destination);
+    ASSERT_TRUE(result.append_ok);
+    EXPECT_EQ(result.entries_added, 2U);
+
+    const Entry* description = find_exif_tag_in_ifd(destination, "ifd0",
+                                                    0x010EU);
+    ASSERT_NE(description, nullptr);
+    EXPECT_EQ(
+        std::string_view(
+            reinterpret_cast<const char*>(
+                destination.arena().span(description->value.data.span).data()),
+            description->value.count),
+        "Scene description");
+    EXPECT_EQ(description->origin.block, source_block);
+    EXPECT_EQ(description->origin.order_in_block, 4U);
+    EXPECT_EQ(description->origin.wire_type.code, 2U);
+    EXPECT_EQ(description->origin.wire_count, 18U);
+
+    const Entry* owner = find_xmp_property(destination, kRightsNamespace,
+                                           "Owner[1]");
+    ASSERT_NE(owner, nullptr);
+    EXPECT_EQ(std::string_view(
+                  reinterpret_cast<const char*>(
+                      destination.arena().span(owner->value.data.span).data()),
+                  owner->value.count),
+              "Image holder");
+    EXPECT_EQ(owner->origin.block, source_block);
+    EXPECT_EQ(owner->origin.order_in_block, 5U);
+    EXPECT_EQ(find_exif_tag_in_ifd(destination, "ifd0", 0x013BU), nullptr);
+    EXPECT_EQ(find_exif_tag_in_ifd(destination, "ifd0", 0x8298U), nullptr);
+    EXPECT_EQ(find_exif_tag(destination, 0xA430U), nullptr);
+}
+
+
+TEST(ExrCaptureTransfer, PreservesExistingNativeDescriptionAndOwnerProvider)
+{
+    static constexpr std::string_view kRightsNamespace
+        = "http://ns.adobe.com/xap/1.0/rights/";
+    MetaStore source;
+    const BlockId source_block = source.add_block(BlockInfo {});
+    add_exr_text_attribute(&source, source_block, 0U, "comments",
+                           "EXR comments", 4U);
+    add_exr_text_attribute(&source, source_block, 0U, "owner", "EXR owner", 5U);
+    source.finalize();
+
+    MetaStore destination;
+    const BlockId destination_block = destination.add_block(BlockInfo {});
+    Entry description;
+    description.key   = make_exif_tag_key(destination.arena(), "ifd0", 0x010EU);
+    description.value = make_text(destination.arena(), "Native description",
+                                  TextEncoding::Utf8);
+    description.origin.block            = destination_block;
+    description.origin.wire_type.family = WireFamily::Tiff;
+    description.origin.wire_type.code   = 2U;
+    description.origin.wire_count       = 19U;
+    ASSERT_NE(destination.add_entry(description), kInvalidEntryId);
+    Entry owner;
+    owner.key   = make_xmp_property_key(destination.arena(), kRightsNamespace,
+                                        "Owner[1]");
+    owner.value = make_text(destination.arena(), "Provider owner",
+                            TextEncoding::Utf8);
+    owner.origin.block = destination_block;
+    ASSERT_NE(destination.add_entry(owner), kInvalidEntryId);
+
+    const ExrCaptureTransferResult result
+        = append_exr_capture_metadata(source, 0U, &destination);
+    ASSERT_TRUE(result.append_ok);
+    EXPECT_EQ(result.entries_added, 0U);
+    EXPECT_EQ(result.preserved_existing, 2U);
+    EXPECT_EQ(destination.entries().size(), 2U);
+    EXPECT_EQ(
+        std::string_view(
+            reinterpret_cast<const char*>(
+                destination.arena().span(description.value.data.span).data()),
+            description.value.count),
+        "Native description");
+    const Entry* preserved_owner
+        = find_xmp_property(destination, kRightsNamespace, "Owner[1]");
+    ASSERT_NE(preserved_owner, nullptr);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(
+                                   destination.arena()
+                                       .span(preserved_owner->value.data.span)
+                                       .data()),
+                               preserved_owner->value.count),
+              "Provider owner");
+}
+
+
+TEST(ExrCaptureTransfer, RejectsInvalidTypedAndAmbiguousEditorialStrings)
+{
+    {
+        MetaStore source;
+        const BlockId source_block           = source.add_block(BlockInfo {});
+        static constexpr char kInvalidUtf8[] = { static_cast<char>(0xffU) };
+        add_exr_text_attribute(&source, source_block, 0U, "comments",
+                               std::string_view(kInvalidUtf8,
+                                                sizeof(kInvalidUtf8)),
+                               0U);
+        Entry wrong_owner_type;
+        wrong_owner_type.key   = make_exr_attribute_key(source.arena(), 0U,
+                                                        "owner");
+        wrong_owner_type.value = make_text(source.arena(), "Owner",
+                                           TextEncoding::Utf8);
+        wrong_owner_type.origin.block            = source_block;
+        wrong_owner_type.origin.order_in_block   = 1U;
+        wrong_owner_type.origin.wire_type.family = WireFamily::Other;
+        wrong_owner_type.origin.wire_type.code   = 9U;
+        ASSERT_NE(source.add_entry(wrong_owner_type), kInvalidEntryId);
+        source.finalize();
+
+        MetaStore destination;
+        (void)destination.add_block(BlockInfo {});
+        const ExrCaptureTransferResult result
+            = append_exr_capture_metadata(source, 0U, &destination);
+        ASSERT_TRUE(result.append_ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.skipped_invalid_value, 1U);
+        EXPECT_EQ(result.skipped_unsupported_type, 1U);
+        EXPECT_TRUE(destination.entries().empty());
+    }
+
+    {
+        MetaStore source;
+        const BlockId source_block = source.add_block(BlockInfo {});
+        add_exr_text_attribute(&source, source_block, 0U, "comments", "one",
+                               0U);
+        add_exr_text_attribute(&source, source_block, 0U, "comments", "two",
+                               1U);
+        source.finalize();
+        MetaStore destination;
+        (void)destination.add_block(BlockInfo {});
+        const ExrCaptureTransferResult result
+            = append_exr_capture_metadata(source, 0U, &destination);
+        ASSERT_TRUE(result.append_ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.skipped_ambiguous, 1U);
+        EXPECT_TRUE(destination.entries().empty());
+    }
+
+    {
+        MetaStore source;
+        const BlockId source_block = source.add_block(BlockInfo {});
+        const std::string oversized(65537U, 'x');
+        add_exr_text_attribute(&source, source_block, 0U, "comments", oversized,
+                               0U);
+        source.finalize();
+        MetaStore destination;
+        (void)destination.add_block(BlockInfo {});
+        const ExrCaptureTransferResult result
+            = append_exr_capture_metadata(source, 0U, &destination);
+        ASSERT_TRUE(result.append_ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.skipped_unrepresentable, 1U);
+        EXPECT_TRUE(destination.entries().empty());
+    }
 }
 
 

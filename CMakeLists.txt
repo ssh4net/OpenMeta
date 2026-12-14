@@ -441,6 +441,7 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_snapshot_io.cc
   src/openmeta/metadata_store_validate.cc
   src/openmeta/metadata_transfer.cc
+  src/openmeta/psd_edit.cc
   src/openmeta/jpeg_photoshop_irb.cc
   src/openmeta/prepared_transfer_handoff.cc
   src/openmeta/metadata_patch.cc
@@ -1036,6 +1037,8 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_icc_removal_test.cc
     tests/exif_tag_names_test.cc
     tests/exr_adapter_test.cc
+    tests/psd_edit_test.cc
+    tests/psd_transfer_test.cc
     tests/exr_decode_test.cc
     tests/exif_tiff_patch_test.cc
     tests/metadata_patch_xmp_test.cc

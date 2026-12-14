@@ -1,5 +1,20 @@
 # OpenMeta Changes
 
+## 0.8.42 - 2026-12-14
+
+- Edit EXIF, XMP, IPTC-IIM and ICC image resources in existing PSD v1
+  documents. Preserve unrelated resources, layers, masks and composite data.
+- Map OpenEXR part 0 capture, location, comments and owner information to
+  portable metadata for photographic destinations. Fill missing Dublin Core
+  descriptions, creators and rights from unambiguous primary EXIF text.
+- Exclude source MIME type, TIFF directory pointers and related-image
+  metadata from rendered output. Respect explicit provider deletions when
+  preparing a filtered metadata store, including EXR coordinate pairs.
+- Preserve verified clean TIFF ICC profiles carried as BYTE or UNDEFINED
+  when preparing compatible PSD and JP2 edits.
+- Append the PSD target to the C++ and Python format lists. Keep ABI 4 and
+  existing wire versions.
+
 ## 0.8.41 - 2026-12-12
 
 - Preserve the existing DNG's RAW storage, camera identity, calibration,

@@ -14936,6 +14936,95 @@ namespace {
         return !w->limit_hit;
     }
 
+    // Fill unclaimed Dublin Core properties only after all explicit XMP and
+    // IPTC providers have run. Never replace a localized description, append
+    // a second creator, or revive an explicitly deleted provider.
+    static void collect_exif_editorial_fallbacks(
+        const ByteArena& arena, std::span<const Entry> entries,
+        const PortablePropertyClaimMap& claims,
+        std::vector<PortableIndexedProperty>* indexed,
+        std::vector<PortableLangAltProperty>* lang_alt) noexcept
+    {
+        struct Field final {
+            uint16_t tag;
+            uint16_t dataset;
+            std::string_view name;
+            const MetaValue* value = nullptr;
+            bool blocked           = false;
+        };
+        std::array<Field, 3> fields = { {
+            { 0x010EU, 120U, "description" },
+            { 0x013BU, 80U, "creator" },
+            { 0x8298U, 116U, "rights" },
+        } };
+        for (const Entry& e : entries) {
+            if (any(e.flags, EntryFlags::Deleted)) {
+                if (!any(e.flags, EntryFlags::Dirty)) {
+                    continue;
+                }
+                if (e.key.kind == MetaKeyKind::XmpProperty
+                    && arena_string(arena, e.key.data.xmp_property.schema_ns)
+                           == kXmpNsDc) {
+                    const std::string_view path
+                        = arena_string(arena,
+                                       e.key.data.xmp_property.property_path);
+                    const std::string_view root
+                        = path.substr(0U, path.find_first_of("[/"));
+                    for (Field& field : fields) {
+                        if (root == field.name) {
+                            field.blocked = true;
+                        }
+                    }
+                } else if (e.key.kind == MetaKeyKind::IptcDataset
+                           && e.key.data.iptc_dataset.record == 2U) {
+                    for (Field& field : fields) {
+                        if (e.key.data.iptc_dataset.dataset == field.dataset) {
+                            field.blocked = true;
+                        }
+                    }
+                }
+                continue;
+            }
+            if (e.key.kind != MetaKeyKind::ExifTag) {
+                continue;
+            }
+            for (Field& field : fields) {
+                if (e.key.data.exif_tag.tag != field.tag
+                    || arena_string(arena, e.key.data.exif_tag.ifd) != "ifd0") {
+                    continue;
+                }
+                std::string_view text;
+                if (field.value
+                    || any(e.flags,
+                           EntryFlags::Truncated | EntryFlags::Unreadable)
+                    || !detail::exif_text_view(arena, e.value, true, &text)
+                    || text.find_first_not_of(" \t\r\n")
+                           == std::string_view::npos) {
+                    field.blocked = true;
+                } else {
+                    field.value = &e.value;
+                }
+            }
+        }
+        for (const Field& field : fields) {
+            if (!field.value || field.blocked
+                || claims.contains(PortablePropertyKey { "dc", field.name })) {
+                continue;
+            }
+            if (field.name == "creator") {
+                indexed->push_back({ "dc", field.name, 1U, 0U, field.value,
+                                     PortableIndexedProperty::Container::Seq });
+            } else {
+                PortableLangAltProperty item;
+                item.prefix = "dc";
+                item.base   = field.name;
+                item.lang   = "x-default";
+                item.value  = field.value;
+                lang_alt->push_back(item);
+            }
+        }
+    }
+
 }  // namespace
 
 
@@ -15479,6 +15568,11 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
             &indexed_structured_nested_indexed, &indexed_structured_deep_nested,
             &indexed_structured_indexed_nested, &indexed_structured_indexed,
             &emitted, &iptc_order);
+    }
+
+    if (options.include_exif && !w.limit_hit) {
+        collect_exif_editorial_fallbacks(arena, es, claims, &indexed,
+                                         &lang_alt);
     }
 
     // Structural leaves are outside the scalar patch contract.

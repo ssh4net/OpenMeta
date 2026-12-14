@@ -24,6 +24,7 @@ static bool
 is_primary_still_transfer_target(TransferTargetFormat format) noexcept
 {
     return format == TransferTargetFormat::Jpeg || is_tiff_family(format)
+           || format == TransferTargetFormat::Psd
            || format == TransferTargetFormat::Png
            || format == TransferTargetFormat::Webp
            || format == TransferTargetFormat::Jp2
@@ -34,6 +35,7 @@ static bool
 has_native_iptc_carrier(TransferTargetFormat format) noexcept
 {
     return format == TransferTargetFormat::Jpeg || is_tiff_family(format)
+           || format == TransferTargetFormat::Psd
            || format == TransferTargetFormat::Jp2;
 }
 
@@ -142,7 +144,8 @@ set_photoshop_irb_capability(MetadataCapability* cap) noexcept
     if (!cap) {
         return;
     }
-    if (cap->format == TransferTargetFormat::Jpeg || is_tiff_family(cap->format)) {
+    if (cap->format == TransferTargetFormat::Jpeg || is_tiff_family(cap->format)
+        || cap->format == TransferTargetFormat::Psd) {
         cap->read              = MetadataCapabilitySupport::Bounded;
         cap->structured_decode = MetadataCapabilitySupport::Bounded;
         cap->transfer_prepare  = MetadataCapabilitySupport::Bounded;
@@ -280,6 +283,10 @@ metadata_capability(TransferTargetFormat format,
         break;
     }
 
+    if (format == TransferTargetFormat::Psd
+        && cap.target_edit == MetadataCapabilitySupport::Supported) {
+        cap.target_edit = MetadataCapabilitySupport::Bounded;
+    }
     return cap;
 }
 

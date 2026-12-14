@@ -55,7 +55,7 @@ Managed XMP writeback has three modes:
   and sidecar output.
 
 Destination embedded-XMP stripping is supported only for sidecar-only
-writeback on JPEG, TIFF/DNG, PNG, WebP, JP2, JXL, and bounded BMFF targets.
+writeback on JPEG, TIFF/DNG, PSD, PNG, WebP, JP2, JXL, and bounded BMFF targets.
 Destination sidecar cleanup is supported only for embedded writeback.
 
 Image-dependent metadata is target-owned. When source and target images may
@@ -218,6 +218,7 @@ stage or validate the host's descriptor against a codestream.
 | `JP2` | top-level `Exif`, top-level XMP `xml` box, `jp2h/colr` ICC | Replace matching top-level metadata boxes; rewrite `jp2h` only to replace/insert `colr`; preserve unrelated boxes and unrelated `jp2h` children | Does not synthesize `jp2h`; requires one existing `jp2h` for ICC |
 | `JXL` | top-level `Exif`, XMP `xml` box, `jumb`, `c2pa` | Replace matching top-level boxes; preserve signature and non-managed boxes; classify `jumb` as generic JUMBF or C2PA | ICC is encoder handoff only; file edit emits uncompressed prepared metadata boxes |
 | `HEIF` / `AVIF` / `CR3` | BMFF metadata items (`Exif`, XMP `mime`, JUMBF/C2PA), bounded `colr/prof` ICC properties, plus OpenMeta-authored metadata-only `meta` boxes | Preserve non-`meta` top-level boxes; replace prior OpenMeta-authored metadata `meta`; merge/replace/strip item metadata in parseable foreign top-level `meta` graphs by extending `iinf`/`iloc`/`idat`/`iref`; remap unambiguous managed item replacements across `iref`/version-0 `grpl`/`ipma`; consolidate multiple valid `ipma` tables; replace prior ICC `colr` properties and remap `iprp`/`ipco`/`ipma` for bounded ICC | Does not rewrite arbitrary BMFF scene/property graphs |
+| `PSD` | EXIF, XMP, IIM and ICC image resources | Preserve unselected resources and all bytes after the resource section | Existing PSD v1 only |
 | `EXR` | safe string header attributes through the EXR transfer emitter or adapter batch | No file rewrite contract today; host applies prepared attributes through its own EXR writer | Attribute-emitter target, not a file edit path |
 
 When any decoded IPTC dataset is dirty, JPEG APP13 and TIFF tag 33723 payloads
@@ -501,6 +502,40 @@ top-level `meta` item graphs that satisfy the same bounded primary-item
 contract. Foreign graphs without `pitm`, with unsupported `iloc`, with multiple
 competing item tables, or otherwise outside that bounded shape are reported as
 unsupported instead of being guessed.
+
+## Photoshop PSD v1
+
+Use `TransferTargetFormat::Psd` with a backing document and the file,
+snapshot or prepared edit path. Supply the actual stored dimensions, channel
+count, depth and sample format when known. File and snapshot execution
+validate these facts before the edit. For a manually prepared bundle, call
+`validate_transfer_target_image_spec_for_edit` with the target bytes
+and the same specification before execution. A plan reports the final size.
+Fresh emission, compiled emit plans and PSB files are outside this path.
+
+The bounded profile covers grayscale and RGB at 8 or 16 bits per channel
+(unsigned) and 32 bits per channel (float), with at most one extra channel.
+The writer checks resource framing, the extent of the layer and mask section
+and composite framing. It checks raw image extents and RLE row lengths.
+ZIP and ZIP prediction data are opaque and must be nonempty. It copies the
+layer and mask section and composite bytes unchanged. TIFF compression, planar configuration, photometric,
+orientation and EXIF color-space claims are unsupported.
+
+| Resource | Prepared block | Explicit removal |
+| --- | --- | --- |
+| EXIF `0x0422` | `Exif`, `psd:exif`, bare TIFF | Empty `Exif` block on `psd:remove-exif` |
+| XMP `0x0424` | `Xmp`, `psd:xmp` | `strip_existing_xmp` on the execution options |
+| IPTC-IIM `0x0404` | `IptcIim`, `psd:iptc` | `remove_existing_iptc` on the bundle |
+| ICC `0x040F` | `Icc`, `psd:icc` | `remove_existing_icc` on the bundle |
+
+A replacement affects the whole resource. Replacing and removing the same
+resource in one edit is invalid. EXIF edits clear the alternate EXIF
+resource, IIM edits clear the old IPTC digest and ICC replacements clear
+the untagged-profile flag. Other resources retain their names, order, payloads
+and padding. Use rendered transfer to retain the document profile. To
+replace it, the host selects a compatible output profile and permits ICC
+transfer. The writer checks the declared profile size, signature and color
+model. The host owns the color conversion and the meaning of the new profile.
 
 ## EXR
 

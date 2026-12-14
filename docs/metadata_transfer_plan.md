@@ -4,6 +4,21 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## Existing PSD edits and portable capture transfer (0.8.42)
+
+The PSD v1 destination accepts EXIF, XMP, IIM and ICC edits through the
+[existing-document writer](writer_target_contract.md#photoshop-psd-v1).
+Host-supplied raster facts must agree with the backing document. Rendered
+exports keep destination color and omit the source MIME type, TIFF
+directory offsets, interoperability directory and related-image claims.
+
+JPEG, TIFF, PNG, WebP, JP2/JPH, JPEG XL, HEIC, AVIF and PSD preparation
+can use [part 0 EXR metadata](sphinx/exr_metadata_contract.rst).
+Portable XMP can fill missing description, creator and rights from primary
+EXIF. Explicit XMP and mapped IPTC take priority. The
+[pair matrix](design/metadata_transfer_pair_spec.md#current-pair-coverage)
+separates direct file evidence from estimates based on other routes.
+
 ## RAW DNG edits and EXR/PSD source transfer (0.8.41)
 
 Existing RAW DNG edits retain the backing mosaic or linear plane and its
@@ -239,7 +254,7 @@ The first public write-side sync controls are also in place:
   existing preservation policies
 
 Logical metadata edits are covered through preparation and typed backend
-execution for every public target: JPEG, TIFF/DNG, JXL, WebP, PNG, JP2, HEIF,
+execution for JPEG, TIFF/DNG, JXL, WebP, PNG, JP2, HEIF,
 AVIF, CR3, and EXR. The regression verifies an edited safe camera descriptor
 reaches every target, while title, creator, and keyword edits reach every
 XMP-capable target and replaced or removed values are not serialized again.
@@ -260,6 +275,7 @@ XMP-capable targets.
 | JP2 | Bounded but real | Prepared bundle, compiled emit, bounded box rewrite/edit, file-helper roundtrip | `jp2h` synthesis is still out of scope |
 | JXL | Bounded but real | Prepared bundle, compiled emit, bounded box rewrite/edit, file-helper roundtrip | Still narrower than JPEG/TIFF |
 | HEIF / AVIF / CR3 | Bounded but real | Prepared bundle, compiled emit, direct prepared item/property payload byte-writer handoff, OpenMeta-managed BMFF item/property edit, constrained foreign-`meta` item merge/replacement/strip, compact `iloc` field normalization, managed item-ID remapping across `iref`/version-0 `grpl`/`ipma`, deterministic multi-`ipma` consolidation, plus bounded ICC property merge, file-helper roundtrip | Direct payload output is a host handoff rather than a standalone BMFF file; arbitrary foreign `meta` scene/property-graph rewrite is still unsupported |
+| PSD | Bounded document edit | Prepare and edit EXIF, XMP, IPTC-IIM and ICC image resources in an existing PSD v1 | No fresh document creation, PSB or layer edits |
 | EXR | Stable bounded host target | Prepared bundle, compiled emit, direct backend attribute emit, prepared-bundle to `ExrAdapterBatch` bridge, CLI/Python transfer surface | Host-emission only for the current roadmap; no OpenMeta file rewrite/edit path |
 
 ## What Is Already Implemented

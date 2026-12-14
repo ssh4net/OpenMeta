@@ -11337,4 +11337,54 @@ TEST(XmpDump, PortableExistingLanguageAlternativesKeepFirstMergedValue)
     EXPECT_EQ(count_substring(packet, "xml:lang=\"x-default\""), 3U);
     EXPECT_EQ(count_substring(packet, "xml:lang=\"fr-FR\""), 3U);
 }
+
+TEST(XmpDump, PortableEditorialFallbackRespectsProvidersAndDeletions)
+{
+    for (bool providers : { false, true }) {
+        MetaStore store;
+        Entry entry;
+        entry.origin.block = store.add_block(BlockInfo {});
+        entry.key          = make_exif_tag_key(store.arena(), "ifd0", 0x013BU);
+        entry.value = make_text(store.arena(), "Author", TextEncoding::Ascii);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+        entry.key   = make_exif_tag_key(store.arena(), "ifd0", 0x8298U);
+        entry.value = make_text(store.arena(), "Rights", TextEncoding::Ascii);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+        entry.key   = make_exif_tag_key(store.arena(), "ifd0", 0x010EU);
+        entry.value = make_text(store.arena(), "Description",
+                                TextEncoding::Ascii);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+        if (providers) {
+            entry.key   = make_iptc_dataset_key(2U, 80U);
+            entry.value = make_text(store.arena(), "Preferred",
+                                    TextEncoding::Utf8);
+            ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+            entry.key   = make_xmp_property_key(store.arena(),
+                                                "http://purl.org/dc/elements/1.1/",
+                                                "description[@xml:lang=fr-FR]");
+            entry.value = make_text(store.arena(), "Texte", TextEncoding::Utf8);
+            ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+            entry.key = make_xmp_property_key(
+                store.arena(), "http://purl.org/dc/elements/1.1/", "rights");
+            entry.flags = EntryFlags::Dirty | EntryFlags::Deleted;
+            ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+        }
+        store.finalize();
+        std::vector<std::byte> output;
+        XmpSidecarRequest request;
+        request.format               = XmpSidecarFormat::Portable;
+        request.include_existing_xmp = true;
+        ASSERT_EQ(dump_xmp_sidecar(store, &output, request).status,
+                  XmpDumpStatus::Ok);
+        const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                                   output.size());
+        EXPECT_EQ(count_substring(xml, "<dc:creator>"), 1U);
+        EXPECT_EQ(count_substring(xml, "<dc:description>"), 1U);
+        EXPECT_EQ(count_substring(xml, "<dc:rights>"), providers ? 0U : 1U);
+        EXPECT_EQ(count_substring(xml, ">Author<"), providers ? 1U : 2U);
+        EXPECT_EQ(count_substring(xml, ">Description<"), providers ? 1U : 2U);
+        EXPECT_EQ(count_substring(xml, ">Preferred<"), providers ? 1U : 0U);
+        EXPECT_EQ(count_substring(xml, ">Texte<"), providers ? 1U : 0U);
+    }
+}
 }  // namespace openmeta

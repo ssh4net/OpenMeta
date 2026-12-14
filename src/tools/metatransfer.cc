@@ -111,7 +111,7 @@ namespace {
             "  --xmp-destination-embedded <preserve_existing|strip_existing>\n"
             "                         Keep or remove destination embedded XMP during sidecar writeback;\n"
             "                         strip_existing is currently supported only for JPEG,\n"
-            "                         TIFF, PNG, WebP, JP2, and JXL sidecar-only writeback\n"
+            "                         TIFF, PSD, PNG, WebP, JP2, and JXL sidecar-only writeback\n"
             "  --xmp-destination-sidecar <preserve_existing|strip_existing>\n"
             "                         Keep or remove an existing sibling .xmp sidecar when\n"
             "                         writeback stays embedded-only\n"
@@ -203,6 +203,8 @@ namespace {
             "  --target-exif-color-space N\n"
             "                         Host-supplied EXIF ColorSpace value\n"
             "  --target-exr           Target EXR metadata transfer\n"
+            "  --target-psd           Edit an existing PSD v1 document (use --source-meta for a donor)\n"
+            "  --psd-remove <name>    Remove exif, xmp, iptc or icc resource (repeatable)\n"
             "  --target-png           Target PNG metadata transfer\n"
             "  --target-jp2           Target JP2 metadata transfer\n"
             "  --target-jxl           Target JPEG XL metadata emit summary\n"
@@ -925,6 +927,7 @@ namespace {
         case TransferTargetFormat::Cr3: return "cr3";
         case TransferTargetFormat::Exr: return "exr";
         case TransferTargetFormat::Png: return "png";
+        case TransferTargetFormat::Psd: return "psd";
         case TransferTargetFormat::Jp2: return "jp2";
         }
         return "unknown";
@@ -1932,6 +1935,11 @@ main(int argc, char** argv)
     std::string target_tiff_path;
     std::string target_dng_path;
     bool target_exr  = false;
+    bool target_psd                  = false;
+    bool psd_remove_exif             = false;
+    bool psd_remove_xmp              = false;
+    bool psd_remove_iptc             = false;
+    bool psd_remove_icc              = false;
     bool target_png  = false;
     bool target_jp2  = false;
     bool target_jxl  = false;
@@ -2491,6 +2499,27 @@ main(int argc, char** argv)
             target_exr = true;
             continue;
         }
+        if (std::strcmp(arg, "--target-psd") == 0) {
+            target_psd = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--psd-remove") == 0 && i + 1 < argc) {
+            const std::string_view name = argv[++i];
+            if (name == "exif") {
+                psd_remove_exif = true;
+            } else if (name == "xmp") {
+                psd_remove_xmp = true;
+            } else if (name == "iptc") {
+                psd_remove_iptc = true;
+            } else if (name == "icc") {
+                psd_remove_icc = true;
+            } else {
+                std::fprintf(stderr,
+                             "--psd-remove expects exif, xmp, iptc or icc\n");
+                return 2;
+            }
+            continue;
+        }
         if (std::strcmp(arg, "--target-png") == 0) {
             target_png = true;
             continue;
@@ -2932,6 +2961,7 @@ main(int argc, char** argv)
           + static_cast<uint32_t>(!target_tiff_path.empty())
           + static_cast<uint32_t>(!target_dng_path.empty())
           + static_cast<uint32_t>(target_exr)
+          + static_cast<uint32_t>(target_psd)
           + static_cast<uint32_t>(target_png)
           + static_cast<uint32_t>(target_jp2)
           + static_cast<uint32_t>(target_jxl)
@@ -3459,10 +3489,36 @@ main(int argc, char** argv)
     if (target_count > 1U) {
         std::fprintf(
             stderr,
-            "--target-jpeg, --target-tiff, --target-dng, --target-exr, --target-png, --target-jp2, --target-jxl, --target-webp, --target-heif, --target-avif, and --target-cr3 are mutually exclusive\n");
+            "--target-jpeg, --target-tiff, --target-dng, --target-exr, --target-psd, --target-png, --target-jp2, --target-jxl, --target-webp, --target-heif, --target-avif, and --target-cr3 are mutually exclusive\n");
         return 2;
     }
-    if (target_exr) {
+    const bool psd_removal = psd_remove_exif || psd_remove_xmp
+                             || psd_remove_iptc || psd_remove_icc;
+    if (psd_removal && !target_psd) {
+        std::fprintf(stderr, "--psd-remove requires --target-psd\n");
+        return 2;
+    }
+    if (target_psd) {
+        options.prepare.target_format = TransferTargetFormat::Psd;
+        // A removal without a donor must leave all other resources byte-exact.
+        if (psd_removal && source_meta_path.empty()) {
+            options.prepare.include_exif_app1  = false;
+            options.prepare.include_xmp_app1   = false;
+            options.prepare.include_iptc_app13 = false;
+            options.prepare.include_icc_app2   = false;
+        } else {
+            if (psd_remove_exif) {
+                options.prepare.include_exif_app1 = false;
+            }
+            if (psd_remove_xmp) {
+                options.prepare.include_xmp_app1 = false;
+            }
+            if (psd_remove_iptc) {
+                options.prepare.include_iptc_app13 = false;
+            }
+        }
+        options.prepare.remove_existing_icc = psd_remove_icc;
+    } else if (target_exr) {
         options.prepare.target_format = TransferTargetFormat::Exr;
     } else if (target_png) {
         options.prepare.target_format = TransferTargetFormat::Png;
@@ -3504,19 +3560,21 @@ main(int argc, char** argv)
                      "requires --output\n");
         return 2;
     }
-    if (xmp_destination_embedded_mode == XmpDestinationEmbeddedMode::StripExisting
+    if (xmp_destination_embedded_mode
+            == XmpDestinationEmbeddedMode::StripExisting
         && (xmp_writeback_mode != XmpWritebackMode::SidecarOnly
             || (options.prepare.target_format != TransferTargetFormat::Jpeg
-                && !target_format_is_tiff_family(
-                    options.prepare.target_format)
+                && !target_format_is_tiff_family(options.prepare.target_format)
+                && options.prepare.target_format != TransferTargetFormat::Psd
                 && options.prepare.target_format != TransferTargetFormat::Png
                 && options.prepare.target_format != TransferTargetFormat::Webp
                 && options.prepare.target_format != TransferTargetFormat::Jp2
-                && options.prepare.target_format != TransferTargetFormat::Jxl))) {
+                && options.prepare.target_format
+                       != TransferTargetFormat::Jxl))) {
         std::fprintf(
             stderr,
             "--xmp-destination-embedded strip_existing is currently "
-            "supported only for --target-jpeg, --target-tiff, --target-dng, --target-png, "
+            "supported only for --target-jpeg, --target-tiff, --target-dng, --target-psd, --target-png, "
             "--target-webp, --target-jp2, and --target-jxl with "
             "--xmp-writeback sidecar\n");
         return 2;
@@ -3568,7 +3626,8 @@ main(int argc, char** argv)
     if (c2pa_stage_requested) {
         options.prepare.profile.c2pa = TransferPolicyAction::Rewrite;
     }
-    if (target_format_is_tiff_family(options.prepare.target_format)
+    if ((target_psd
+         || target_format_is_tiff_family(options.prepare.target_format))
         && (edit_plan_opts.mode != JpegEditMode::Auto
             || edit_plan_opts.require_in_place)) {
         std::fprintf(
@@ -3660,10 +3719,11 @@ main(int argc, char** argv)
                   && (image_spec.has_orientation
                       || image_spec.has_exif_color_space));
         const bool preflight_edit_target
-            = has_raster_claim
-              && (need_jpeg_edit || need_png_edit || need_webp_edit
-                  || need_jp2_edit || need_jxl_edit || need_bmff_still_raster
-                  || need_tiff_edit);
+            = target_psd
+              || (has_raster_claim
+                  && (need_jpeg_edit || need_png_edit || need_webp_edit
+                      || need_jp2_edit || need_jxl_edit
+                      || need_bmff_still_raster || need_tiff_edit));
         MappedFile mapped_edit_file;
         if (preflight_edit_target) {
             const MappedFileStatus map_status
@@ -3714,9 +3774,9 @@ main(int argc, char** argv)
         }
         if (xmp_include_existing_destination_embedded) {
             const bool destination_embedded_edit_context
-                = need_jpeg_edit || need_tiff_edit || need_webp_edit
-                  || need_png_edit || need_jp2_edit || need_jxl_edit
-                  || need_bmff_edit;
+                = target_psd || need_jpeg_edit || need_tiff_edit
+                  || need_webp_edit || need_png_edit || need_jp2_edit
+                  || need_jxl_edit || need_bmff_edit;
             options.xmp_existing_destination_embedded_mode
                 = XmpExistingDestinationEmbeddedMode::MergeIfPresent;
             options.xmp_existing_destination_embedded_precedence
@@ -3739,6 +3799,15 @@ main(int argc, char** argv)
         }
         PrepareTransferFileResult prepared
             = prepare_metadata_for_target_file(source_path.c_str(), options);
+        if (psd_remove_exif) {
+            PreparedTransferBlock removal;
+            removal.kind  = TransferBlockKind::Exif;
+            removal.route = "psd:remove-exif";
+            prepared.bundle.blocks.push_back(std::move(removal));
+        }
+        if (psd_remove_iptc) {
+            prepared.bundle.remove_existing_iptc = true;
+        }
         EmitTransferResult append_jumbf_result;
         EmitTransferResult c2pa_stage_result;
         ValidatePreparedC2paSignResult c2pa_stage_validation;
@@ -4154,17 +4223,18 @@ main(int argc, char** argv)
             = xmp_destination_embedded_mode
               == XmpDestinationEmbeddedMode::StripExisting;
         exec_options.strip_existing_xmp
-            = xmp_destination_embedded_mode
-              == XmpDestinationEmbeddedMode::StripExisting;
+            = psd_remove_xmp
+              || xmp_destination_embedded_mode
+                     == XmpDestinationEmbeddedMode::StripExisting;
         if (xmp_destination_embedded_mode
                 == XmpDestinationEmbeddedMode::StripExisting
             && xmp_writeback_mode == XmpWritebackMode::SidecarOnly) {
             exec_options.jpeg_edit.strip_existing_xmp = true;
         }
-        exec_options.edit_requested      = need_jpeg_edit || need_tiff_edit
-                                      || need_webp_edit || need_png_edit
-                                      || need_jp2_edit || need_jxl_edit
-                                      || need_bmff_edit;
+        exec_options.edit_requested = target_psd || need_jpeg_edit
+                                      || need_tiff_edit || need_webp_edit
+                                      || need_png_edit || need_jp2_edit
+                                      || need_jxl_edit || need_bmff_edit;
         exec_options.edit_apply = !dry_run && !output_path.empty();
         if (use_output_writer) {
             exec_options.edit_output_writer = &output_writer;
@@ -5288,20 +5358,24 @@ main(int argc, char** argv)
             continue;
         }
 
-        if (prepared.bundle.target_format == TransferTargetFormat::Png) {
+        if (prepared.bundle.target_format == TransferTargetFormat::Png
+            || target_psd) {
+            const char* edit_name  = target_psd ? "psd_edit" : "png_edit";
+            const char* apply_name = target_psd ? "psd_edit_apply"
+                                                : "png_edit_apply";
             if (exec.edit_requested) {
                 if (exec.edit_plan_status == TransferStatus::Ok) {
                     std::printf(
-                        "  png_edit: status=%s input=%llu output=%llu\n",
+                        "  %s: status=%s input=%llu output=%llu\n", edit_name,
                         transfer_status_name(exec.edit_plan_status),
                         static_cast<unsigned long long>(exec.edit_input_size),
                         static_cast<unsigned long long>(exec.edit_output_size));
                 } else {
-                    std::printf("  png_edit: status=%s\n",
+                    std::printf("  %s: status=%s\n", edit_name,
                                 transfer_status_name(exec.edit_plan_status));
                 }
                 if (!exec.edit_plan_message.empty()) {
-                    std::printf("  png_edit_message=%s\n",
+                    std::printf("  %s_message=%s\n", edit_name,
                                 exec.edit_plan_message.c_str());
                 }
                 if (exec.edit_plan_status != TransferStatus::Ok) {
@@ -5311,21 +5385,21 @@ main(int argc, char** argv)
 
             if (!output_path.empty()) {
                 if (!force && output_exists) {
-                    std::fprintf(stderr,
-                                 "  png_edit_apply: exists: %s (use --force)\n",
-                                 display_output.c_str());
+                    std::fprintf(stderr, "  %s: exists: %s (use --force)\n",
+                                 apply_name, display_output.c_str());
                     any_failed = true;
                     continue;
                 }
                 if (!dry_run) {
                     std::printf(
-                        "  png_edit_apply: status=%s code=%s emitted=%u skipped=%u errors=%u\n",
+                        "  %s: status=%s code=%s emitted=%u skipped=%u errors=%u\n",
+                        apply_name,
                         transfer_status_name(exec.edit_apply.status),
                         emit_transfer_code_name(exec.edit_apply.code),
                         exec.edit_apply.emitted, exec.edit_apply.skipped,
                         exec.edit_apply.errors);
                     if (!exec.edit_apply.message.empty()) {
-                        std::printf("  png_edit_apply_message=%s\n",
+                        std::printf("  %s_message=%s\n", apply_name,
                                     exec.edit_apply.message.c_str());
                     }
                     if (exec.edit_apply.status != TransferStatus::Ok) {
@@ -5334,9 +5408,8 @@ main(int argc, char** argv)
                     }
                     if (use_output_writer
                         && output_writer.finish() != TransferStatus::Ok) {
-                        std::fprintf(stderr,
-                                     "  png_edit_apply: write_failed: %s\n",
-                                     display_output.c_str());
+                        std::fprintf(stderr, "  %s: write_failed: %s\n",
+                                     apply_name, display_output.c_str());
                         any_failed = true;
                         continue;
                     }
@@ -5349,11 +5422,9 @@ main(int argc, char** argv)
                             xmp_sidecar_cleanup_message,
                             xmp_sidecar_cleanup_path);
                     if (!persist_cli_edit_output_via_core(
-                            "png_edit_apply", output_path, force,
-                            use_output_writer,
-                            use_output_writer
-                                ? output_writer.bytes_written()
-                                : uint64_t{0},
+                            apply_name, output_path, force, use_output_writer,
+                            use_output_writer ? output_writer.bytes_written()
+                                              : uint64_t { 0 },
                             prepared, exec, file_state)) {
                         any_failed = true;
                         continue;

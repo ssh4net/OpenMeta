@@ -62,6 +62,8 @@ enum class TransferTargetFormat : uint8_t {
     Png,
     Jp2,
     Dng,
+    /// Existing PSD v1 document image resources. No fresh pixel encoder.
+    Psd,
 };
 
 /// Public DNG target contract for metadata-only transfer workflows.
@@ -692,6 +694,11 @@ struct PreparedTransferBlock final {
     TransferBlockKind kind = TransferBlockKind::Other;
     uint32_t order         = 0;
     /// Route token for backend dispatch, for example: `jpeg:app1-exif`.
+    /// PSD edits use psd:exif (bare TIFF), psd:xmp, psd:iptc and psd:icc.
+    /// An Exif block with route psd:remove-exif and no payload explicitly
+    /// removes the document EXIF resource. Unspecified resources are retained.
+    /// Use strip_existing_xmp, remove_existing_iptc and remove_existing_icc
+    /// for the other three resource removals.
     std::string route;
     /// Optional 4CC when route is box-based (`Exif`, `xml `, `jumb`...).
     std::array<char, 4> box_type = { '\0', '\0', '\0', '\0' };
@@ -764,7 +771,7 @@ struct PreparedTransferBundle final {
     /// adapter views reject it because they cannot express destination state.
     /// With no merge intent, GPS payloads retain whole-IFD replacement behavior.
     bool tiff_merge_existing_gps = false;
-    /// Remove the managed IPTC carrier (JPEG APP13 0x0404 resources or TIFF/
+    /// Remove the managed IPTC carrier (JPEG APP13 or PSD 0x0404, or TIFF/
     /// DNG tag 33723) during an edit. Preparation derives this only when IPTC
     /// output is enabled, no active native IPTC datasets remain, and at least
     /// one native IPTC dataset is marked Dirty|Deleted. It is mutually
@@ -774,7 +781,7 @@ struct PreparedTransferBundle final {
     std::vector<TimePatchSlot> time_patch_map;
     std::vector<std::byte> generated_xmp_sidecar;
     /// Remove the primary ICC carrier (JPEG leading ICC_PROFILE APP2 chain,
-    /// TIFF/DNG IFD0 tag 34675, PNG iCCP, WebP ICCP, JP2/JPH jp2h/colr
+    /// TIFF/DNG IFD0 tag 34675, PSD 0x040F, PNG iCCP, WebP ICCP, JP2/JPH jp2h/colr
     /// methods 2 and 3, or a primary HEIF/AVIF item prof/rICC colr property)
     /// during an edit. JP2/JPH removal requires another colr box to remain.
     /// This is explicit whole-carrier intent; preparation does not infer it
@@ -962,6 +969,8 @@ struct TransferTargetImageSpec final {
  * and unsigned integer sample representation from SOF. TIFF checks the
  * primary IFD dimensions, sample count and layout, bits and format per sample,
  * photometric interpretation, planar configuration, and compression.
+ * PSD v1 checks document dimensions, depth, channel count and sample
+ * representation. TIFF-specific layout claims are unsupported.
  * PNG and WebP check still-image dimensions, stored sample count, unsigned
  * sample format, and bit depth. PNG palette indices count as one sample;
  * transparency outside the raster samples does not change that count. WebP
@@ -1024,7 +1033,7 @@ struct PrepareTransferRequest final {
     bool xmp_exiftool_gpsdatetime_alias   = false;
     /// Shared bounds for selected explicit custom-XMP structures.
     XmpStructureLimits xmp_structures;
-    /// Explicitly remove the primary ICC carrier on JPEG, TIFF/DNG, PNG, WebP,
+    /// Explicitly remove the primary ICC carrier on JPEG, TIFF/DNG, PSD, PNG, WebP,
     /// JP2/JPH, HEIF, or AVIF.
     /// This suppresses source ICC output even when include_icc_app2 is true.
     bool remove_existing_icc = false;
