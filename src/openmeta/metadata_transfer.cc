@@ -2,12 +2,14 @@
 
 #include "bmff_fields_decode_internal.h"
 #include "bmff_raster_codec_internal.h"
+#include "bmp_edit_internal.h"
 #include "crt_file_compat.h"
 #include "exr_capture_transfer_internal.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
+#include "netpbm_transfer_internal.h"
 #include "psd_edit_internal.h"
 
 #include "openmeta/metadata_transfer.h"
@@ -76,6 +78,8 @@
 #    include <sys/types.h>
 #    include <unistd.h>
 #endif
+
+#include "file_identity_internal.h"
 
 #if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
 #    include <zlib.h>
@@ -1457,6 +1461,7 @@ namespace {
         return target == TransferTargetFormat::Jpeg
                || transfer_target_is_tiff_family(target)
                || target == TransferTargetFormat::Psd
+               || target == TransferTargetFormat::Bmp
                || target == TransferTargetFormat::Png
                || target == TransferTargetFormat::Webp
                || target == TransferTargetFormat::Jp2
@@ -10906,13 +10911,44 @@ namespace {
         return true;
     }
 
+    static bool uses_portable_image_sidecar(TransferTargetFormat format) noexcept
+    {
+        return format == TransferTargetFormat::Bmp
+               || format == TransferTargetFormat::Netpbm;
+    }
+
+    static bool
+    validate_transfer_target_image_spec(const TransferTargetImageSpec& spec,
+                                        std::string* out_error) noexcept;
+
+    static TransferStatus inspect_portable_image_target(
+        TransferTargetFormat format, std::span<const std::byte> input,
+        const TransferTargetImageSpec& expected, std::string* message,
+        TransferTargetImageSpec* actual = nullptr) noexcept
+    {
+        std::string shape;
+        if (!validate_transfer_target_image_spec(expected, &shape)) {
+            if (message) {
+                *message = std::move(shape);
+            }
+            return TransferStatus::InvalidArgument;
+        }
+        if (format == TransferTargetFormat::Bmp) {
+            return bmp_edit_internal::validate(input, expected, message,
+                                               actual);
+        }
+        return netpbm_transfer_internal::validate(input, expected, message,
+                                                  actual);
+    }
+
     static bool encoded_target_spec_has_raster_facts(
         TransferTargetFormat target,
         const TransferTargetImageSpec& spec) noexcept
     {
         const bool bmff_still = target == TransferTargetFormat::Heif
                                 || target == TransferTargetFormat::Avif;
-        if (target == TransferTargetFormat::Psd) {
+        if (target == TransferTargetFormat::Psd
+            || uses_portable_image_sidecar(target)) {
             return true;
         }
         if ((target == TransferTargetFormat::Jxl || bmff_still)
@@ -11012,6 +11048,10 @@ namespace {
     {
         if (target == TransferTargetFormat::Psd) {
             return psd_edit_internal::validate(input, spec, out_message);
+        }
+        if (uses_portable_image_sidecar(target)) {
+            return inspect_portable_image_target(target, input, spec,
+                                                 out_message);
         }
         if (!encoded_target_spec_has_raster_facts(target, spec)) {
             return TransferStatus::Ok;
@@ -11879,6 +11919,11 @@ namespace {
         return out;
     }
 
+    static bool is_nested_portable_metadata_carrier(uint16_t tag) noexcept
+    {
+        return tag == 700U || tag == 33723U || tag == 34377U;
+    }
+
     static bool is_exif_image_dependent_transfer_tag(std::string_view ifd,
                                                      uint16_t tag,
                                                      bool rendered) noexcept
@@ -11892,7 +11937,8 @@ namespace {
                 || ((ifd_ref.slot == ExifIfdSlot::Ifd0
                      || ifd_ref.slot == ExifIfdSlot::ExifIfd || ifd_ref.is_page
                      || ifd_ref.is_subifd || ifd.ends_with("_exififd"))
-                    && is_standard_tiff_ifd_pointer_tag(tag)))) {
+                    && (is_standard_tiff_ifd_pointer_tag(tag)
+                        || is_nested_portable_metadata_carrier(tag))))) {
             return true;
         }
         if (ifd_ref.slot == ExifIfdSlot::Ifd0) {
@@ -12506,12 +12552,105 @@ namespace {
         }
     }
 
+    static bool omit_private_transfer_entry(const MetaStore& store,
+                                            const Entry& entry, bool gps,
+                                            bool personal) noexcept
+    {
+        if (!gps && !personal) {
+            return false;
+        }
+        const MetaKey& key     = entry.key;
+        const ByteArena& arena = store.arena();
+        if (key.kind == MetaKeyKind::ExifTag) {
+            const std::string_view ifd = arena_string(arena,
+                                                      key.data.exif_tag.ifd);
+            const uint16_t tag         = key.data.exif_tag.tag;
+            // TIFF carriers can contain original XMP or IIM as opaque bytes.
+            // Emit the filtered carriers without embedding a second copy.
+            if (is_nested_portable_metadata_carrier(tag)) {
+                return true;
+            }
+            if (gps
+                && (ifd == "gpsifd" || ifd.ends_with("_gpsifd")
+                    || tag == 0x8825U)) {
+                return true;
+            }
+            return personal
+                   && (tag == 0x013BU || tag == 0x8298U || tag == 0xA430U
+                       || tag == 0xA431U || tag == 0xA435U || tag == 0xC62FU
+                       || tag == 0x9C9DU);
+        }
+        if (key.kind == MetaKeyKind::IptcDataset) {
+            const auto& iim = key.data.iptc_dataset;
+            return personal && iim.record == 2U
+                   && (iim.dataset == 80U || iim.dataset == 85U
+                       || iim.dataset == 110U || iim.dataset == 115U
+                       || iim.dataset == 116U || iim.dataset == 118U);
+        }
+        if (key.kind == MetaKeyKind::PhotoshopIrb) {
+            // Rebuild from selected IIM datasets so a saved original cannot
+            // restore a filtered creator, contact or copyright string.
+            return personal && key.data.photoshop_irb.resource_id == 0x0404U;
+        }
+        if (key.kind == MetaKeyKind::ExrAttribute) {
+            const std::string_view name
+                = arena_string(arena, key.data.exr_attribute.name);
+            return (gps
+                    && (name == "latitude" || name == "longitude"
+                        || name == "altitude"))
+                   || (personal && name == "owner");
+        }
+        if (key.kind != MetaKeyKind::XmpProperty) {
+            return false;
+        }
+        const auto& property        = key.data.xmp_property;
+        const std::string_view ns   = arena_string(arena, property.schema_ns);
+        const std::string_view name = xmp_transfer_property_base(
+            arena_string(arena, property.property_path));
+        const bool exif = ns == "http://ns.adobe.com/exif/1.0/"
+                          || ns == "http://cipa.jp/exif/1.0/";
+        const bool tiff = ns == "http://ns.adobe.com/tiff/1.0/";
+        if (gps
+            && ((exif && name.starts_with("GPS"))
+                || (tiff
+                    && (name == "GPSTag" || name == "GPSInfoIFDPointer")))) {
+            return true;
+        }
+        if (!personal) {
+            return false;
+        }
+        if (ns == "http://purl.org/dc/elements/1.1/") {
+            return name == "creator" || name == "rights"
+                   || name == "contributor";
+        }
+        if (ns == "http://ns.adobe.com/xap/1.0/rights/") {
+            return name == "Owner" || name == "UsageTerms"
+                   || name == "WebStatement";
+        }
+        if (ns == "http://ns.adobe.com/photoshop/1.0/") {
+            return name == "Credit" || name == "Source"
+                   || name == "AuthorsPosition";
+        }
+        if (ns == "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/") {
+            return name == "CreatorContactInfo";
+        }
+        return (tiff && (name == "Artist" || name == "Copyright"))
+               || (exif
+                   && (name == "CameraOwnerName" || name == "BodySerialNumber"
+                       || name == "LensSerialNumber" || name == "SerialNumber"
+                       || name == "OwnerName"))
+               || (ns == "http://ns.adobe.com/exif/1.0/aux/"
+                   && (name == "OwnerName" || name == "SerialNumber"
+                       || name == "LensSerialNumber"));
+    }
+
     static bool build_target_safe_transfer_store(
         const MetaStore& src, TransferSafetyMode safety,
         const MetadataRawDataDescriptor* raw_descriptor,
         std::span<const uint8_t> raw_inapplicable_entries, MetaStore* dst,
         TransferSafetyFilterCounts* out_counts, bool dng,
-        bool project_exr_capture) noexcept
+        bool project_exr_capture,
+        const PrepareTransferRequest& request) noexcept
     {
         if (!dst) {
             return false;
@@ -12534,6 +12673,9 @@ namespace {
             = should_filter_raw_processing_for_transfer(safety, raw_descriptor);
         for (size_t i = 0U; i < src.entries().size(); ++i) {
             const Entry& entry = src.entries()[i];
+            if (omit_private_transfer_entry(src, entry, request.omit_gps,
+                                            request.omit_personal))
+                continue;
             // Keep explicit provider deletions in the scratch store. Otherwise
             // EXR projection, editorial fallback or a saved IIM block can
             // restore values the caller explicitly removed.
@@ -15774,19 +15916,34 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     bundle.target_format                    = request.target_format;
     bundle.dng_target_mode                  = request.dng_target_mode;
     const TransferProfile requested_profile = request.profile;
-    const TransferProfile effective_profile = apply_transfer_safety_profile(
+    TransferProfile effective_profile       = apply_transfer_safety_profile(
         request.profile);
+    if (request.omit_gps || request.omit_personal) {
+        effective_profile.makernote = TransferPolicyAction::Drop;
+        effective_profile.jumbf     = TransferPolicyAction::Drop;
+        effective_profile.c2pa      = TransferPolicyAction::Drop;
+    }
     bundle.profile = effective_profile;
     const MetadataRawDataDescriptor* source_raw_descriptor
         = request.has_source_raw_data_descriptor
               ? &request.source_raw_data_descriptor
               : nullptr;
     const bool dirty_icc_input = has_dirty_icc_entry(store);
+    if (uses_portable_image_sidecar(request.target_format)
+        && request.include_xmp_app1 && !request.xmp_portable) {
+        r.status    = TransferStatus::Unsupported;
+        r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
+        r.errors    = 1U;
+        r.message   = "BMP and Netpbm sidecars require portable XMP";
+        *out_bundle = std::move(bundle);
+        return r;
+    }
 
     if (request.target_format != TransferTargetFormat::Jpeg
         && !transfer_target_is_tiff_family(request.target_format)
         && request.target_format != TransferTargetFormat::Exr
         && request.target_format != TransferTargetFormat::Psd
+        && !uses_portable_image_sidecar(request.target_format)
         && request.target_format != TransferTargetFormat::Png
         && request.target_format != TransferTargetFormat::Jp2
         && request.target_format != TransferTargetFormat::Jxl
@@ -15795,8 +15952,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         r.status = TransferStatus::Unsupported;
         r.code   = PrepareTransferCode::UnsupportedTargetFormat;
         r.errors = 1U;
-        r.message
-            = "prepare currently supports jpeg, tiff, dng, exr, psd, png, jp2, jxl, webp, and bmff targets";
+        r.message   = "unsupported metadata transfer target";
         *out_bundle = std::move(bundle);
         return r;
     }
@@ -15807,7 +15963,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
         r.errors = 1U;
         r.message
-            = "primary ICC removal requires a JPEG, TIFF/DNG, PSD, PNG, WebP, JP2/JPH, HEIF or AVIF edit";
+            = "primary ICC removal requires a JPEG, TIFF/DNG, PSD, BMP, PNG, WebP, JP2/JPH, HEIF or AVIF edit";
         *out_bundle = std::move(bundle);
         return r;
     }
@@ -15883,13 +16039,17 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                              && request.dng_target_mode
                                     != DngTargetMode::MinimalFreshScaffold;
     const bool psd = request.target_format == TransferTargetFormat::Psd;
+    const bool bmp = request.target_format == TransferTargetFormat::Bmp;
+    const bool portable_image = uses_portable_image_sidecar(
+        request.target_format);
     // A PSD document owns its composite and layer layout even when the host
     // elects to transfer a compatible profile.
     const TransferSafetyMode raster_safety
-        = psd ? TransferSafetyMode::RenderedImage : effective_profile.safety;
+        = (psd || portable_image) ? TransferSafetyMode::RenderedImage
+                                  : effective_profile.safety;
     const bool project_exr_capture
         = request.target_format != TransferTargetFormat::Exr
-          && request.target_format != TransferTargetFormat::Dng
+          && (backing_dng || request.target_format != TransferTargetFormat::Dng)
           && request.target_format != TransferTargetFormat::Cr3
           && has_kind(store, MetaKeyKind::ExrAttribute);
     const std::vector<uint8_t> raw_inapplicable_entries
@@ -15902,12 +16062,14 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     if (filter_counts.image_properties > 0U
         || filter_counts.raw_color_calibration > 0U
         || filter_counts.camera_raw_settings > 0U || has_target_image_spec
-        || project_exr_capture) {
+        || project_exr_capture || request.omit_gps || request.omit_personal) {
         TransferSafetyFilterCounts built_filter_counts;
-        if (!build_target_safe_transfer_store(
-                store, raster_safety, source_raw_descriptor,
-                raw_inapplicable_entries, &target_safe_store,
-                &built_filter_counts, backing_dng, project_exr_capture)) {
+        if (!build_target_safe_transfer_store(store, raster_safety,
+                                              source_raw_descriptor,
+                                              raw_inapplicable_entries,
+                                              &target_safe_store,
+                                              &built_filter_counts, backing_dng,
+                                              project_exr_capture, request)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -15925,7 +16087,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             return r;
         }
         if (project_exr_capture
-            && !append_exr_capture_metadata(store, 0U, &target_safe_store)
+            && !append_exr_capture_metadata(store, 0U, &target_safe_store,
+                                            request.omit_gps,
+                                            request.omit_personal)
                     .append_ok) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
@@ -16008,6 +16172,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                          || dirty_icc_input;
     const bool include_icc_app2
         = request.include_icc_app2 && !bundle.remove_existing_icc
+          && (!portable_image || bmp)
           && !transfer_safety_mode_is_rendered(effective_profile.safety);
     const uint32_t raw_makernote_count = count_makernote_entries(
         prepared_store);
@@ -16506,7 +16671,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         return r;
     }
 
-    if (request.include_exif_app1 && has_exif) {
+    if (!portable_image && request.include_exif_app1 && has_exif) {
         const bool inject_minimal_dng_version
             = request.target_format == TransferTargetFormat::Dng
               && request.dng_target_mode == DngTargetMode::MinimalFreshScaffold;
@@ -16667,42 +16832,46 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 append_message(&r.message, "xmp/text_sanitized");
             }
             bundle.generated_xmp_sidecar = xmp_packet;
-            PreparedTransferBlock b;
-            b.kind  = TransferBlockKind::Xmp;
-            b.order = 110U;
-            if (request.target_format == TransferTargetFormat::Jpeg) {
-                b.route = "jpeg:app1-xmp";
-                append_ascii_bytes(&b.payload, "http://ns.adobe.com/xap/1.0/");
-                b.payload.push_back(std::byte { 0x00 });
-                b.payload.insert(b.payload.end(), xmp_packet.begin(),
-                                 xmp_packet.end());
-            } else if (psd
-                       || transfer_target_is_tiff_family(
-                           request.target_format)) {
-                b.route   = psd ? "psd:xmp" : "tiff:tag-700-xmp";
-                b.payload = std::move(xmp_packet);
-            } else if (request.target_format == TransferTargetFormat::Png) {
-                b.route = "png:chunk-xmp";
-                build_png_xmp_itxt_payload(
-                    std::span<const std::byte>(xmp_packet.data(),
-                                               xmp_packet.size()),
-                    &b.payload);
-            } else if (request.target_format == TransferTargetFormat::Jp2) {
-                b.route    = "jp2:box-xml";
-                b.box_type = { 'x', 'm', 'l', ' ' };
-                b.payload  = std::move(xmp_packet);
-            } else if (transfer_target_is_bmff(request.target_format)) {
-                b.route   = "bmff:item-xmp";
-                b.payload = std::move(xmp_packet);
-            } else if (request.target_format == TransferTargetFormat::Webp) {
-                b.route   = "webp:chunk-xmp";
-                b.payload = std::move(xmp_packet);
-            } else {
-                b.route    = "jxl:box-xml";
-                b.box_type = { 'x', 'm', 'l', ' ' };
-                b.payload  = std::move(xmp_packet);
+            if (!portable_image) {
+                PreparedTransferBlock b;
+                b.kind  = TransferBlockKind::Xmp;
+                b.order = 110U;
+                if (request.target_format == TransferTargetFormat::Jpeg) {
+                    b.route = "jpeg:app1-xmp";
+                    append_ascii_bytes(&b.payload,
+                                       "http://ns.adobe.com/xap/1.0/");
+                    b.payload.push_back(std::byte { 0x00 });
+                    b.payload.insert(b.payload.end(), xmp_packet.begin(),
+                                     xmp_packet.end());
+                } else if (psd
+                           || transfer_target_is_tiff_family(
+                               request.target_format)) {
+                    b.route   = psd ? "psd:xmp" : "tiff:tag-700-xmp";
+                    b.payload = std::move(xmp_packet);
+                } else if (request.target_format == TransferTargetFormat::Png) {
+                    b.route = "png:chunk-xmp";
+                    build_png_xmp_itxt_payload(
+                        std::span<const std::byte>(xmp_packet.data(),
+                                                   xmp_packet.size()),
+                        &b.payload);
+                } else if (request.target_format == TransferTargetFormat::Jp2) {
+                    b.route    = "jp2:box-xml";
+                    b.box_type = { 'x', 'm', 'l', ' ' };
+                    b.payload  = std::move(xmp_packet);
+                } else if (transfer_target_is_bmff(request.target_format)) {
+                    b.route   = "bmff:item-xmp";
+                    b.payload = std::move(xmp_packet);
+                } else if (request.target_format
+                           == TransferTargetFormat::Webp) {
+                    b.route   = "webp:chunk-xmp";
+                    b.payload = std::move(xmp_packet);
+                } else {
+                    b.route    = "jxl:box-xml";
+                    b.box_type = { 'x', 'm', 'l', ' ' };
+                    b.payload  = std::move(xmp_packet);
+                }
+                bundle.blocks.push_back(std::move(b));
             }
-            bundle.blocks.push_back(std::move(b));
         } else if (xr.status != XmpDumpStatus::Ok) {
             PreparedTransferPolicyDecision* exif_xmp_decision
                 = find_policy_decision(&bundle,
@@ -16761,14 +16930,14 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                "icc app2 packer could not serialize current "
                                "icc set");
             }
-        } else if (psd
+        } else if (psd || bmp
                    || transfer_target_is_tiff_family(request.target_format)) {
             std::vector<std::byte> icc_profile;
             uint32_t skipped_icc = 0U;
             std::span<const std::byte> native;
             // PSD raster filtering removes IFD0 InterColorProfile. Check the
             // original carrier against its typed fields before borrowing it.
-            if (psd && !dirty_icc_input
+            if ((psd || bmp) && !dirty_icc_input
                 && clean_native_ifd0_icc_matches_typed_entries(store, &native)) {
                 icc_profile.assign(native.begin(), native.end());
             } else if (!build_icc_profile_bytes(prepared_store, dirty_icc_input,
@@ -16779,7 +16948,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 PreparedTransferBlock b;
                 b.kind    = TransferBlockKind::Icc;
                 b.order   = 120U;
-                b.route   = psd ? "psd:icc" : "tiff:tag-34675-icc";
+                b.route   = psd   ? "psd:icc"
+                            : bmp ? "bmp:icc"
+                                  : "tiff:tag-34675-icc";
                 b.payload = std::move(icc_profile);
                 bundle.blocks.push_back(std::move(b));
                 if (skipped_icc > 0U) {
@@ -16990,7 +17161,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             }
         }
     }
-    if (request.include_iptc_app13 && has_iptc
+    if (!portable_image && request.include_iptc_app13 && has_iptc
         && !bundle.remove_existing_iptc) {
         if (request.target_format == TransferTargetFormat::Jpeg) {
             IptcPackBuild iptc_build = build_jpeg_iptc_app13_payload(
@@ -17339,7 +17510,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
 
     *out_bundle = std::move(bundle);
 
-    if (requested_present_but_unpacked && out_bundle->blocks.empty()) {
+    if (requested_present_but_unpacked && out_bundle->blocks.empty()
+        && (!portable_image || out_bundle->generated_xmp_sidecar.empty())) {
         r.status = TransferStatus::Unsupported;
         if (r.code == PrepareTransferCode::None) {
             r.code = PrepareTransferCode::RequestedMetadataNotSerializable;
@@ -42215,6 +42387,75 @@ namespace {
         out->edit_apply.emitted = static_cast<uint32_t>(bundle.blocks.size());
     }
 
+    static void
+    execute_portable_image_edit(std::span<const std::byte> input,
+                                const PreparedTransferBundle& bundle,
+                                const ExecutePreparedTransferOptions& options,
+                                ExecutePreparedTransferResult* out) noexcept
+    {
+        const bool bmp    = bundle.target_format == TransferTargetFormat::Bmp;
+        const bool native = bundle.remove_existing_icc
+                            || !bundle.blocks.empty();
+        std::span<const std::byte> profile;
+        if (bundle.contract_version != kMetadataTransferContractVersion
+            || options.strip_existing_xmp || (native && !bmp)
+            || bundle.blocks.size() > 1U
+            || (!bundle.blocks.empty()
+                && (bundle.blocks.front().kind != TransferBlockKind::Icc
+                    || bundle.blocks.front().route != "bmp:icc"
+                    || bundle.blocks.front().payload.empty()))) {
+            out->edit_plan_status  = TransferStatus::Unsupported;
+            out->edit_plan_message = "unsupported BMP or Netpbm edit intent";
+        } else if (native) {
+            if (!bundle.blocks.empty()) {
+                profile = bundle.blocks.front().payload;
+            }
+            bmp_edit_internal::IccEdit edit;
+            edit.action           = bundle.remove_existing_icc
+                                        ? bmp_edit_internal::IccAction::Remove
+                                        : bmp_edit_internal::IccAction::Replace;
+            edit.profile          = profile;
+            out->edit_plan_status = bmp_edit_internal::rewrite(
+                input, edit, options.edit_apply ? &out->edited_output : nullptr,
+                &out->edit_plan_message, &out->edit_output_size);
+        } else {
+            const TransferTargetImageSpec no_claims;
+            out->edit_plan_status
+                = inspect_portable_image_target(bundle.target_format, input,
+                                                no_claims,
+                                                &out->edit_plan_message);
+            out->edit_output_size = input.size();
+        }
+        if (out->edit_plan_status != TransferStatus::Ok) {
+            out->edit_apply.status  = out->edit_plan_status;
+            out->edit_apply.code    = EmitTransferCode::InvalidPayload;
+            out->edit_apply.errors  = 1U;
+            out->edit_apply.message = out->edit_plan_message;
+        } else if (options.edit_apply) {
+            out->edit_apply = {};
+            if (native && options.edit_output_writer) {
+                auto& writer = *options.edit_output_writer;
+                if (out->edited_output.size()
+                    > writer.remaining_capacity_hint()) {
+                    out->edit_apply.status = TransferStatus::LimitExceeded;
+                    out->edit_apply.code = EmitTransferCode::BackendWriteFailed;
+                    out->edit_apply.errors = 1U;
+                    out->edit_apply.message
+                        = "BMP output exceeds writer capacity";
+                } else if (write_transfer_bytes(writer, out->edited_output,
+                                                &out->edit_apply,
+                                                "BMP output write failed")) {
+                    out->edit_apply.emitted = static_cast<uint32_t>(
+                        bundle.blocks.size());
+                }
+                out->edited_output.clear();
+            } else {
+                out->edit_apply.emitted = static_cast<uint32_t>(
+                    bundle.blocks.size());
+            }
+        }
+    }
+
     static ExecutePreparedTransferResult execute_prepared_transfer_impl(
         PreparedTransferBundle* bundle,
         const PreparedTransferExecutionPlan* compiled_plan,
@@ -42279,8 +42520,10 @@ namespace {
                   && !target_supports_primary_icc_removal(
                       bundle->target_format));
         const bool psd = bundle->target_format == TransferTargetFormat::Psd;
+        const bool portable_image = uses_portable_image_sidecar(
+            bundle->target_format);
         if ((has_tiff_edit_only_intent || has_iptc_edit_only_intent
-             || has_icc_edit_only_intent || psd)
+             || has_icc_edit_only_intent || psd || portable_image)
             && options.edit_requested
             && (invalid_edit_target || options.emit_output_writer
                 || compiled_plan)) {
@@ -42338,10 +42581,10 @@ namespace {
 
         PreparedTransferExecutionPlan local_plan;
         const PreparedTransferExecutionPlan* effective_plan = compiled_plan;
-        const bool destination_edit_only = (has_tiff_edit_only_intent
-                                            || has_iptc_edit_only_intent
-                                            || has_icc_edit_only_intent || psd)
-                                           && options.edit_requested;
+        const bool destination_edit_only
+            = (has_tiff_edit_only_intent || has_iptc_edit_only_intent
+               || has_icc_edit_only_intent || psd || portable_image)
+              && options.edit_requested;
         if (destination_edit_only) {
             out.compile.status = TransferStatus::Ok;
             out.compile.code   = EmitTransferCode::None;
@@ -42842,6 +43085,10 @@ namespace {
         out.edit_input_size = static_cast<uint64_t>(edit_input.size());
         if (psd) {
             execute_psd_edit(edit_input, *bundle, options, &out);
+            return out;
+        }
+        if (portable_image) {
+            execute_portable_image_edit(edit_input, *bundle, options, &out);
             return out;
         }
         if (bundle->target_format == TransferTargetFormat::Jpeg) {
@@ -45335,6 +45582,7 @@ namespace {
         std::string xmp_sidecar_base_path;
         std::span<const std::byte> edit_target_bytes;
         TransferTargetImageSpec target_image_spec;
+        bool target_facts_preflighted = false;
         XmpExistingDestinationSidecarState xmp_existing_destination_sidecar_state
             = XmpExistingDestinationSidecarState::Unknown;
         XmpWritebackMode xmp_writeback_mode = XmpWritebackMode::EmbeddedOnly;
@@ -45362,7 +45610,7 @@ namespace {
         const TransferTargetFormat target_format
             = out.prepared.bundle.target_format;
         const bool validate_encoded_target_facts
-            = has_existing_target_input
+            = has_existing_target_input && !options.target_facts_preflighted
               && encoded_target_spec_has_raster_facts(target_format,
                                                       options.target_image_spec);
 
@@ -45414,6 +45662,26 @@ namespace {
                     return out;
                 }
             }
+        }
+
+        if (uses_portable_image_sidecar(target_format)
+            && (!has_existing_target_input
+                || (options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly
+                    && !options.target_facts_preflighted)
+                || options.xmp_writeback_mode
+                       == XmpWritebackMode::EmbeddedAndSidecar
+                || (options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly
+                    && (!out.prepared.bundle.blocks.empty()
+                        || out.prepared.bundle.remove_existing_icc))
+                || (options.xmp_destination_sidecar_mode
+                        == XmpDestinationSidecarMode::StripExisting
+                    && (!out.prepared.bundle.blocks.empty()
+                        || out.prepared.bundle.remove_existing_icc)))) {
+            fail_encoded_target_fact_preflight(
+                &out, target_format, TransferStatus::InvalidArgument,
+                "BMP and Netpbm require an existing target and one writeback operation",
+                options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
+            return out;
         }
 
         const bool strip_destination_embedded_xmp
@@ -45590,6 +45858,19 @@ namespace {
                         = "no existing destination xmp sidecar detected";
                 }
             }
+        }
+
+        if (uses_portable_image_sidecar(target_format)
+            && (detail::paths_refer_to_same_file(out.xmp_sidecar_path,
+                                                 options.edit_target_path)
+                || detail::paths_refer_to_same_file(
+                    out.xmp_sidecar_cleanup_path, options.edit_target_path))) {
+            fail_encoded_target_fact_preflight(
+                &out, target_format, TransferStatus::InvalidArgument,
+                "sidecar path aliases the destination image",
+                out.xmp_sidecar_requested);
+            out.xmp_sidecar_cleanup_requested = false;
+            return out;
         }
 
         if (strip_destination_embedded_xmp && has_existing_target_input) {
@@ -45824,6 +46105,7 @@ validate_transfer_target_image_spec_for_edit(
         && target != TransferTargetFormat::Tiff
         && target != TransferTargetFormat::Dng
         && target != TransferTargetFormat::Psd
+        && !uses_portable_image_sidecar(target)
         && target != TransferTargetFormat::Png
         && target != TransferTargetFormat::Webp
         && target != TransferTargetFormat::Jp2
@@ -45832,7 +46114,7 @@ validate_transfer_target_image_spec_for_edit(
         && target != TransferTargetFormat::Avif) {
         if (out_message) {
             *out_message
-                = "encoded target fact validation supports JPEG, TIFF/DNG, PSD, PNG, WebP, JP2/JPH, JPEG XL, HEIC, and AVIF";
+                = "encoded target fact validation supports JPEG, TIFF/DNG, PSD, BMP, Netpbm, PNG, WebP, JP2/JPH, JPEG XL, HEIC, and AVIF";
         }
         return TransferStatus::Unsupported;
     }
@@ -45858,7 +46140,50 @@ execute_prepared_transfer_file(
                 = options.edit_target_path;
         }
     }
-    out.prepared = prepare_metadata_for_target_file(path, prepare_options);
+    const TransferTargetFormat format = prepare_options.prepare.target_format;
+    MappedFile portable_target;
+    if (uses_portable_image_sidecar(format)) {
+        out.prepared.bundle.target_format = format;
+        const auto map_status
+            = portable_target.open(options.edit_target_path.c_str(),
+                                   prepare_options.policy.max_file_bytes);
+        std::string message;
+        const TransferStatus observed
+            = map_status == MappedFileStatus::Ok
+                  ? inspect_portable_image_target(
+                        format, portable_target.bytes(),
+                        options.prepare.prepare.target_image_spec, &message,
+                        &prepare_options.prepare.target_image_spec)
+                  : map_mapped_file_status_to_transfer(map_status);
+        if (observed != TransferStatus::Ok) {
+            fail_encoded_target_fact_preflight(
+                &out, format, observed,
+                map_status == MappedFileStatus::Ok
+                    ? message
+                    : edit_target_file_error(map_status),
+                options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
+            return out;
+        }
+        if (options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly
+            || options.xmp_destination_sidecar_mode
+                   == XmpDestinationSidecarMode::StripExisting) {
+            prepare_options.prepare.include_icc_app2 = false;
+            if (prepare_options.xmp_existing_sidecar_base_path.empty()) {
+                prepare_options.xmp_existing_sidecar_base_path
+                    = options.edit_target_path;
+            }
+        }
+    }
+    if (uses_portable_image_sidecar(format) && (!path || !*path)) {
+        const MetaStore empty;
+        out.prepared.file_status          = TransferFileStatus::Ok;
+        out.prepared.bundle.target_format = format;
+        out.prepared.prepare
+            = prepare_metadata_for_target(empty, prepare_options.prepare,
+                                          &out.prepared.bundle);
+    } else {
+        out.prepared = prepare_metadata_for_target_file(path, prepare_options);
+    }
     out.xmp_existing_destination_embedded_loaded
         = out.prepared.xmp_existing_destination_embedded_loaded;
     out.xmp_existing_destination_embedded_status
@@ -45872,9 +46197,12 @@ execute_prepared_transfer_file(
     execute_options.execute               = options.execute;
     execute_options.policy                = options.prepare.policy;
     execute_options.edit_target_path      = options.edit_target_path;
+    execute_options.edit_target_bytes        = portable_target.bytes();
+    execute_options.target_facts_preflighted = uses_portable_image_sidecar(
+        format);
     execute_options.xmp_sidecar_base_path = options.xmp_sidecar_base_path;
     execute_options.target_image_spec
-        = options.prepare.prepare.target_image_spec;
+        = prepare_options.prepare.target_image_spec;
     execute_options.xmp_writeback_mode    = options.xmp_writeback_mode;
     execute_options.xmp_existing_destination_sidecar_state
         = options.xmp_existing_destination_sidecar_state;
@@ -45887,8 +46215,18 @@ execute_prepared_transfer_file(
     execute_options.c2pa_signed_package_provided
         = options.c2pa_signed_package_provided;
     execute_options.c2pa_signed_package = options.c2pa_signed_package;
-    return execute_prepared_transfer_prepared_result(std::move(out),
-                                                     execute_options);
+    out = execute_prepared_transfer_prepared_result(std::move(out),
+                                                    execute_options);
+    if (uses_portable_image_sidecar(format) && path && *path
+        && (detail::paths_refer_to_same_file(out.xmp_sidecar_path, path)
+            || detail::paths_refer_to_same_file(out.xmp_sidecar_cleanup_path,
+                                                path))) {
+        fail_encoded_target_fact_preflight(
+            &out, format, TransferStatus::InvalidArgument,
+            "sidecar path aliases the source file", out.xmp_sidecar_requested);
+        out.xmp_sidecar_cleanup_requested = false;
+    }
+    return out;
 }
 
 namespace {
@@ -45897,7 +46235,8 @@ namespace {
     prepare_execute_prepared_transfer_snapshot_result(
         const TransferSourceSnapshot& snapshot,
         const ExecutePreparedTransferSnapshotOptions& options,
-        std::span<const std::byte> target_bytes) noexcept
+        std::span<const std::byte> target_bytes,
+        const TransferTargetImageSpec* actual_image_spec = nullptr) noexcept
     {
         ExecutePreparedTransferFileResult out;
         out.prepared.file_status = TransferFileStatus::Ok;
@@ -46211,6 +46550,14 @@ namespace {
             out.prepared.entry_count = static_cast<uint32_t>(
                 store.entries().size());
             PrepareTransferRequest request = options.prepare;
+            if (actual_image_spec) {
+                request.target_image_spec = *actual_image_spec;
+                if (options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly
+                    || options.xmp_destination_sidecar_mode
+                           == XmpDestinationSidecarMode::StripExisting) {
+                    request.include_icc_app2 = false;
+                }
+            }
             request.xmp_sync_descriptive_to_native = false;
             if (merge_existing_sidecar || merge_destination_embedded) {
                 request.xmp_include_existing = true;
@@ -46254,6 +46601,24 @@ execute_prepared_transfer_snapshot(
     const TransferSourceSnapshot& snapshot,
     const ExecutePreparedTransferSnapshotOptions& options) noexcept
 {
+    if (uses_portable_image_sidecar(options.prepare.target_format)) {
+        MappedFile mapped;
+        const MappedFileStatus mapped_status
+            = mapped.open(options.edit_target_path.c_str(),
+                          options.policy.max_file_bytes);
+        if (mapped_status == MappedFileStatus::Ok) {
+            return execute_prepared_transfer_snapshot(snapshot, mapped.bytes(),
+                                                      options);
+        }
+        ExecutePreparedTransferFileResult failure;
+        failure.prepared.bundle.target_format = options.prepare.target_format;
+        fail_encoded_target_fact_preflight(
+            &failure, options.prepare.target_format,
+            map_mapped_file_status_to_transfer(mapped_status),
+            edit_target_file_error(mapped_status),
+            options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
+        return failure;
+    }
     ExecutePreparedTransferFileResult out
         = prepare_execute_prepared_transfer_snapshot_result(snapshot, options,
                                                             {});
@@ -46287,9 +46652,29 @@ execute_prepared_transfer_snapshot(
     std::span<const std::byte> target_bytes,
     const ExecutePreparedTransferSnapshotOptions& options) noexcept
 {
+    const TransferTargetFormat format = options.prepare.target_format;
+    const bool inspect_target         = uses_portable_image_sidecar(format);
+    TransferTargetImageSpec actual;
+    if (inspect_target) {
+        std::string message;
+        const TransferStatus status
+            = inspect_portable_image_target(format, target_bytes,
+                                            options.prepare.target_image_spec,
+                                            &message, &actual);
+        if (status != TransferStatus::Ok) {
+            ExecutePreparedTransferFileResult failure;
+            fail_encoded_target_fact_preflight(
+                &failure, format, status, message,
+                options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
+            return failure;
+        }
+    }
     ExecutePreparedTransferFileResult out
         = prepare_execute_prepared_transfer_snapshot_result(snapshot, options,
-                                                            target_bytes);
+                                                            target_bytes,
+                                                            inspect_target
+                                                                ? &actual
+                                                                : nullptr);
 
     ExecutePreparedTransferPreparedOptions execute_options;
     execute_options.execute               = options.execute;
@@ -46297,7 +46682,10 @@ execute_prepared_transfer_snapshot(
     execute_options.edit_target_path      = options.edit_target_path;
     execute_options.xmp_sidecar_base_path = options.xmp_sidecar_base_path;
     execute_options.edit_target_bytes     = target_bytes;
-    execute_options.target_image_spec     = options.prepare.target_image_spec;
+    execute_options.target_image_spec        = inspect_target
+                                                   ? actual
+                                                   : options.prepare.target_image_spec;
+    execute_options.target_facts_preflighted = inspect_target;
     execute_options.xmp_writeback_mode    = options.xmp_writeback_mode;
     execute_options.xmp_existing_destination_sidecar_state
         = options.xmp_existing_destination_sidecar_state;
@@ -46470,7 +46858,56 @@ persist_prepared_transfer_file_result(
         return out;
     }
 
-    if (!options.write_output) {
+    const bool portable_sidecar
+        = uses_portable_image_sidecar(prepared.prepared.bundle.target_format)
+          && prepared.prepared.bundle.blocks.empty()
+          && !prepared.prepared.bundle.remove_existing_icc
+          && (prepared.xmp_sidecar_requested
+              || prepared.xmp_sidecar_cleanup_status == TransferStatus::Ok);
+    if (portable_sidecar
+        && (prepared.prepared.file_status != TransferFileStatus::Ok
+            || prepared.prepared.prepare.status != TransferStatus::Ok
+            || prepared.execute.edit_plan_status != TransferStatus::Ok
+            || prepared.execute.edit_apply.status != TransferStatus::Ok)) {
+        out.status        = TransferStatus::InvalidArgument;
+        out.output_status = out.status;
+        out.output_message
+            = "portable sidecar requires an applied, validated target plan";
+        out.message = out.output_message;
+        return out;
+    }
+
+    if (portable_sidecar) {
+        const std::string& published_path = prepared.xmp_sidecar_path;
+        const std::string& removed_path   = prepared.xmp_sidecar_cleanup_path;
+        const bool missing_binding        = prepared.xmp_sidecar_requested
+                                     && !prepared.xmp_sidecar_output.empty()
+                                     && published_path.empty();
+        const bool aliases_image
+            = (prepared.xmp_sidecar_requested
+               && (published_path == options.output_path
+                   || detail::paths_refer_to_same_file(published_path,
+                                                       options.output_path)))
+              || (prepared.xmp_sidecar_cleanup_requested
+                  && (removed_path == options.output_path
+                      || detail::paths_refer_to_same_file(removed_path,
+                                                          options.output_path)));
+        if (missing_binding || aliases_image) {
+            out.status        = TransferStatus::InvalidArgument;
+            out.output_status = out.status;
+            out.output_message
+                = missing_binding
+                      ? "BMP and Netpbm sidecar persistence requires a bound sidecar path"
+                      : "sidecar path aliases the destination image";
+            out.message = out.output_message;
+            return out;
+        }
+    }
+
+    if (portable_sidecar) {
+        out.output_status  = TransferStatus::Ok;
+        out.output_message = "destination image retained";
+    } else if (!options.write_output) {
         out.output_status  = TransferStatus::Ok;
         out.output_message = "output bytes were already written by caller";
         out.output_bytes   = options.prewritten_output_bytes;
@@ -46566,7 +47003,13 @@ persist_prepared_transfer_file_result(
             out.xmp_sidecar_cleanup_status = TransferStatus::Ok;
             out.xmp_sidecar_cleanup_message
                 = "no existing destination xmp sidecar detected";
-        } else if (std::remove(out.xmp_sidecar_cleanup_path.c_str()) != 0) {
+        } else if (
+#if defined(_WIN32)
+            DeleteFileA(out.xmp_sidecar_cleanup_path.c_str()) == 0
+#else
+            ::unlink(out.xmp_sidecar_cleanup_path.c_str()) != 0
+#endif
+        ) {
             out.xmp_sidecar_cleanup_status = TransferStatus::Unsupported;
             out.xmp_sidecar_cleanup_message
                 = "failed to remove destination xmp sidecar";

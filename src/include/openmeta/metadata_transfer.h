@@ -64,6 +64,10 @@ enum class TransferTargetFormat : uint8_t {
     Dng,
     /// Existing PSD v1 document image resources. No fresh pixel encoder.
     Psd,
+    /// Existing BMP. Portable metadata uses a sidecar. V5 supports ICC edits.
+    Bmp,
+    /// Existing Netpbm still image with a portable XMP sidecar.
+    Netpbm,
 };
 
 /// Public DNG target contract for metadata-only transfer workflows.
@@ -1051,6 +1055,13 @@ struct PrepareTransferRequest final {
     /// treats the supplied store as one provider. Localized values do not
     /// supply native text.
     bool xmp_sync_descriptive_to_native = false;
+    /// Omit known GPS fields from regenerated metadata, including EXR
+    /// projection and EXIF/XMP aliases.
+    bool omit_gps = false;
+    /// Omit recognized creator, copyright, owner, contact and serial fields
+    /// from regenerated metadata. Free-form text and retained target data
+    /// remain under the caller's policy.
+    bool omit_personal = false;
 };
 
 /// Result details for preparation.

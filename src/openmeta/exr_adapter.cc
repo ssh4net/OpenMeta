@@ -1633,7 +1633,8 @@ replay_exr_attribute_batch(const ExrAdapterBatch& batch,
 
 ExrCaptureTransferResult
 append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
-                            MetaStore* destination) noexcept
+                            MetaStore* destination, bool omit_gps,
+                            bool omit_owner) noexcept
 {
     ExrCaptureTransferResult result;
     // Text plans borrow source storage until the last property is appended.
@@ -1650,6 +1651,14 @@ append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
         const size_t index = exr_capture_field_index(mapping.field);
         const ExrCaptureCandidate& candidate = candidates[index];
         ExrCapturePlan& plan = plans[index];
+        const bool gps
+            = mapping.conversion == ExrCaptureConversion::GpsCoordinate
+              || mapping.conversion == ExrCaptureConversion::GpsAltitude;
+        if ((omit_gps && gps)
+            || (omit_owner
+                && mapping.conversion == ExrCaptureConversion::RightsOwner)) {
+            continue;
+        }
         prepare_exr_capture_plan(source, candidate, mapping, &plan, &result);
     }
 

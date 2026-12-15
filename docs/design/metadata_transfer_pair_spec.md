@@ -1,6 +1,6 @@
 # Still-image metadata transfer by source and destination
 
-Draft product specification and coverage estimates for OpenMeta C++ 0.8.42.
+Draft product specification and coverage estimates for OpenMeta C++ 0.8.43.
 The contract below defines acceptance for each pair. Evidence also records
 the 0.8.35 baseline at commit `1acd1c3`.
 
@@ -157,11 +157,11 @@ retention and independent profile qualification have their own checks below.
 | PSD | 80% | 80% | 70% | 60% | 80% | Existing PSD v1 document resource edit with raster and section checks |
 | WebP | 70% | 70% | 60% | 60% | 70% | Existing VP8X edit with still-image frame preflight |
 | JPEG XL | 70% | 70% | 60% | 60% | 70% | Boxed still-image edit with codestream checks and a separate encoder ICC handoff |
-| BMP | 0% | 0% | 0% | 0% | 0% | Embedded BMP V5 ICC integration needed. Sidecar for portable descriptions. |
-| Netpbm | 0% | 0% | 0% | 0% | 0% | Host-managed sidecar profile |
+| BMP | 70% | 70% | 60% | 60% | 70% | Portable XMP sidecar with raster preflight. Separate native ICC edit on supported V5 bitmaps. |
+| Netpbm | 60% | 60% | 50% | 50% | 60% | Portable XMP sidecar with P1–P7 raster and extent preflight |
 | HEIC | 70% | 70% | 60% | 60% | 70% | Direct HEVC primary raster checks and bounded item-graph edits |
 | AVIF | 70% | 70% | 60% | 60% | 60% | Direct AV1 primary raster checks and bounded item-graph edits |
-| DNG | 80% | 70% | 0% | 0% | 80% | Bounded TIFF-family edit of an existing DNG, with primary RAW IFD validation |
+| DNG | 80% | 80% | 70% | 60% | 80% | Bounded TIFF-family edit of an existing DNG, with primary RAW IFD validation |
 
 The 0.8.36 CR2 and RAF checks raise the JPEG and TIFF Camera RAW estimates
 to 80%. The evidence is limited to the tested capture sources and output
@@ -245,6 +245,27 @@ recomputed the OnePlus RawImageDigest and compared stored NewRawImageDigest
 values byte for byte. The Camera RAW to DNG estimate stays at 80% pending
 broader semantic and profile qualification.
 
+In 0.8.43, every listed source supplies a BMP and Netpbm sidecar.
+Direct checks covered two BMP header forms and binary PBM, PGM, PPM and
+PAM. The sidecar reports stored channel widths, including 1-bit PBM and
+16-bit PGM. Each image retained its original bytes. Width conflicts left
+the previous sidecar intact. Three BMP V5 ICC operations also preserved
+decoded samples and the encoded raster. The BMP delivery score includes
+that native edit route. The Netpbm score covers sidecar delivery.
+
+TIFF, PSD and EXR each transferred to an original Pentax mosaic DNG and
+a linear DNG with HDR and SDR profiles. The original RAW and preview
+data, destination camera identity, calibration and profiles remained
+unchanged. Width mismatch checks preserved the existing output.
+
+Editorial replay across ten rendered destinations checked localized
+titles and descriptions, ordered creators, keywords and rights. It also
+covered a competing destination sidecar, native text synchronization and
+GPS and personal-field omission. A native TIFF XMP packet could bypass
+the generated-carrier filter through repacked EXIF. The replay checks
+the final file for that alternate copy. Scores for established rendered
+pairs remain unchanged pending broader source and output profile evidence.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -257,8 +278,8 @@ file, one wrapper, or one group of fields earns partial credit.
 | Source | 20 for established RAW, TIFF and JPEG read paths. 10 for PSD v1 document resources and the qualified EXR attribute paths. RAW file support and metadata contents vary by camera family. |
 | Carriers | 20 for transfers using the qualified JPEG, TIFF, PSD and DNG native EXIF, IIM, XMP and ICC routes. 10 for narrower paths, including EXR capture projection into EXIF and XMP and the native EXR host delivery. |
 | Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PSD v1 document header, PNG IHDR, WebP still frames, agreement between boxed JP2/JPH headers and codestream SIZ, and directly coded HEIC/AVIF primary raster checks. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
-| Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for the EXR host route. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct checks from all five sources to JPEG, TIFF and PSD, and from RAW, TIFF, PSD and EXR to the seven other rendered destinations. JPEG reference checks also cover PNG, WebP, JP2, JPH, JPEG XL and HEIC. RAW and JPEG to DNG and EXR to EXR have direct evidence. Other estimates receive 0 in this group. Full credit requires the acceptance suite below. |
+| Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for EXR host emission or sidecar-only delivery. The DNG row covers the portable metadata edit path. |
+| Pair evidence | 10 for direct checks from all five sources to JPEG, TIFF and PSD, and from RAW, TIFF, PSD and EXR to the seven other rendered destinations. JPEG reference checks also cover PNG, WebP, JP2, JPH, JPEG XL and HEIC. All five DNG, BMP and Netpbm source pairs and EXR to EXR have direct evidence. Other estimates receive 0 in this group. Full credit requires the acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
@@ -283,12 +304,9 @@ JPH profile replacement and downstream adoption need their own checks.
 A bare J2K or HTJ2K codestream
 needs host framing for embedded metadata. [JP2/JPH qualification](../translation.md#jp2-and-jph-qualification-boundary)
 
-The standalone [XMP sidecar generator](../quick_start.md#6-export-xmp-from-metastore)
-is available to hosts. A host can prepare an output-bound portable sidecar for
-BMP or Netpbm with an already selected and sanitized store. These routes
-earn embedded coverage when a supported workflow writes metadata into the
-destinations themselves. For Netpbm, the selected profile intentionally uses
-sidecar delivery for portable photographic metadata.
+The [BMP and Netpbm writer contract](../writer_target_contract.md#bmp-and-netpbm)
+defines the output-bound sidecar profile. The BMP V5 editor manages its
+embedded profile in a separate operation.
 
 ### Baseline evidence and verification
 
@@ -365,10 +383,9 @@ the tested profile regardless of its metadata retention score.
 
 ### Next qualification batches
 
-1. Qualify portable descriptions, localized rights, multiple creators and
-   privacy removals across the existing rendered destinations. Compare
-   explicit edits with conflicting XMP, IIM, EXIF and EXR providers.
-2. Exercise destination-owned RAW identity and calibration when TIFF, PSD
-   or EXR supplies portable fields to an existing DNG.
-3. Define output-bound sidecar delivery and raster checks for BMP and
-   Netpbm. Qualify BMP V5 profile edits separately.
+1. Qualify PSD to EXR through the host attribute writer. Agree on the
+   selected part, attribute type and which document fields are portable.
+2. Extend rendered qualification to more RAW camera families, source
+   scopes and color profiles. Measure eligible field retention per family.
+3. Broaden output validation where a consumer needs more encoded profiles.
+   Distinguish container capability from direct source–destination evidence.

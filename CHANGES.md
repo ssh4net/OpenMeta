@@ -1,5 +1,18 @@
 # OpenMeta Changes
 
+## 0.8.43 - 2026-12-15
+
+- Derive BMP and Netpbm portable XMP sidecar raster facts from the
+  destination. Validate claims and support atomic sidecar publication.
+- Replace or remove the embedded ICC profile in a supported existing BMP
+  V5 bitmap. Preserve encoded samples and unrelated file data.
+- Enable EXR capture projection for edits to backing DNG files. Keep RAW
+  storage, calibration and profile authority with the DNG.
+- Allow omission of known GPS and personal fields from regenerated
+  transfer metadata. Expose descriptive native synchronization in
+  `metatransfer`.
+- Append BMP and Netpbm transfer target values. Keep ABI 4.
+
 ## 0.8.42 - 2026-12-14
 
 - Edit EXIF, XMP, IPTC-IIM and ICC image resources in existing PSD v1

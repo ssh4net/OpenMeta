@@ -53,7 +53,9 @@ Photographic transfer
 ---------------------
 
 For one rendered image, preparation selects part 0. Destinations include
-JPEG, TIFF, PSD, PNG, WebP, JP2/JPH, JPEG XL, HEIC and AVIF.
+JPEG, TIFF, PSD, PNG, WebP, JP2/JPH, JPEG XL, HEIC and AVIF. The same
+part 0 mapping can supply compatible capture values to existing DNGs
+and portable XMP to existing BMP and Netpbm images.
 
 .. list-table::
    :header-rows: 1

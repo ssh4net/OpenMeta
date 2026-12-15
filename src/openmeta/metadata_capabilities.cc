@@ -283,6 +283,16 @@ metadata_capability(TransferTargetFormat format,
         break;
     }
 
+    if ((format == TransferTargetFormat::Bmp
+         || format == TransferTargetFormat::Netpbm)
+        && family == MetadataCapabilityFamily::Xmp) {
+        cap.transfer_prepare = xmp_support();
+    }
+    if (format == TransferTargetFormat::Bmp
+        && family == MetadataCapabilityFamily::Icc) {
+        cap.transfer_prepare = MetadataCapabilitySupport::Bounded;
+        cap.target_edit      = MetadataCapabilitySupport::Bounded;
+    }
     if (format == TransferTargetFormat::Psd
         && cap.target_edit == MetadataCapabilitySupport::Supported) {
         cap.target_edit = MetadataCapabilitySupport::Bounded;

@@ -4,6 +4,18 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## Portable BMP and Netpbm transfer (0.8.43)
+
+The existing raster supplies the facts for a BMP, PBM, PGM, PPM or PAM
+sidecar. BMP V5 supports a separate RGB ICC resource edit. See the
+[writer contract](writer_target_contract.md#bmp-and-netpbm).
+
+EXR can supply capture fields to an existing DNG. Target RAW identity,
+storage and calibrations retain their existing authority. The transfer
+request can omit standard GPS and personal fields when preparing XMP,
+EXIF and IIM. These options apply to generated carriers. The host still
+chooses how to handle free text and unselected target resources.
+
 ## Existing PSD edits and portable capture transfer (0.8.42)
 
 The PSD v1 destination accepts EXIF, XMP, IIM and ICC edits through the

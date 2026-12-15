@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#include "cli_parse.h"
 #include "../openmeta/crt_file_compat.h"
+#include "cli_parse.h"
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
 #include "openmeta/dng_sdk_adapter.h"
@@ -36,6 +36,8 @@
 #    include <sys/types.h>
 #    include <unistd.h>
 #endif
+
+#include "../openmeta/file_identity_internal.h"
 
 namespace openmeta {
 namespace {
@@ -97,6 +99,8 @@ namespace {
             "  --xmp-existing-destination-carrier-precedence <sidecar_wins|embedded_wins>\n"
             "                         Conflict precedence between existing destination\n"
             "                         sidecar XMP and existing destination embedded XMP\n"
+            "  --xmp-sync-descriptive-to-native\n"
+            "                         Use selected XMP title, description and rights in native metadata\n"
             "  --xmp-no-exif-projection\n"
             "                         Do not mirror EXIF-derived properties into generated XMP\n"
             "  --xmp-no-iptc-projection\n"
@@ -117,6 +121,8 @@ namespace {
             "                         writeback stays embedded-only\n"
             "  --xmp-exiftool-gpsdatetime-alias\n"
             "                         Emit exif:GPSDateTime alias in portable mode\n"
+            "  --omit-gps             Omit known GPS fields from prepared metadata\n"
+            "  --omit-personal        Omit known creator, owner, rights, contacts and serials\n"
             "  --no-exif              Skip EXIF APP1 preparation\n"
             "  --no-xmp               Skip XMP APP1 preparation\n"
             "  --no-icc               Skip ICC APP2 preparation\n"
@@ -203,6 +209,9 @@ namespace {
             "  --target-exif-color-space N\n"
             "                         Host-supplied EXIF ColorSpace value\n"
             "  --target-exr           Target EXR metadata transfer\n"
+            "  --target-bmp           Write a sidecar for an existing BMP, or edit V5 ICC with --output\n"
+            "  --target-netpbm        Write a sidecar for an existing PBM, PGM, PPM or PAM\n"
+            "  --bmp-remove-icc      Remove the embedded BMP V5 ICC profile with --output\n"
             "  --target-psd           Edit an existing PSD v1 document (use --source-meta for a donor)\n"
             "  --psd-remove <name>    Remove exif, xmp, iptc or icc resource (repeatable)\n"
             "  --target-png           Target PNG metadata transfer\n"
@@ -928,6 +937,8 @@ namespace {
         case TransferTargetFormat::Exr: return "exr";
         case TransferTargetFormat::Png: return "png";
         case TransferTargetFormat::Psd: return "psd";
+        case TransferTargetFormat::Bmp: return "bmp";
+        case TransferTargetFormat::Netpbm: return "netpbm";
         case TransferTargetFormat::Jp2: return "jp2";
         }
         return "unknown";
@@ -1204,47 +1215,6 @@ namespace {
         }
         std::fclose(f);
         return true;
-    }
-
-
-    static bool paths_refer_to_same_file(const std::string& a,
-                                         const std::string& b) noexcept
-    {
-        if (a.empty() || b.empty()) {
-            return false;
-        }
-#if defined(_WIN32)
-        const DWORD flags = FILE_FLAG_BACKUP_SEMANTICS;
-        HANDLE ah         = CreateFileA(a.c_str(), 0,
-                                        FILE_SHARE_READ | FILE_SHARE_WRITE
-                                            | FILE_SHARE_DELETE,
-                                        nullptr, OPEN_EXISTING, flags, nullptr);
-        if (ah == INVALID_HANDLE_VALUE) {
-            return false;
-        }
-        HANDLE bh = CreateFileA(b.c_str(), 0,
-                                FILE_SHARE_READ | FILE_SHARE_WRITE
-                                    | FILE_SHARE_DELETE,
-                                nullptr, OPEN_EXISTING, flags, nullptr);
-        if (bh == INVALID_HANDLE_VALUE) {
-            CloseHandle(ah);
-            return false;
-        }
-        BY_HANDLE_FILE_INFORMATION ai {};
-        BY_HANDLE_FILE_INFORMATION bi {};
-        const bool ok = GetFileInformationByHandle(ah, &ai) != 0
-                        && GetFileInformationByHandle(bh, &bi) != 0;
-        CloseHandle(ah);
-        CloseHandle(bh);
-        return ok && ai.dwVolumeSerialNumber == bi.dwVolumeSerialNumber
-               && ai.nFileIndexHigh == bi.nFileIndexHigh
-               && ai.nFileIndexLow == bi.nFileIndexLow;
-#else
-        struct stat as {};
-        struct stat bs {};
-        return ::stat(a.c_str(), &as) == 0 && ::stat(b.c_str(), &bs) == 0
-               && as.st_dev == bs.st_dev && as.st_ino == bs.st_ino;
-#endif
     }
 
 
@@ -1935,6 +1905,9 @@ main(int argc, char** argv)
     std::string target_tiff_path;
     std::string target_dng_path;
     bool target_exr  = false;
+    bool target_bmp                  = false;
+    bool target_netpbm               = false;
+    bool bmp_remove_icc              = false;
     bool target_psd                  = false;
     bool psd_remove_exif             = false;
     bool psd_remove_xmp              = false;
@@ -2090,6 +2063,10 @@ main(int argc, char** argv)
             }
             options.prepare.xmp_existing_standard_namespace_policy = policy;
             i += 1;
+            continue;
+        }
+        if (std::strcmp(arg, "--xmp-sync-descriptive-to-native") == 0) {
+            options.prepare.xmp_sync_descriptive_to_native = true;
             continue;
         }
         if (std::strcmp(arg, "--xmp-merge-standard-lang-alt") == 0) {
@@ -2275,6 +2252,14 @@ main(int argc, char** argv)
         }
         if (std::strcmp(arg, "--xmp-exiftool-gpsdatetime-alias") == 0) {
             options.prepare.xmp_exiftool_gpsdatetime_alias = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--omit-gps") == 0) {
+            options.prepare.omit_gps = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--omit-personal") == 0) {
+            options.prepare.omit_personal = true;
             continue;
         }
         if (std::strcmp(arg, "--no-exif") == 0) {
@@ -2497,6 +2482,18 @@ main(int argc, char** argv)
         }
         if (std::strcmp(arg, "--target-exr") == 0) {
             target_exr = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--target-bmp") == 0) {
+            target_bmp = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--target-netpbm") == 0) {
+            target_netpbm = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--bmp-remove-icc") == 0) {
+            bmp_remove_icc = true;
             continue;
         }
         if (std::strcmp(arg, "--target-psd") == 0) {
@@ -2962,6 +2959,8 @@ main(int argc, char** argv)
           + static_cast<uint32_t>(!target_dng_path.empty())
           + static_cast<uint32_t>(target_exr)
           + static_cast<uint32_t>(target_psd)
+          + static_cast<uint32_t>(target_bmp)
+          + static_cast<uint32_t>(target_netpbm)
           + static_cast<uint32_t>(target_png)
           + static_cast<uint32_t>(target_jp2)
           + static_cast<uint32_t>(target_jxl)
@@ -3489,7 +3488,7 @@ main(int argc, char** argv)
     if (target_count > 1U) {
         std::fprintf(
             stderr,
-            "--target-jpeg, --target-tiff, --target-dng, --target-exr, --target-psd, --target-png, --target-jp2, --target-jxl, --target-webp, --target-heif, --target-avif, and --target-cr3 are mutually exclusive\n");
+            "--target-jpeg, --target-tiff, --target-dng, --target-exr, --target-psd, --target-bmp, --target-netpbm, --target-png, --target-jp2, --target-jxl, --target-webp, --target-heif, --target-avif, and --target-cr3 are mutually exclusive\n");
         return 2;
     }
     const bool psd_removal = psd_remove_exif || psd_remove_xmp
@@ -3498,7 +3497,40 @@ main(int argc, char** argv)
         std::fprintf(stderr, "--psd-remove requires --target-psd\n");
         return 2;
     }
-    if (target_psd) {
+    const bool portable_image = target_bmp || target_netpbm;
+    const bool portable_sidecar_strip
+        = portable_image
+          && xmp_destination_sidecar_mode
+                 == XmpDestinationSidecarMode::StripExisting;
+    const bool native_bmp = target_bmp && !output_path.empty()
+                            && !portable_sidecar_strip;
+    if (bmp_remove_icc && !native_bmp) {
+        std::fprintf(stderr,
+                     "--bmp-remove-icc requires --target-bmp and --output\n");
+        return 2;
+    }
+    if (portable_image
+        && ((target_netpbm && !output_path.empty())
+            || (portable_sidecar_strip
+                && (!output_path.empty() || !source_meta_path.empty()))
+            || xmp_writeback_mode == XmpWritebackMode::EmbeddedAndSidecar
+            || (native_bmp
+                && xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly)
+            || (!portable_sidecar_strip && !bmp_remove_icc
+                && source_meta_path.empty()))) {
+        std::fprintf(
+            stderr,
+            "select one BMP or Netpbm operation and supply --source-meta for transfers\n");
+        return 2;
+    }
+    if (portable_image) {
+        options.prepare.target_format    = target_bmp
+                                               ? TransferTargetFormat::Bmp
+                                               : TransferTargetFormat::Netpbm;
+        options.prepare.include_xmp_app1 = !native_bmp
+                                           && !portable_sidecar_strip;
+        options.prepare.remove_existing_icc = bmp_remove_icc;
+    } else if (target_psd) {
         options.prepare.target_format = TransferTargetFormat::Psd;
         // A removal without a donor must leave all other resources byte-exact.
         if (psd_removal && source_meta_path.empty()) {
@@ -3554,7 +3586,7 @@ main(int argc, char** argv)
         return 2;
     }
     if (xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly
-        && output_path.empty()) {
+        && output_path.empty() && !portable_image) {
         std::fprintf(stderr,
                      "--xmp-writeback sidecar or embedded_and_sidecar "
                      "requires --output\n");
@@ -3665,6 +3697,78 @@ main(int argc, char** argv)
             std::printf("   target=%s\n", display_target.c_str());
         }
 
+        if (portable_image) {
+            if (native_bmp
+                && (detail::paths_refer_to_same_file(output_path, target_path)
+                    || detail::paths_refer_to_same_file(output_path,
+                                                        source_path))) {
+                std::fprintf(stderr, "  output aliases an input file\n");
+                any_failed = true;
+                continue;
+            }
+            ExecutePreparedTransferFileOptions job;
+            job.prepare            = options;
+            job.edit_target_path   = target_path;
+            job.execute.edit_apply = !dry_run;
+            job.xmp_writeback_mode = native_bmp || portable_sidecar_strip
+                                         ? XmpWritebackMode::EmbeddedOnly
+                                         : XmpWritebackMode::SidecarOnly;
+            job.xmp_destination_sidecar_mode = xmp_destination_sidecar_mode;
+            if (xmp_include_existing_sidecar && !portable_sidecar_strip) {
+                job.prepare.xmp_existing_sidecar_mode
+                    = XmpExistingSidecarMode::MergeIfPresent;
+                job.prepare.xmp_existing_sidecar_precedence
+                    = xmp_existing_sidecar_precedence;
+            }
+            const ExecutePreparedTransferFileResult result
+                = execute_prepared_transfer_file(portable_sidecar_strip
+                                                         || bmp_remove_icc
+                                                     ? nullptr
+                                                     : source_path.c_str(),
+                                                 job);
+            if (result.prepared.file_status != TransferFileStatus::Ok
+                || result.prepared.prepare.status != TransferStatus::Ok
+                || result.execute.edit_plan_status != TransferStatus::Ok) {
+                const auto& message = result.prepared.prepare.message.empty()
+                                          ? result.execute.edit_plan_message
+                                          : result.prepared.prepare.message;
+                std::fprintf(stderr, "  edit_input: %s\n", message.c_str());
+                any_failed = true;
+                continue;
+            }
+            std::printf("  %s: status=ok output=%llu sidecar=%llu\n",
+                        native_bmp ? "bmp_edit" : "image_sidecar",
+                        static_cast<unsigned long long>(
+                            result.execute.edit_output_size),
+                        static_cast<unsigned long long>(
+                            result.xmp_sidecar_output.size()));
+            if (dry_run) {
+                continue;
+            }
+            if (detail::paths_refer_to_same_file(result.xmp_sidecar_path,
+                                                 source_path)
+                || detail::paths_refer_to_same_file(result.xmp_sidecar_path,
+                                                    target_path)
+                || detail::paths_refer_to_same_file(
+                    result.xmp_sidecar_cleanup_path, target_path)) {
+                std::fprintf(stderr, "  sidecar aliases an input file\n");
+                any_failed = true;
+                continue;
+            }
+            PersistPreparedTransferFileOptions persist;
+            persist.output_path      = native_bmp ? output_path : target_path;
+            persist.overwrite_output = force;
+            persist.overwrite_xmp_sidecar = force;
+            const PersistPreparedTransferFileResult written
+                = persist_prepared_transfer_file_result(result, persist);
+            if (written.status != TransferStatus::Ok) {
+                std::fprintf(stderr, "  persist: %s\n",
+                             written.message.c_str());
+                any_failed = true;
+            }
+            continue;
+        }
+
         const bool need_jpeg_edit
             = options.prepare.target_format == TransferTargetFormat::Jpeg
               && (dry_run || !output_path.empty()
@@ -3694,8 +3798,8 @@ main(int argc, char** argv)
         const bool output_exists = !output_path.empty()
                                    && file_exists(output_path);
         if (!output_path.empty()
-            && (paths_refer_to_same_file(output_path, source_path)
-                || paths_refer_to_same_file(output_path, target_path))) {
+            && (detail::paths_refer_to_same_file(output_path, source_path)
+                || detail::paths_refer_to_same_file(output_path, target_path))) {
             std::fprintf(stderr,
                          "  output aliases an input file; refusing transfer\n");
             any_failed = true;

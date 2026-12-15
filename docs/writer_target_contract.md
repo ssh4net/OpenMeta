@@ -503,6 +503,39 @@ contract. Foreign graphs without `pitm`, with unsupported `iloc`, with multiple
 competing item tables, or otherwise outside that bounded shape are reported as
 unsupported instead of being guessed.
 
+## BMP and Netpbm
+
+Use `TransferTargetFormat::Bmp` or `TransferTargetFormat::Netpbm` and
+provide the existing image to file or snapshot execution. Select
+`XmpWritebackMode::SidecarOnly` for portable XMP. The helper derives
+the primary dimensions and sample representation before preparation.
+The sidecar uses the destination's sibling name by default. Explicit
+target claims must agree with the encoded header. Do not supply TIFF
+compression or planar layout to these formats.
+
+When passing target bytes from memory, supply the path of the same image
+if the helper will publish a sidecar. Execution without a path can
+return XMP bytes for the host to publish. Persistence requires a sidecar
+path selected at execution. Use the validated destination image path as
+the persistence output path.
+
+The Netpbm profile covers one P1–P7 image. PBM has one bit per pixel.
+PGM, PPM and PAM use one or two bytes per sample according to Maxval.
+Header fields and raster extent are checked for the selected variant.
+The sidecar operation leaves the image bytes in place. To remove its
+sidecar, choose embedded-only mode with
+`XmpDestinationSidecarMode::StripExisting`.
+
+For BMP, sidecar validation covers 40-byte BI_RGB headers and supported
+V5 raster layouts. Use embedded-only writeback with a backing V5 bitmap to
+apply a selected RGB ICC profile. A compatible transfer can prepare
+`bmp:icc`. Use `remove_existing_icc` for profile removal. Embedded
+profile data is separate from the pixel array and its offset is relative
+to the DIB header. The writer validates the profile bounds and encoded
+stride before writing. ICC output goes to a separate bitmap. Linked
+profiles and combined ICC and sidecar publication require separate
+handling.
+
 ## Photoshop PSD v1
 
 Use `TransferTargetFormat::Psd` with a backing document and the file,

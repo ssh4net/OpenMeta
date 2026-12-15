@@ -230,6 +230,8 @@ namespace {
         case TransferTargetFormat::Exr: return "exr";
         case TransferTargetFormat::Png: return "png";
         case TransferTargetFormat::Psd: return "psd";
+        case TransferTargetFormat::Bmp: return "bmp";
+        case TransferTargetFormat::Netpbm: return "netpbm";
         case TransferTargetFormat::Jp2: return "jp2";
         case TransferTargetFormat::Dng: return "dng";
         }

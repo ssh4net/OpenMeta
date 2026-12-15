@@ -22,6 +22,7 @@ struct ExrCaptureTransferResult final {
 // false because a resource failure can occur after earlier entries were added.
 ExrCaptureTransferResult
 append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
-                            MetaStore* destination) noexcept;
+                            MetaStore* destination, bool omit_gps = false,
+                            bool omit_owner = false) noexcept;
 
 }  // namespace openmeta

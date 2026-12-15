@@ -430,6 +430,32 @@ Use `--dry-run` to plan the edit. Each `--psd-remove` selects one of
 personal data. See the [PSD writer contract](writer_target_contract.md#photoshop-psd-v1)
 for supported documents and replacement behavior.
 
+### Write a BMP or Netpbm sidecar
+
+The file helper uses the existing destination's dimensions, samples and
+bit depth. Each CLI command below writes or changes one output. Use
+`--force` to replace an existing sidecar.
+
+```sh
+./build/metatransfer --target-netpbm --source-meta capture.nef rendered.ppm
+./build/metatransfer --target-bmp --source-meta capture.nef rendered.bmp
+./build/metatransfer --target-netpbm --xmp-destination-sidecar strip_existing rendered.ppm
+```
+
+To install a selected compatible ICC profile in a V5 BMP, supply a
+profile donor and a distinct output image. To remove the embedded
+profile, use `--bmp-remove-icc`.
+
+```sh
+./build/metatransfer --target-bmp --source-meta output-profile.tiff --output tagged.bmp original.bmp
+./build/metatransfer --target-bmp --bmp-remove-icc --output untagged.bmp tagged.bmp
+```
+
+`--omit-gps` and `--omit-personal` filter recognized fields from
+generated metadata. Apply independent review to free text, unmanaged
+resources and retained destination metadata when publishing sensitive
+files.
+
 ### Read Once And Reuse Later
 
 If your application already decoded source metadata earlier, keep a decoded

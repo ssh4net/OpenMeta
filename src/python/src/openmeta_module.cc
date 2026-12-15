@@ -2443,6 +2443,8 @@ namespace {
         case TransferTargetFormat::Exr: return "exr";
         case TransferTargetFormat::Png: return "png";
         case TransferTargetFormat::Psd: return "psd";
+        case TransferTargetFormat::Bmp: return "bmp";
+        case TransferTargetFormat::Netpbm: return "netpbm";
         case TransferTargetFormat::Jp2: return "jp2";
         }
         return "unknown";
@@ -10108,6 +10110,8 @@ NB_MODULE(_openmeta, m)
         .value("Exr", TransferTargetFormat::Exr)
         .value("Png", TransferTargetFormat::Png)
         .value("Psd", TransferTargetFormat::Psd)
+        .value("Bmp", TransferTargetFormat::Bmp)
+        .value("Netpbm", TransferTargetFormat::Netpbm)
         .value("Jp2", TransferTargetFormat::Jp2);
 
     nb::enum_<TransferSafetyMode>(m, "TransferSafetyMode")
