@@ -1,5 +1,10 @@
 # OpenMeta Changes
 
+## Unreleased
+
+- Remove source DNG preview descriptors from EXIF and XMP during rendered
+  transfers. The output encoder supplies any metadata for its own preview.
+
 ## 0.8.43 - 2026-12-15
 
 - Derive BMP and Netpbm portable XMP sidecar raster facts from the

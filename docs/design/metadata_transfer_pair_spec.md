@@ -153,7 +153,7 @@ retention and independent profile qualification have their own checks below.
 | JPH | 70% | 70% | 60% | 60% | 70% | Boxed HTJ2K edit with capability, header and codestream checks. Grayscale and RGB target readback. |
 | PNG | 70% | 70% | 60% | 60% | 70% | Bounded chunk edit with still-image IHDR preflight |
 | TIFF | 80% | 80% | 70% | 60% | 80% | Classic TIFF and BigTIFF metadata edits |
-| EXR | 50% | 50% | 0% | 50% | 50% | Host emission through the EXR adapter |
+| EXR | 50% | 50% | 50% | 50% | 50% | Host emission through the EXR adapter |
 | PSD | 80% | 80% | 70% | 60% | 80% | Existing PSD v1 document resource edit with raster and section checks |
 | WebP | 70% | 70% | 60% | 60% | 70% | Existing VP8X edit with still-image frame preflight |
 | JPEG XL | 70% | 70% | 60% | 60% | 70% | Boxed still-image edit with codestream checks and a separate encoder ICC handoff |
@@ -266,6 +266,35 @@ the generated-carrier filter through repacked EXIF. The replay checks
 the final file for that alternate copy. Scores for established rendered
 pairs remain unchanged pending broader source and output profile evidence.
 
+The PSD-to-EXR host replay uses an original PSD v1 document and a
+single-part half-float EXR. The host selects capture time, exposure,
+aperture and ISO from OpenMeta's part 0 string batch and writes
+`capDate` as a string and `expTime`, `aperture` and `isoSpeed` as
+floats. It can also write an explicit custom `Artist` string.
+Independent readback checks each type and value, every preexisting header
+attribute and decoded samples. Invalid part selection and no-clobber
+publication protect an existing output. The EXR row now has a supported
+route for each source. The PSD-to-EXR estimate covers this bounded host
+profile.
+
+The Sony Bayer DNG to 12-bit grayscale JPH replay groups capture, rights
+and GPS readback across EXIF and XMP. Width mismatch protects the existing
+output, and GPS omission retains capture and editorial fields. The JPH
+color box, codestream and decoded samples survive both edits. The
+rendered transfer filter removes source DNG preview descriptors from
+both carriers. The same DNG supplied capture, rights and GPS to a 16-bit
+Display P3 JPEG XL file. The JPEG XL codestream, decoded RGB samples, and
+ICC profile from the decoded output matched the backing file.
+
+Additional RAW checks use Olympus ORF for 12-bit JP2 and boxed JPH
+metadata transfer and Canon CR2 for a 10-bit AVIF. The checks compare the
+media, decoded samples, color and active geometry and sample-depth aliases.
+Two profiles remain unqualified. Panasonic GF5 RW2 supplies a 12-bit
+source value to XMP in a 16-bit JPEG XL output and the EXIF packer reports a
+warning. Samsung NX300 SRW supplies a NUL-terminated Make with nonzero
+padding, which the HEIC transfer emits as undefined bytes. The RAW pair
+estimates retain their previous partial scores.
+
 ### How the estimates were assigned
 
 Five groups contribute up to 20 points each. When the current workflow cannot
@@ -279,7 +308,7 @@ file, one wrapper, or one group of fields earns partial credit.
 | Carriers | 20 for transfers using the qualified JPEG, TIFF, PSD and DNG native EXIF, IIM, XMP and ICC routes. 10 for narrower paths, including EXR capture projection into EXIF and XMP and the native EXR host delivery. |
 | Raster facts | 10 for source filtering and explicit target facts within supported routes, including JPEG SOF, TIFF primary IFD, PSD v1 document header, PNG IHDR, WebP still frames, agreement between boxed JP2/JPH headers and codestream SIZ, and directly coded HEIC/AVIF primary raster checks. Full credit requires agreement with encoded facts across the selected profile and its conflict cases. |
 | Delivery | 20 for a managed existing-file edit with encoded target evidence. 10 for EXR host emission or sidecar-only delivery. The DNG row covers the portable metadata edit path. |
-| Pair evidence | 10 for direct checks from all five sources to JPEG, TIFF and PSD, and from RAW, TIFF, PSD and EXR to the seven other rendered destinations. JPEG reference checks also cover PNG, WebP, JP2, JPH, JPEG XL and HEIC. All five DNG, BMP and Netpbm source pairs and EXR to EXR have direct evidence. Other estimates receive 0 in this group. Full credit requires the acceptance suite below. |
+| Pair evidence | 10 for direct checks from all five sources to JPEG, TIFF and PSD, and from RAW, TIFF, PSD and EXR to the seven other rendered destinations. JPEG reference checks also cover PNG, WebP, JP2, JPH, JPEG XL and HEIC. All five DNG, BMP and Netpbm source pairs have direct evidence, as do PSD to EXR and EXR to EXR. Other estimates receive 0 in this group. Full credit requires the acceptance suite below. |
 
 For example, TIFF to JPEG scores 20 for source, 20 for carriers, 10 for
 raster facts, 20 for delivery, and 10 for pair evidence, totaling 80%.
@@ -383,9 +412,9 @@ the tested profile regardless of its metadata retention score.
 
 ### Next qualification batches
 
-1. Qualify PSD to EXR through the host attribute writer. Agree on the
-   selected part, attribute type and which document fields are portable.
-2. Extend rendered qualification to more RAW camera families, source
+1. Extend rendered qualification to more RAW camera families, source
    scopes and color profiles. Measure eligible field retention per family.
-3. Broaden output validation where a consumer needs more encoded profiles.
+2. Broaden output validation where a consumer needs more encoded profiles.
    Distinguish container capability from direct source–destination evidence.
+3. Qualify additional EXR attributes and part layouts as host writers adopt
+   them. Check types, units and the selected part for each mapping.

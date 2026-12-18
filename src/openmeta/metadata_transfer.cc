@@ -11931,6 +11931,8 @@ namespace {
         const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd);
         // The target serializer builds new directory pointers. The donor's
         // interoperability directory describes its encoding and related file.
+        // The DNG preview descriptors describe the donor's rendered preview.
+        const bool dng_preview_descriptor = tag >= 0xC716U && tag <= 0xC71BU;
         if (rendered
             && (ifd_ref.slot == ExifIfdSlot::InteropIfd
                 || ifd.ends_with("_interopifd")
@@ -11938,7 +11940,8 @@ namespace {
                      || ifd_ref.slot == ExifIfdSlot::ExifIfd || ifd_ref.is_page
                      || ifd_ref.is_subifd || ifd.ends_with("_exififd"))
                     && (is_standard_tiff_ifd_pointer_tag(tag)
-                        || is_nested_portable_metadata_carrier(tag))))) {
+                        || is_nested_portable_metadata_carrier(tag)
+                        || dng_preview_descriptor)))) {
             return true;
         }
         if (ifd_ref.slot == ExifIfdSlot::Ifd0) {
@@ -12342,7 +12345,13 @@ namespace {
                 if (ns == "http://ns.adobe.com/tiff/1.0/"
                     && (name == "ExifTag" || name == "GPSTag"
                         || name == "SubIFDs" || name == "ExifIFDPointer"
-                        || name == "GPSInfoIFDPointer")) {
+                        || name == "GPSInfoIFDPointer"
+                        || name == "PreviewApplicationName"
+                        || name == "PreviewApplicationVersion"
+                        || name == "PreviewSettingsName"
+                        || name == "PreviewSettingsDigest"
+                        || name == "PreviewColorSpace"
+                        || name == "PreviewDateTime")) {
                     return true;
                 }
                 if (ns == "http://ns.adobe.com/exif/1.0/"

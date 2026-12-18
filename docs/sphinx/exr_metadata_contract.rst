@@ -94,6 +94,22 @@ The host retains authority over pixel
 layout and output color. Same-format transfer uses the native EXR host
 adapter for its supported attributes and preserves their part association.
 
+Document metadata to EXR
+------------------------
+
+``build_exr_attribute_batch_from_file`` can prepare document metadata for
+an EXR host writer. The prepared batch uses EXR ``string`` attributes
+assigned to part 0. The host selects the portable capture and editorial
+fields it will apply. Use the EXR standard type and units when mapping a
+field to a standard attribute. For example, a validated local capture
+timestamp can become ``capDate`` as a string. A standard field such as
+``expTime`` requires a host conversion to float seconds.
+
+Keep channel layout, data and display windows, compression, line order,
+chromaticities and output color under the EXR writer's authority. The
+batch can carry descriptive strings from a layered PSD document without
+changing the target's part structure or copying PSD layer data.
+
 Reference
 ---------
 
