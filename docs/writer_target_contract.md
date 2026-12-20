@@ -143,6 +143,14 @@ Microsoft stitch/panorama geometry fields, camera raw settings XMP, source ICC
 profiles, MakerNotes, and non-C2PA JUMBF data. Host code should provide
 target-correct ICC/profile data and image specs separately.
 
+Rendered preparation filters the vendor RAW fields of recognized Panasonic
+RW2 directories by their source block. A consistent RW2 reading can supply
+standard EXIF ISO. A standard EXIF ISO entry or an explicit ISO removal
+takes precedence.
+For an IFD0 Make or Model carried in padded TIFF ASCII, rendered EXIF and
+portable XMP use the printable string up to the first NUL. The reader,
+compatible transfer, and lossless XMP retain the source byte value.
+
 ## Transfer Safety Matrix
 
 The table below is the public coarse policy for automatic transfer. It is not a

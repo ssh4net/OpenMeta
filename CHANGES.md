@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Filter Panasonic RW2 sensor and preview fields before rendered transfer.
+  Preserve portable capture EXIF and derive raster aliases from the output.
+- Write padded TIFF ASCII camera Make and Model as single strings in
+  rendered EXIF and portable XMP.
 - Remove source DNG preview descriptors from EXIF and XMP during rendered
   transfers. The output encoder supplies any metadata for its own preview.
 

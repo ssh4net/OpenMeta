@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "openmeta/exif_tiff_decode.h"
 #include "openmeta/metadata_creation.h"
 #include "openmeta/metadata_editing.h"
 #include "openmeta/metadata_transfer.h"
@@ -8,6 +9,8 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <span>
 #include <string_view>
 
@@ -83,6 +86,251 @@ namespace {
                || bundle_contains_text(bundle, "Alice");
     }
 
+    static std::string_view arena_string(const ByteArena& arena,
+                                         ByteSpan span) noexcept
+    {
+        const auto bytes = arena.span(span);
+        return bytes.empty()
+                   ? std::string_view{}
+                   : std::string_view(reinterpret_cast<const char*>(bytes.data()),
+                                      bytes.size());
+    }
+
+    static EntryId add_transfer_test_exif_entry(
+        MetaStore* store, BlockId block, std::string_view ifd, uint16_t tag,
+        MetaValue value, uint16_t wire_type, uint32_t wire_count,
+        uint32_t order, EntryFlags flags = EntryFlags::None)
+    {
+        if (!store) {
+            return kInvalidEntryId;
+        }
+        Entry entry;
+        entry.key = make_exif_tag_key(store->arena(), ifd, tag);
+        entry.value = value;
+        entry.origin.block = block;
+        entry.origin.order_in_block = order;
+        entry.origin.wire_type = { WireFamily::Tiff, wire_type };
+        entry.origin.wire_count = wire_count;
+        entry.flags = flags;
+        return store->add_entry(entry);
+    }
+
+    static bool store_has_exif_u16(const MetaStore& store, std::string_view ifd,
+                                   uint16_t tag, uint16_t expected) noexcept
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || entry.key.data.exif_tag.tag != tag
+                || any(entry.flags, EntryFlags::Deleted)
+                || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                       != ifd
+                || entry.value.kind != MetaValueKind::Scalar
+                || entry.value.elem_type != MetaElementType::U16
+                || entry.value.count != 1U) {
+                continue;
+            }
+            if (entry.value.data.u64 == expected) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool store_has_exif_u16_array(
+        const MetaStore& store, std::string_view ifd, uint16_t tag,
+        std::span<const uint16_t> expected) noexcept
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || entry.key.data.exif_tag.tag != tag
+                || any(entry.flags, EntryFlags::Deleted)
+                || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                       != ifd
+                || entry.value.kind != MetaValueKind::Array
+                || entry.value.elem_type != MetaElementType::U16
+                || entry.value.count != expected.size()) {
+                continue;
+            }
+            const std::span<const std::byte> bytes = store.arena().span(
+                entry.value.data.span);
+            if (bytes.size() != expected.size() * sizeof(uint16_t)) {
+                continue;
+            }
+            bool matches = true;
+            for (size_t i = 0U; i < expected.size(); ++i) {
+                uint16_t value = 0U;
+                std::memcpy(&value, bytes.data() + i * sizeof(uint16_t),
+                            sizeof(uint16_t));
+                matches = matches && value == expected[i];
+            }
+            if (matches) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool store_has_exif_text(const MetaStore& store, std::string_view ifd,
+                                    uint16_t tag,
+                                    std::string_view expected) noexcept
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || entry.key.data.exif_tag.tag != tag
+                || any(entry.flags, EntryFlags::Deleted)
+                || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                       != ifd
+                || entry.value.kind != MetaValueKind::Text) {
+                continue;
+            }
+            if (arena_string(store.arena(), entry.value.data.span) == expected) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool store_has_active_exif_tag(const MetaStore& store,
+                                          std::string_view ifd,
+                                          uint16_t tag) noexcept
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind == MetaKeyKind::ExifTag
+                && entry.key.data.exif_tag.tag == tag
+                && !any(entry.flags, EntryFlags::Deleted)
+                && arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                       == ifd) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool decode_prepared_jxl_exif(const PreparedTransferBundle& bundle,
+                                         MetaStore* out) noexcept
+    {
+        if (!out) {
+            return false;
+        }
+        for (const PreparedTransferBlock& block : bundle.blocks) {
+            if (block.kind != TransferBlockKind::Exif
+                || block.route != "jxl:box-exif" || block.payload.size() < 10U) {
+                continue;
+            }
+            const std::span<const std::byte> payload(block.payload);
+            if (decode_exif_tiff(payload.subspan(10U), *out, {}, {}).status
+                != ExifDecodeStatus::Ok) {
+                return false;
+            }
+            out->finalize();
+            return true;
+        }
+        return false;
+    }
+
+    static MetaStore make_rw2_rendered_transfer_source(bool standard_iso,
+                                                       bool remove_iso,
+                                                       bool include_preview)
+    {
+        MetaStore source;
+        const BlockId raw_ifd0 = source.add_block(BlockInfo {});
+        const BlockId other_ifd0 = source.add_block(BlockInfo {});
+        const BlockId capture_ifd = source.add_block(BlockInfo {});
+        const std::array<std::byte, 4> raw_version = {
+            std::byte { 0x30 }, std::byte { 0x33 }, std::byte { 0x31 },
+            std::byte { 0x30 },
+        };
+        const std::array<std::byte, 8> raw_preview = {
+            std::byte { 0xFF }, std::byte { 0xD8 }, std::byte { 0xFF },
+            std::byte { 0xE1 }, std::byte { 0x00 }, std::byte { 0x06 },
+            std::byte { 0x45 }, std::byte { 0x78 },
+        };
+        uint32_t raw_order = 0U;
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x0001U,
+                      make_bytes(source.arena(), raw_version), 7U, 4U,
+                      raw_order++),
+                  kInvalidEntryId);
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x0002U, make_u16(4608U),
+                      3U, 1U, raw_order++),
+                  kInvalidEntryId);
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x0003U, make_u16(3456U),
+                      3U, 1U, raw_order++),
+                  kInvalidEntryId);
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x0008U, make_u16(1U),
+                      3U, 1U, raw_order++),
+                  kInvalidEntryId);
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x000AU, make_u16(12U),
+                      3U, 1U, raw_order++),
+                  kInvalidEntryId);
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x0017U, make_u16(160U),
+                      3U, 1U, raw_order++),
+                  kInvalidEntryId);
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x002DU, make_u16(4U),
+                      3U, 1U, raw_order++),
+                  kInvalidEntryId);
+        if (include_preview) {
+            EXPECT_NE(add_transfer_test_exif_entry(
+                          &source, raw_ifd0, "ifd0", 0x002EU,
+                          make_bytes(source.arena(), raw_preview), 7U,
+                          static_cast<uint32_t>(raw_preview.size()), raw_order++),
+                      kInvalidEntryId);
+        }
+        const std::string_view make = "Panasonic";
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x010FU,
+                      make_text(source.arena(), make, TextEncoding::Ascii), 2U,
+                      static_cast<uint32_t>(make.size() + 1U), raw_order++),
+                  kInvalidEntryId);
+        const std::string_view model = "DMC-GF5";
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, raw_ifd0, "ifd0", 0x0110U,
+                      make_text(source.arena(), model, TextEncoding::Ascii), 2U,
+                      static_cast<uint32_t>(model.size() + 1U), raw_order++),
+                  kInvalidEntryId);
+        const std::string_view other_description = "secondary IFD0";
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, other_ifd0, "ifd0", 0x010EU,
+                      make_text(source.arena(), other_description,
+                                TextEncoding::Ascii),
+                      2U, static_cast<uint32_t>(other_description.size() + 1U),
+                      0U),
+                  kInvalidEntryId);
+        const std::string_view artist = "Photographer";
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, other_ifd0, "ifd0", 0x013BU,
+                      make_text(source.arena(), artist, TextEncoding::Ascii),
+                      2U, static_cast<uint32_t>(artist.size() + 1U), 1U),
+                  kInvalidEntryId);
+        const std::string_view capture_time = "2014:12:02 22:45:07";
+        EXPECT_NE(add_transfer_test_exif_entry(
+                      &source, capture_ifd, "exififd", 0x9003U,
+                      make_text(source.arena(), capture_time,
+                                TextEncoding::Ascii),
+                      2U, static_cast<uint32_t>(capture_time.size() + 1U), 0U),
+                  kInvalidEntryId);
+        if (standard_iso) {
+            EXPECT_NE(add_transfer_test_exif_entry(
+                          &source, capture_ifd, "exififd", 0x8827U,
+                          make_u16(400U), 3U, 1U, 1U),
+                      kInvalidEntryId);
+        } else if (remove_iso) {
+            EXPECT_NE(add_transfer_test_exif_entry(
+                          &source, capture_ifd, "exififd", 0x8827U,
+                          make_u16(160U), 3U, 1U, 1U,
+                          EntryFlags::Dirty | EntryFlags::Deleted),
+                      kInvalidEntryId);
+        }
+        source.finalize();
+        return source;
+    }
+
     TEST(MetadataEditingTransfer,
          EditedStoreReachesEveryTargetPreparationAndExecutionBackend)
     {
@@ -131,6 +379,184 @@ namespace {
             EXPECT_EQ(executed.emit.status, TransferStatus::Ok);
             EXPECT_GT(executed.compiled_ops, 0U);
         }
+    }
+
+    TEST(MetadataEditingTransfer,
+         RenderedTransferNormalizesPaddedCameraIdentityInBothCarriers)
+    {
+        MetaStore source;
+        Entry entry;
+        entry.origin.block     = source.add_block(BlockInfo {});
+        entry.origin.wire_type = { WireFamily::Tiff, 2U };
+        const std::array<uint16_t, 3> tags = { 0x010FU, 0x0110U, 0x8298U };
+        const std::array raw = {
+            std::string_view("Vendor\0make-padding", 19U),
+            std::string_view("Camera\0model-padding", 20U),
+            std::string_view("Rights\0other-owner", 18U),
+        };
+        for (size_t i = 0U; i < tags.size(); ++i) {
+            entry.key = make_exif_tag_key(source.arena(), "ifd0", tags[i]);
+            entry.value = make_bytes(source.arena(),
+                                     std::as_bytes(std::span(raw[i])));
+            entry.origin.order_in_block = static_cast<uint32_t>(i);
+            entry.origin.wire_count     = static_cast<uint32_t>(raw[i].size());
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        }
+        source.finalize();
+
+        PrepareTransferRequest request;
+        request.profile.safety = TransferSafetyMode::RenderedImage;
+        PreparedTransferBundle rendered;
+        const PrepareTransferResult prepared
+            = prepare_metadata_for_target(source, request, &rendered);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok);
+        ASSERT_EQ(prepared.code, PrepareTransferCode::None);
+        EXPECT_TRUE(bundle_contains_text(rendered, "<tiff:Make>Vendor</tiff:Make>"));
+        EXPECT_TRUE(bundle_contains_text(rendered, "<tiff:Model>Camera</tiff:Model>"));
+        EXPECT_FALSE(bundle_contains_text(rendered, "make-padding"));
+        EXPECT_FALSE(bundle_contains_text(rendered, "model-padding"));
+        EXPECT_TRUE(bundle_contains_text(rendered, "other-owner"));
+
+        MetaStore emitted;
+        const PreparedTransferBlock* portable_exif = nullptr;
+        for (const PreparedTransferBlock& block : rendered.blocks) {
+            if (block.kind == TransferBlockKind::Exif) {
+                ASSERT_EQ(portable_exif, nullptr);
+                portable_exif = &block;
+                ASSERT_GE(block.payload.size(), 14U);
+                const std::span<const std::byte> exif(block.payload);
+                ASSERT_EQ(decode_exif_tiff(exif.subspan(6U), emitted, {}, {})
+                              .status,
+                          ExifDecodeStatus::Ok);
+            }
+        }
+        uint32_t identity_fields = 0U;
+        for (const Entry& field : emitted.entries()) {
+            ASSERT_EQ(field.key.kind, MetaKeyKind::ExifTag);
+            const uint16_t tag = field.key.data.exif_tag.tag;
+            if (tag == 0x010FU || tag == 0x0110U) {
+                ++identity_fields;
+                EXPECT_EQ(field.origin.wire_type.code, 2U);
+                EXPECT_EQ(field.origin.wire_count, 7U);
+                ASSERT_EQ(field.value.kind, MetaValueKind::Text);
+                EXPECT_EQ(arena_string(emitted.arena(), field.value.data.span),
+                          tag == 0x010FU ? "Vendor" : "Camera");
+            }
+        }
+        EXPECT_EQ(identity_fields, 2U);
+        ASSERT_NE(portable_exif, nullptr);
+
+        request.xmp_portable = false;
+        PreparedTransferBundle lossless;
+        ASSERT_EQ(prepare_metadata_for_target(source, request, &lossless).status,
+                  TransferStatus::Ok);
+        ASSERT_FALSE(lossless.generated_xmp_sidecar.empty());
+        uint32_t lossless_exif_count = 0U;
+        for (const PreparedTransferBlock& block : lossless.blocks) {
+            if (block.kind == TransferBlockKind::Exif) {
+                ++lossless_exif_count;
+                EXPECT_EQ(block.payload, portable_exif->payload);
+            }
+        }
+        EXPECT_EQ(lossless_exif_count, 1U);
+
+        request.profile.safety = TransferSafetyMode::CompatibleFile;
+        PreparedTransferBundle compatible;
+        ASSERT_EQ(prepare_metadata_for_target(source, request, &compatible).status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(lossless.generated_xmp_sidecar,
+                  compatible.generated_xmp_sidecar);
+        EXPECT_TRUE(bundle_contains_text(compatible, "make-padding"));
+        EXPECT_TRUE(bundle_contains_text(compatible, "model-padding"));
+    }
+
+    TEST(MetadataEditingTransfer,
+         RenderedRw2TransferUsesTargetFactsAndKeepsCaptureExif)
+    {
+        MetaStore source = make_rw2_rendered_transfer_source(false, false, true);
+        PrepareTransferRequest request;
+        request.target_format = TransferTargetFormat::Jxl;
+        request.profile.safety = TransferSafetyMode::RenderedImage;
+        request.target_image_spec.has_samples_per_pixel = true;
+        request.target_image_spec.samples_per_pixel = 3U;
+        request.target_image_spec.bits_per_sample_count = 3U;
+        request.target_image_spec.bits_per_sample = { 16U, 16U, 16U };
+
+        PreparedTransferBundle rendered;
+        const PrepareTransferResult rendered_result
+            = prepare_metadata_for_target(source, request, &rendered);
+        ASSERT_EQ(rendered_result.status, TransferStatus::Ok);
+        ASSERT_EQ(rendered_result.code, PrepareTransferCode::None);
+        EXPECT_TRUE(bundle_contains_text(
+            rendered, "<tiff:SamplesPerPixel>3</tiff:SamplesPerPixel>"));
+        EXPECT_FALSE(bundle_contains_text(
+            rendered, "<tiff:SamplesPerPixel>1</tiff:SamplesPerPixel>"));
+        EXPECT_FALSE(bundle_contains_text(rendered, "BitsPerSample>12"));
+        EXPECT_FALSE(bundle_contains_text(rendered, "PanasonicRawVersion"));
+        EXPECT_FALSE(bundle_contains_text(rendered, "SensorWidth"));
+        EXPECT_FALSE(bundle_contains_text(rendered, "RawFormat"));
+        EXPECT_FALSE(bundle_contains_text(rendered, "JpgFromRaw"));
+        EXPECT_TRUE(bundle_contains_text(rendered, "secondary IFD0"));
+        EXPECT_TRUE(bundle_contains_text(rendered, "Photographer"));
+
+        MetaStore emitted;
+        ASSERT_TRUE(decode_prepared_jxl_exif(rendered, &emitted));
+        const std::array<uint16_t, 3> expected_bits = { 16U, 16U, 16U };
+        EXPECT_TRUE(store_has_exif_u16(emitted, "ifd0", 0x0115U, 3U));
+        EXPECT_TRUE(store_has_exif_u16_array(emitted, "ifd0", 0x0102U,
+                                             expected_bits));
+        EXPECT_TRUE(store_has_exif_u16(emitted, "exififd", 0x8827U, 160U));
+        EXPECT_TRUE(store_has_exif_text(emitted, "ifd0", 0x010FU,
+                                        "Panasonic"));
+        EXPECT_TRUE(store_has_exif_text(emitted, "ifd0", 0x0110U, "DMC-GF5"));
+        EXPECT_TRUE(store_has_exif_text(emitted, "ifd0", 0x010EU,
+                                        "secondary IFD0"));
+        EXPECT_TRUE(store_has_exif_text(emitted, "ifd0", 0x013BU,
+                                        "Photographer"));
+        EXPECT_TRUE(store_has_exif_text(emitted, "exififd", 0x9003U,
+                                        "2014:12:02 22:45:07"));
+
+        MetaStore standard_iso_source
+            = make_rw2_rendered_transfer_source(true, false, false);
+        PreparedTransferBundle standard_iso_bundle;
+        ASSERT_EQ(prepare_metadata_for_target(standard_iso_source, request,
+                                              &standard_iso_bundle)
+                      .status,
+                  TransferStatus::Ok);
+        MetaStore standard_iso_output;
+        ASSERT_TRUE(decode_prepared_jxl_exif(standard_iso_bundle,
+                                             &standard_iso_output));
+        EXPECT_TRUE(store_has_exif_u16(standard_iso_output, "exififd",
+                                       0x8827U, 400U));
+        EXPECT_FALSE(store_has_exif_u16(standard_iso_output, "exififd",
+                                        0x8827U, 160U));
+
+        MetaStore removed_iso_source
+            = make_rw2_rendered_transfer_source(false, true, true);
+        PreparedTransferBundle removed_iso_bundle;
+        ASSERT_EQ(prepare_metadata_for_target(removed_iso_source, request,
+                                              &removed_iso_bundle)
+                      .status,
+                  TransferStatus::Ok);
+        MetaStore removed_iso_output;
+        ASSERT_TRUE(decode_prepared_jxl_exif(removed_iso_bundle,
+                                             &removed_iso_output));
+        EXPECT_FALSE(store_has_active_exif_tag(removed_iso_output, "exififd",
+                                               0x8827U));
+
+        request.profile.safety = TransferSafetyMode::CompatibleFile;
+        PreparedTransferBundle compatible;
+        ASSERT_EQ(prepare_metadata_for_target(source, request, &compatible).status,
+                  TransferStatus::Ok);
+        MetaStore compatible_output;
+        ASSERT_TRUE(decode_prepared_jxl_exif(compatible, &compatible_output));
+        EXPECT_TRUE(store_has_exif_u16(compatible_output, "ifd0", 0x000AU, 12U));
+        EXPECT_TRUE(store_has_exif_u16(compatible_output, "ifd0", 0x0008U, 1U));
+        EXPECT_TRUE(store_has_exif_u16(compatible_output, "ifd0", 0x0002U, 4608U));
+        EXPECT_TRUE(store_has_exif_u16(compatible_output, "ifd0", 0x002DU, 4U));
+        EXPECT_TRUE(store_has_active_exif_tag(compatible_output, "ifd0", 0x002EU));
+        EXPECT_TRUE(store_has_exif_text(compatible_output, "ifd0", 0x010EU,
+                                        "secondary IFD0"));
     }
 
 }  // namespace

@@ -289,11 +289,15 @@ ICC profile from the decoded output matched the backing file.
 Additional RAW checks use Olympus ORF for 12-bit JP2 and boxed JPH
 metadata transfer and Canon CR2 for a 10-bit AVIF. The checks compare the
 media, decoded samples, color and active geometry and sample-depth aliases.
-Two profiles remain unqualified. Panasonic GF5 RW2 supplies a 12-bit
-source value to XMP in a 16-bit JPEG XL output and the EXIF packer reports a
-warning. Samsung NX300 SRW supplies a NUL-terminated Make with nonzero
-padding, which the HEIC transfer emits as undefined bytes. The RAW pair
-estimates retain their previous partial scores.
+
+The rendered RAW replay also qualifies Panasonic GF5 RW2 to 16-bit RGB
+JPEG XL and Samsung NX300 SRW to direct HEIC. The Panasonic replay verifies
+the regenerated capture EXIF and reconciles XMP sample count and precision
+with the codestream. The Samsung replay checks the exact TIFF ASCII Make
+and Model and their portable XMP equivalents. Both profiles preserve the
+encoded media, decoded samples and color, and reject a conflicting target
+width. The RAW pair estimates remain partial across the listed families
+and encoding profiles.
 
 ### How the estimates were assigned
 
