@@ -30,9 +30,11 @@
 #include "openmeta/icc_decode.h"
 #include "openmeta/icc_serialize.h"
 #include "openmeta/interop_export.h"
+#include "openmeta/iptc_iim_decode.h"
 #include "openmeta/jumbf_decode.h"
 #include "openmeta/mapped_file.h"
 #include "openmeta/metadata_reconcile.h"
+#include "openmeta/photoshop_irb_decode.h"
 #include "openmeta/validate.h"
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
@@ -93,11 +95,11 @@ struct DcCollectionMergeScope final {
 };
 
 static MetadataReconcileResult
-prepare_descriptive_sync_store(const MetaStore& source,
-                               const PrepareTransferRequest& request,
-                               std::span<const DcCollectionMergeScope> scopes,
-                               MetaStore* out_store,
-                               bool* out_exif_replacement_required) noexcept;
+prepare_descriptive_sync_store(
+    const MetaStore& source, const PrepareTransferRequest& request,
+    std::span<const DcCollectionMergeScope> scopes, MetaStore* out_store,
+    bool* out_exif_replacement_required,
+    const MetaStore* destination_native_store = nullptr) noexcept;
 
 static TransferStatus
 descriptive_sync_transfer_status(MetadataReconcileStatus status) noexcept;
@@ -28154,6 +28156,22 @@ namespace {
         return true;
     }
 
+    static bool descriptive_sync_has_selected_authority(
+        const MetaStore& source,
+        std::span<const DcCollectionMergeScope> scopes) noexcept
+    {
+        std::array<DescriptiveXmpAuthority, 3U> authorities {};
+        if (!resolve_descriptive_xmp_authorities(source, scopes, &authorities)) {
+            return false;
+        }
+        for (const DescriptiveXmpAuthority& authority : authorities) {
+            if (authority.selected) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static bool earlier_standard_dc_provider_has_incompatible_shape(
         const MetaStore& source, std::span<const DcCollectionMergeScope> scopes,
         size_t winning_scope, uint8_t field_index) noexcept
@@ -28235,6 +28253,294 @@ namespace {
             }
         }
         return false;
+    }
+
+    static MetadataReconcileResult descriptive_sync_target_failure(
+        MetadataReconcileStatus status,
+        MetadataReconcileFamily family = MetadataReconcileFamily::Iptc) noexcept
+    {
+        MetadataReconcileResult result;
+        result.status        = status;
+        result.failed_stage  = MetadataReconcileStage::Preflight;
+        result.failed_family = family;
+        return result;
+    }
+
+    static bool descriptive_sync_raw_block_view(
+        std::span<const std::byte> bytes, const ContainerBlockRef& block,
+        std::span<const std::byte>* out_payload) noexcept
+    {
+        if (!out_payload || block.data_offset > bytes.size()
+            || block.data_size > bytes.size() - block.data_offset) {
+            return false;
+        }
+        *out_payload = bytes.subspan(static_cast<size_t>(block.data_offset),
+                                     static_cast<size_t>(block.data_size));
+        return true;
+    }
+
+    static MetadataReconcileResult decode_descriptive_sync_iim(
+        std::span<const std::byte> payload, bool word_padded,
+        const IptcIimDecodeOptions& options, MetaStore* out) noexcept
+    {
+        if (payload.empty()) {
+            return {};
+        }
+        for (size_t padding = 0U;; ++padding) {
+            MetaStore store;
+            store.constrain_resources(options.limits.max_datasets,
+                                      options.limits.max_total_bytes);
+            const IptcIimDecodeResult decoded
+                = decode_iptc_iim(payload, store, EntryFlags::None, options);
+            if (decoded.status == IptcIimDecodeStatus::Ok
+                && !store.resource_limit_exceeded()) {
+                *out = std::move(store);
+                return {};
+            }
+            if (decoded.status == IptcIimDecodeStatus::LimitExceeded
+                || store.resource_limit_exceeded()) {
+                return descriptive_sync_target_failure(
+                    MetadataReconcileStatus::SourceLimitExceeded);
+            }
+            // TIFF LONG stores the byte stream in whole words. Trim only
+            // trailing zero bytes and only when the complete stream failed.
+            if (!word_padded || padding == 3U
+                || decoded.status != IptcIimDecodeStatus::Malformed
+                || payload.size() <= 1U || payload.back() != std::byte { 0U }) {
+                return descriptive_sync_target_failure(
+                    MetadataReconcileStatus::InvalidSourceValue);
+            }
+            payload = payload.first(payload.size() - 1U);
+        }
+    }
+
+    static MetadataReconcileResult decode_descriptive_sync_destination_store(
+        std::span<const std::byte> bytes, TransferTargetFormat target,
+        const OpenMetaResourcePolicy& policy, MetaStore* out_store) noexcept
+    {
+        if (!out_store || bytes.empty()
+            || (target != TransferTargetFormat::Jpeg
+                && target != TransferTargetFormat::Tiff)) {
+            return descriptive_sync_target_failure(
+                MetadataReconcileStatus::InvalidOptions,
+                MetadataReconcileFamily::None);
+        }
+
+        OpenMetaResourcePolicy normalized = policy;
+        normalize_resource_policy(&normalized);
+        IptcIimDecodeOptions iptc_options;
+        iptc_options.limits = normalized.iptc_limits;
+        PhotoshopIrbDecodeOptions irb_options;
+        irb_options.decode_iptc_iim    = false;
+        irb_options.decode_xmp_packet  = false;
+        irb_options.decode_icc_profile = false;
+        irb_options.limits             = normalized.photoshop_irb_limits;
+        irb_options.iptc               = iptc_options;
+
+        uint64_t primary_tiff_ifd = 0U;
+        if (target == TransferTargetFormat::Tiff) {
+            TiffEndian endian;
+            TiffLayout layout;
+            if (!parse_tiff_layout(bytes, &endian, &layout, &primary_tiff_ifd,
+                                   nullptr)) {
+                return descriptive_sync_target_failure(
+                    MetadataReconcileStatus::InvalidSourceValue);
+            }
+        }
+        std::vector<ContainerBlockRef> blocks(256U);
+        ScanResult scan
+            = scan_auto(bytes, std::span<ContainerBlockRef>(blocks.data(),
+                                                            blocks.size()));
+        if (scan.status == ScanStatus::OutputTruncated
+            && scan.needed > blocks.size()) {
+            if (scan.needed > normalized.payload_limits.max_parts) {
+                return descriptive_sync_target_failure(
+                    MetadataReconcileStatus::SourceLimitExceeded);
+            }
+            blocks.resize(scan.needed);
+            scan = scan_auto(bytes,
+                             std::span<ContainerBlockRef>(blocks.data(),
+                                                          blocks.size()));
+        }
+        if (scan.status != ScanStatus::Ok) {
+            return descriptive_sync_target_failure(
+                scan.status == ScanStatus::Malformed
+                    ? MetadataReconcileStatus::InvalidSourceValue
+                    : MetadataReconcileStatus::SourceLimitExceeded);
+        }
+        const std::span<const ContainerBlockRef> scanned_blocks(
+            blocks.data(), static_cast<size_t>(scan.written));
+        bool found_iptc = false;
+        MetaStore decoded_store;
+        for (const ContainerBlockRef& block : scanned_blocks) {
+            if (block.kind == ContainerBlockKind::IptcIim) {
+                if (found_iptc || target != TransferTargetFormat::Tiff
+                    || block.format != ContainerFormat::Tiff
+                    || block.group != primary_tiff_ifd) {
+                    return descriptive_sync_target_failure(
+                        MetadataReconcileStatus::UnsupportedSourceShape);
+                }
+                found_iptc = true;
+                std::span<const std::byte> iim_payload;
+                if (!descriptive_sync_raw_block_view(bytes, block,
+                                                     &iim_payload)) {
+                    return descriptive_sync_target_failure(
+                        MetadataReconcileStatus::InvalidSourceValue);
+                }
+                const MetadataReconcileResult decoded
+                    = decode_descriptive_sync_iim(iim_payload,
+                                                  block.aux_u32 == 4U,
+                                                  iptc_options, &decoded_store);
+                if (decoded.status != MetadataReconcileStatus::Ok) {
+                    return decoded;
+                }
+            } else if (block.kind == ContainerBlockKind::PhotoshopIrB) {
+                if ((target == TransferTargetFormat::Jpeg
+                     && block.format != ContainerFormat::Jpeg)
+                    || (target == TransferTargetFormat::Tiff
+                        && block.format != ContainerFormat::Tiff)) {
+                    return descriptive_sync_target_failure(
+                        MetadataReconcileStatus::UnsupportedSourceShape);
+                }
+                std::span<const std::byte> irb_payload;
+                if (!descriptive_sync_raw_block_view(bytes, block,
+                                                     &irb_payload)) {
+                    return descriptive_sync_target_failure(
+                        MetadataReconcileStatus::InvalidSourceValue);
+                }
+                if (irb_payload.empty()) {
+                    continue;
+                }
+
+                MetaStore irb_store;
+                irb_store.constrain_resources(
+                    irb_options.limits.max_resources,
+                    irb_options.limits.max_total_bytes);
+                const PhotoshopIrbDecodeResult irb_decoded
+                    = decode_photoshop_irb(irb_payload, irb_store, irb_options);
+                if (irb_decoded.status != PhotoshopIrbDecodeStatus::Ok
+                    || irb_store.resource_limit_exceeded()) {
+                    return descriptive_sync_target_failure(
+                        irb_decoded.status
+                                    == PhotoshopIrbDecodeStatus::LimitExceeded
+                                || irb_store.resource_limit_exceeded()
+                            ? MetadataReconcileStatus::SourceLimitExceeded
+                            : MetadataReconcileStatus::InvalidSourceValue);
+                }
+
+                for (const Entry& resource : irb_store.entries()) {
+                    if (resource.key.kind != MetaKeyKind::PhotoshopIrb
+                        || resource.key.data.photoshop_irb.resource_id
+                               != 0x0404U) {
+                        continue;
+                    }
+                    if (found_iptc || target != TransferTargetFormat::Jpeg) {
+                        return descriptive_sync_target_failure(
+                            MetadataReconcileStatus::UnsupportedSourceShape);
+                    }
+                    found_iptc = true;
+                    if (resource.value.kind != MetaValueKind::Bytes) {
+                        return descriptive_sync_target_failure(
+                            MetadataReconcileStatus::InvalidSourceValue);
+                    }
+                    const std::span<const std::byte> iim_payload
+                        = irb_store.arena().span(resource.value.data.span);
+                    const MetadataReconcileResult decoded
+                        = decode_descriptive_sync_iim(iim_payload, false,
+                                                      iptc_options,
+                                                      &decoded_store);
+                    if (decoded.status != MetadataReconcileStatus::Ok) {
+                        return decoded;
+                    }
+                }
+            }
+        }
+
+        *out_store = std::move(decoded_store);
+        return {};
+    }
+
+    static bool append_descriptive_sync_destination_native_entries(
+        const MetaStore& source, const MetaStore& destination,
+        bool include_iptc, MetaStore* out_store) noexcept
+    {
+        if (!out_store) {
+            return false;
+        }
+        std::array<uint64_t, 1024U> source_iptc_keys {};
+        for (const Entry& entry : source.entries()) {
+            if (entry.key.kind != MetaKeyKind::IptcDataset
+                || entry.key.data.iptc_dataset.record > 255U
+                || entry.key.data.iptc_dataset.dataset > 255U
+                || (any(entry.flags, EntryFlags::Deleted)
+                    && !any(entry.flags, EntryFlags::Dirty))) {
+                continue;
+            }
+            const uint16_t key = static_cast<uint16_t>(
+                (static_cast<uint16_t>(entry.key.data.iptc_dataset.record) << 8U)
+                | static_cast<uint16_t>(entry.key.data.iptc_dataset.dataset));
+            source_iptc_keys[key / 64U] |= uint64_t { 1U }
+                                           << static_cast<uint64_t>(key % 64U);
+        }
+
+        MetaStore candidate = source;
+        candidate.constrain_resources(kMetadataReconcileMaxSourceEntries,
+                                      kMetadataReconcileMaxSourceArenaBytes);
+        if (candidate.resource_limit_exceeded()) {
+            return false;
+        }
+
+        std::vector<BlockId> block_map(destination.block_count(),
+                                       kInvalidBlockId);
+        bool copied_any = false;
+        for (const Entry& entry : destination.entries()) {
+            if (!include_iptc || entry.key.kind != MetaKeyKind::IptcDataset) {
+                continue;
+            }
+            const uint16_t key = static_cast<uint16_t>(
+                (static_cast<uint16_t>(entry.key.data.iptc_dataset.record) << 8U)
+                | static_cast<uint16_t>(entry.key.data.iptc_dataset.dataset));
+            if ((source_iptc_keys[key / 64U]
+                 & (uint64_t { 1U } << static_cast<uint64_t>(key % 64U)))
+                != 0U) {
+                continue;
+            }
+
+            Entry copied;
+            copied.key = copy_meta_key_for_store(entry.key, destination.arena(),
+                                                 candidate.arena());
+            copied.value  = copy_meta_value_for_store(entry.value,
+                                                      destination.arena(),
+                                                      candidate.arena());
+            copied.origin = entry.origin;
+            if (entry.origin.block != kInvalidBlockId
+                && entry.origin.block < block_map.size()) {
+                BlockId& mapped = block_map[entry.origin.block];
+                if (mapped == kInvalidBlockId) {
+                    mapped = candidate.add_block(
+                        destination.block_info(entry.origin.block));
+                    if (mapped == kInvalidBlockId) {
+                        return false;
+                    }
+                }
+                copied.origin.block = mapped;
+            }
+            if (entry.origin.wire_type_name.size > 0U) {
+                copied.origin.wire_type_name = candidate.arena().append(
+                    destination.arena().span(entry.origin.wire_type_name));
+            }
+            if (candidate.add_entry(copied) == kInvalidEntryId
+                || candidate.resource_limit_exceeded()) {
+                return false;
+            }
+            copied_any = true;
+        }
+        if (copied_any) {
+            *out_store = std::move(candidate);
+        } else {
+            *out_store = source;
+        }
+        return true;
     }
 
     static bool clone_store_for_descriptive_sync(
@@ -28408,16 +28714,235 @@ set_descriptive_sync_failure(const MetadataReconcileResult& reconcile,
     result->status  = descriptive_sync_transfer_status(reconcile.status);
     result->code    = PrepareTransferCode::RequestedMetadataNotSerializable;
     result->errors  = 1U;
-    result->message = "descriptive XMP synchronization failed: ";
+    result->message
+        = reconcile.failed_family == MetadataReconcileFamily::Iptc
+              ? "descriptive XMP synchronization rejected destination IPTC: "
+              : "descriptive XMP synchronization failed: ";
     result->message.append(metadata_reconcile_status_name(reconcile.status));
 }
 
+static bool
+remap_jpeg_exif_time_patches(std::span<const std::byte> tiff,
+                             size_t block_index,
+                             std::vector<TimePatchSlot>* slots) noexcept
+{
+    if (std::none_of(slots->begin(), slots->end(),
+                     [block_index](const TimePatchSlot& slot) {
+                         return slot.block_index == block_index;
+                     })) {
+        return true;
+    }
+
+    TiffEndian endian;
+    TiffLayout layout;
+    uint64_t root_offset = 0U;
+    if (!parse_tiff_layout(tiff, &endian, &layout, &root_offset, nullptr)
+        || layout.bigtiff) {
+        return false;
+    }
+    ParsedTiffIfd root;
+    if (!parse_target_tiff_ifd(tiff, root_offset, endian, layout, &root,
+                               nullptr, true)) {
+        return false;
+    }
+
+    std::vector<TimePatchSlot> output_slots;
+    const auto collect = [&](const ParsedTiffIfd& ifd,
+                             uint64_t directory_offset, ExifIfdSlot family) {
+        for (size_t i = 0U; i < ifd.entries.size(); ++i) {
+            const ParsedTiffIfdEntry& entry = ifd.entries[i];
+            TimePatchField field;
+            if (!time_patch_field_for_exif_tag(family, entry.tag, &field)
+                || entry.payload.empty() || entry.payload.size() > UINT16_MAX) {
+                continue;
+            }
+            const uint64_t inline_offset = directory_offset
+                                           + layout.ifd_count_size
+                                           + i * layout.ifd_entry_size + 8U;
+            const uint64_t value_offset = entry.retained_value_offset != 0U
+                                              ? entry.retained_value_offset
+                                              : inline_offset;
+            output_slots.push_back(
+                { field, static_cast<uint32_t>(block_index),
+                  static_cast<uint32_t>(value_offset + 6U),
+                  static_cast<uint16_t>(entry.payload.size()) });
+        }
+    };
+    collect(root, root_offset, ExifIfdSlot::Ifd0);
+    const auto collect_child = [&](uint16_t pointer_tag, ExifIfdSlot family) {
+        ParsedTiffIfdEntry pointer;
+        if (!find_ifd_entry(root, pointer_tag, &pointer)) {
+            return true;
+        }
+        uint64_t offset = 0U;
+        ParsedTiffIfd directory;
+        if (!payload_to_tiff_offset(pointer, endian, layout, &offset)
+            || !parse_target_tiff_ifd(tiff, offset, endian, layout, &directory,
+                                      nullptr, true)) {
+            return false;
+        }
+        collect(directory, offset, family);
+        return true;
+    };
+    if (!collect_child(0x8769U, ExifIfdSlot::ExifIfd)
+        || !collect_child(0x8825U, ExifIfdSlot::GpsIfd)) {
+        return false;
+    }
+    for (TimePatchSlot& slot : *slots) {
+        if (slot.block_index != block_index) {
+            continue;
+        }
+        const auto matches = [&](const TimePatchSlot& entry) {
+            return entry.field == slot.field && entry.width == slot.width;
+        };
+        const auto match = std::find_if(output_slots.begin(),
+                                        output_slots.end(), matches);
+        if (match == output_slots.end()
+            || std::find_if(match + 1, output_slots.end(), matches)
+                   != output_slots.end()) {
+            return false;
+        }
+        slot.byte_offset = match->byte_offset;
+    }
+    return true;
+}
+
+static bool
+prepare_descriptive_sync_jpeg_exif_overlay(
+    std::span<const std::byte> target, const MetaStore& store,
+    PreparedTransferBundle* bundle, PrepareTransferResult* result) noexcept
+{
+    if (result->status != TransferStatus::Ok) {
+        return false;
+    }
+    const auto reject = [&](TransferStatus status, std::string_view reason) {
+        *bundle        = PreparedTransferBundle {};
+        result->status = status;
+        result->code   = PrepareTransferCode::RequestedMetadataNotSerializable;
+        result->errors += 1U;
+        append_message(&result->message, "descriptive XMP destination EXIF: ");
+        result->message.append(reason);
+        return false;
+    };
+    const auto replacement
+        = std::find_if(bundle->blocks.begin(), bundle->blocks.end(),
+                       [](const PreparedTransferBlock& block) {
+                           return block.route == "jpeg:app1-exif";
+                       });
+    bool remove_description = false;
+    bool remove_copyright   = false;
+    for (const Entry& entry : store.entries()) {
+        if (entry.key.kind != MetaKeyKind::ExifTag
+            || !any(entry.flags, EntryFlags::Dirty)
+            || !any(entry.flags, EntryFlags::Deleted)
+            || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                   != "ifd0") {
+            continue;
+        }
+        remove_description |= entry.key.data.exif_tag.tag == 0x010EU;
+        remove_copyright |= entry.key.data.exif_tag.tag == 0x8298U;
+    }
+    if (replacement == bundle->blocks.end() && !remove_description
+        && !remove_copyright) {
+        return true;
+    }
+
+    const JpegScanResult scanned = scan_leading_jpeg_segments(target);
+    if (scanned.status != TransferStatus::Ok) {
+        return reject(scanned.status, scanned.message);
+    }
+    std::span<const std::byte> existing;
+    for (const ExistingJpegSegment& segment : scanned.leading_segments) {
+        if (segment.route != "jpeg:app1-exif") {
+            continue;
+        }
+        if (!existing.empty()) {
+            return reject(TransferStatus::Unsupported,
+                          "multiple leading EXIF carriers");
+        }
+        existing = target.subspan(segment.payload_off, segment.payload_len);
+    }
+    if (existing.empty()) {
+        return true;
+    }
+
+    const std::span<const std::byte> tiff = existing.subspan(6U);
+    TiffEndian endian;
+    TiffLayout layout;
+    uint64_t ifd0_offset = 0U;
+    std::string error;
+    if (!parse_tiff_layout(tiff, &endian, &layout, &ifd0_offset, &error)) {
+        return reject(TransferStatus::Malformed, error);
+    }
+    if (layout.bigtiff) {
+        return reject(TransferStatus::Unsupported, "BigTIFF in JPEG APP1");
+    }
+    std::vector<TiffTagUpdate> removals;
+    if (remove_description || remove_copyright) {
+        ParsedTiffIfd ifd0;
+        if (!parse_target_tiff_ifd(tiff, ifd0_offset, endian, layout, &ifd0,
+                                   &error, true)) {
+            return reject(TransferStatus::Malformed, error);
+        }
+        if (remove_description && has_ifd_entry_tag(ifd0, 0x010EU)) {
+            TiffTagUpdate removal;
+            removal.tag    = 0x010EU;
+            removal.remove = true;
+            removals.push_back(std::move(removal));
+        }
+        if (remove_copyright && has_ifd_entry_tag(ifd0, 0x8298U)) {
+            TiffTagUpdate removal;
+            removal.tag    = 0x8298U;
+            removal.remove = true;
+            removals.push_back(std::move(removal));
+        }
+    }
+    if (replacement == bundle->blocks.end() && removals.empty()) {
+        return true;
+    }
+
+    std::span<const std::byte> donor;
+    if (replacement != bundle->blocks.end()) {
+        donor = replacement->payload;
+    }
+    std::vector<std::byte> rewritten;
+    if (!rewrite_tiff_ifd0_tags(tiff, TransferTargetFormat::Jpeg, removals,
+                                donor, {}, !donor.empty(), {}, false,
+                                &rewritten, &error)) {
+        return reject(tiff_edit_status_from_error(error), error);
+    }
+    if (rewritten.size() > kMaxJpegExifTiffBytes) {
+        return reject(TransferStatus::LimitExceeded,
+                      "APP1 size limit exceeded");
+    }
+    std::vector<std::byte> payload;
+    append_exif_app1_payload_from_tiff(rewritten, &payload);
+    if (replacement != bundle->blocks.end()) {
+        const size_t index = static_cast<size_t>(replacement
+                                                 - bundle->blocks.begin());
+        if (!remap_jpeg_exif_time_patches(rewritten, index,
+                                          &bundle->time_patch_map)) {
+            return reject(TransferStatus::Unsupported,
+                          "could not map prepared EXIF timestamp slots");
+        }
+        replacement->payload = std::move(payload);
+    } else {
+        PreparedTransferBlock block;
+        block.kind    = TransferBlockKind::Exif;
+        block.order   = 100U;
+        block.route   = "jpeg:app1-exif";
+        block.payload = std::move(payload);
+        bundle->blocks.push_back(std::move(block));
+    }
+    return true;
+}
+
 static MetadataReconcileResult
-prepare_descriptive_sync_store(const MetaStore& source,
-                               const PrepareTransferRequest& request,
-                               std::span<const DcCollectionMergeScope> scopes,
-                               MetaStore* out_store,
-                               bool* out_exif_replacement_required) noexcept
+prepare_descriptive_sync_store(
+    const MetaStore& source, const PrepareTransferRequest& request,
+    std::span<const DcCollectionMergeScope> scopes, MetaStore* out_store,
+    bool* out_exif_replacement_required,
+    const MetaStore* destination_native_store) noexcept
 {
     if (out_exif_replacement_required) {
         *out_exif_replacement_required = false;
@@ -28490,8 +29015,23 @@ prepare_descriptive_sync_store(const MetaStore& source,
         return {};
     }
 
+    const MetaStore* sync_source = &source;
+    MetaStore merged_source;
+    if (destination_native_store) {
+        if (!append_descriptive_sync_destination_native_entries(
+                source, *destination_native_store, native_iptc,
+                &merged_source)) {
+            MetadataReconcileResult limited;
+            limited.status       = MetadataReconcileStatus::SourceLimitExceeded;
+            limited.failed_stage = MetadataReconcileStage::Preflight;
+            limited.failed_family = MetadataReconcileFamily::Iptc;
+            return limited;
+        }
+        sync_source = &merged_source;
+    }
+
     MetaStore selected_store;
-    if (!clone_store_for_descriptive_sync(source, scopes, authorities,
+    if (!clone_store_for_descriptive_sync(*sync_source, scopes, authorities,
                                           &selected_store)) {
         MetadataReconcileResult limited;
         limited.status       = MetadataReconcileStatus::SourceLimitExceeded;
@@ -28539,6 +29079,37 @@ prepare_descriptive_sync_store(const MetaStore& source,
     return reconcile;
 }
 
+static MetadataReconcileResult
+prepare_descriptive_sync_with_destination(
+    const MetaStore& source, const PrepareTransferRequest& request,
+    std::span<const DcCollectionMergeScope> scopes,
+    std::span<const std::byte> destination,
+    const OpenMetaResourcePolicy& policy, MetaStore* output,
+    bool* replacement_required, bool* destination_authority) noexcept
+{
+    *destination_authority = !destination.empty()
+                             && descriptive_sync_has_selected_authority(source,
+                                                                        scopes);
+    MetaStore native;
+    const bool include_destination_iptc
+        = *destination_authority && request.include_iptc_app13
+          && (request.target_format == TransferTargetFormat::Jpeg
+              || request.target_format == TransferTargetFormat::Tiff);
+    if (include_destination_iptc) {
+        const MetadataReconcileResult decoded
+            = decode_descriptive_sync_destination_store(destination,
+                                                        request.target_format,
+                                                        policy, &native);
+        if (decoded.status != MetadataReconcileStatus::Ok) {
+            return decoded;
+        }
+    }
+    return prepare_descriptive_sync_store(source, request, scopes, output,
+                                          replacement_required,
+                                          include_destination_iptc ? &native
+                                                                   : nullptr);
+}
+
 static bool
 validate_descriptive_sync_exif_replacement(
     TransferTargetFormat target, bool exif_replacement_required,
@@ -28546,6 +29117,10 @@ validate_descriptive_sync_exif_replacement(
 {
     if (!exif_replacement_required || !bundle || !result
         || transfer_target_is_tiff_family(target)) {
+        return true;
+    }
+    if (target == TransferTargetFormat::Jpeg && bundle->tiff_merge_existing_exif
+        && !bundle->tiff_ifd0_removals.empty()) {
         return true;
     }
     for (const PreparedTransferBlock& block : bundle->blocks) {
@@ -28565,14 +29140,34 @@ validate_descriptive_sync_exif_replacement(
     return false;
 }
 
+static bool
+finish_descriptive_sync_exif(bool destination_authority,
+                             bool replacement_required,
+                             const PrepareTransferRequest& request,
+                             std::span<const std::byte> destination,
+                             const MetaStore& store,
+                             PreparedTransferBundle* bundle,
+                             PrepareTransferResult* result) noexcept
+{
+    if (destination_authority && request.include_exif_app1
+        && request.target_format == TransferTargetFormat::Jpeg) {
+        return prepare_descriptive_sync_jpeg_exif_overlay(destination, store,
+                                                          bundle, result);
+    }
+    return validate_descriptive_sync_exif_replacement(request.target_format,
+                                                      replacement_required,
+                                                      bundle, result);
+}
+
 static PrepareTransferFileResult
-prepare_metadata_for_target_file_impl(const char* path,
-                                      const PrepareTransferFileOptions& options,
-                                      const ExistingDestinationEmbeddedXmpMerge*
-                                          existing_destination_embedded) noexcept
+prepare_metadata_for_target_file_impl(
+    const char* path, const PrepareTransferFileOptions& options,
+    const ExistingDestinationEmbeddedXmpMerge* existing_destination_embedded,
+    std::span<const std::byte> destination_target_bytes = {}) noexcept
 {
     PrepareTransferFileResult out;
     bool descriptive_exif_replacement_required = false;
+    bool descriptive_destination_authority     = false;
 
     if (!path || !*path) {
         out.file_status      = TransferFileStatus::InvalidArgument;
@@ -28848,11 +29443,14 @@ prepare_metadata_for_target_file_impl(const char* path,
     }
     if (options.prepare.xmp_sync_descriptive_to_native) {
         MetaStore synchronized_store;
-        const MetadataReconcileResult reconcile = prepare_descriptive_sync_store(
-            store, options.prepare,
-            std::span<const DcCollectionMergeScope>(collection_scopes.data(),
-                                                    collection_scope_count),
-            &synchronized_store, &descriptive_exif_replacement_required);
+        const MetadataReconcileResult reconcile
+            = prepare_descriptive_sync_with_destination(
+                store, options.prepare,
+                std::span<const DcCollectionMergeScope>(collection_scopes.data(),
+                                                        collection_scope_count),
+                destination_target_bytes, options.policy, &synchronized_store,
+                &descriptive_exif_replacement_required,
+                &descriptive_destination_authority);
         if (reconcile.status != MetadataReconcileStatus::Ok) {
             out.file_status = TransferFileStatus::ReadFailed;
             out.code        = PrepareTransferFileCode::DecodeFailed;
@@ -28959,9 +29557,10 @@ prepare_metadata_for_target_file_impl(const char* path,
     }
     out.prepare = prepare_metadata_for_target_impl(store, prepare_request, caps,
                                                    &out.bundle);
-    if (!validate_descriptive_sync_exif_replacement(
-            options.prepare.target_format,
-            descriptive_exif_replacement_required, &out.bundle, &out.prepare)) {
+    if (!finish_descriptive_sync_exif(descriptive_destination_authority,
+                                      descriptive_exif_replacement_required,
+                                      options.prepare, destination_target_bytes,
+                                      store, &out.bundle, &out.prepare)) {
         out.file_status = TransferFileStatus::ReadFailed;
         out.code        = PrepareTransferFileCode::DecodeFailed;
         return out;
@@ -29271,12 +29870,14 @@ prepare_metadata_for_target_file_impl(const char* path,
 }
 
 PrepareTransferFileResult
-prepare_metadata_for_target_file(
-    const char* path, const PrepareTransferFileOptions& options) noexcept
+prepare_metadata_for_existing_target_file(
+    const char* path, std::span<const std::byte> destination_target_bytes,
+    const PrepareTransferFileOptions& options) noexcept
 {
     if (options.xmp_existing_destination_embedded_mode
         != XmpExistingDestinationEmbeddedMode::MergeIfPresent) {
-        return prepare_metadata_for_target_file_impl(path, options, nullptr);
+        return prepare_metadata_for_target_file_impl(path, options, nullptr,
+                                                     destination_target_bytes);
     }
 
     bool loaded           = false;
@@ -29292,12 +29893,20 @@ prepare_metadata_for_target_file(
     merge.out_path    = &destination_path;
 
     PrepareTransferFileResult out
-        = prepare_metadata_for_target_file_impl(path, options, &merge);
+        = prepare_metadata_for_target_file_impl(path, options, &merge,
+                                                destination_target_bytes);
     out.xmp_existing_destination_embedded_loaded  = loaded;
     out.xmp_existing_destination_embedded_status  = status;
     out.xmp_existing_destination_embedded_message = std::move(message);
     out.xmp_existing_destination_embedded_path    = std::move(destination_path);
     return out;
+}
+
+PrepareTransferFileResult
+prepare_metadata_for_target_file(
+    const char* path, const PrepareTransferFileOptions& options) noexcept
+{
+    return prepare_metadata_for_existing_target_file(path, {}, options);
 }
 
 namespace {
@@ -46477,6 +47086,29 @@ execute_prepared_transfer_file(
             }
         }
     }
+    MappedFile sync_target_file;
+    std::span<const std::byte> destination_target_bytes;
+    const bool sync_native_target_requested
+        = prepare_options.prepare.xmp_sync_descriptive_to_native
+          && ((format == TransferTargetFormat::Jpeg
+               && (prepare_options.prepare.include_exif_app1
+                   || prepare_options.prepare.include_iptc_app13))
+              || (format == TransferTargetFormat::Tiff
+                  && prepare_options.prepare.include_iptc_app13))
+          && !options.edit_target_path.empty();
+    if (sync_native_target_requested) {
+        const MappedFileStatus status
+            = sync_target_file.open(options.edit_target_path.c_str(),
+                                    prepare_options.policy.max_file_bytes);
+        if (status != MappedFileStatus::Ok) {
+            fail_encoded_target_fact_preflight(
+                &out, format, map_mapped_file_status_to_transfer(status),
+                edit_target_file_error(status),
+                options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
+            return out;
+        }
+        destination_target_bytes = sync_target_file.bytes();
+    }
     if (uses_portable_image_sidecar(format) && (!path || !*path)) {
         const MetaStore empty;
         out.prepared.file_status          = TransferFileStatus::Ok;
@@ -46485,7 +47117,8 @@ execute_prepared_transfer_file(
             = prepare_metadata_for_target(empty, prepare_options.prepare,
                                           &out.prepared.bundle);
     } else {
-        out.prepared = prepare_metadata_for_target_file(path, prepare_options);
+        out.prepared = prepare_metadata_for_existing_target_file(
+            path, destination_target_bytes, prepare_options);
     }
     out.xmp_existing_destination_embedded_loaded
         = out.prepared.xmp_existing_destination_embedded_loaded;
@@ -46500,7 +47133,9 @@ execute_prepared_transfer_file(
     execute_options.execute               = options.execute;
     execute_options.policy                = options.prepare.policy;
     execute_options.edit_target_path      = options.edit_target_path;
-    execute_options.edit_target_bytes        = portable_target.bytes();
+    execute_options.edit_target_bytes        = destination_target_bytes.empty()
+                                                   ? portable_target.bytes()
+                                                   : destination_target_bytes;
     execute_options.target_facts_preflighted = uses_portable_image_sidecar(
         format);
     execute_options.xmp_sidecar_base_path = options.xmp_sidecar_base_path;
@@ -46563,6 +47198,7 @@ namespace {
         std::vector<std::byte> existing_xmp_sidecar_bytes;
         MetaStore store;
         bool descriptive_exif_replacement_required = false;
+        bool descriptive_destination_authority     = false;
         std::array<DcCollectionMergeScope, 3U> collection_scopes {};
         size_t collection_scope_count = 0U;
         bool collection_scopes_valid  = true;
@@ -46784,12 +47420,13 @@ namespace {
             if (options.prepare.xmp_sync_descriptive_to_native) {
                 MetaStore synchronized_store;
                 const MetadataReconcileResult reconcile
-                    = prepare_descriptive_sync_store(
+                    = prepare_descriptive_sync_with_destination(
                         store, options.prepare,
                         std::span<const DcCollectionMergeScope>(
                             collection_scopes.data(), collection_scope_count),
-                        &synchronized_store,
-                        &descriptive_exif_replacement_required);
+                        target_bytes, options.policy, &synchronized_store,
+                        &descriptive_exif_replacement_required,
+                        &descriptive_destination_authority);
                 if (reconcile.status != MetadataReconcileStatus::Ok) {
                     out.prepared.file_status = TransferFileStatus::ReadFailed;
                     out.prepared.code = PrepareTransferFileCode::DecodeFailed;
@@ -46868,9 +47505,10 @@ namespace {
             out.prepared.prepare
                 = prepare_metadata_for_target(store, request,
                                               &out.prepared.bundle);
-            if (!validate_descriptive_sync_exif_replacement(
-                    options.prepare.target_format,
-                    descriptive_exif_replacement_required, &out.prepared.bundle,
+            if (!finish_descriptive_sync_exif(
+                    descriptive_destination_authority,
+                    descriptive_exif_replacement_required, options.prepare,
+                    target_bytes, store, &out.prepared.bundle,
                     &out.prepared.prepare)) {
                 out.prepared.file_status = TransferFileStatus::ReadFailed;
                 out.prepared.code = PrepareTransferFileCode::DecodeFailed;
@@ -46922,16 +47560,39 @@ execute_prepared_transfer_snapshot(
             options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
         return failure;
     }
+    MappedFile sync_target_file;
+    std::span<const std::byte> destination_target_bytes;
+    if (options.prepare.xmp_sync_descriptive_to_native
+        && ((options.prepare.target_format == TransferTargetFormat::Jpeg
+             && (options.prepare.include_exif_app1
+                 || options.prepare.include_iptc_app13))
+            || (options.prepare.target_format == TransferTargetFormat::Tiff
+                && options.prepare.include_iptc_app13))
+        && !options.edit_target_path.empty()) {
+        const MappedFileStatus status
+            = sync_target_file.open(options.edit_target_path.c_str(),
+                                    options.policy.max_file_bytes);
+        if (status != MappedFileStatus::Ok) {
+            ExecutePreparedTransferFileResult failure;
+            fail_encoded_target_fact_preflight(
+                &failure, options.prepare.target_format,
+                map_mapped_file_status_to_transfer(status),
+                edit_target_file_error(status),
+                options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
+            return failure;
+        }
+        destination_target_bytes = sync_target_file.bytes();
+    }
     ExecutePreparedTransferFileResult out
-        = prepare_execute_prepared_transfer_snapshot_result(snapshot, options,
-                                                            {});
+        = prepare_execute_prepared_transfer_snapshot_result(
+            snapshot, options, destination_target_bytes);
 
     ExecutePreparedTransferPreparedOptions execute_options;
     execute_options.execute               = options.execute;
     execute_options.policy                = options.policy;
     execute_options.edit_target_path      = options.edit_target_path;
     execute_options.xmp_sidecar_base_path = options.xmp_sidecar_base_path;
-    execute_options.edit_target_bytes     = {};
+    execute_options.edit_target_bytes     = destination_target_bytes;
     execute_options.target_image_spec     = options.prepare.target_image_spec;
     execute_options.xmp_writeback_mode    = options.xmp_writeback_mode;
     execute_options.xmp_existing_destination_sidecar_state

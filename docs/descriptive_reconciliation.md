@@ -13,11 +13,24 @@ EXIF ImageDescription. Rights maps to IPTC CopyrightNotice and EXIF Copyright.
 The option defaults to false. Direct store preparation treats its input as one
 provider. The selected default uses ASCII case-insensitive language matching.
 A winning dirty deletion propagates through the participating native mappings.
-IPTC deletion applies to mapped datasets in the prepared source. Editing
-target-only IPTC datasets requires an explicit native edit. Omission and
-localized alternatives supply no native authority. TIFF-family writers use
-per-tag EXIF removals. Other targets require a prepared replacement EXIF
-carrier when applying an EXIF deletion.
+Omission and localized alternatives supply no native authority.
+
+For existing JPEG and TIFF edits, the file and snapshot execution helpers
+also synchronize mapped fields already present in the destination. The
+CLI uses the same preparation path. Hosts that prepare and apply separately
+can call `prepare_metadata_for_existing_target_file()` with the encoded
+destination they will edit.
+
+JPEG supports leading EXIF APP1 and a single Photoshop APP13 IPTC resource.
+TIFF supports IPTC in primary IFD tag 33723 and per-tag EXIF deletion. The
+edit keeps destination-only IPTC datasets and unrelated Photoshop resources.
+Malformed or ambiguous IPTC, including TIFF IPTC carried in Photoshop tag
+34377, stops preparation when IPTC synchronization participates. EXIF
+deletion updates the active IFD. Unreferenced bytes can remain in the file.
+
+When preparing without a destination, IPTC deletion applies to the source
+datasets. Unbound JPEG preparation and other targets outside the TIFF family
+require a generated EXIF replacement for EXIF deletion.
 
 Native participation follows the target's supported carriers and the request's
 EXIF/IPTC inclusion settings. Reconciliation errors stop preparation. See

@@ -3828,8 +3828,16 @@ main(int argc, char** argv)
                   && (need_jpeg_edit || need_png_edit || need_webp_edit
                       || need_jp2_edit || need_jxl_edit
                       || need_bmff_still_raster || need_tiff_edit));
+        const bool prepare_against_target
+            = options.prepare.xmp_sync_descriptive_to_native
+              && ((need_jpeg_edit
+                   && (options.prepare.include_exif_app1
+                       || options.prepare.include_iptc_app13))
+                  || (need_tiff_edit && options.prepare.include_iptc_app13
+                      && options.prepare.target_format
+                             == TransferTargetFormat::Tiff));
         MappedFile mapped_edit_file;
-        if (preflight_edit_target) {
+        if (preflight_edit_target || prepare_against_target) {
             const MappedFileStatus map_status
                 = mapped_edit_file.open(target_path.c_str(),
                                         options.policy.max_file_bytes);
@@ -3839,6 +3847,8 @@ main(int argc, char** argv)
                 any_failed = true;
                 continue;
             }
+        }
+        if (preflight_edit_target) {
             std::string target_fact_message;
             const TransferStatus status
                 = validate_transfer_target_image_spec_for_edit(
@@ -3902,7 +3912,11 @@ main(int argc, char** argv)
             options.xmp_existing_destination_embedded_path.clear();
         }
         PrepareTransferFileResult prepared
-            = prepare_metadata_for_target_file(source_path.c_str(), options);
+            = prepare_against_target
+                  ? prepare_metadata_for_existing_target_file(
+                        source_path.c_str(), mapped_edit_file.bytes(), options)
+                  : prepare_metadata_for_target_file(source_path.c_str(),
+                                                     options);
         if (psd_remove_exif) {
             PreparedTransferBlock removal;
             removal.kind  = TransferBlockKind::Exif;
@@ -4354,7 +4368,7 @@ main(int argc, char** argv)
                 || append_jumbf_result.status == TransferStatus::Ok)) {
             std::span<const std::byte> edit_input;
             if (exec_options.edit_requested) {
-                if (!preflight_edit_target) {
+                if (!preflight_edit_target && !prepare_against_target) {
                     const MappedFileStatus map_status
                         = mapped_edit_file.open(target_path.c_str(),
                                                 options.policy.max_file_bytes);

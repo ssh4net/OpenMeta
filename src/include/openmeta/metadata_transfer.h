@@ -3098,6 +3098,14 @@ prepare_metadata_for_target_file(const char* path,
                                  const PrepareTransferFileOptions& options
                                  = PrepareTransferFileOptions {}) noexcept;
 
+/// Prepare metadata against existing encoded destination bytes without writing.
+/// If descriptive XMP synchronization uses the destination's native carriers,
+/// apply the resulting bundle to the same destination bytes.
+PrepareTransferFileResult
+prepare_metadata_for_existing_target_file(
+    const char* path, std::span<const std::byte> target_bytes,
+    const PrepareTransferFileOptions& options) noexcept;
+
 /**
  * \brief Derive an external signer request from a prepared C2PA rewrite bundle.
  *

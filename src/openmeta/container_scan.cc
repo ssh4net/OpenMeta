@@ -6324,6 +6324,8 @@ scan_tiff(std::span<const std::byte> bytes,
                 block.data_offset  = value_off;
                 block.data_size    = value_bytes;
                 block.id           = tag;
+                block.aux_u32      = type;
+                block.group        = ifd_off;
                 sink_emit(&sink, block);
             } else if (tag == 0x8649) {  // Photoshop IRB
                 ContainerBlockRef block;

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Synchronize selected XMP defaults with existing JPEG and TIFF EXIF and IPTC.
+  Preserve unrelated destination metadata and add destination-aware C++ file
+  preparation without changing ABI 4.
 - Filter Panasonic RW2 sensor and preview fields before rendered transfer.
   Preserve portable capture EXIF and derive raster aliases from the output.
 - Write padded TIFF ASCII camera Make and Model as single strings in

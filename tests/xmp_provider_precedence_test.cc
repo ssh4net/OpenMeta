@@ -1114,6 +1114,125 @@ namespace {
                   no_authority_baseline_bundle.blocks.empty());
     }
 
+    TEST(XmpProviderPrecedence, DescriptiveSyncEditsDestinationOnlyNativeFields)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        MetaStore native;
+        Entry entry;
+        entry.origin.block = native.add_block(BlockInfo {});
+        for (const uint8_t dataset : { uint8_t { 5U }, uint8_t { 120U },
+                                       uint8_t { 116U }, uint8_t { 25U } }) {
+            entry.key   = make_iptc_dataset_key(2U, dataset);
+            entry.value = make_text(native.arena(), "original",
+                                    TextEncoding::Ascii);
+            ASSERT_NE(native.add_entry(entry), kInvalidEntryId);
+        }
+        for (const uint16_t tag : { uint16_t { 0x010EU }, uint16_t { 0x8298U },
+                                    uint16_t { 0x013BU } }) {
+            entry.key   = make_exif_tag_key(native.arena(), "ifd0", tag);
+            entry.value = make_text(native.arena(), "original",
+                                    TextEncoding::Ascii);
+            ASSERT_NE(native.add_entry(entry), kInvalidEntryId);
+        }
+        native.finalize();
+        const TransferSourceSnapshot seed = build_transfer_source_snapshot(
+            native);
+
+        TransferSourceSnapshot donor;
+        ASSERT_TRUE(decode_packet_to_store(
+            make_packet(
+                "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">new-title</rdf:li>"
+                "</rdf:Alt></dc:title>"
+                "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">new-description</rdf:li>"
+                "<rdf:li xml:lang=\"de-DE\">keep-de</rdf:li></rdf:Alt></dc:description>"
+                "<dc:rights><rdf:Alt><rdf:li xml:lang=\"x-default\">new-rights</rdf:li>"
+                "</rdf:Alt></dc:rights>"),
+            &donor.store));
+        TransferSourceSnapshot removal = donor;
+        constexpr auto remove       = MetadataXmpEditingOperationKind::Remove;
+        const std::array operations = {
+            MetadataXmpEditingOperation {
+                remove, kDcSchema, "title[@xml:lang=x-default]", {} },
+            MetadataXmpEditingOperation {
+                remove, kDcSchema, "description[@xml:lang=x-default]", {} },
+            MetadataXmpEditingOperation {
+                remove, kDcSchema, "rights[@xml:lang=x-default]", {} },
+        };
+        ASSERT_EQ(
+            edit_metadata_xmp(removal.store, operations, &removal.store).status,
+            MetadataXmpEditingStatus::Ok);
+
+        for (const auto target :
+             { TransferTargetFormat::Jpeg, TransferTargetFormat::Tiff }) {
+            SCOPED_TRACE(static_cast<unsigned>(target));
+            const std::vector<std::byte> encoded
+                = target == TransferTargetFormat::Jpeg
+                      ? container_test::make_jpeg_fixture().bytes
+                      : container_test::make_tiff_fixture({});
+            ExecutePreparedTransferSnapshotOptions options;
+            options.prepare.target_format    = target;
+            options.prepare.include_icc_app2 = false;
+            options.prepare.include_xmp_app1 = false;
+            options.execute.edit_requested   = true;
+            options.execute.edit_apply       = true;
+            const auto seeded
+                = execute_prepared_transfer_snapshot(seed, encoded, options);
+            ASSERT_EQ(seeded.execute.edit_apply.status, TransferStatus::Ok)
+                << seeded.execute.edit_apply.message;
+
+            options.prepare.include_xmp_app1               = true;
+            options.prepare.xmp_sync_descriptive_to_native = true;
+            const auto set = execute_prepared_transfer_snapshot(
+                donor, seeded.execute.edited_output, options);
+            ASSERT_EQ(set.execute.edit_apply.status, TransferStatus::Ok)
+                << set.prepared.prepare.message
+                << set.execute.edit_apply.message;
+            MetaStore written;
+            ASSERT_TRUE(
+                read_transfer_output(set.execute.edited_output, &written));
+            expect_descriptive_native_values(written, "new-title",
+                                             "new-description", "new-rights");
+            EXPECT_TRUE(has_text_value(written,
+                                       make_iptc_dataset_key_view(2U, 25U),
+                                       "original"));
+            EXPECT_TRUE(has_text_value(written,
+                                       make_exif_tag_key_view("ifd0", 0x013BU),
+                                       "original"));
+
+            const auto erased = execute_prepared_transfer_snapshot(
+                removal, set.execute.edited_output, options);
+            ASSERT_EQ(erased.execute.edit_apply.status, TransferStatus::Ok)
+                << erased.prepared.prepare.message
+                << erased.execute.edit_apply.message;
+            MetaStore after_removal;
+            ASSERT_TRUE(read_transfer_output(erased.execute.edited_output,
+                                             &after_removal));
+            for (const uint8_t dataset :
+                 { uint8_t { 5U }, uint8_t { 120U }, uint8_t { 116U } }) {
+                EXPECT_TRUE(
+                    after_removal
+                        .find_all(make_iptc_dataset_key_view(2U, dataset))
+                        .empty());
+            }
+            EXPECT_TRUE(
+                after_removal.find_all(make_exif_tag_key_view("ifd0", 0x010EU))
+                    .empty());
+            EXPECT_TRUE(
+                after_removal.find_all(make_exif_tag_key_view("ifd0", 0x8298U))
+                    .empty());
+            EXPECT_TRUE(has_text_value(after_removal,
+                                       make_iptc_dataset_key_view(2U, 25U),
+                                       "original"));
+            EXPECT_TRUE(has_text_value(after_removal,
+                                       make_exif_tag_key_view("ifd0", 0x013BU),
+                                       "original"));
+            expect_text(after_removal, kDcSchema,
+                        "description[@xml:lang=de-DE]", "keep-de");
+        }
+    }
+
     TEST(XmpProviderPrecedence, LangAltMergeScalesAcrossManyBoundedRoots)
     {
 #if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
