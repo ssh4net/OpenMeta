@@ -49,8 +49,8 @@ static ExifRandomAccessDecodeResult decode(std::span<const std::byte> bytes, Met
         r.decode=raf_internal::decode_raf_native(bytes,store,limits); return r;
     }
     constexpr size_t prefix=37U;
-    std::vector<std::byte> prefixed(prefix+bytes.size());
-    std::memcpy(prefixed.data()+prefix,bytes.data(),bytes.size());
+    std::vector<std::byte> prefixed(prefix);
+    prefixed.insert(prefixed.end(), bytes.begin(), bytes.end());
     Input in{prefixed,prefix+768U};
     RandomAccessSource source; source.size=prefixed.size(); source.context=&in; source.read_at=read_at;
     std::vector<std::byte> window(window_bytes), value(value_bytes);

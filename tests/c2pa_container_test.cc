@@ -27,12 +27,6 @@ namespace {
         out->push_back(std::byte { static_cast<uint8_t>((v >> 0) & 0xFFU) });
     }
 
-    static void append_u16le(std::vector<std::byte>* out, uint16_t v)
-    {
-        out->push_back(std::byte { static_cast<uint8_t>((v >> 0) & 0xFFU) });
-        out->push_back(std::byte { static_cast<uint8_t>((v >> 8) & 0xFFU) });
-    }
-
     static void append_u32be(std::vector<std::byte>* out, uint32_t v)
     {
         out->push_back(std::byte { static_cast<uint8_t>((v >> 24) & 0xFFU) });
@@ -218,32 +212,6 @@ namespace {
         k.kind                   = MetaKeyKind::JumbfField;
         k.data.jumbf_field.field = field;
         return !store.find_all(k).empty();
-    }
-
-    static bool store_has_exif_text_value(const MetaStore& store,
-                                          std::string_view ifd, uint16_t tag,
-                                          std::string_view expected)
-    {
-        MetaKeyView key;
-        key.kind                           = MetaKeyKind::ExifTag;
-        key.data.exif_tag.ifd              = ifd;
-        key.data.exif_tag.tag              = tag;
-        const std::span<const EntryId> ids = store.find_all(key);
-        for (size_t i = 0; i < ids.size(); ++i) {
-            const Entry& e = store.entry(ids[i]);
-            if (e.value.kind != MetaValueKind::Text) {
-                continue;
-            }
-            const std::span<const std::byte> bytes = store.arena().span(
-                e.value.data.span);
-            const std::string_view text(reinterpret_cast<const char*>(
-                                            bytes.data()),
-                                        bytes.size());
-            if (text == expected) {
-                return true;
-            }
-        }
-        return false;
     }
 
 
@@ -647,6 +615,38 @@ namespace {
 
 #if defined(OPENMETA_HAS_BROTLI) && OPENMETA_HAS_BROTLI \
     && defined(OPENMETA_HAS_BROTLI_ENCODER) && OPENMETA_HAS_BROTLI_ENCODER
+
+    static void append_u16le(std::vector<std::byte>* out, uint16_t v)
+    {
+        out->push_back(std::byte { static_cast<uint8_t>((v >> 0) & 0xFFU) });
+        out->push_back(std::byte { static_cast<uint8_t>((v >> 8) & 0xFFU) });
+    }
+
+    static bool store_has_exif_text_value(const MetaStore& store,
+                                          std::string_view ifd, uint16_t tag,
+                                          std::string_view expected)
+    {
+        MetaKeyView key;
+        key.kind                           = MetaKeyKind::ExifTag;
+        key.data.exif_tag.ifd              = ifd;
+        key.data.exif_tag.tag              = tag;
+        const std::span<const EntryId> ids = store.find_all(key);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            const Entry& e = store.entry(ids[i]);
+            if (e.value.kind != MetaValueKind::Text) {
+                continue;
+            }
+            const std::span<const std::byte> bytes = store.arena().span(
+                e.value.data.span);
+            const std::string_view text(reinterpret_cast<const char*>(
+                                            bytes.data()),
+                                        bytes.size());
+            if (text == expected) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     static std::vector<std::byte>
     brotli_compress(std::span<const std::byte> input)

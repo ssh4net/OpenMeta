@@ -8959,23 +8959,23 @@ namespace {
         }
         // TIFF readers expose an UNDEFINED carrier as bytes and a BYTE
         // carrier as an unsigned array. Both have one byte per element.
-        const MetaValue& value = native_icc_entry->value;
-        const bool undefined   = native_icc_entry->origin.wire_type.code == 7U
-                               && value.kind == MetaValueKind::Bytes;
+        const MetaValue& carrier = native_icc_entry->value;
+        const bool undefined     = native_icc_entry->origin.wire_type.code == 7U
+                               && carrier.kind == MetaValueKind::Bytes;
         const bool byte_array = native_icc_entry->origin.wire_type.code == 1U
-                                && value.kind == MetaValueKind::Array
-                                && value.elem_type == MetaElementType::U8;
+                                && carrier.kind == MetaValueKind::Array
+                                && carrier.elem_type == MetaElementType::U8;
         if (!undefined && !byte_array) {
             return false;
         }
 
         const std::span<const std::byte> source_profile = store.arena().span(
-            native_icc_entry->value.data.span);
+            carrier.data.span);
         const IccProfileSerializeOptions profile_options {};
         if (source_profile.size() < 132U
             || static_cast<uint64_t>(source_profile.size())
                    > profile_options.max_output_bytes
-            || native_icc_entry->value.count != source_profile.size()
+            || carrier.count != source_profile.size()
             || native_icc_entry->origin.wire_count != source_profile.size()) {
             return false;
         }

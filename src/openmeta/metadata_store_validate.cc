@@ -555,14 +555,13 @@ namespace {
             out->error_count += 1U;
             return;
         }
-        MetadataValidationIssue issue;
-        issue.severity      = severity;
-        issue.code          = code;
-        issue.entry         = entry;
-        issue.related_entry = related;
-        issue.key_kind      = key_kind;
-        issue.tag           = tag;
-        out->issues.push_back(issue);
+        MetadataValidationIssue& issue = out->issues.emplace_back();
+        issue.severity                 = severity;
+        issue.code                     = code;
+        issue.entry                    = entry;
+        issue.related_entry            = related;
+        issue.key_kind                 = key_kind;
+        issue.tag                      = tag;
         if (severity == ValidateIssueSeverity::Error) {
             out->error_count += 1U;
         } else {

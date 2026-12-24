@@ -242,8 +242,9 @@ TEST(XmpStructure, BuildsNestedContainersAndKeepsUriIdentity)
         std::string_view uri;
         ASSERT_TRUE(detail::xmp_structure_namespace_uri(
             name_space.ref, uri_storage.data(), uri_storage.size(), &uri));
-        if (!previous_uri.empty())
+        if (!previous_uri.empty()) {
             EXPECT_TRUE(std::string_view(previous_uri) < uri);
+        }
         EXPECT_TRUE(uri == kNsOne || uri == kNsTwo || uri == "urn:nested1"
                     || uri == "urn:nested2");
         previous_uri.assign(uri);

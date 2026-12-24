@@ -233,8 +233,10 @@ namespace {
         }
     }
 
-    static std::vector<std::byte> make_mri_fixture(bool include_prd,
-                                                   size_t rif_size = 84U)
+    static constexpr size_t kMriRifSize = 84U;
+
+    static std::vector<std::byte>
+    make_mri_fixture(bool include_prd, size_t rif_size = kMriRifSize)
     {
         std::vector<std::byte> file(8U, std::byte { 0 });
         file[1] = std::byte { 'M' };
@@ -268,7 +270,12 @@ namespace {
         put_u16le(wbg, 10U, 0x0708U);
         append_segment(&file, std::string_view("\0WBG", 4U), wbg, true);
 
-        std::vector<std::byte> rif(rif_size, std::byte { 0 });
+        std::array<std::byte, kMriRifSize> rif_storage {};
+        if (rif_size > rif_storage.size()) {
+            ADD_FAILURE() << "Invalid RIF fixture length";
+            return {};
+        }
+        const std::span<std::byte> rif(rif_storage.data(), rif_size);
         if (rif.size() > 7U) {
             rif[1] = std::byte { 0xfe };
             rif[2] = std::byte { 0x80 };

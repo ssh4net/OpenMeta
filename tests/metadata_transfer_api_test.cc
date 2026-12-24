@@ -1644,11 +1644,12 @@ build_test_png_iccp_chunk_data(std::span<const std::byte> icc_profile)
                               &actual,
                               reinterpret_cast<const Bytef*>(icc_profile.data()),
                               src_size, Z_BEST_COMPRESSION);
-    if (zr != Z_OK) {
+    if (zr != Z_OK || actual > compressed.size()) {
         return {};
     }
-    compressed.resize(static_cast<size_t>(actual));
-    out.insert(out.end(), compressed.begin(), compressed.end());
+    const std::span<const std::byte> payload(compressed.data(),
+                                             static_cast<size_t>(actual));
+    out.insert(out.end(), payload.begin(), payload.end());
 #else
     (void)icc_profile;
 #endif
