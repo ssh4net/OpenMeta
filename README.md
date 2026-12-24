@@ -12,6 +12,8 @@ bounded transfer/edit building blocks for export workflows.
 
 ## What OpenMeta Does
 
+- [Read selected EXIF fields and check image dimensions](docs/image_quick_info.md)
+  with bounded file reads for cataloging.
 - Scan containers to locate metadata blocks in JPEG, PNG, WebP, GIF, TIFF/DNG,
   JP2, JXL, ISO-BMFF (HEIF/AVIF/CR3), CRW/CIFF, RAF, and X3F files.
 - Reassemble chunked payloads and optionally decompress supported carriers.

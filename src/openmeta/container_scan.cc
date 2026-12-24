@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/container_scan.h"
+#include "image_quick_info_internal.h"
 #include "jp2_metadata_internal.h"
 #include "photoshop_irb_internal.h"
 
@@ -5783,7 +5784,8 @@ namespace {
     template<class Bytes>
     static ScanResult
     scan_bmff_reader(const Bytes& bytes,
-                     std::span<ContainerBlockRef> out) noexcept
+                     std::span<ContainerBlockRef> out,
+                     ContainerFormat* detected = nullptr) noexcept
     {
         BlockSink sink;
         sink.out = out.data();
@@ -5831,6 +5833,9 @@ namespace {
             sink.result.status = ScanStatus::Unsupported;
             return sink.result;
         }
+        if (detected) {
+            *detected = format;
+        }
 
         BmffScanBudget budget;
         bmff_scan_for_meta(bytes, 0, bytes.size(), 0, 0U, format, &sink,
@@ -5839,6 +5844,22 @@ namespace {
     }
 
 }  // namespace
+
+
+ScanResult
+quick_internal::scan_quick_boxes(Reader& reader, ContainerFormat& format,
+                                 std::span<ContainerBlockRef> blocks) noexcept
+{
+    const PositionalBytes bytes(reader.source, &reader.window, reader.input,
+                                reader.limits, reader.options);
+    if (format == ContainerFormat::Jp2) {
+        return scan_jp2_reader(bytes, blocks);
+    }
+    if (format == ContainerFormat::Jxl) {
+        return scan_jxl_reader(bytes, blocks);
+    }
+    return scan_bmff_reader(bytes, blocks, &format);
+}
 
 
 ScanResult

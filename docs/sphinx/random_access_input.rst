@@ -5,6 +5,43 @@ OpenMeta's random-access input contract is designed for image-processing and
 transcoding hosts that already own storage, scheduling, and I/O policy. It is
 not tied to a particular image library or file abstraction.
 
+Quick image information
+-----------------------
+
+For a catalog or contact sheet, include ``openmeta/image_quick_info.h``.
+The experimental C++ reader accepts a regular file path or a
+``RandomAccessSourceRange``. Each call returns its own values. A host can reuse
+the same scratch for the next image or use separate scratch per worker.
+
+.. code-block:: cpp
+
+   openmeta::QuickInfoOptions options;
+   options.fields = openmeta::QuickInfoFields::Dimensions
+                    | openmeta::QuickInfoFields::FocalLength;
+   options.mode = openmeta::QuickInfoMode::CheckHeader;
+   const auto result = openmeta::read_image_quick_info(path, options);
+   if (result.ok() && result.info.header_dimensions.valid()) {
+       // These are stored dimensions, before orientation.
+       const auto canvas = result.info.header_dimensions;
+   }
+
+``ExifOnly`` reads selected metadata for fast indexing. ``CheckHeader`` also
+checks the stored size when dimensions are requested for JPEG, PNG, WebP,
+PSD v1 or JP2. ``HeaderOnly`` skips EXIF and returns ``Unsupported`` where
+the independent check is unavailable. A missing field leaves its bit clear
+in ``info.present``. Check ``header_check`` for a mismatch or an unavailable
+comparison even when the read succeeds.
+
+``info.dimensions()`` prefers the stored canvas, then EXIF pixel dimensions,
+then IFD0. Metadata dimensions can be stale or describe a RAW preview.
+**Never allocate pixels from this result alone.** Query the decoder for
+the selected image, output dimensions, orientation and pixel layout.
+Check host limits and overflow for all size, stride and alignment calculations.
+Handle decoder failure even when both dimensions match.
+
+Positional source contract
+--------------------------
+
 The positional source primitive, top-level snapshot assembly, and structured
 read diagnostics are stable in :doc:`host_adoption_profile`. Low-level
 format-specific scanner, payload, and decoder APIs remain experimental.

@@ -376,6 +376,9 @@ set(OPENMETA_SOURCES
   src/openmeta/console_format.cc
   src/openmeta/container_payload.cc
   src/openmeta/container_scan.cc
+  src/openmeta/image_quick_info.cc
+  src/openmeta/quick_exif.cc
+  src/openmeta/quick_headers.cc
   src/openmeta/crw_ciff_decode.cc
   src/openmeta/dng_sdk_adapter.cc
   src/openmeta/mapped_file.cc
@@ -1016,6 +1019,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/compatibility_dump_test.cc
     tests/container_payload_test.cc
     tests/container_scan_test.cc
+    tests/image_quick_info_test.cc
     tests/jp2_rewrite_test.cc
     tests/bmff_fields_decode_test.cc
     tests/c2pa_container_test.cc
@@ -1138,6 +1142,8 @@ if(OPENMETA_BUILD_TESTS)
       tests/ciff_raw_gap_test.cc
       tests/jpeg_photoshop_irb_test.cc
       tests/nikon_capture_decode_test.cc
+      tests/quick_exif_test.cc
+      tests/quick_headers_test.cc
       tests/raf_private_metadata_test.cc
       tests/xmp_structure_test.cc)
   endif()

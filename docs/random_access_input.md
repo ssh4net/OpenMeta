@@ -1,5 +1,8 @@
 # Random-Access Input
 
+For catalog scans and native dimension checks, see
+[Quick image information](image_quick_info.md).
+
 OpenMeta's random-access input contract is designed for image-processing and
 transcoding hosts that already own storage, scheduling, and I/O policy. It is
 not tied to a particular image library or file abstraction.

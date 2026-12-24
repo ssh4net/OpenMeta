@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add selective C++ EXIF reads with optional native dimension checks,
+  explicit mismatch reporting and bounded file or callback I/O. Keep ABI 4.
 - Synchronize selected XMP defaults with existing JPEG and TIFF EXIF and IPTC.
   Preserve unrelated destination metadata and add destination-aware C++ file
   preparation without changing ABI 4.
