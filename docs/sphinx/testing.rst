@@ -62,6 +62,19 @@ Public in-tree seed corpus:
      tests/fuzz/corpus/container_scan \
      -runs=1000
 
+The quick image information target checks field selection, dimension
+comparisons and I/O limits in all three modes. It compares memory and
+positional callback reads. Use a separate directory for generated cases.
+
+.. code-block:: bash
+
+   cmake --build build-fuzz --target openmeta_fuzz_image_quick_info
+   mkdir -p build-fuzz/_quick_info_out
+   ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+     ./build-fuzz/openmeta_fuzz_image_quick_info \
+     build-fuzz/_quick_info_out tests/fuzz/corpus/image_quick_info \
+     -max_len=65536 -runs=10000
+
 The ``container_scan`` seed set includes BMFF ``iloc`` method-2 relation
 cases (valid v1 ``iref`` mapping, missing mapping, out-of-range
 ``extent_index``, and ``idx_size=0`` reference mismatch).

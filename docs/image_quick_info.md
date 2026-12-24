@@ -104,10 +104,15 @@ next read or after closing the file.
   and f-number retain their unsigned rational values. GPS uses signed
   decimal degrees. Camera time alone supplies no time zone.
 - Zero focal lengths, f-numbers and exposure times are treated as missing.
+  Some cameras store the 35 mm equivalent as a rational. The reader accepts
+  it when the value is an exact whole number from 1 to 65535. GPS components
+  may use signed rational storage, but magnitudes must be nonnegative and
+  divisors positive. Hemisphere references supply the coordinate signs.
   ISO uses PhotographicSensitivity (0x8827) with ISOSpeed (0x8833) as a
   fallback when the former is missing or reports 65535. The reader skips
   orientations outside 1 through 8. Make and model strings hold up to
-  127 bytes each plus a terminator. Overlong strings are omitted. Treat
+  127 bytes each plus a terminator. Overlong strings are omitted. Camera
+  names may retain trailing spaces. Trim padding for display or search. Treat
   text as untrusted input and escape it before display or logging.
 - This path has no XMP fallback, MakerNote interpretation, thumbnail search,
   RAW plane selection or complete metadata validation. For those workflows,
@@ -130,6 +135,8 @@ next read or after closing the file.
 | Fujifilm RAF and Sigma X3F | First EXIF carrier in declared embedded ranges, possibly a preview | Unavailable |
 
 Detection uses file bytes. RAW variants need a supported metadata layout.
+The quick reader skips legacy PNG text entries named `Raw profile type exif`.
+It also skips EXIF found only in an embedded JPEG preview of a Panasonic RW2.
 CRW/CIFF native fields, EXR attributes, GIF, BMP, PNM and bare image
 codestreams are outside this API. An EXIF item in a multi-image container
 does not prove that the item describes the intended frame. Multiple

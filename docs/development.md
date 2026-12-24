@@ -1537,6 +1537,20 @@ ASAN_OPTIONS=detect_leaks=0 ./build-fuzz/openmeta_fuzz_container_scan \
   -runs=1000
 ```
 
+The quick image information target checks the three read modes on the
+same input through direct memory and a positional callback. It checks
+presence flags, dimension selection, header comparisons and I/O limits.
+For a focused run with the public seeds, use a separate output directory.
+
+```bash
+cmake --build build-fuzz --target openmeta_fuzz_image_quick_info
+mkdir -p build-fuzz/_quick_info_out
+ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=halt_on_error=1 \
+  ./build-fuzz/openmeta_fuzz_image_quick_info \
+  build-fuzz/_quick_info_out tests/fuzz/corpus/image_quick_info \
+  -max_len=65536 -runs=10000
+```
+
 The `container_scan` seed set includes BMFF `iloc` method-2 edge cases:
 - valid `iref` v1 (`32-bit` item-id) resolution,
 - missing `iref` mapping,

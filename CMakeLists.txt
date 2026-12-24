@@ -1488,6 +1488,18 @@ if(OPENMETA_BUILD_FUZZERS)
       -fno-omit-frame-pointer
   )
 
+  add_executable(openmeta_fuzz_image_quick_info
+    ${OPENMETA_SOURCES}
+    tests/fuzz/image_quick_info_libfuzzer.cc
+  )
+  openmeta_apply_target_settings(openmeta_fuzz_image_quick_info)
+  openmeta_apply_core_deps(openmeta_fuzz_image_quick_info)
+  openmeta_apply_libfuzzer_stdlib(openmeta_fuzz_image_quick_info)
+  target_compile_options(openmeta_fuzz_image_quick_info PRIVATE
+    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+  target_link_options(openmeta_fuzz_image_quick_info PRIVATE
+    -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+
   add_executable(openmeta_fuzz_bmff_meta
     ${OPENMETA_SOURCES}
     tests/fuzz/bmff_meta_libfuzzer.cc

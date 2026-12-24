@@ -163,19 +163,20 @@ namespace {
 
 
     static std::vector<std::byte>
-    make_gps_fixture(bool zero_latitude_denominator)
+    make_gps_fixture(bool zero_latitude_denominator, uint16_t type = 5U,
+                     uint32_t degrees = 12U, uint32_t denominator = 1U)
     {
         std::vector<std::byte> bytes;
         append_classic_header(&bytes, true, 42U, 8U);
         append_u16(&bytes, 4U, true);
         append_classic_entry(&bytes, true, 0x0001U, 2U, 2U, 0x53U);
-        append_classic_entry(&bytes, true, 0x0002U, 5U, 3U, 62U);
+        append_classic_entry(&bytes, true, 0x0002U, type, 3U, 62U);
         append_classic_entry(&bytes, true, 0x0003U, 2U, 2U, 0x57U);
-        append_classic_entry(&bytes, true, 0x0004U, 5U, 3U, 86U);
+        append_classic_entry(&bytes, true, 0x0004U, type, 3U, 86U);
         append_u32(&bytes, 0U, true);
 
-        append_u32(&bytes, 12U, true);
-        append_u32(&bytes, 1U, true);
+        append_u32(&bytes, degrees, true);
+        append_u32(&bytes, denominator, true);
         append_u32(&bytes, 30U, true);
         append_u32(&bytes, zero_latitude_denominator ? 0U : 1U, true);
         append_u32(&bytes, 0U, true);
@@ -311,6 +312,60 @@ namespace {
             has_quick_info_fields(invalid.info.present, QuickInfoFields::Gps));
         EXPECT_DOUBLE_EQ(invalid.info.latitude, 0.0);
         EXPECT_DOUBLE_EQ(invalid.info.longitude, 0.0);
+    }
+
+
+    TEST(QuickExif, SignedGpsMagnitudesStillUseHemisphereReferences)
+    {
+        const TestResult result = read_info(make_gps_fixture(false, 10U),
+                                            QuickInfoFields::Gps,
+                                            QuickIfd::Gps);
+        ASSERT_TRUE(result.ok);
+        ASSERT_EQ(result.info.present, QuickInfoFields::Gps);
+        EXPECT_DOUBLE_EQ(result.info.latitude, -12.5);
+        EXPECT_DOUBLE_EQ(result.info.longitude, -123.5);
+
+        // As unsigned numbers these give plausible positions. A negative signed
+        // magnitude or divisor must never supply the hemisphere.
+        for (const auto& bytes :
+             { make_gps_fixture(false, 10U, 0x80000000U, 0x40000000U),
+               make_gps_fixture(false, 10U, 1U, UINT32_MAX),
+               make_gps_fixture(true, 10U) }) {
+            const TestResult bad = read_info(bytes, QuickInfoFields::Gps,
+                                             QuickIfd::Gps);
+            ASSERT_TRUE(bad.ok);
+            EXPECT_EQ(bad.info.present, QuickInfoFields::None);
+        }
+    }
+
+
+    TEST(QuickExif, EquivalentFocalLengthRequiresAnExactPositiveInteger)
+    {
+        struct Case {
+            uint32_t numerator;
+            uint32_t denominator;
+            uint16_t expected;
+        };
+        constexpr Case cases[] = { { 4800U, 100U, 48U }, { 35U, 1U, 35U },
+                                   { 4801U, 100U, 0U },  { 65536U, 1U, 0U },
+                                   { 0U, 1U, 0U },       { 35U, 0U, 0U } };
+        for (const Case& c : cases) {
+            std::vector<std::byte> bytes;
+            append_classic_header(&bytes, false, 42U, 8U);
+            append_u16(&bytes, 1U, false);
+            append_classic_entry(&bytes, false, 0xA405U, 5U, 1U, 26U);
+            append_u32(&bytes, 0U, false);
+            append_u32(&bytes, c.numerator, false);
+            append_u32(&bytes, c.denominator, false);
+            const TestResult result
+                = read_info(bytes, QuickInfoFields::FocalLength35mm,
+                            QuickIfd::Exif);
+            ASSERT_TRUE(result.ok);
+            EXPECT_EQ(result.info.focal_length_35mm, c.expected);
+            EXPECT_EQ(result.info.present,
+                      c.expected != 0U ? QuickInfoFields::FocalLength35mm
+                                       : QuickInfoFields::None);
+        }
     }
 
 

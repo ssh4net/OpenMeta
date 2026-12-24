@@ -273,7 +273,7 @@ namespace {
                           std::array<uint32_t, 3U>* numerators,
                           std::array<uint32_t, 3U>* denominators) noexcept
     {
-        if (entry.type != 5U || entry.count != 3U) {
+        if ((entry.type != 5U && entry.type != 10U) || entry.count != 3U) {
             return false;
         }
         std::span<const std::byte> bytes;
@@ -286,7 +286,13 @@ namespace {
                 read_unsigned(bytes, offset, 4U, entry.little_endian));
             (*denominators)[index] = static_cast<uint32_t>(
                 read_unsigned(bytes, offset + 4U, 4U, entry.little_endian));
-            if ((*denominators)[index] == 0U) {
+            // Some cameras encode GPS magnitudes as SRATIONAL. The reference
+            // supplies the hemisphere, so a negative component is ambiguous.
+            if ((*denominators)[index] == 0U
+                || (entry.type == 10U
+                    && ((*numerators)[index] > static_cast<uint32_t>(INT32_MAX)
+                        || (*denominators)[index]
+                               > static_cast<uint32_t>(INT32_MAX)))) {
                 return false;
             }
         }
@@ -657,8 +663,19 @@ namespace {
             && (entry.tag == 0xA405U || entry.tag == 0x8827U
                 || entry.tag == 0x8833U || entry.tag == 0x9209U
                 || entry.tag == 0xA403U)) {
-            uint64_t value = 0U;
-            if (read_scalar(reader, entry, false, &value)) {
+            uint64_t value  = 0U;
+            bool have_value = false;
+            if (entry.tag == 0xA405U && entry.type == 5U) {
+                QuickRational rational;
+                if (read_rational(reader, entry, false, &rational)
+                    && rational.numerator % rational.denominator == 0U) {
+                    value      = rational.numerator / rational.denominator;
+                    have_value = true;
+                }
+            } else {
+                have_value = read_scalar(reader, entry, false, &value);
+            }
+            if (have_value) {
                 if (entry.tag == 0xA405U && value != 0U
                     && value <= UINT16_MAX) {
                     info->focal_length_35mm = static_cast<uint16_t>(value);

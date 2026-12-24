@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Read nonnegative GPS components stored as signed rationals and exact
+  whole-number 35 mm equivalents stored as fractions in the quick reader.
 - Add selective C++ EXIF reads with optional native dimension checks,
   explicit mismatch reporting and bounded file or callback I/O. Keep ABI 4.
 - Synchronize selected XMP defaults with existing JPEG and TIFF EXIF and IPTC.
