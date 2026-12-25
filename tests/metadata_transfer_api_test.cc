@@ -59716,13 +59716,16 @@ TEST(MetadataTransferApi, BmffRebasesNarrowFileExtentsAcrossWidthBoundary)
                                                    fourcc('i', 'l', 'o', 'c'),
                                                    &iloc, &size));
     ASSERT_EQ(size, 30U);
-    // The primary byte starts at 250 in mdat and moves past 255 when
-    // a colour property grows meta. Check the location, not just status.
-    ASSERT_LT(input.size() + 8U, 250U);
-    std::vector<std::byte> raster(251U - input.size() - 8U);
-    raster.back() = std::byte { 0x52 };
+    // Growing meta with a colour property moves the primary byte past 255.
+    constexpr uint32_t kPrimaryOffset = 250U;
+    constexpr size_t kMdatHeaderSize  = 8U;
+    ASSERT_LT(input.size(), kPrimaryOffset - kMdatHeaderSize);
+    const size_t padding = kPrimaryOffset - kMdatHeaderSize - input.size();
+    std::vector<std::byte> raster(padding);
+    raster.push_back(std::byte { 0x52 });
     append_bmff_box(&input, fourcc('m', 'd', 'a', 't'), raster);
-    ASSERT_TRUE(write_test_u32be(&input, iloc + 22U, 250U));
+    ASSERT_EQ(input.size(), kPrimaryOffset + 1U);
+    ASSERT_TRUE(write_test_u32be(&input, iloc + 22U, kPrimaryOffset));
     PreparedTransferBundle bundle;
     bundle.target_format = TransferTargetFormat::Heif;
     PreparedTransferBlock icc;
@@ -59738,7 +59741,7 @@ TEST(MetadataTransferApi, BmffRebasesNarrowFileExtentsAcrossWidthBoundary)
     const auto& output = result.edited_output;
     TestBmffIlocRecordInfo primary;
     ASSERT_TRUE(read_test_bmff_iloc_record(output, 1U, &primary));
-    EXPECT_GT(output.size(), 256U);
+    ASSERT_GT(output.size(), 256U);
     EXPECT_EQ(primary.base_offset + primary.extent_offset, output.size() - 1U);
     EXPECT_EQ(output.back(), std::byte { 0x52 });
 }
