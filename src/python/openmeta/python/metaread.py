@@ -9,15 +9,25 @@ import sys
 from collections import defaultdict
 from typing import Iterable, Tuple
 
+if __package__:
+    from ._console import console_print as _console_print
+    from ._console import console_stderr_write as _console_stderr_write
+    from ._console import terminal_text as _terminal_text
+else:
+    from _console import console_print as _console_print
+    from _console import console_stderr_write as _console_stderr_write
+    from _console import terminal_text as _terminal_text
+
+
 try:
     import openmeta
 except ModuleNotFoundError:
-    sys.stderr.write("error: Python module 'openmeta' was not found.\n")
-    sys.stderr.write("Run this script with the same Python environment where the OpenMeta wheel is installed.\n")
-    sys.stderr.write("\n")
-    sys.stderr.write("Examples:\n")
-    sys.stderr.write("  uv run python -m openmeta.python.metaread <file>\n")
-    sys.stderr.write("  /path/to/venv/bin/python -m openmeta.python.metaread <file>\n")
+    _console_stderr_write("error: Python module 'openmeta' was not found.\n")
+    _console_stderr_write("Run this script with the same Python environment where the OpenMeta wheel is installed.\n")
+    _console_stderr_write("\n")
+    _console_stderr_write("Examples:\n")
+    _console_stderr_write("  uv run python -m openmeta.python.metaread <file>\n")
+    _console_stderr_write("  /path/to/venv/bin/python -m openmeta.python.metaread <file>\n")
     raise SystemExit(2)
 
 
@@ -65,9 +75,16 @@ def _rational_to_decimal(n: int, d: int) -> str:
 
 
 def _truncate_cell(s: str, max_chars: int) -> str:
-    if max_chars != 0 and len(s) > max_chars:
-        return s[: max(0, max_chars - 3)] + "..."
-    return s
+    if max_chars <= 0:
+        return _terminal_text(s)
+    # Each code point occupies at least one printable column. Limit the
+    # conversion itself even when the stored property is much larger.
+    safe = _terminal_text(s[:max_chars])
+    if len(s) <= max_chars and len(safe) <= max_chars:
+        return safe
+    if max_chars <= 3:
+        return safe[:max_chars]
+    return safe[:max_chars - 3] + "..."
 
 
 def _corrupted_text_placeholder(escaped: str) -> str:
@@ -242,7 +259,7 @@ def _yes_no(value: object) -> str:
 def _print_phaseone_summary(doc: openmeta.Document) -> None:
     geometry = doc.phaseone_raw_geometry()
     if geometry["status"] != openmeta.PhaseOneRawGeometryStatus.MissingField:
-        print(
+        _console_print(
             "phaseone_raw_geometry={status} sensor={sw}x{sh} "
             "active=({ax},{ay},{aw},{ah}) margins=({rm},{bm})".format(
                 status=geometry["status_name"],
@@ -277,7 +294,7 @@ def _print_phaseone_summary(doc: openmeta.Document) -> None:
     if raw["has_raw_format"]:
         raw_format += f":{int(raw['raw_format'])}"
 
-    print(
+    _console_print(
         "phaseone_raw_processing={status} fields_seen={seen} "
         "fields_decoded={decoded} invalid_fields={invalid} "
         "color_matrix1={cm1} color_matrix2={cm2} wb_rgb_levels={wb} "
@@ -345,7 +362,7 @@ def _print_vendor_raw_summaries(doc: openmeta.Document) -> None:
         summary = doc.vendor_raw_processing(family)
         if int(summary["fields_seen"]) == 0:
             continue
-        print(
+        _console_print(
             "vendor_raw_processing[{family}]=fields_seen={seen} "
             "color={color} white_balance={wb} geometry={geometry} "
             "storage={storage} lens_correction={lens} raw_data={raw} "
@@ -383,12 +400,14 @@ def main(argv: list[str]) -> int:
         help="optional file mapping cap in bytes (0=unlimited)",
     )
     args = ap.parse_args(argv)
+    if args.max_cell_chars < 0:
+        ap.error("--max-cell-chars must be nonnegative")
 
     if not args.no_build_info:
         l1, l2 = openmeta.info_lines()
-        print(l1)
-        print(l2)
-        print(openmeta.python_info_line())
+        _console_print(l1)
+        _console_print(l2)
+        _console_print(openmeta.python_info_line())
 
     for path in args.files:
         doc = openmeta.read(
@@ -400,13 +419,13 @@ def main(argv: list[str]) -> int:
             max_file_bytes=int(args.max_file_bytes),
         )
 
-        print(f"== {path}")
-        print(f"size={doc.file_size}")
-        print(f"scan={_snake(doc.scan_status.name)} written={doc.scan_written} needed={doc.scan_needed}")
+        _console_print(f"== {path}")
+        _console_print(f"size={doc.file_size}")
+        _console_print(f"scan={_snake(doc.scan_status.name)} written={doc.scan_written} needed={doc.scan_needed}")
 
         if not args.no_blocks:
             for i, b in enumerate(doc.blocks):
-                print(
+                _console_print(
                     "block[{i}] format={fmt} kind={kind} comp={comp} chunking={chunk} "
                     "id=0x{id:08X} outer=({oo},{os}) data=({do},{ds})".format(
                         i=i,
@@ -422,7 +441,7 @@ def main(argv: list[str]) -> int:
                     )
                 )
 
-        print(
+        _console_print(
             f"exif={_snake(doc.exif_status.name)} ifds_decoded={doc.exif_ifds_decoded} "
             f"exr={_snake(doc.exr_status.name)} exr_parts={doc.exr_parts_decoded} exr_entries={doc.exr_entries_decoded} "
             f"xmp={_snake(doc.xmp_status.name)} xmp_entries={doc.xmp_entries_decoded} "
@@ -432,7 +451,7 @@ def main(argv: list[str]) -> int:
             doc.exif_status == openmeta.ExifDecodeStatus.LimitExceeded
             and doc.exif_limit_reason != openmeta.ExifLimitReason.None_
         ):
-            print(
+            _console_print(
                 "exif_limit "
                 f"reason={_snake(doc.exif_limit_reason.name)} "
                 f"ifd_off={int(doc.exif_limit_ifd_offset)} "
@@ -458,13 +477,13 @@ def main(argv: list[str]) -> int:
 
                 for ifd, ifd_entries in sorted(by_ifd.items()):
                     width = 119
-                    print("=" * width)
-                    print(f" ifd={ifd} block={block_id} entries={len(ifd_entries)}")
-                    print("=" * width)
-                    print(
+                    _console_print("=" * width)
+                    _console_print(f" ifd={ifd} block={block_id} entries={len(ifd_entries)}")
+                    _console_print("=" * width)
+                    _console_print(
                         " idx | ifd    | name               | tag    | tag type     | count | type       | raw val                        | val"
                     )
-                    print("-" * width)
+                    _console_print("-" * width)
 
                     for idx, e in enumerate(ifd_entries):
                         tag = e.tag if e.tag is not None else 0
@@ -479,22 +498,22 @@ def main(argv: list[str]) -> int:
                         raw = _truncate_cell(raw, args.max_cell_chars)
                         val = _truncate_cell(val, args.max_cell_chars)
 
-                        print(
+                        _console_print(
                             f"{idx:4d} | {ifd_short:<6} | {_truncate_cell(str(name), 18):<18} | "
                             f"0x{int(tag):04X} | {_truncate_cell(tag_type, 12):<12} | "
                             f"{int(e.wire_count):5d} | {_truncate_cell(_val_type(e), 10):<10} | "
                             f"{raw:<30} | {val}"
                         )
-                    print("=" * width)
+                    _console_print("=" * width)
                 continue
 
             if entries and entries[0].key_kind == openmeta.MetaKeyKind.XmpProperty:
                 width = 120
-                print("=" * width)
-                print(f" xmp block={block_id} entries={len(entries)}")
-                print("=" * width)
-                print(" idx | schema                 | path                   | type       | raw val                        | val")
-                print("-" * width)
+                _console_print("=" * width)
+                _console_print(f" xmp block={block_id} entries={len(entries)}")
+                _console_print("=" * width)
+                _console_print(" idx | schema                 | path                   | type       | raw val                        | val")
+                _console_print("-" * width)
 
                 for idx, e in enumerate(entries):
                     schema = str(e.xmp_schema_ns or "-")
@@ -504,23 +523,23 @@ def main(argv: list[str]) -> int:
                     raw = _truncate_cell(raw, args.max_cell_chars)
                     val = _truncate_cell(val, args.max_cell_chars)
 
-                    print(
+                    _console_print(
                         f"{idx:4d} | {_truncate_cell(schema, 22):<22} | {_truncate_cell(path_s, 22):<22} | "
                         f"{_truncate_cell(_val_type(e), 10):<10} | {raw:<30} | {val}"
                     )
-                print("=" * width)
+                _console_print("=" * width)
                 continue
 
             # Generic non-EXIF block table.
             width = 100
-            print("=" * width)
+            _console_print("=" * width)
             if entries:
-                print(f" kind={_snake(entries[0].key_kind.name)} block={block_id} entries={len(entries)}")
+                _console_print(f" kind={_snake(entries[0].key_kind.name)} block={block_id} entries={len(entries)}")
             else:
-                print(f" block={block_id} entries=0")
-            print("=" * width)
-            print(" idx | key            | name            | type       | raw val                        | val")
-            print("-" * width)
+                _console_print(f" block={block_id} entries=0")
+            _console_print("=" * width)
+            _console_print(" idx | key            | name            | type       | raw val                        | val")
+            _console_print("-" * width)
 
             for idx, e in enumerate(entries):
                 key = "-"
@@ -544,11 +563,11 @@ def main(argv: list[str]) -> int:
                 raw = _truncate_cell(raw, args.max_cell_chars)
                 val = _truncate_cell(val, args.max_cell_chars)
 
-                print(
+                _console_print(
                     f"{idx:4d} | {_truncate_cell(key, 12):<12} | {_truncate_cell(name, 14):<14} | "
                     f"{_truncate_cell(_val_type(e), 10):<10} | {raw:<30} | {val}"
                 )
-            print("=" * width)
+            _console_print("=" * width)
 
     return 0
 

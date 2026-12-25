@@ -6,17 +6,25 @@ import argparse
 import os
 import sys
 
+if __package__:
+    from ._console import console_print as _console_print
+    from ._console import console_stderr_write as _console_stderr_write
+else:
+    from _console import console_print as _console_print
+    from _console import console_stderr_write as _console_stderr_write
+
+
 try:
     import openmeta
 except ModuleNotFoundError:
-    sys.stderr.write("error: Python module 'openmeta' was not found.\n")
-    sys.stderr.write(
+    _console_stderr_write("error: Python module 'openmeta' was not found.\n")
+    _console_stderr_write(
         "Run this script with the same Python environment where the OpenMeta wheel is installed.\n"
     )
-    sys.stderr.write("\n")
-    sys.stderr.write("Examples:\n")
-    sys.stderr.write("  uv run python -m openmeta.python.metadump <file>\n")
-    sys.stderr.write("  /path/to/venv/bin/python -m openmeta.python.metadump <file>\n")
+    _console_stderr_write("\n")
+    _console_stderr_write("Examples:\n")
+    _console_stderr_write("  uv run python -m openmeta.python.metadump <file>\n")
+    _console_stderr_write("  /path/to/venv/bin/python -m openmeta.python.metadump <file>\n")
     raise SystemExit(2)
 
 
@@ -80,9 +88,8 @@ def _prepare_output(
 
 
 def _write_output(path: str, data: bytes, exclusive_create: bool) -> None:
-    mode = "xb" if exclusive_create else "wb"
-    with open(path, mode) as output:
-        output.write(data)
+    if not openmeta._impl._write_output_bytes(path, data, not exclusive_create):
+        raise OSError("could not publish output to the requested path")
 
 
 def main(argv: list[str]) -> int:
@@ -201,14 +208,14 @@ def main(argv: list[str]) -> int:
             input_paths = [input_paths[0]]
 
     if args.out and len(input_paths) != 1:
-        sys.stderr.write("error: --out requires exactly one input file\n")
+        _console_stderr_write("error: --out requires exactly one input file\n")
         return 2
 
     if not args.no_build_info:
         l1, l2 = openmeta.info_lines()
-        print(l1)
-        print(l2)
-        print(openmeta.python_info_line())
+        _console_print(l1)
+        _console_print(l2)
+        _console_print(openmeta.python_info_line())
 
     rc = 0
     c2pa_backend_none = getattr(openmeta.C2paVerifyBackend, "None")
@@ -242,11 +249,11 @@ def main(argv: list[str]) -> int:
         )
         if not can_write:
             if refusal == "exists":
-                sys.stderr.write(
+                _console_stderr_write(
                     f"metadump: refusing to overwrite '{out_path}' (use --force)\n"
                 )
             else:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"metadump: refusing output '{out_path}' because it {refusal}\n"
                 )
             rc = 1
@@ -291,13 +298,13 @@ def main(argv: list[str]) -> int:
                 exclusive_create=exclusive_create,
             )
         except OSError as e:
-            sys.stderr.write(f"metadump: failed to write '{out_path}': {e}\n")
+            _console_stderr_write(f"metadump: failed to write '{out_path}': {e}\n")
             rc = 1
             continue
 
         verify_status = status_map.get(doc.jumbf_verify_status, "unknown")
         verify_backend = backend_name_map.get(doc.jumbf_verify_backend, "unknown")
-        print(
+        _console_print(
             f"wrote={out_path} format={args.format} bytes={len(data)} "
             f"entries={res.entries} c2pa_verify={verify_status} c2pa_backend={verify_backend} "
             f"c2pa_require_trusted_chain={'on' if args.c2pa_verify_require_trusted_chain else 'off'} "

@@ -6,7 +6,7 @@
 #    define NOMINMAX
 #endif
 
-#include "../openmeta/crt_file_compat.h"
+#include "../openmeta/atomic_file_internal.h"
 #include "../openmeta/file_identity_internal.h"
 
 #include <algorithm>
@@ -19,29 +19,12 @@
 #include <string_view>
 #include <vector>
 
-#if defined(_WIN32)
-#    include <fcntl.h>
-#    include <io.h>
-#    include <sys/stat.h>
-#    if defined(_MSC_VER)
-#        include <share.h>
-#    endif
-#else
-#    include <fcntl.h>
-#    include <unistd.h>
-#endif
-
 namespace openmeta::tool_cli {
 
 inline bool
 file_exists(const std::string& path) noexcept
 {
-    std::FILE* file = detail::open_binary_file(path.c_str(), "rb");
-    if (!file) {
-        return false;
-    }
-    std::fclose(file);
-    return true;
+    return detail::output_path_exists(path);
 }
 
 inline bool
@@ -154,71 +137,12 @@ private:
     std::vector<detail::FileIdentity> input_identities_;
 };
 
-inline std::FILE*
-open_output_file(const std::string& path, bool exclusive_create) noexcept
-{
-    if (!exclusive_create) {
-        return detail::open_binary_file(path.c_str(), "wb");
-    }
-
-#if defined(_WIN32)
-#    if defined(_MSC_VER)
-    int fd                = -1;
-    const int open_status = ::_sopen_s(&fd, path.c_str(),
-                                       _O_WRONLY | _O_CREAT | _O_EXCL
-                                           | _O_BINARY | _O_NOINHERIT,
-                                       _SH_DENYNO, _S_IREAD | _S_IWRITE);
-    if (open_status != 0) {
-        fd = -1;
-    }
-#    else
-    const int fd = ::_open(path.c_str(),
-                           _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY
-                               | _O_NOINHERIT,
-                           _S_IREAD | _S_IWRITE);
-#    endif
-    if (fd < 0) {
-        return nullptr;
-    }
-    std::FILE* file = ::_fdopen(fd, "wb");
-    if (!file) {
-        ::_close(fd);
-    }
-    return file;
-#else
-    int flags = O_WRONLY | O_CREAT | O_EXCL;
-#    if defined(O_CLOEXEC)
-    flags |= O_CLOEXEC;
-#    endif
-#    if defined(O_NOFOLLOW)
-    flags |= O_NOFOLLOW;
-#    endif
-    const int fd = ::open(path.c_str(), flags, 0666);
-    if (fd < 0) {
-        return nullptr;
-    }
-    std::FILE* file = ::fdopen(fd, "wb");
-    if (!file) {
-        ::close(fd);
-    }
-    return file;
-#endif
-}
-
 inline bool
 write_output_bytes(const std::string& path, std::span<const std::byte> bytes,
                    bool exclusive_create) noexcept
 {
-    std::FILE* file = open_output_file(path, exclusive_create);
-    if (!file) {
-        return false;
-    }
-    size_t written = 0;
-    if (!bytes.empty()) {
-        written = std::fwrite(bytes.data(), 1, bytes.size(), file);
-    }
-    const int close_status = std::fclose(file);
-    return written == bytes.size() && close_status == 0;
+    return detail::atomic_write_file_bytes(path, bytes, !exclusive_create)
+           == detail::AtomicWriteStatus::Ok;
 }
 
 }  // namespace openmeta::tool_cli

@@ -6,15 +6,23 @@ import argparse
 import json
 import sys
 
+if __package__:
+    from ._console import console_print as _console_print
+    from ._console import console_stderr_write as _console_stderr_write
+else:
+    from _console import console_print as _console_print
+    from _console import console_stderr_write as _console_stderr_write
+
+
 try:
     import openmeta
 except ModuleNotFoundError:
-    sys.stderr.write("error: Python module 'openmeta' was not found.\n")
-    sys.stderr.write("Run this script with the same Python environment where the OpenMeta wheel is installed.\n")
-    sys.stderr.write("\n")
-    sys.stderr.write("Examples:\n")
-    sys.stderr.write("  uv run python -m openmeta.python.metavalidate <file>\n")
-    sys.stderr.write("  /path/to/venv/bin/python -m openmeta.python.metavalidate <file>\n")
+    _console_stderr_write("error: Python module 'openmeta' was not found.\n")
+    _console_stderr_write("Run this script with the same Python environment where the OpenMeta wheel is installed.\n")
+    _console_stderr_write("\n")
+    _console_stderr_write("Examples:\n")
+    _console_stderr_write("  uv run python -m openmeta.python.metavalidate <file>\n")
+    _console_stderr_write("  /path/to/venv/bin/python -m openmeta.python.metavalidate <file>\n")
     raise SystemExit(2)
 
 
@@ -93,9 +101,9 @@ def main(argv: list[str]) -> int:
 
     if not args.no_build_info and not args.json:
         l1, l2 = openmeta.info_lines()
-        print(l1)
-        print(l2)
-        print(openmeta.python_info_line())
+        _console_print(l1)
+        _console_print(l2)
+        _console_print(openmeta.python_info_line())
 
     backend_none = getattr(openmeta.C2paVerifyBackend, "None")
     ccm_mode_none = getattr(openmeta.CcmValidationMode, "None")
@@ -197,9 +205,9 @@ def main(argv: list[str]) -> int:
             row["issues"] = issues
             json_rows.append(row)
         else:
-            print(f"== {path}")
-            print(f"size={int(result['file_size'])}")
-            print(
+            _console_print(f"== {path}")
+            _console_print(f"size={int(result['file_size'])}")
+            _console_print(
                 "scan={scan} payload={payload} exif={exif} xmp={xmp} exr={exr} jumbf={jumbf} "
                 "c2pa_verify={verify} c2pa_backend={backend} c2pa_require_trusted_chain={require_chain} "
                 "c2pa_require_resolved_refs={require_refs} entries={entries}".format(
@@ -224,7 +232,7 @@ def main(argv: list[str]) -> int:
                     entries=int(result["entries"]),
                 )
             )
-            print(
+            _console_print(
                 "ccm=status={status} mode={mode} require_dng={require_dng} include_reduction={include_red} "
                 "fields={fields} dropped={dropped} issues={issues}".format(
                     status=_status_name(result["ccm_status"]),
@@ -241,7 +249,7 @@ def main(argv: list[str]) -> int:
                 category = str(issue["category"])
                 code = str(issue["code"])
                 if category == "ccm":
-                    print(
+                    _console_print(
                         "  {sev}[ccm] code={code} ifd={ifd} tag=0x{tag:04X} name={name} msg={msg}".format(
                             sev=severity,
                             code=code,
@@ -252,7 +260,7 @@ def main(argv: list[str]) -> int:
                         )
                     )
                 else:
-                    print(f"  {severity}[{category}] {code}")
+                    _console_print(f"  {severity}[{category}] {code}")
 
         err_count = int(result["error_count"])
         warn_count = int(result["warning_count"])
@@ -260,12 +268,12 @@ def main(argv: list[str]) -> int:
         if fail:
             total_failed += 1
             if not args.json:
-                print(f"result=fail errors={err_count} warnings={warn_count}")
+                _console_print(f"result=fail errors={err_count} warnings={warn_count}")
         elif warn_count != 0:
             if not args.json:
-                print(f"result=warn errors={err_count} warnings={warn_count}")
+                _console_print(f"result=warn errors={err_count} warnings={warn_count}")
         elif not args.json:
-            print("result=ok errors=0 warnings=0")
+            _console_print("result=ok errors=0 warnings=0")
 
         total_errors += err_count
         total_warnings += warn_count
@@ -291,7 +299,7 @@ def main(argv: list[str]) -> int:
             }
         print(json.dumps(payload, ensure_ascii=True))
     else:
-        print(
+        _console_print(
             "summary files={files} failed={failed} errors={errors} warnings={warnings} strict={strict}".format(
                 files=total_files,
                 failed=total_failed,

@@ -50,7 +50,49 @@ if(NOT _out MATCHES "CORRUPTED_TEXT")
     "metaread output missing CORRUPTED_TEXT placeholder\nstdout:\n${_out}\nstderr:\n${_err}")
 endif()
 
+set(_plain_jpg "${WORK_DIR}/plain.jpg")
+set(_plain_sidecar "${_plain_jpg}.xmp")
+execute_process(
+  COMMAND "${_openmeta_test_python}" -c
+    "from pathlib import Path; Path(r'''${_plain_jpg}''').write_bytes(bytes([255,216,255,217])); Path(r'''${_plain_sidecar}''').write_text('<xmpmeta/>', encoding='utf-8')"
+  RESULT_VARIABLE _rv_plain_fixture
+  OUTPUT_VARIABLE _out_plain_fixture
+  ERROR_VARIABLE _err_plain_fixture
+)
+if(NOT _rv_plain_fixture EQUAL 0)
+  message(FATAL_ERROR
+    "failed to write plain sidecar fixture (${_rv_plain_fixture})\nstdout:\n${_out_plain_fixture}\nstderr:\n${_err_plain_fixture}")
+endif()
+
+execute_process(
+  COMMAND "${METAREAD_BIN}" --no-build-info --xmp-sidecar
+    --max-xmp-input-bytes 5 "${_plain_jpg}"
+  RESULT_VARIABLE _rv_sidecar_limit
+  OUTPUT_VARIABLE _out_sidecar_limit
+  ERROR_VARIABLE _err_sidecar_limit
+)
+if(NOT _rv_sidecar_limit EQUAL 1
+   OR NOT _err_sidecar_limit MATCHES "refusing to read sidecar")
+  message(FATAL_ERROR
+    "metaread sidecar input cap control failed (${_rv_sidecar_limit})\nstdout:\n${_out_sidecar_limit}\nstderr:\n${_err_sidecar_limit}")
+endif()
+
+file(REMOVE "${_plain_sidecar}" "${_plain_jpg}")
+
 if(NOT WIN32)
+  execute_process(
+    COMMAND "${_openmeta_test_python}"
+      "${CMAKE_CURRENT_LIST_DIR}/cli_metavalidate_json_utf8_smoke.py"
+      "${WORK_DIR}" "${METAVALIDATE_BIN}"
+    RESULT_VARIABLE _rv_filename_json
+    OUTPUT_VARIABLE _out_filename_json
+    ERROR_VARIABLE _err_filename_json
+  )
+  if(NOT _rv_filename_json EQUAL 0)
+    message(FATAL_ERROR
+      "metavalidate filename JSON UTF-8 smoke failed (${_rv_filename_json})\nstdout:\n${_out_filename_json}\nstderr:\n${_err_filename_json}")
+  endif()
+
   execute_process(
     COMMAND "${_openmeta_test_python}" -c
       "import pathlib,subprocess,sys; d=pathlib.Path(r'''${WORK_DIR}'''); suffix=chr(27)+']52;c;Zm9v'+chr(7); p=d/('unsafe_'+suffix+'.jpg'); out=d/('unsafe_out_'+suffix+'.xmp'); p.write_bytes(bytes([255,216,255,217])); specs=[([r'''${METAREAD_BIN}''','--no-build-info',str(p)],0),([r'''${METADUMP_BIN}''','--no-build-info','--force','--out',str(out),str(p)],0),([r'''${METATRANSFER_BIN}''','--no-build-info','--output',str(p),str(p)],1),([r'''${METATRANSFER_BIN}''','--no-build-info','--load-transfer-artifact',str(p)],1),([r'''${METAVALIDATE_BIN}''','--no-build-info',str(p)],0)]; results=[(subprocess.run(cmd,capture_output=True),expected) for cmd,expected in specs]; sys.exit(0 if all(r.returncode==expected and bytes([27]) not in r.stdout+r.stderr and bytes([92,120,49,66]) in r.stdout+r.stderr for r,expected in results) else 1)"

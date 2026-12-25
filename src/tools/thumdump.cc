@@ -4,6 +4,7 @@
 #include "cli_parse.h"
 
 #include "openmeta/build_info.h"
+#include "openmeta/console_format.h"
 #include "openmeta/mapped_file.h"
 #include "openmeta/preview_extract.h"
 #include "openmeta/resource_policy.h"
@@ -19,6 +20,13 @@
 
 namespace openmeta {
 namespace {
+
+    static std::string console_path(std::string_view path)
+    {
+        std::string escaped;
+        (void)append_console_escaped_ascii(path, 4096U, &escaped);
+        return escaped;
+    }
 
     static void usage(const char* argv0)
     {
@@ -372,11 +380,12 @@ main(int argc, char** argv)
         if (!path || !*path) {
             continue;
         }
+        const std::string display_path = console_path(path);
 
         MappedFile mapped;
         const MappedFileStatus st = mapped.open(path, max_file_bytes);
         if (st != MappedFileStatus::Ok) {
-            std::fprintf(stderr, "thumdump: %s: %s\n", path,
+            std::fprintf(stderr, "thumdump: %s: %s\n", display_path.c_str(),
                          mapped_file_status_name(st));
             any_failed = true;
             continue;
@@ -396,14 +405,15 @@ main(int argc, char** argv)
             scan_options);
 
         if (scan.status == PreviewScanStatus::Unsupported) {
-            std::printf("== %s\n  previews=none (unsupported)\n", path);
+            std::printf("== %s\n  previews=none (unsupported)\n",
+                        display_path.c_str());
             continue;
         }
         if (scan.status == PreviewScanStatus::Malformed
             || scan.status == PreviewScanStatus::LimitExceeded) {
             std::fprintf(stderr, "thumdump: %s: preview_scan=%s needed=%u\n",
-                         path, preview_scan_status_name(scan.status),
-                         scan.needed);
+                         display_path.c_str(),
+                         preview_scan_status_name(scan.status), scan.needed);
             any_failed = true;
             continue;
         }
@@ -411,7 +421,7 @@ main(int argc, char** argv)
         const uint32_t avail = (scan.written < previews.size())
                                    ? scan.written
                                    : static_cast<uint32_t>(previews.size());
-        std::printf("== %s\n", path);
+        std::printf("== %s\n", display_path.c_str());
         std::printf("  preview_scan=%s written=%u needed=%u\n",
                     preview_scan_status_name(scan.status), scan.written,
                     scan.needed);
@@ -453,6 +463,7 @@ main(int argc, char** argv)
                       : ((avail > 1U && !first_only)
                              ? tool_cli::with_index_suffix(out_path, pi + 1U)
                              : out_path);
+            const std::string display_out_file = console_path(out_file);
 
             const tool_cli::OutputPrepareStatus output_status
                 = input_identities.prepare_output(out_file, force,
@@ -461,7 +472,7 @@ main(int argc, char** argv)
             if (output_status
                 == tool_cli::OutputPrepareStatus::ExistingWithoutForce) {
                 std::fprintf(stderr, "  [%u] exists: %s (use --force)\n", pi,
-                             out_file.c_str());
+                             display_out_file.c_str());
                 any_failed = true;
                 continue;
             }
@@ -474,7 +485,7 @@ main(int argc, char** argv)
                           ? "because it aliases an input"
                           : "because file identity could not be verified";
                 std::fprintf(stderr, "thumdump: refusing output `%s` %s\n",
-                             out_file.c_str(), reason);
+                             display_out_file.c_str(), reason);
                 any_failed = true;
                 continue;
             }
@@ -485,7 +496,7 @@ main(int argc, char** argv)
                     output_status
                         == tool_cli::OutputPrepareStatus::CreateExclusive)) {
                 std::fprintf(stderr, "  [%u] write failed: %s\n", pi,
-                             out_file.c_str());
+                             display_out_file.c_str());
                 any_failed = true;
                 continue;
             }
@@ -495,7 +506,7 @@ main(int argc, char** argv)
                         candidate.block_index,
                         static_cast<unsigned long long>(candidate.size),
                         candidate.has_jpeg_soi_signature ? 1U : 0U,
-                        out_file.c_str());
+                        display_out_file.c_str());
             exported += 1U;
             if (first_only) {
                 break;

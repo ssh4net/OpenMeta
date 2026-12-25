@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../openmeta/crt_file_compat.h"
 #include "cli_output_safety.h"
 #include "cli_parse.h"
 
@@ -921,28 +922,18 @@ main(int argc, char** argv)
         std::vector<uint32_t> payload_parts(16384);
 
         MetaStore store;
-        SimpleMetaResult read;
-        for (;;) {
-            store = MetaStore();
-            read  = simple_meta_read(
-                file.bytes(), store,
-                std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-                std::span<ExifIfdRef>(ifd_refs.data(), ifd_refs.size()),
-                std::span<std::byte>(payload.data(), payload.size()),
-                std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-                decode_options);
-
-            if (read.scan.status == ScanStatus::OutputTruncated
-                && read.scan.needed > blocks.size()) {
-                blocks.resize(read.scan.needed);
-                continue;
-            }
-            if (read.payload.status == PayloadStatus::OutputTruncated
-                && read.payload.needed > payload.size()) {
-                payload.resize(static_cast<size_t>(read.payload.needed));
-                continue;
-            }
-            break;
+        SimpleMetaResult read
+            = simple_meta_read_growing(file.bytes(), store, blocks, ifd_refs,
+                                       payload, payload_parts, decode_options);
+        if (read.scan.status == ScanStatus::LimitExceeded
+            || read.payload.status == PayloadStatus::LimitExceeded
+            || read.xmp.status == XmpDecodeStatus::LimitExceeded
+            || read.exif.status == ExifDecodeStatus::LimitExceeded
+            || read.jumbf.status == JumbfDecodeStatus::LimitExceeded
+            || read.exr.status == ExrDecodeStatus::LimitExceeded) {
+            std::fprintf(stderr, "metadump: metadata read limit exceeded\n");
+            exit_code = 1;
+            continue;
         }
 
         if (xmp_sidecar) {

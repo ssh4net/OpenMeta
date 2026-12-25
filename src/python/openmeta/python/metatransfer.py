@@ -7,20 +7,35 @@ import os
 import sys
 from pathlib import Path
 
+if __package__:
+    from ._console import console_print as _console_print
+    from ._console import console_stderr_write as _console_stderr_write
+else:
+    from _console import console_print as _console_print
+    from _console import console_stderr_write as _console_stderr_write
+
+
 try:
     import openmeta
 except ModuleNotFoundError:
-    sys.stderr.write("error: Python module 'openmeta' was not found.\n")
-    sys.stderr.write(
+    _console_stderr_write("error: Python module 'openmeta' was not found.\n")
+    _console_stderr_write(
         "Run this script with the same Python environment where the OpenMeta wheel is installed.\n"
     )
-    sys.stderr.write("\n")
-    sys.stderr.write("Examples:\n")
-    sys.stderr.write("  uv run python -m openmeta.python.metatransfer <file>\n")
-    sys.stderr.write(
+    _console_stderr_write("\n")
+    _console_stderr_write("Examples:\n")
+    _console_stderr_write("  uv run python -m openmeta.python.metatransfer <file>\n")
+    _console_stderr_write(
         "  /path/to/venv/bin/python -m openmeta.python.metatransfer <file>\n"
     )
     raise SystemExit(2)
+
+
+def _publish_output(path: str, data: bytes, overwrite: bool) -> bool:
+    if openmeta._impl._write_output_bytes(path, data, overwrite):
+        return True
+    _console_stderr_write(f"  failed to publish output {ascii(path)}\n")
+    return False
 
 
 def _parse_status_maps() -> tuple[
@@ -31,6 +46,7 @@ def _parse_status_maps() -> tuple[
         openmeta.ScanStatus.OutputTruncated: "output_truncated",
         openmeta.ScanStatus.Unsupported: "unsupported",
         openmeta.ScanStatus.Malformed: "malformed",
+        openmeta.ScanStatus.LimitExceeded: "limit_exceeded",
     }
     payload = {
         openmeta.PayloadStatus.Ok: "ok",
@@ -845,9 +861,9 @@ def main(argv: list[str]) -> int:
 
     if not args.no_build_info:
         l1, l2 = openmeta.info_lines()
-        print(l1)
-        print(l2)
-        print(openmeta.python_info_line())
+        _console_print(l1)
+        _console_print(l2)
+        _console_print(openmeta.python_info_line())
 
     scan_map, payload_map, exif_map, xmp_map, jumbf_map = _parse_status_maps()
 
@@ -949,8 +965,8 @@ def main(argv: list[str]) -> int:
     if args.load_transfer_payload_batch:
         batch_bytes = Path(args.load_transfer_payload_batch).read_bytes()
         inspected = openmeta.inspect_transfer_payload_batch(batch_bytes)
-        print(f"== transfer_payload_batch={args.load_transfer_payload_batch}")
-        print(
+        _console_print(f"== transfer_payload_batch={args.load_transfer_payload_batch}")
+        _console_print(
             f"  transfer_payload_batch: status={inspected['status_name']} "
             f"code={inspected['code_name']} "
             f"bytes={int(inspected['bytes_read'])} "
@@ -958,13 +974,13 @@ def main(argv: list[str]) -> int:
             f"target={inspected['target_format_name']}"
         )
         if inspected["message"]:
-            print(f"  transfer_payload_batch_message={inspected['message']}")
+            _console_print(f"  transfer_payload_batch_message={inspected['message']}")
         if inspected["overall_status"] != openmeta.TransferStatus.Ok:
             if inspected["error_message"]:
-                print(f"  error_message={inspected['error_message']}")
+                _console_print(f"  error_message={inspected['error_message']}")
             return 1
         for payload in inspected["payloads"]:
-            print(
+            _console_print(
                 f"  [{int(payload['index'])}] semantic={payload['semantic_name']} "
                 f"route={payload['route']} "
                 f"size={int(payload['size'])} "
@@ -974,8 +990,8 @@ def main(argv: list[str]) -> int:
     if args.load_transfer_package_batch:
         batch_bytes = Path(args.load_transfer_package_batch).read_bytes()
         inspected = openmeta.inspect_transfer_package_batch(batch_bytes)
-        print(f"== transfer_package_batch={args.load_transfer_package_batch}")
-        print(
+        _console_print(f"== transfer_package_batch={args.load_transfer_package_batch}")
+        _console_print(
             f"  transfer_package_batch: status={inspected['status_name']} "
             f"code={inspected['code_name']} "
             f"bytes={int(inspected['bytes_read'])} "
@@ -983,14 +999,14 @@ def main(argv: list[str]) -> int:
             f"target={inspected['target_format_name']}"
         )
         if inspected["message"]:
-            print(f"  transfer_package_batch_message={inspected['message']}")
+            _console_print(f"  transfer_package_batch_message={inspected['message']}")
         if inspected["overall_status"] != openmeta.TransferStatus.Ok:
             if inspected["error_message"]:
-                print(f"  error_message={inspected['error_message']}")
+                _console_print(f"  error_message={inspected['error_message']}")
             return 1
         for chunk in inspected["chunks"]:
             route = str(chunk["route"]) if chunk["route"] else "-"
-            print(
+            _console_print(
                 f"  [{int(chunk['index'])}] semantic={chunk['semantic_name']} "
                 f"route={route} "
                 f"size={int(chunk['size'])} "
@@ -1000,8 +1016,8 @@ def main(argv: list[str]) -> int:
     if args.load_jxl_encoder_handoff:
         handoff_bytes = Path(args.load_jxl_encoder_handoff).read_bytes()
         inspected = openmeta.inspect_jxl_encoder_handoff(handoff_bytes)
-        print(f"== jxl_encoder_handoff={args.load_jxl_encoder_handoff}")
-        print(
+        _console_print(f"== jxl_encoder_handoff={args.load_jxl_encoder_handoff}")
+        _console_print(
             f"  jxl_encoder_handoff: status={inspected['status_name']} "
             f"code={inspected['code_name']} "
             f"bytes={int(inspected['bytes_read'])} "
@@ -1009,24 +1025,24 @@ def main(argv: list[str]) -> int:
             f"box_payload_bytes={int(inspected['box_payload_bytes'])}"
         )
         if inspected["message"]:
-            print(f"  jxl_encoder_handoff_message={inspected['message']}")
+            _console_print(f"  jxl_encoder_handoff_message={inspected['message']}")
         if inspected["overall_status"] != openmeta.TransferStatus.Ok:
             if inspected["error_message"]:
-                print(f"  error_message={inspected['error_message']}")
+                _console_print(f"  error_message={inspected['error_message']}")
             return 1
         if bool(inspected["has_icc_profile"]):
-            print(f"  jxl_icc_profile bytes={int(inspected['icc_profile_bytes'])}")
+            _console_print(f"  jxl_icc_profile bytes={int(inspected['icc_profile_bytes'])}")
         return 0
     if args.load_transfer_artifact:
         artifact_bytes = Path(args.load_transfer_artifact).read_bytes()
         inspected = openmeta.inspect_transfer_artifact(artifact_bytes)
-        print(f"== transfer_artifact={args.load_transfer_artifact}")
+        _console_print(f"== transfer_artifact={args.load_transfer_artifact}")
         target_name = (
             str(inspected["target_format_name"])
             if inspected["target_format_name"] is not None
             else "-"
         )
-        print(
+        _console_print(
             f"  transfer_artifact: status={inspected['status_name']} "
             f"code={inspected['code_name']} "
             f"kind={inspected['kind_name']} "
@@ -1034,40 +1050,40 @@ def main(argv: list[str]) -> int:
             f"target={target_name}"
         )
         if inspected["message"]:
-            print(f"  transfer_artifact_message={inspected['message']}")
+            _console_print(f"  transfer_artifact_message={inspected['message']}")
         if inspected["overall_status"] != openmeta.TransferStatus.Ok:
             if inspected["error_message"]:
-                print(f"  error_message={inspected['error_message']}")
+                _console_print(f"  error_message={inspected['error_message']}")
             return 1
         kind_name = str(inspected["kind_name"])
         if kind_name == "transfer_payload_batch":
-            print(
+            _console_print(
                 f"  transfer_payload_batch: payloads={int(inspected['entry_count'])} "
                 f"payload_bytes={int(inspected['payload_bytes'])}"
             )
         elif kind_name == "transfer_package_batch":
-            print(
+            _console_print(
                 f"  transfer_package_batch: chunks={int(inspected['entry_count'])} "
                 f"payload_bytes={int(inspected['payload_bytes'])}"
             )
         elif kind_name == "jxl_encoder_handoff":
-            print(
+            _console_print(
                 f"  jxl_encoder_handoff: box_count={int(inspected['entry_count'])} "
                 f"box_payload_bytes={int(inspected['box_payload_bytes'])}"
             )
             if bool(inspected["has_icc_profile"]):
-                print(
+                _console_print(
                     f"  jxl_icc_profile bytes={int(inspected['icc_profile_bytes'])}"
                 )
         elif kind_name == "c2pa_handoff_package":
-            print(
+            _console_print(
                 f"  c2pa_handoff: carrier={inspected['carrier_route'] or '-'} "
                 f"manifest_label={inspected['manifest_label'] or '-'} "
                 f"binding_bytes={int(inspected['binding_bytes'])} "
                 f"chunks={int(inspected['entry_count'])}"
             )
         elif kind_name == "c2pa_signed_package":
-            print(
+            _console_print(
                 f"  c2pa_signed_package: carrier={inspected['carrier_route'] or '-'} "
                 f"manifest_label={inspected['manifest_label'] or '-'} "
                 f"signed_payload_bytes={int(inspected['signed_payload_bytes'])} "
@@ -1253,13 +1269,13 @@ def main(argv: list[str]) -> int:
             )
             probe = probe_fn(source_path, **common_kwargs)
 
-        print(f"== {source_path}")
+        _console_print(f"== {source_path}")
         if source_path != path:
-            print(f"   target={path}")
-        print(
+            _console_print(f"   target={path}")
+        _console_print(
             f"  file_status={probe['file_status_name']} size={probe['file_size']} entries={probe['entry_count']}"
         )
-        print(
+        _console_print(
             "  read: "
             f"scan={scan_map.get(probe['scan_status'], 'unknown')} "
             f"payload={payload_map.get(probe['payload_status'], 'unknown')} "
@@ -1267,61 +1283,61 @@ def main(argv: list[str]) -> int:
             f"xmp={xmp_map.get(probe['xmp_status'], 'unknown')} "
             f"jumbf={jumbf_map.get(probe['jumbf_status'], 'unknown')}"
         )
-        print(
+        _console_print(
             f"  prepare: status={probe['prepare_status_name']} blocks={len(probe['blocks'])} "
             f"warnings={probe['prepare_warnings']} errors={probe['prepare_errors']} "
             f"remove_existing_iptc={probe['remove_existing_iptc']}"
         )
         if args.xmp_include_existing_sidecar:
-            print(
+            _console_print(
                 f"  xmp_existing_sidecar: status={probe['xmp_existing_sidecar_status_name']} "
                 f"loaded={'yes' if probe['xmp_existing_sidecar_loaded'] else 'no'} "
                 f"path={probe['xmp_existing_sidecar_path'] or '-'}"
             )
             if probe["xmp_existing_sidecar_message"]:
-                print(
+                _console_print(
                     f"  xmp_existing_sidecar_message={probe['xmp_existing_sidecar_message']}"
                 )
         if args.xmp_include_existing_destination_embedded:
-            print(
+            _console_print(
                 "  xmp_existing_destination_embedded: "
                 f"status={probe['xmp_existing_destination_embedded_status_name']} "
                 f"loaded={'yes' if probe['xmp_existing_destination_embedded_loaded'] else 'no'} "
                 f"path={probe['xmp_existing_destination_embedded_path'] or '-'}"
             )
             if probe["xmp_existing_destination_embedded_message"]:
-                print(
+                _console_print(
                     "  xmp_existing_destination_embedded_message="
                     f"{probe['xmp_existing_destination_embedded_message']}"
                 )
         if probe["xmp_sidecar_requested"]:
             xmp_sidecar_path = str(probe["xmp_sidecar_path"] or "-")
-            print(
+            _console_print(
                 f"  xmp_sidecar: status={probe['xmp_sidecar_status_name']} "
                 f"bytes={int(probe['xmp_sidecar_bytes'])} "
                 f"path={xmp_sidecar_path}"
             )
             if probe["xmp_sidecar_message"]:
-                print(f"  xmp_sidecar_message={probe['xmp_sidecar_message']}")
+                _console_print(f"  xmp_sidecar_message={probe['xmp_sidecar_message']}")
         if args.xmp_destination_sidecar == "strip_existing":
-            print(
+            _console_print(
                 f"  xmp_sidecar_cleanup: status={probe['xmp_sidecar_cleanup_status_name']} "
                 f"requested={'yes' if probe['xmp_sidecar_cleanup_requested'] else 'no'} "
                 f"path={probe['xmp_sidecar_cleanup_path'] or '-'}"
             )
             if probe["xmp_sidecar_cleanup_message"]:
-                print(
+                _console_print(
                     f"  xmp_sidecar_cleanup_message={probe['xmp_sidecar_cleanup_message']}"
                 )
-        print(
+        _console_print(
             f"  time_patch: status={probe['time_patch_status_name']} patched={probe['time_patch_patched_slots']} "
             f"skipped={probe['time_patch_skipped_slots']} errors={probe['time_patch_errors']}"
         )
-        print(
+        _console_print(
             f"  overall: status={probe['overall_status_name']} stage={probe['error_stage']} code={probe['error_code']}"
         )
         if probe["prepare_message"]:
-            print(f"  prepare_message={probe['prepare_message']}")
+            _console_print(f"  prepare_message={probe['prepare_message']}")
         for decision in probe["policy_decisions"]:
             mode_text = ""
             if str(decision["subject_name"]) == "c2pa":
@@ -1330,7 +1346,7 @@ def main(argv: list[str]) -> int:
                     f" source={decision['c2pa_source_kind_name']}"
                     f" output={decision['c2pa_prepared_output_name']}"
                 )
-            print(
+            _console_print(
                 "  policy[{subject}]: requested={requested} effective={effective} "
                 "reason={reason}{mode} matched={matched}".format(
                     subject=str(decision["subject_name"]),
@@ -1342,7 +1358,7 @@ def main(argv: list[str]) -> int:
                 )
             )
             if decision["message"]:
-                print(
+                _console_print(
                     f"  policy[{decision['subject_name']}]_message={decision['message']}"
                 )
         rewrite = probe["c2pa_rewrite"]
@@ -1350,7 +1366,7 @@ def main(argv: list[str]) -> int:
             str(rewrite["state_name"]) != "not_applicable"
             or int(rewrite["matched_entries"]) > 0
         ):
-            print(
+            _console_print(
                 f"  c2pa_rewrite: state={rewrite['state_name']} "
                 f"target={rewrite['target_format_name']} "
                 f"source={rewrite['source_kind_name']} "
@@ -1366,7 +1382,7 @@ def main(argv: list[str]) -> int:
                 or rewrite["requires_private_key"]
                 or rewrite["requires_signing_time"]
             ):
-                print(
+                _console_print(
                     "  c2pa_rewrite_requirements: "
                     f"manifest_builder={'yes' if rewrite['requires_manifest_builder'] else 'no'} "
                     f"content_binding={'yes' if rewrite['requires_content_binding'] else 'no'} "
@@ -1375,28 +1391,28 @@ def main(argv: list[str]) -> int:
                     f"signing_time={'yes' if rewrite['requires_signing_time'] else 'no'}"
                 )
             if rewrite["message"]:
-                print(f"  c2pa_rewrite_message={rewrite['message']}")
+                _console_print(f"  c2pa_rewrite_message={rewrite['message']}")
             if int(rewrite["content_binding_bytes"]) > 0:
-                print(
+                _console_print(
                     f"  c2pa_rewrite_binding: chunks={len(rewrite['content_binding_chunks'])} "
                     f"bytes={int(rewrite['content_binding_bytes'])}"
                 )
                 for chunk in rewrite["content_binding_chunks"]:
                     if str(chunk["kind_name"]) == "source_range":
-                        print(
+                        _console_print(
                             f"  c2pa_rewrite_chunk[{int(chunk['index'])}]: "
                             f"kind={chunk['kind_name']} "
                             f"offset={int(chunk['source_offset'])} "
                             f"size={int(chunk['size'])}"
                         )
                     elif str(chunk["kind_name"]) == "prepared_bmff_meta_box":
-                        print(
+                        _console_print(
                             f"  c2pa_rewrite_chunk[{int(chunk['index'])}]: "
                             f"kind={chunk['kind_name']} "
                             f"size={int(chunk['size'])}"
                         )
                     else:
-                        print(
+                        _console_print(
                             f"  c2pa_rewrite_chunk[{int(chunk['index'])}]: "
                             f"kind={chunk['kind_name']} "
                             f"block={int(chunk['block_index'])} "
@@ -1409,7 +1425,7 @@ def main(argv: list[str]) -> int:
             str(sign_request["rewrite_state_name"]) != "not_applicable"
             or int(sign_request["content_binding_bytes"]) > 0
         ):
-            print(
+            _console_print(
                 f"  c2pa_sign_request: status={sign_request['status_name']} "
                 f"carrier={sign_request['carrier_route'] or '-'} "
                 f"manifest_label={sign_request['manifest_label'] or '-'} "
@@ -1418,71 +1434,71 @@ def main(argv: list[str]) -> int:
                 f"bytes={int(sign_request['content_binding_bytes'])}"
             )
         if sign_request["message"]:
-            print(f"  c2pa_sign_request_message={sign_request['message']}")
+            _console_print(f"  c2pa_sign_request_message={sign_request['message']}")
         if probe["c2pa_binding_requested"]:
-            print(
+            _console_print(
                 f"  c2pa_binding: status={probe['c2pa_binding_status_name']} "
                 f"code={probe['c2pa_binding_code_name']} "
                 f"bytes={int(probe['c2pa_binding_bytes_written'])} "
                 f"errors={int(probe['c2pa_binding_errors'])}"
             )
             if probe["c2pa_binding_message"]:
-                print(f"  c2pa_binding_message={probe['c2pa_binding_message']}")
+                _console_print(f"  c2pa_binding_message={probe['c2pa_binding_message']}")
         if probe["c2pa_handoff_requested"]:
-            print(
+            _console_print(
                 f"  c2pa_handoff: status={probe['c2pa_handoff_status_name']} "
                 f"code={probe['c2pa_handoff_code_name']} "
                 f"bytes={int(probe['c2pa_handoff_bytes_written'])} "
                 f"errors={int(probe['c2pa_handoff_errors'])}"
             )
             if probe["c2pa_handoff_message"]:
-                print(f"  c2pa_handoff_message={probe['c2pa_handoff_message']}")
+                _console_print(f"  c2pa_handoff_message={probe['c2pa_handoff_message']}")
         if probe["c2pa_signed_package_requested"]:
-            print(
+            _console_print(
                 f"  c2pa_signed_package: status={probe['c2pa_signed_package_status_name']} "
                 f"code={probe['c2pa_signed_package_code_name']} "
                 f"bytes={int(probe['c2pa_signed_package_bytes_written'])} "
                 f"errors={int(probe['c2pa_signed_package_errors'])}"
             )
             if probe["c2pa_signed_package_message"]:
-                print(
+                _console_print(
                     f"  c2pa_signed_package_message={probe['c2pa_signed_package_message']}"
                 )
         if probe["transfer_payload_batch_requested"]:
-            print(
+            _console_print(
                 f"  transfer_payload_batch: status={probe['transfer_payload_batch_status_name']} "
                 f"code={probe['transfer_payload_batch_code_name']} "
                 f"bytes={int(probe['transfer_payload_batch_bytes_written'])} "
                 f"errors={int(probe['transfer_payload_batch_errors'])}"
             )
             if probe["transfer_payload_batch_message"]:
-                print(
+                _console_print(
                     f"  transfer_payload_batch_message={probe['transfer_payload_batch_message']}"
                 )
         if probe["transfer_package_batch_requested"]:
-            print(
+            _console_print(
                 f"  transfer_package_batch: status={probe['transfer_package_batch_status_name']} "
                 f"code={probe['transfer_package_batch_code_name']} "
                 f"bytes={int(probe['transfer_package_batch_bytes_written'])} "
                 f"errors={int(probe['transfer_package_batch_errors'])}"
             )
             if probe["transfer_package_batch_message"]:
-                print(
+                _console_print(
                     f"  transfer_package_batch_message={probe['transfer_package_batch_message']}"
                 )
         if probe["jxl_encoder_handoff_requested"]:
-            print(
+            _console_print(
                 f"  jxl_encoder_handoff: status={probe['jxl_encoder_handoff_status_name']} "
                 f"code={probe['jxl_encoder_handoff_code_name']} "
                 f"bytes={int(probe['jxl_encoder_handoff_bytes_written'])} "
                 f"errors={int(probe['jxl_encoder_handoff_errors'])}"
             )
             if probe["jxl_encoder_handoff_message"]:
-                print(
+                _console_print(
                     f"  jxl_encoder_handoff_message={probe['jxl_encoder_handoff_message']}"
                 )
         if probe["c2pa_stage_requested"]:
-            print(
+            _console_print(
                 f"  c2pa_stage_validate: status={probe['c2pa_stage_validation_status_name']} "
                 f"code={probe['c2pa_stage_validation_code_name']} "
                 f"kind={probe['c2pa_stage_validation_payload_kind_name']} "
@@ -1491,7 +1507,7 @@ def main(argv: list[str]) -> int:
                 f"segments={int(probe['c2pa_stage_validation_staged_segments'])} "
                 f"errors={int(probe['c2pa_stage_validation_errors'])}"
             )
-            print(
+            _console_print(
                 f"  c2pa_stage_semantics: status={probe['c2pa_stage_validation_semantic_status_name']} "
                 f"reason={probe['c2pa_stage_validation_semantic_reason']} "
                 f"manifest={int(probe['c2pa_stage_validation_semantic_manifest_present'])} "
@@ -1506,21 +1522,21 @@ def main(argv: list[str]) -> int:
                 f"unresolved={int(probe['c2pa_stage_validation_semantic_explicit_reference_unresolved_signature_count'])} "
                 f"ambiguous={int(probe['c2pa_stage_validation_semantic_explicit_reference_ambiguous_signature_count'])}"
             )
-            print(
+            _console_print(
                 f"  c2pa_stage_linkage: claim0_assertions={int(probe['c2pa_stage_validation_semantic_primary_claim_assertion_count'])} "
                 f"claim0_refs={int(probe['c2pa_stage_validation_semantic_primary_claim_referenced_by_signature_count'])} "
                 f"sig0_links={int(probe['c2pa_stage_validation_semantic_primary_signature_linked_claim_count'])}"
             )
-            print(
+            _console_print(
                 f"  c2pa_stage_references: sig0_keys={int(probe['c2pa_stage_validation_semantic_primary_signature_reference_key_hits'])} "
                 f"sig0_present={int(probe['c2pa_stage_validation_semantic_primary_signature_explicit_reference_present'])} "
                 f"sig0_resolved={int(probe['c2pa_stage_validation_semantic_primary_signature_explicit_reference_resolved_claim_count'])}"
             )
             if probe["c2pa_stage_validation_message"]:
-                print(
+                _console_print(
                     f"  c2pa_stage_validate_message={probe['c2pa_stage_validation_message']}"
                 )
-            print(
+            _console_print(
                 f"  c2pa_stage: status={probe['c2pa_stage_status_name']} "
                 f"code={probe['c2pa_stage_code_name']} "
                 f"emitted={int(probe['c2pa_stage_emitted'])} "
@@ -1528,11 +1544,11 @@ def main(argv: list[str]) -> int:
                 f"errors={int(probe['c2pa_stage_errors'])}"
             )
             if probe["c2pa_stage_message"]:
-                print(f"  c2pa_stage_message={probe['c2pa_stage_message']}")
+                _console_print(f"  c2pa_stage_message={probe['c2pa_stage_message']}")
         if probe["time_patch_message"]:
-            print(f"  time_patch_message={probe['time_patch_message']}")
+            _console_print(f"  time_patch_message={probe['time_patch_message']}")
         if probe["error_message"]:
-            print(f"  error_message={probe['error_message']}")
+            _console_print(f"  error_message={probe['error_message']}")
 
         if probe["file_status"] != openmeta.TransferFileStatus.Ok:
             rc = 1
@@ -1540,50 +1556,52 @@ def main(argv: list[str]) -> int:
 
         if args.dump_c2pa_binding:
             if os.path.exists(args.dump_c2pa_binding) and not args.force:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"  c2pa binding output exists: {args.dump_c2pa_binding} (use --force)\n"
                 )
                 rc = 1
                 continue
             binding = probe["c2pa_binding_bytes"]
             if binding is None:
-                sys.stderr.write("  c2pa_binding_bytes missing from probe result\n")
+                _console_stderr_write("  c2pa_binding_bytes missing from probe result\n")
                 rc = 1
                 continue
             os.makedirs(os.path.dirname(args.dump_c2pa_binding) or ".", exist_ok=True)
-            with open(args.dump_c2pa_binding, "wb") as f:
-                f.write(binding)
-            print(
+            if not _publish_output(args.dump_c2pa_binding, binding, args.force):
+                rc = 1
+                continue
+            _console_print(
                 f"  c2pa_binding_output={args.dump_c2pa_binding} bytes={len(binding)}"
             )
         if args.dump_c2pa_handoff:
             if os.path.exists(args.dump_c2pa_handoff) and not args.force:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"  c2pa handoff output exists: {args.dump_c2pa_handoff} (use --force)\n"
                 )
                 rc = 1
                 continue
             handoff = probe["c2pa_handoff_bytes"]
             if handoff is None:
-                sys.stderr.write("  c2pa_handoff_bytes missing from probe result\n")
+                _console_stderr_write("  c2pa_handoff_bytes missing from probe result\n")
                 rc = 1
                 continue
             os.makedirs(os.path.dirname(args.dump_c2pa_handoff) or ".", exist_ok=True)
-            with open(args.dump_c2pa_handoff, "wb") as f:
-                f.write(handoff)
-            print(
+            if not _publish_output(args.dump_c2pa_handoff, handoff, args.force):
+                rc = 1
+                continue
+            _console_print(
                 f"  c2pa_handoff_output={args.dump_c2pa_handoff} bytes={len(handoff)}"
             )
         if args.dump_c2pa_signed_package:
             if os.path.exists(args.dump_c2pa_signed_package) and not args.force:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"  signed c2pa package output exists: {args.dump_c2pa_signed_package} (use --force)\n"
                 )
                 rc = 1
                 continue
             signed_package = probe["c2pa_signed_package_bytes"]
             if signed_package is None:
-                sys.stderr.write(
+                _console_stderr_write(
                     "  c2pa_signed_package_bytes missing from probe result\n"
                 )
                 rc = 1
@@ -1591,21 +1609,22 @@ def main(argv: list[str]) -> int:
             os.makedirs(
                 os.path.dirname(args.dump_c2pa_signed_package) or ".", exist_ok=True
             )
-            with open(args.dump_c2pa_signed_package, "wb") as f:
-                f.write(signed_package)
-            print(
+            if not _publish_output(args.dump_c2pa_signed_package, signed_package, args.force):
+                rc = 1
+                continue
+            _console_print(
                 f"  c2pa_signed_package_output={args.dump_c2pa_signed_package} bytes={len(signed_package)}"
             )
         if args.dump_transfer_payload_batch:
             if os.path.exists(args.dump_transfer_payload_batch) and not args.force:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"  transfer payload batch output exists: {args.dump_transfer_payload_batch} (use --force)\n"
                 )
                 rc = 1
                 continue
             payload_batch = probe["transfer_payload_batch_bytes"]
             if payload_batch is None:
-                sys.stderr.write(
+                _console_stderr_write(
                     "  transfer_payload_batch_bytes missing from probe result\n"
                 )
                 rc = 1
@@ -1614,21 +1633,22 @@ def main(argv: list[str]) -> int:
                 os.path.dirname(args.dump_transfer_payload_batch) or ".",
                 exist_ok=True,
             )
-            with open(args.dump_transfer_payload_batch, "wb") as f:
-                f.write(payload_batch)
-            print(
+            if not _publish_output(args.dump_transfer_payload_batch, payload_batch, args.force):
+                rc = 1
+                continue
+            _console_print(
                 f"  transfer_payload_batch_output={args.dump_transfer_payload_batch} bytes={len(payload_batch)}"
             )
         if args.dump_transfer_package_batch:
             if os.path.exists(args.dump_transfer_package_batch) and not args.force:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"  transfer package batch output exists: {args.dump_transfer_package_batch} (use --force)\n"
                 )
                 rc = 1
                 continue
             package_batch = probe["transfer_package_batch_bytes"]
             if package_batch is None:
-                sys.stderr.write(
+                _console_stderr_write(
                     "  transfer_package_batch_bytes missing from probe result\n"
                 )
                 rc = 1
@@ -1637,21 +1657,22 @@ def main(argv: list[str]) -> int:
                 os.path.dirname(args.dump_transfer_package_batch) or ".",
                 exist_ok=True,
             )
-            with open(args.dump_transfer_package_batch, "wb") as f:
-                f.write(package_batch)
-            print(
+            if not _publish_output(args.dump_transfer_package_batch, package_batch, args.force):
+                rc = 1
+                continue
+            _console_print(
                 f"  transfer_package_batch_output={args.dump_transfer_package_batch} bytes={len(package_batch)}"
             )
         if args.dump_jxl_encoder_handoff:
             if os.path.exists(args.dump_jxl_encoder_handoff) and not args.force:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"  jxl encoder handoff output exists: {args.dump_jxl_encoder_handoff} (use --force)\n"
                 )
                 rc = 1
                 continue
             jxl_handoff = probe["jxl_encoder_handoff_bytes"]
             if jxl_handoff is None:
-                sys.stderr.write(
+                _console_stderr_write(
                     "  jxl_encoder_handoff_bytes missing from probe result\n"
                 )
                 rc = 1
@@ -1660,9 +1681,10 @@ def main(argv: list[str]) -> int:
                 os.path.dirname(args.dump_jxl_encoder_handoff) or ".",
                 exist_ok=True,
             )
-            with open(args.dump_jxl_encoder_handoff, "wb") as f:
-                f.write(jxl_handoff)
-            print(
+            if not _publish_output(args.dump_jxl_encoder_handoff, jxl_handoff, args.force):
+                rc = 1
+                continue
+            _console_print(
                 f"  jxl_encoder_handoff_output={args.dump_jxl_encoder_handoff} bytes={len(jxl_handoff)}"
             )
 
@@ -1695,67 +1717,68 @@ def main(argv: list[str]) -> int:
             idx = int(block["index"])
             route = str(block["route"])
             size = int(block["size"])
-            print(
+            _console_print(
                 f"  [{idx}] route={route} kind={_transfer_kind_name(block['kind'])} size={size}"
             )
             if not write_payloads:
                 continue
             out_path = _payload_dump_path(path, args.out_dir, route, idx)
             if os.path.exists(out_path) and not args.force:
-                sys.stderr.write(f"  [{idx}] exists: {out_path} (use --force)\n")
+                _console_stderr_write(f"  [{idx}] exists: {out_path} (use --force)\n")
                 rc = 1
                 continue
             payload = block["payload"]
             if payload is None:
-                sys.stderr.write(
+                _console_stderr_write(
                     f"  [{idx}] payload_missing (internal probe payload disabled)\n"
                 )
                 rc = 1
                 continue
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-            with open(out_path, "wb") as f:
-                f.write(payload)
-            print(f"  [{idx}] wrote={out_path}")
+            if not _publish_output(out_path, payload, args.force):
+                rc = 1
+                continue
+            _console_print(f"  [{idx}] wrote={out_path}")
 
-        print(
+        _console_print(
             f"  compile: status={probe['compile_status_name']} code={probe['compile_code_name']} "
             f"ops={int(probe['compile_ops'])}"
         )
         if probe["compile_message"]:
-            print(f"  compile_message={probe['compile_message']}")
+            _console_print(f"  compile_message={probe['compile_message']}")
 
-        print(
+        _console_print(
             f"  emit: status={probe['emit_status_name']} emitted={probe['emit_emitted']} "
             f"skipped={probe['emit_skipped']} errors={probe['emit_errors']}"
         )
         if probe["emit_message"]:
-            print(f"  emit_message={probe['emit_message']}")
+            _console_print(f"  emit_message={probe['emit_message']}")
 
         if edit_requested:
-            print(
+            _console_print(
                 f"  edit_plan: status={probe['edit_plan_status_name']} input={int(probe['edit_input_size'])} "
                 f"output={int(probe['edit_output_size'])}"
             )
             if probe["edit_plan_message"]:
-                print(f"  edit_plan_message={probe['edit_plan_message']}")
-            print(
+                _console_print(f"  edit_plan_message={probe['edit_plan_message']}")
+            _console_print(
                 f"  edit_apply: status={probe['edit_apply_status_name']} code={probe['edit_apply_code_name']} "
                 f"emitted={int(probe['edit_apply_emitted'])} skipped={int(probe['edit_apply_skipped'])} "
                 f"errors={int(probe['edit_apply_errors'])}"
             )
             if probe["edit_apply_message"]:
-                print(f"  edit_apply_message={probe['edit_apply_message']}")
+                _console_print(f"  edit_apply_message={probe['edit_apply_message']}")
 
             if persist_output:
                 if probe["persist_output_status"] == openmeta.TransferStatus.Ok:
-                    print(
+                    _console_print(
                         f"  output={probe['persist_output_path']} bytes={int(probe['persist_output_bytes'])}"
                     )
                 elif probe["persist_output_message"]:
-                    print(f"  persist_output_message={probe['persist_output_message']}")
+                    _console_print(f"  persist_output_message={probe['persist_output_message']}")
 
                 if int(probe["persist_xmp_sidecar_bytes"]) > 0:
-                    print(
+                    _console_print(
                         f"  xmp_sidecar_output={probe['persist_xmp_sidecar_path']} "
                         f"bytes={int(probe['persist_xmp_sidecar_bytes'])}"
                     )
@@ -1764,20 +1787,20 @@ def main(argv: list[str]) -> int:
                     and probe["persist_xmp_sidecar_status"] != openmeta.TransferStatus.Ok
                     and probe["persist_xmp_sidecar_message"]
                 ):
-                    print(
+                    _console_print(
                         f"  persist_xmp_sidecar_message={probe['persist_xmp_sidecar_message']}"
                     )
 
                 cleanup_path = str(probe["persist_xmp_sidecar_cleanup_path"] or "")
                 if cleanup_path:
                     if bool(probe["persist_xmp_sidecar_cleanup_removed"]):
-                        print(f"  xmp_sidecar_removed={cleanup_path}")
+                        _console_print(f"  xmp_sidecar_removed={cleanup_path}")
                     elif (
                         args.xmp_destination_sidecar == "strip_existing"
                         and probe["persist_xmp_sidecar_cleanup_status"]
                         == openmeta.TransferStatus.Ok
                     ):
-                        print(f"  xmp_sidecar_remove={cleanup_path}")
+                        _console_print(f"  xmp_sidecar_remove={cleanup_path}")
 
         if (
             probe["overall_status"] != openmeta.TransferStatus.Ok
@@ -1787,11 +1810,11 @@ def main(argv: list[str]) -> int:
             continue
         for m in probe["marker_summary"]:
             marker = int(m["marker"])
-            print(
+            _console_print(
                 f"  marker {_marker_name(marker)} count={int(m['count'])} bytes={int(m['bytes'])}"
             )
         for t in probe["tiff_tag_summary"]:
-            print(
+            _console_print(
                 f"  tiff_tag {int(t['tag'])} count={int(t['count'])} bytes={int(t['bytes'])}"
             )
         jxl_handoff = probe.get("jxl_encoder_handoff")
@@ -1800,44 +1823,44 @@ def main(argv: list[str]) -> int:
             and str(jxl_handoff["status_name"]) == "ok"
             and bool(jxl_handoff["has_icc_profile"])
         ):
-            print(
+            _console_print(
                 f"  jxl_icc_profile bytes={int(jxl_handoff['icc_profile_bytes'])}"
             )
         for b in probe["jxl_box_summary"]:
-            print(
+            _console_print(
                 f"  jxl_box {str(b['type'])} count={int(b['count'])} bytes={int(b['bytes'])}"
             )
         for c in probe["webp_chunk_summary"]:
-            print(
+            _console_print(
                 f"  webp_chunk {str(c['type'])} count={int(c['count'])} bytes={int(c['bytes'])}"
             )
         for c in probe["png_chunk_summary"]:
-            print(
+            _console_print(
                 f"  png_chunk {str(c['type'])} count={int(c['count'])} bytes={int(c['bytes'])}"
             )
         for a in probe["exr_attribute_summary"]:
-            print(
+            _console_print(
                 f"  exr_attribute {str(a['name'])} type={str(a['type_name'])} "
                 f"count={int(a['count'])} bytes={int(a['bytes'])}"
             )
         for b in probe["jp2_box_summary"]:
-            print(
+            _console_print(
                 f"  jp2_box {str(b['type'])} count={int(b['count'])} bytes={int(b['bytes'])}"
             )
         for item in probe["bmff_item_summary"]:
-            print(
+            _console_print(
                 "  bmff_item "
                 f"{_bmff_item_name(int(item['item_type']), bool(item['mime_xmp']))} "
                 f"count={int(item['count'])} bytes={int(item['bytes'])}"
             )
         for prop in probe["bmff_property_summary"]:
-            print(
+            _console_print(
                 "  bmff_property "
                 f"{_bmff_property_name(int(prop['property_type']), int(prop['property_subtype']))} "
                 f"count={int(prop['count'])} bytes={int(prop['bytes'])}"
             )
         if probe["tiff_commit"]:
-            print("  tiff_commit=true")
+            _console_print("  tiff_commit=true")
 
     return rc
 

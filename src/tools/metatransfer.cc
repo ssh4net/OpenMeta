@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../openmeta/atomic_file_internal.h"
 #include "../openmeta/crt_file_compat.h"
+#include "cli_text_safety.h"
 #include "cli_parse.h"
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
@@ -11,7 +13,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cctype>
 #include <cerrno>
 #include <cstdint>
@@ -21,21 +22,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-#if defined(_WIN32)
-#    define WIN32_LEAN_AND_MEAN
-#    include <fcntl.h>
-#    include <io.h>
-#    include <process.h>
-#    include <share.h>
-#    include <sys/stat.h>
-#    include <windows.h>
-#else
-#    include <fcntl.h>
-#    include <sys/stat.h>
-#    include <sys/types.h>
-#    include <unistd.h>
-#endif
 
 #include "../openmeta/file_identity_internal.h"
 
@@ -47,6 +33,11 @@ namespace {
         std::string escaped;
         (void)append_console_escaped_ascii(path, 4096U, &escaped);
         return escaped;
+    }
+
+    static std::string console_text(std::string_view text)
+    {
+        return tool_cli::terminal_safe_ascii(text);
     }
 
     struct PendingTimePatch final {
@@ -1317,28 +1308,15 @@ namespace {
 
     static bool file_exists(const std::string& path)
     {
-        std::FILE* f = detail::open_binary_file(path.c_str(), "rb");
-        if (!f) {
-            return false;
-        }
-        std::fclose(f);
-        return true;
+        return detail::output_path_exists(path);
     }
 
 
-    static bool write_file_bytes(const std::string& path,
+    static bool write_file_bytes(bool overwrite, const std::string& path,
                                  std::span<const std::byte> bytes)
     {
-        std::FILE* f = detail::open_binary_file(path.c_str(), "wb");
-        if (!f) {
-            return false;
-        }
-        size_t written = 0;
-        if (!bytes.empty()) {
-            written = std::fwrite(bytes.data(), 1, bytes.size(), f);
-        }
-        std::fclose(f);
-        return written == bytes.size();
+        return detail::atomic_write_file_bytes(path, bytes, overwrite)
+               == detail::AtomicWriteStatus::Ok;
     }
 
     struct CliPreparedTransferFileState final {
@@ -1646,174 +1624,37 @@ namespace {
     class FileByteWriter final : public TransferByteWriter {
     public:
         explicit FileByteWriter(std::string path, bool overwrite)
-            : path_(std::move(path))
-            , overwrite_(overwrite)
+            : output_(std::move(path), overwrite)
         {
         }
-
-        ~FileByteWriter() override { close_handle(); }
 
         TransferStatus write(std::span<const std::byte> bytes) noexcept override
         {
-            if (bytes.empty()) {
-                return TransferStatus::Ok;
-            }
-            if (!ensure_open()) {
+            if (status_ != TransferStatus::Ok || bytes.empty())
                 return status_;
-            }
-            const size_t written = std::fwrite(bytes.data(), 1, bytes.size(),
-                                               file_);
-            if (written != bytes.size()) {
+            if (!output_.write(bytes)) {
                 status_ = TransferStatus::InternalError;
-                return status_;
+            } else {
+                bytes_written_ += bytes.size();
             }
-            bytes_written_ += static_cast<uint64_t>(written);
-            return TransferStatus::Ok;
-        }
-
-
-        TransferStatus finish() noexcept
-        {
-            if (!file_) {
-                return status_;
-            }
-            bool ok = std::fflush(file_) == 0;
-#if defined(_WIN32)
-            if (ok && _commit(_fileno(file_)) != 0) {
-                ok = false;
-            }
-#else
-            if (ok && ::fsync(fileno(file_)) != 0) {
-                ok = false;
-            }
-#endif
-            if (std::fclose(file_) != 0) {
-                ok = false;
-            }
-            file_ = nullptr;
-            if (!ok || !publish()) {
-                if (!temp_path_.empty()) {
-                    std::remove(temp_path_.c_str());
-                }
-                file_   = nullptr;
-                status_ = TransferStatus::InternalError;
-                return status_;
-            }
-            status_ = TransferStatus::Ok;
             return status_;
         }
 
+        TransferStatus finish() noexcept
+        {
+            if (status_ == TransferStatus::Ok && bytes_written_ != 0U
+                && output_.finish() != detail::AtomicWriteStatus::Ok) {
+                status_ = TransferStatus::InternalError;
+            }
+            return status_;
+        }
 
         uint64_t bytes_written() const noexcept { return bytes_written_; }
 
     private:
-        bool ensure_open() noexcept
-        {
-            if (file_) {
-                return true;
-            }
-            static std::atomic<uint64_t> nonce { 1U };
-            for (uint32_t attempt = 0; attempt < 128U && !file_; ++attempt) {
-                temp_path_ = path_;
-                temp_path_.append(".openmeta-tmp-");
-#if defined(_WIN32)
-                temp_path_.append(
-                    std::to_string(static_cast<unsigned long>(_getpid())));
-#else
-                temp_path_.append(
-                    std::to_string(static_cast<unsigned long>(::getpid())));
-#endif
-                temp_path_.push_back('-');
-                temp_path_.append(
-                    std::to_string(static_cast<unsigned long long>(
-                        nonce.fetch_add(1U, std::memory_order_relaxed))));
-#if defined(_WIN32)
-#if defined(_MSC_VER)
-                int fd = -1;
-                const int open_status = ::_sopen_s(
-                    &fd, temp_path_.c_str(),
-                    _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT,
-                    _SH_DENYNO, _S_IREAD | _S_IWRITE);
-                if (open_status != 0) {
-                    fd = -1;
-                }
-#else
-                int fd = _open(temp_path_.c_str(),
-                               _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY
-                                   | _O_NOINHERIT,
-                               _S_IREAD | _S_IWRITE);
-#endif
-                if (fd >= 0) {
-                    file_ = _fdopen(fd, "wb");
-                    if (!file_) {
-                        const int error = errno;
-                        _close(fd);
-                        errno = error;
-                    }
-                }
-#else
-                const int fd = ::open(temp_path_.c_str(),
-                                      O_WRONLY | O_CREAT | O_EXCL
-#    if defined(O_CLOEXEC)
-                                          | O_CLOEXEC
-#    endif
-#    if defined(O_NOFOLLOW)
-                                          | O_NOFOLLOW
-#    endif
-                                      ,
-                                      0666);
-                if (fd >= 0) {
-                    file_ = fdopen(fd, "wb");
-                    if (!file_) {
-                        ::close(fd);
-                    }
-                }
-#endif
-            }
-            if (!file_) {
-                status_ = TransferStatus::InternalError;
-                return false;
-            }
-            return true;
-        }
-
-
-        void close_handle() noexcept
-        {
-            if (file_) {
-                std::fclose(file_);
-                file_ = nullptr;
-            }
-            if (!temp_path_.empty()) {
-                std::remove(temp_path_.c_str());
-            }
-        }
-
-
-        bool publish() noexcept
-        {
-#if defined(_WIN32)
-            const DWORD flags = MOVEFILE_WRITE_THROUGH
-                                | (overwrite_ ? MOVEFILE_REPLACE_EXISTING : 0U);
-            return MoveFileExA(temp_path_.c_str(), path_.c_str(), flags) != 0;
-#else
-            if (overwrite_) {
-                return ::rename(temp_path_.c_str(), path_.c_str()) == 0;
-            }
-            if (::link(temp_path_.c_str(), path_.c_str()) != 0) {
-                return false;
-            }
-            return ::unlink(temp_path_.c_str()) == 0;
-#endif
-        }
-
-
-        std::string path_;
-        std::string temp_path_;
-        std::FILE* file_        = nullptr;
+        detail::AtomicOutputFile output_;
         TransferStatus status_  = TransferStatus::Ok;
         uint64_t bytes_written_ = 0;
-        bool overwrite_         = false;
     };
 
 
@@ -3323,16 +3164,24 @@ main(int argc, char** argv)
         case PreparedTransferArtifactKind::C2paHandoffPackage:
             std::printf(
                 "  c2pa_handoff: carrier=%s manifest_label=%s binding_bytes=%llu chunks=%u\n",
-                info.carrier_route.empty() ? "-" : info.carrier_route.c_str(),
-                info.manifest_label.empty() ? "-" : info.manifest_label.c_str(),
+                info.carrier_route.empty()
+                    ? "-"
+                    : console_text(info.carrier_route).c_str(),
+                info.manifest_label.empty()
+                    ? "-"
+                    : console_text(info.manifest_label).c_str(),
                 static_cast<unsigned long long>(info.binding_bytes),
                 static_cast<unsigned>(info.entry_count));
             break;
         case PreparedTransferArtifactKind::C2paSignedPackage:
             std::printf(
                 "  c2pa_signed_package: carrier=%s manifest_label=%s signed_payload_bytes=%llu chunks=%u\n",
-                info.carrier_route.empty() ? "-" : info.carrier_route.c_str(),
-                info.manifest_label.empty() ? "-" : info.manifest_label.c_str(),
+                info.carrier_route.empty()
+                    ? "-"
+                    : console_text(info.carrier_route).c_str(),
+                info.manifest_label.empty()
+                    ? "-"
+                    : console_text(info.manifest_label).c_str(),
                 static_cast<unsigned long long>(info.signed_payload_bytes),
                 static_cast<unsigned>(info.entry_count));
             break;
@@ -3502,10 +3351,10 @@ main(int argc, char** argv)
             return 1;
         }
         if (!write_file_bytes(
-                exr_attribute_batch_output_path,
-                std::span<const std::byte>(
-                    reinterpret_cast<const std::byte*>(dump_text.data()),
-                    dump_text.size()))) {
+                force, exr_attribute_batch_output_path,
+                std::span<const std::byte>(reinterpret_cast<const std::byte*>(
+                                               dump_text.data()),
+                                           dump_text.size()))) {
             std::fprintf(stderr,
                          "failed to write exr attribute batch dump: %s\n",
                          console_path(exr_attribute_batch_output_path).c_str());
@@ -4286,7 +4135,7 @@ main(int argc, char** argv)
                             = "c2pa binding output exists (use --force)";
                         c2pa_handoff.binding.written = 0U;
                     } else if (!write_file_bytes(
-                                   c2pa_binding_output_path,
+                                   force, c2pa_binding_output_path,
                                    std::span<const std::byte>(
                                        c2pa_handoff.binding_bytes.data(),
                                        c2pa_handoff.binding_bytes.size()))) {
@@ -4315,10 +4164,11 @@ main(int argc, char** argv)
                             c2pa_handoff_io.message
                                 = "c2pa handoff output exists (use --force)";
                             c2pa_handoff_io.bytes = 0U;
-                        } else if (!write_file_bytes(c2pa_handoff_output_path,
-                                                     std::span<const std::byte>(
-                                                         handoff_bytes.data(),
-                                                         handoff_bytes.size()))) {
+                        } else if (!write_file_bytes(
+                                       force, c2pa_handoff_output_path,
+                                       std::span<const std::byte>(
+                                           handoff_bytes.data(),
+                                           handoff_bytes.size()))) {
                             c2pa_handoff_io.status
                                 = TransferStatus::InternalError;
                             c2pa_handoff_io.code
@@ -4350,7 +4200,8 @@ main(int argc, char** argv)
                     c2pa_signed_package_io.message
                         = "signed c2pa package output exists (use --force)";
                     c2pa_signed_package_io.bytes = 0U;
-                } else if (!write_file_bytes(c2pa_signed_package_output_path,
+                } else if (!write_file_bytes(force,
+                                             c2pa_signed_package_output_path,
                                              std::span<const std::byte>(
                                                  signed_package_bytes.data(),
                                                  signed_package_bytes.size()))) {
@@ -4393,7 +4244,7 @@ main(int argc, char** argv)
                             = "transfer payload batch output exists (use --force)";
                         transfer_payload_batch_io.bytes = 0U;
                     } else if (!write_file_bytes(
-                                   transfer_payload_batch_output_path,
+                                   force, transfer_payload_batch_output_path,
                                    std::span<const std::byte>(
                                        payload_batch_bytes.data(),
                                        payload_batch_bytes.size()))) {
@@ -4444,7 +4295,7 @@ main(int argc, char** argv)
                                 = "jxl encoder handoff output exists (use --force)";
                             jxl_encoder_handoff_io.bytes = 0U;
                         } else if (!write_file_bytes(
-                                       jxl_encoder_handoff_output_path,
+                                       force, jxl_encoder_handoff_output_path,
                                        std::span<const std::byte>(
                                            handoff_bytes.data(),
                                            handoff_bytes.size()))) {
@@ -4563,6 +4414,7 @@ main(int argc, char** argv)
                                 = "transfer package batch output exists (use --force)";
                             transfer_package_batch_io.bytes = 0U;
                         } else if (!write_file_bytes(
+                                       force,
                                        transfer_package_batch_output_path,
                                        std::span<const std::byte>(
                                            package_batch_bytes.data(),
@@ -4895,10 +4747,10 @@ main(int argc, char** argv)
                 transfer_status_name(sign_request_status),
                 sign_request.carrier_route.empty()
                     ? "-"
-                    : sign_request.carrier_route.c_str(),
+                    : console_text(sign_request.carrier_route).c_str(),
                 sign_request.manifest_label.empty()
                     ? "-"
-                    : sign_request.manifest_label.c_str(),
+                    : console_text(sign_request.manifest_label).c_str(),
                 sign_request.source_range_chunks,
                 sign_request.prepared_segment_chunks,
                 static_cast<unsigned long long>(
@@ -4919,8 +4771,8 @@ main(int argc, char** argv)
             if (!c2pa_handoff.request.carrier_route.empty()) {
                 std::printf(
                     "  c2pa_handoff: carrier=%s manifest_label=%s bytes=%llu source_ranges=%u prepared_segments=%u\n",
-                    c2pa_handoff.request.carrier_route.c_str(),
-                    c2pa_handoff.request.manifest_label.c_str(),
+                    console_text(c2pa_handoff.request.carrier_route).c_str(),
+                    console_text(c2pa_handoff.request.manifest_label).c_str(),
                     static_cast<unsigned long long>(
                         c2pa_handoff.binding.written),
                     c2pa_handoff.request.source_range_chunks,
@@ -5115,9 +4967,10 @@ main(int argc, char** argv)
                 any_failed = true;
                 continue;
             }
-            if (!write_file_bytes(out_path, std::span<const std::byte>(
-                                                block.payload.data(),
-                                                block.payload.size()))) {
+            if (!write_file_bytes(
+                    force, out_path,
+                    std::span<const std::byte>(block.payload.data(),
+                                               block.payload.size()))) {
                 std::fprintf(stderr, "  [%u] write_failed: %s\n", bi,
                              console_path(out_path).c_str());
                 any_failed = true;
@@ -5889,7 +5742,8 @@ main(int argc, char** argv)
                     = exec.exr_attribute_summary[ai];
                 std::printf(
                     "  exr_attribute %s type=%s count=%u bytes=%llu part=%u\n",
-                    one.name.c_str(), one.type_name.c_str(), one.count,
+                    console_text(one.name).c_str(),
+                    console_text(one.type_name).c_str(), one.count,
                     static_cast<unsigned long long>(one.bytes), one.part_index);
             }
             continue;

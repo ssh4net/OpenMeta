@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cli_parse.h"
-#include "../openmeta/crt_file_compat.h"
+#include "cli_text_safety.h"
+#include "../openmeta/xmp_sidecar_read_internal.h"
 
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
@@ -270,76 +271,6 @@ namespace {
     }
 
 
-    static void merge_xmp_status(XmpDecodeStatus* out,
-                                 XmpDecodeStatus in) noexcept
-    {
-        if (!out) {
-            return;
-        }
-        if (*out == XmpDecodeStatus::LimitExceeded) {
-            return;
-        }
-        if (in == XmpDecodeStatus::LimitExceeded) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Malformed) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Malformed) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::OutputTruncated) {
-            return;
-        }
-        if (in == XmpDecodeStatus::OutputTruncated) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Ok) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Ok) {
-            *out = in;
-            return;
-        }
-    }
-
-
-    static void xmp_sidecar_candidates(const char* path, std::string* out_a,
-                                       std::string* out_b)
-    {
-        if (out_a) {
-            out_a->clear();
-        }
-        if (out_b) {
-            out_b->clear();
-        }
-        if (!path || !*path || !out_a || !out_b) {
-            return;
-        }
-
-        const std::string s(path);
-        *out_b = s;
-        out_b->append(".xmp");
-
-        const size_t sep = s.find_last_of("/\\");
-        const size_t dot = s.find_last_of('.');
-        if (dot != std::string::npos
-            && (sep == std::string::npos || dot > sep)) {
-            *out_a = s.substr(0, dot);
-            out_a->append(".xmp");
-        } else {
-            *out_a = *out_b;
-        }
-
-        if (*out_a == *out_b) {
-            out_b->clear();
-        }
-    }
-
-
     static const char* format_name(ContainerFormat format) noexcept
     {
         switch (format) {
@@ -449,92 +380,6 @@ namespace {
         const std::span<const std::byte> bytes = arena.span(span);
         return std::string_view(reinterpret_cast<const char*>(bytes.data()),
                                 bytes.size());
-    }
-
-
-    enum class ReadFileStatus : uint8_t {
-        Ok,
-        OpenFailed,
-        IoFailed,
-        TooLarge,
-    };
-
-    static ReadFileStatus read_file_bytes(const char* path,
-                                          std::vector<std::byte>* out,
-                                          uint64_t max_file_bytes,
-                                          uint64_t* out_size)
-    {
-        out->clear();
-        if (out_size) {
-            *out_size = 0;
-        }
-        std::FILE* f = detail::open_binary_file(path, "rb");
-        if (!f) {
-            return ReadFileStatus::OpenFailed;
-        }
-
-        if (std::fseek(f, 0, SEEK_END) != 0) {
-            std::fclose(f);
-            return ReadFileStatus::IoFailed;
-        }
-        const long end = std::ftell(f);
-        if (end < 0) {
-            std::fclose(f);
-            return ReadFileStatus::IoFailed;
-        }
-        if (std::fseek(f, 0, SEEK_SET) != 0) {
-            std::fclose(f);
-            return ReadFileStatus::IoFailed;
-        }
-
-        const uint64_t size_u64 = static_cast<uint64_t>(end);
-        if (out_size) {
-            *out_size = size_u64;
-        }
-        if (max_file_bytes != 0U && size_u64 > max_file_bytes) {
-            std::fclose(f);
-            return ReadFileStatus::TooLarge;
-        }
-
-        const size_t size = static_cast<size_t>(size_u64);
-        out->resize(size);
-        if (size != 0) {
-            const size_t read = std::fread(out->data(), 1, size, f);
-            if (read != size) {
-                std::fclose(f);
-                out->clear();
-                return ReadFileStatus::IoFailed;
-            }
-        }
-        std::fclose(f);
-        return ReadFileStatus::Ok;
-    }
-
-    static bool file_size_u64(const char* path, uint64_t* out_size)
-    {
-        if (out_size) {
-            *out_size = 0;
-        }
-        if (!path || !*path) {
-            return false;
-        }
-        std::FILE* f = detail::open_binary_file(path, "rb");
-        if (!f) {
-            return false;
-        }
-        if (std::fseek(f, 0, SEEK_END) != 0) {
-            std::fclose(f);
-            return false;
-        }
-        const long end = std::ftell(f);
-        std::fclose(f);
-        if (end < 0) {
-            return false;
-        }
-        if (out_size) {
-            *out_size = static_cast<uint64_t>(end);
-        }
-        return true;
     }
 
 
@@ -947,24 +792,39 @@ namespace {
 
     static void print_cell(std::string_view text, size_t width)
     {
-        const size_t maxp = (text.size() < width) ? text.size() : width;
+        const std::string safe = tool_cli::terminal_safe_ascii(text);
+        const size_t maxp      = (safe.size() < width) ? safe.size() : width;
         const int w       = static_cast<int>(width);
         const int p       = static_cast<int>(maxp);
-        std::printf("%-*.*s", w, p, text.data());
+        std::printf("%-*.*s", w, p, safe.data());
+    }
+
+
+    static size_t print_cell_width(std::string_view text)
+    {
+        return tool_cli::terminal_safe_ascii_size(text);
     }
 
 
     static void truncate_cell(std::string* s, uint32_t max_chars)
     {
         const size_t max_len = static_cast<size_t>(max_chars);
-        if (max_len == 0 || s->size() <= max_len) {
+        if (max_len == 0U) {
             return;
         }
+
+        if (s->size() <= max_len
+            && tool_cli::terminal_safe_ascii_size(*s) <= max_len) {
+            return;
+        }
+        // Escaping never shortens text. Only the prefix can reach the cell.
+        const std::string safe = tool_cli::terminal_safe_ascii(
+            std::string_view(*s).substr(0U, max_len));
         if (max_len <= 3) {
-            s->resize(max_len);
+            s->assign(safe.data(), max_len);
             return;
         }
-        s->resize(max_len - 3U);
+        s->assign(safe.data(), max_len - 3U);
         s->append("...");
     }
 
@@ -1037,7 +897,7 @@ namespace {
         std::sort(rows.begin(), rows.end(), row_less_by_idx);
 
         size_t w_idx      = std::strlen("idx");
-        size_t w_tag      = ifd.size();
+        size_t w_tag      = print_cell_width(ifd);
         size_t w_name     = std::strlen("name");
         size_t w_tag_type = std::strlen("tag type");
         size_t w_count    = std::strlen("count");
@@ -1047,25 +907,40 @@ namespace {
 
         for (size_t i = 0; i < rows.size(); ++i) {
             const TableRow& r = rows[i];
-            w_idx      = (r.idx_s.size() > w_idx) ? r.idx_s.size() : w_idx;
-            w_tag      = (r.tag_s.size() > w_tag) ? r.tag_s.size() : w_tag;
-            w_name     = (r.name_s.size() > w_name) ? r.name_s.size() : w_name;
-            w_tag_type = (r.tag_type_s.size() > w_tag_type)
-                             ? r.tag_type_s.size()
-                             : w_tag_type;
-            w_count = (r.count_s.size() > w_count) ? r.count_s.size() : w_count;
-            w_type  = (r.type_s.size() > w_type) ? r.type_s.size() : w_type;
-            w_raw   = (r.raw_s.size() > w_raw) ? r.raw_s.size() : w_raw;
-            w_val   = (r.val_s.size() > w_val) ? r.val_s.size() : w_val;
+            const size_t idx_width      = print_cell_width(r.idx_s);
+            const size_t tag_width      = print_cell_width(r.tag_s);
+            const size_t name_width     = print_cell_width(r.name_s);
+            const size_t tag_type_width = print_cell_width(r.tag_type_s);
+            const size_t count_width    = print_cell_width(r.count_s);
+            const size_t type_width     = print_cell_width(r.type_s);
+            const size_t raw_width      = print_cell_width(r.raw_s);
+            const size_t val_width      = print_cell_width(r.val_s);
+            if (idx_width > w_idx)
+                w_idx = idx_width;
+            if (tag_width > w_tag)
+                w_tag = tag_width;
+            if (name_width > w_name)
+                w_name = name_width;
+            if (tag_type_width > w_tag_type)
+                w_tag_type = tag_type_width;
+            if (count_width > w_count)
+                w_count = count_width;
+            if (type_width > w_type)
+                w_type = type_width;
+            if (raw_width > w_raw)
+                w_raw = raw_width;
+            if (val_width > w_val)
+                w_val = val_width;
         }
 
         const size_t total_width = 1U + w_idx + 3U + w_tag + 3U + w_name + 3U
                                    + w_tag_type + 3U + w_count + 3U + w_type
                                    + 3U + w_raw + 3U + w_val;
 
+        const std::string safe_ifd = tool_cli::terminal_safe_ascii(ifd);
         print_line('=', total_width);
         std::printf(" ifd=%.*s block=%u entries=%zu\n",
-                    static_cast<int>(ifd.size()), ifd.data(),
+                    static_cast<int>(safe_ifd.size()), safe_ifd.data(),
                     static_cast<unsigned>(block), rows.size());
         print_line('=', total_width);
 
@@ -1598,12 +1473,24 @@ namespace {
 
         for (size_t i = 0; i < rows.size(); ++i) {
             const Row& r = rows[i];
-            w_idx        = (r.idx_s.size() > w_idx) ? r.idx_s.size() : w_idx;
-            w_key        = (r.key_s.size() > w_key) ? r.key_s.size() : w_key;
-            w_name = (r.name_s.size() > w_name) ? r.name_s.size() : w_name;
-            w_type = (r.type_s.size() > w_type) ? r.type_s.size() : w_type;
-            w_raw  = (r.raw_s.size() > w_raw) ? r.raw_s.size() : w_raw;
-            w_val  = (r.val_s.size() > w_val) ? r.val_s.size() : w_val;
+            const size_t idx_width  = print_cell_width(r.idx_s);
+            const size_t key_width  = print_cell_width(r.key_s);
+            const size_t name_width = print_cell_width(r.name_s);
+            const size_t type_width = print_cell_width(r.type_s);
+            const size_t raw_width  = print_cell_width(r.raw_s);
+            const size_t val_width  = print_cell_width(r.val_s);
+            if (idx_width > w_idx)
+                w_idx = idx_width;
+            if (key_width > w_key)
+                w_key = key_width;
+            if (name_width > w_name)
+                w_name = name_width;
+            if (type_width > w_type)
+                w_type = type_width;
+            if (raw_width > w_raw)
+                w_raw = raw_width;
+            if (val_width > w_val)
+                w_val = val_width;
         }
 
         const size_t total_width = 1U + w_idx + 3U + w_key + 3U + w_name + 3U
@@ -1750,19 +1637,25 @@ namespace {
         size_t w_val    = std::strlen("val");
 
         for (size_t i = 0; i < rows.size(); ++i) {
-            w_idx    = (rows[i].idx_s.size() > w_idx) ? rows[i].idx_s.size()
-                                                      : w_idx;
-            w_schema = (rows[i].schema_s.size() > w_schema)
-                           ? rows[i].schema_s.size()
-                           : w_schema;
-            w_path   = (rows[i].path_s.size() > w_path) ? rows[i].path_s.size()
-                                                        : w_path;
-            w_type   = (rows[i].type_s.size() > w_type) ? rows[i].type_s.size()
-                                                        : w_type;
-            w_raw    = (rows[i].raw_s.size() > w_raw) ? rows[i].raw_s.size()
-                                                      : w_raw;
-            w_val    = (rows[i].val_s.size() > w_val) ? rows[i].val_s.size()
-                                                      : w_val;
+            const Row& row            = rows[i];
+            const size_t idx_width    = print_cell_width(row.idx_s);
+            const size_t schema_width = print_cell_width(row.schema_s);
+            const size_t path_width   = print_cell_width(row.path_s);
+            const size_t type_width   = print_cell_width(row.type_s);
+            const size_t raw_width    = print_cell_width(row.raw_s);
+            const size_t val_width    = print_cell_width(row.val_s);
+            if (idx_width > w_idx)
+                w_idx = idx_width;
+            if (schema_width > w_schema)
+                w_schema = schema_width;
+            if (path_width > w_path)
+                w_path = path_width;
+            if (type_width > w_type)
+                w_type = type_width;
+            if (raw_width > w_raw)
+                w_raw = raw_width;
+            if (val_width > w_val)
+                w_val = val_width;
         }
 
         const size_t total_width = 1U + w_idx + 3U + w_schema + 3U + w_path + 3U
@@ -2084,11 +1977,11 @@ main(int argc, char** argv)
         const std::string display_path = console_path(path);
 
         MappedFile file;
-        const MappedFileStatus st = file.open(path, max_file_bytes);
+        uint64_t file_size        = 0U;
+        const MappedFileStatus st = file.open_with_size(path, max_file_bytes,
+                                                        file_size);
         if (st != MappedFileStatus::Ok) {
             if (st == MappedFileStatus::TooLarge) {
-                uint64_t file_size = 0;
-                (void)file_size_u64(path, &file_size);
                 std::fprintf(
                     stderr,
                     "metaread: refusing to read `%s` (size=%llu > --max-file-bytes=%llu)\n",
@@ -2118,62 +2011,40 @@ main(int argc, char** argv)
         std::vector<uint32_t> payload_parts(16384);
 
         MetaStore store;
-        SimpleMetaResult read;
-        for (;;) {
-            store = MetaStore();
-            read  = simple_meta_read(
-                bytes, store,
-                std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-                std::span<ExifIfdRef>(ifd_refs.data(), ifd_refs.size()),
-                std::span<std::byte>(payload.data(), payload.size()),
-                std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-                decode_options);
-
-            if (read.scan.status == ScanStatus::OutputTruncated
-                && read.scan.needed > blocks.size()) {
-                blocks.resize(read.scan.needed);
-                continue;
-            }
-            if (read.payload.status == PayloadStatus::OutputTruncated
-                && read.payload.needed > payload.size()) {
-                payload.resize(static_cast<size_t>(read.payload.needed));
-                continue;
-            }
-            break;
+        SimpleMetaResult read
+            = simple_meta_read_growing(bytes, store, blocks, ifd_refs, payload,
+                                       payload_parts, decode_options);
+        if (detail::read_limit_reached(read)) {
+            std::fprintf(stderr, "metaread: metadata read limit exceeded\n");
+            exit_code = 1;
+            continue;
         }
 
         if (xmp_sidecar) {
-            std::string sidecar_a;
-            std::string sidecar_b;
-            xmp_sidecar_candidates(path, &sidecar_a, &sidecar_b);
-
-            const char* candidates[2]
-                = { sidecar_a.c_str(),
-                    sidecar_b.empty() ? nullptr : sidecar_b.c_str() };
-            for (size_t i = 0; i < 2; ++i) {
-                const char* sp = candidates[i];
-                if (!sp || !*sp) {
+            const uint64_t cap
+                = detail::sidecar_byte_limit(decode_options.xmp.limits,
+                                             max_file_bytes);
+            for (const std::string& sp : detail::xmp_sidecar_candidates(path)) {
+                if (sp.empty())
                     continue;
-                }
-                const std::string display_sp = console_path(sp);
-                std::vector<std::byte> xmp_bytes;
-                uint64_t sc_size = 0;
-                const ReadFileStatus sc_st
-                    = read_file_bytes(sp, &xmp_bytes, max_file_bytes, &sc_size);
-                if (sc_st == ReadFileStatus::OpenFailed) {
+                MappedFile sidecar;
+                uint64_t sc_size = 0U;
+                const MappedFileStatus sc_st
+                    = sidecar.open_with_size(sp.c_str(), cap, sc_size);
+                if (sc_st == MappedFileStatus::OpenFailed)
                     continue;
-                }
-                if (sc_st != ReadFileStatus::Ok) {
-                    if (sc_st == ReadFileStatus::TooLarge) {
+                const std::string display_sp = console_path(sp.c_str());
+                if (sc_st != MappedFileStatus::Ok) {
+                    if (sc_st == MappedFileStatus::TooLarge) {
                         std::fprintf(
                             stderr,
-                            "metaread: refusing to read sidecar `%s` (size=%llu > --max-file-bytes=%llu)\n",
+                            "metaread: refusing to read sidecar %s (size=%llu > limit=%llu)\n",
                             display_sp.c_str(),
                             static_cast<unsigned long long>(sc_size),
-                            static_cast<unsigned long long>(max_file_bytes));
+                            static_cast<unsigned long long>(cap));
                     } else {
                         std::fprintf(stderr,
-                                     "metaread: failed to read sidecar `%s`\n",
+                                     "metaread: failed to read sidecar %s\n",
                                      display_sp.c_str());
                     }
                     exit_code = 1;
@@ -2181,13 +2052,15 @@ main(int argc, char** argv)
                 }
 
                 const XmpDecodeResult one
-                    = decode_xmp_packet(xmp_bytes, store, EntryFlags::None,
-                                        decode_options.xmp);
-                merge_xmp_status(&read.xmp.status, one.status);
-                read.xmp.entries_decoded += one.entries_decoded;
+                    = detail::decode_xmp_sidecar(sidecar.bytes(), store,
+                                                 decode_options, read);
                 std::printf("xmp_sidecar=%s status=%s entries=%u\n",
                             display_sp.c_str(), xmp_status_name(one.status),
                             static_cast<unsigned>(one.entries_decoded));
+                if (one.status == XmpDecodeStatus::LimitExceeded) {
+                    exit_code = 1;
+                    break;
+                }
             }
         }
 

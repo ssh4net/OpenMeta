@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "cli_parse.h"
+#include "cli_text_safety.h"
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
 #include "openmeta/validate.h"
@@ -309,33 +310,7 @@ namespace {
 
     static void append_json_escaped(std::string_view s, std::string* out)
     {
-        if (!out) {
-            return;
-        }
-        static constexpr char kHex[] = "0123456789ABCDEF";
-        out->push_back('"');
-        for (size_t i = 0; i < s.size(); ++i) {
-            const unsigned char c = static_cast<unsigned char>(s[i]);
-            switch (c) {
-            case '"': out->append("\\\""); break;
-            case '\\': out->append("\\\\"); break;
-            case '\b': out->append("\\b"); break;
-            case '\f': out->append("\\f"); break;
-            case '\n': out->append("\\n"); break;
-            case '\r': out->append("\\r"); break;
-            case '\t': out->append("\\t"); break;
-            default:
-                if (c < 0x20U) {
-                    out->append("\\u00");
-                    out->push_back(kHex[(c >> 4U) & 0x0FU]);
-                    out->push_back(kHex[c & 0x0FU]);
-                } else {
-                    out->push_back(static_cast<char>(c));
-                }
-                break;
-            }
-        }
-        out->push_back('"');
+        tool_cli::append_json_string_utf8(s, out);
     }
 
 

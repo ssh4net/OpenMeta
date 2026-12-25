@@ -55,6 +55,34 @@ def _require(condition: bool, message: str) -> None:
         raise AssertionError(message)
 
 
+def _test_link_destination(command: list[str], case: Path, source: Path,
+                           suffix: str, label: str) -> None:
+    target = case / "existing-copy"
+    original = b"keep the other file"
+    target.write_bytes(original)
+    for name, dest in [("live", target), ("missing", case / "no-file")]:
+        link = case / (name + suffix)
+        try:
+            link.symlink_to(dest)
+        except (NotImplementedError, OSError) as error:
+            if os.name == "nt":
+                print(f"{label} link checks unavailable on this host ({error})")
+                return
+            raise
+        for flags in ([], ["--force"]):
+            result = _run(
+                f"{label} {name} output link",
+                [*command, "--no-build-info", *flags, "--out", str(link), str(source)],
+                case,
+                expect_success=False,
+            )
+            _require(result.returncode != 0, f"{label} published to a link")
+            _require(link.is_symlink(), f"{label} replaced the link")
+            _require(target.read_bytes() == original, f"{label} changed a linked file")
+            _require(not (case / "no-file").exists(), f"{label} created a linked file")
+            _require(not list(case.glob("*.openmeta-tmp-*")), f"{label} left a temp file")
+
+
 def _test_metadump(command: list[str], root: Path, label: str) -> None:
     case = root / f"{label}-two-inputs"
     case.mkdir()
@@ -162,6 +190,8 @@ def _test_metadump(command: list[str], root: Path, label: str) -> None:
         destination.read_bytes() != original,
         f"{label}: forced explicit output was not written",
     )
+
+    _test_link_destination(command, case, source, ".xmp", label)
 
     case = root / f"{label}-alias-current-input"
     case.mkdir()
@@ -279,6 +309,8 @@ def _test_preview_tool(command: list[str], root: Path, label: str) -> None:
         destination.read_bytes() == preview, f"{label}: forced output content mismatch"
     )
 
+    _test_link_destination(command, case, source, ".jpg", label)
+
     case = root / f"{label}-alias-current-input"
     case.mkdir()
     source = case / "source.jpg"
@@ -318,6 +350,18 @@ def _test_preview_tool(command: list[str], root: Path, label: str) -> None:
     )
 
 
+def _test_python_console() -> None:
+    from openmeta.python._console import terminal_text
+    from openmeta.python.metaread import _truncate_cell
+
+    _require(_truncate_cell("abcd", 2) == "ab", "narrow cell width")
+    _require(_truncate_cell("Café", 6) == "Caf...", "escaped cell width")
+    _require(_truncate_cell("Café", 7) == r"Caf\xE9", "exact cell width")
+    _require(_truncate_cell("Café", 0) == r"Caf\xE9", "unlimited cell")
+    text = terminal_text("first\nsecond\r\n", preserve_trailing_line_break=True)
+    _require(text == r"first\nsecond\r" + "\n", "diagnostic line break")
+
+
 def _source_metadump_command() -> list[str]:
     command = [sys.executable]
     if sys.flags.isolated:
@@ -346,6 +390,7 @@ def main() -> int:
             )
             _test_preview_tool(thumdump, root, "cpp-thumdump")
         else:
+            _test_python_console()
             _test_metadump(_source_metadump_command(), root, "python-metadump")
 
     print("CLI dump path protection tests passed")

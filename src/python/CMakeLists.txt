@@ -115,6 +115,11 @@ configure_file(
   COPYONLY
 )
 configure_file(
+  "${CMAKE_CURRENT_SOURCE_DIR}/openmeta/python/_console.py"
+  "${CMAKE_BINARY_DIR}/python/openmeta/python/_console.py"
+  COPYONLY
+)
+configure_file(
   "${CMAKE_CURRENT_SOURCE_DIR}/openmeta/python/metaread.py"
   "${CMAKE_BINARY_DIR}/python/openmeta/python/metaread.py"
   COPYONLY
