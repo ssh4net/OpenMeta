@@ -410,7 +410,7 @@ Strongest current target.
 
 Implemented:
 - EXIF as APP1
-- XMP as APP1
+- ordinary APP1 XMP and opt-in linked Extended XMP for larger portable packets
 - ICC as APP2
 - IPTC as APP13
 - edit planning and apply

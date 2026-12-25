@@ -170,6 +170,13 @@ stream. It supports direct ranges, GIF sub-blocks, multipart JPEG ICC and
 extended XMP, general multipart blocks, and bounded Deflate/Brotli
 decompression through caller-owned compressed and output storage.
 
+The JPEG snapshot reader resolves a standard packet's
+``xmpNote:HasExtendedXMP`` link after scanning APP1 packets. It validates
+the complete continuation sequence and packet identifier before publishing
+extended properties. An absent or damaged linked packet reports a decode
+failure while retaining usable main-packet properties. Caller-owned payload
+scratch and random-access byte limits apply to the assembled packet.
+
 Explicitly typed RAF, X3F, and CRW sources use native positional readers. RAF
 reads its fixed header and declared native directories, X3F reads its header,
 section directory, and ``PROP`` sections, and CRW follows CIFF directory

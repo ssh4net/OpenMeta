@@ -300,3 +300,16 @@ truncation and later-field offsets. Selection and primary-point meanings depend
 on known model/record context; ambiguous and surplus data remain raw. Callers
 that assumed one scalar for a multiword mask must use the reported value shape,
 wire type and count. These are metadata interpretation corrections within ABI 4.
+
+## JPEG Extended XMP and custom namespace updates
+
+JPEG transfer can write linked Extended XMP when the complete portable packet
+exceeds the ordinary APP1 limit. Set
+`PrepareTransferRequest::jpeg_extended_xmp_max_bytes` to opt in, up to
+67,108,864 bytes. Python uses
+`TransferProjectionOptions.jpeg_extended_xmp_max_bytes`. The CLI uses
+`--jpeg-extended-xmp-max-bytes N`. The default still refuses an oversized
+ordinary JPEG XMP packet. Readers validate the linked extension before
+exposing its values. Portable XMP now declares supported nested prefixes and
+retains RDF property attributes. Rebuild C++ clients with the matching
+0.8.43 headers and library under development ABI 4.

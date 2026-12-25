@@ -482,6 +482,11 @@ example `xmp/output_truncated` and `xmp/invalid_or_malformed_xml_text`.
 
 `metadump` is the general dump/save tool:
 
+Existing positional paths are treated as inputs, including with `--force`.
+To name an output, use `--out output.xmp`, or pass a new `.xmp` path as the
+second positional argument. An output that aliases any input, including a
+hardlink, is rejected. New positional outputs use exclusive creation.
+
 ```bash
 #Lossless sidecar
 ./build/metadump --format lossless input.jpg output.xmp

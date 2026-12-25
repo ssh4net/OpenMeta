@@ -25,6 +25,21 @@ verify that a decoder can read every pixel.
   follows the selected loss policy. Inspect the property report as described
   in :doc:`transfer_projection`.
 
+Large JPEG XMP packets
+----------------------
+
+JPEG APP1 holds an ordinary portable XMP packet up to 65,502 bytes. To
+write a larger packet, set ``request.jpeg_extended_xmp_max_bytes`` in C++,
+``projection.jpeg_extended_xmp_max_bytes`` in Python, or pass
+``metatransfer --jpeg-extended-xmp-max-bytes N``. The opt-in value caps the
+complete portable XML packet and cannot exceed 67,108,864 bytes. The
+writer keeps a small standard packet with a link and splits the remaining
+properties into extension chunks. Sidecar output keeps the complete XML.
+A failed cap or malformed destination leaves the target and output path
+unchanged. The reader verifies the complete extension before exposing its
+properties. For a large Python property value, pass a sufficient
+``max_bytes`` to ``Entry.value()``.
+
 Repeated TIFF and DNG edits
 ---------------------------
 
@@ -62,6 +77,12 @@ preference the writer assigns ``omns1``, ``omns2`` and subsequent names
 in URI order. The following program adds one custom property and selects
 ``studio`` for this output. It also prepares the logical values as XMP.
 Native EXIF translation is a separate operation.
+
+For supported nested custom paths, OpenMeta declares each namespace used by
+the generated XML. A path with a prefix that has no URI mapping fails before
+output. If a scalar custom path exceeds the portable writer's supported shapes,
+``PreserveCustom`` also fails before output. Use the lossless sidecar path
+when the original XML form must be retained exactly.
 
 .. code-block:: cpp
 

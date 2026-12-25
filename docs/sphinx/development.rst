@@ -644,6 +644,11 @@ Python
 Python bindings use nanobind. The wheel also ships helper scripts as
 ``openmeta.python.*`` modules.
 
+The Python ``metadump`` treats existing positional paths as inputs even with
+``--force``. Use ``--out output.xmp`` for an explicit destination or pass a
+new ``.xmp`` path as the second positional argument. Input aliases are
+rejected, including hardlinks.
+
 .. code-block:: bash
 
    python3 -m openmeta.python.metaread file.jpg

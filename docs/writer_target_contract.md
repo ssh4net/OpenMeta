@@ -9,7 +9,16 @@ execution result expose these counts. Python transfer results include them
 in the edit diagnostics. If apply was requested and planning failed, the
 apply message identifies the skipped stage and includes the planning reason.
 
-A JPEG writer emits ordinary APP1 XMP. Extended XMP is supported for reading.
+JPEG uses ordinary APP1 XMP by default. For a larger portable packet, opt in
+with `PrepareTransferRequest::jpeg_extended_xmp_max_bytes`, Python
+`TransferProjectionOptions.jpeg_extended_xmp_max_bytes`, or
+`metatransfer --jpeg-extended-xmp-max-bytes N`. The value caps the complete
+portable XML packet and cannot exceed 67,108,864 bytes. The standard packet
+stays at most 65,502 bytes. Linked continuation chunks carry the remaining
+properties. A sidecar contains the complete unsplit XML. The reader checks
+the link, chunk ranges, full identifier and XML before exposing extension
+properties. The MD5 identifier provides interoperability, not authenticity.
+Rebuild clients with matching development ABI 4 headers.
 A TIFF transfer can append another directory even when the caller supplies
 the same metadata a second time. Use [selective GPS editing](gps_editing.md)
 for position-only changes with byte-identical repeats.
@@ -250,8 +259,10 @@ edited native IPTC cannot be shadowed by stale raw bytes.
 
 ## JPEG
 
-The JPEG edit path scans leading metadata marker segments before image scan
-data.
+The JPEG edit path finds metadata marker segments, including segments after
+image tables or scans. Replacement or stripping removes selected XMP segments
+and preserves all other bytes. Ambiguous or truncated layouts fail before an
+edit is published.
 
 OpenMeta replaces a leading segment when:
 - the segment route matches a prepared block route
@@ -259,10 +270,11 @@ OpenMeta replaces a leading segment when:
   APP1 XMP
 - JUMBF or C2PA policy resolves to removal for matching APP11 carriers
 
-Unknown APP/COM segments and all scan data after the leading metadata region
-are preserved. If same-size replacements are available, OpenMeta can use the
-in-place edit plan; otherwise it performs a metadata rewrite while preserving
-the image data range.
+Unknown APP/COM segments, frame headers and entropy-coded scan data are
+preserved. If same-size replacements are available, OpenMeta can use the
+in-place edit plan. Otherwise it performs a metadata rewrite while preserving
+the image data range. The edit selects both ordinary and extension APP1 XMP
+segments. An empty transfer leaves the input untouched.
 
 ## TIFF And DNG
 

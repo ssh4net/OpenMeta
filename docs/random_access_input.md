@@ -151,6 +151,13 @@ preserves multipart APP11 normalization, and stops at Start of Scan without
 reading entropy-coded image data. Returned offsets are relative to the supplied
 source range.
 
+The JPEG snapshot reader resolves a standard packet's
+`xmpNote:HasExtendedXMP` link after scanning all APP1 packets. It validates
+the complete continuation sequence and packet identifier before publishing
+extended properties. An absent or damaged linked packet reports a decode
+failure while retaining usable main-packet properties. Caller-owned payload
+scratch and random-access byte limits also apply to the assembled packet.
+
 `scan_png_random_access(...)`, `scan_webp_random_access(...)`,
 `scan_gif_random_access(...)`,
 `scan_jp2_random_access(...)`, `scan_jxl_random_access(...)`, and

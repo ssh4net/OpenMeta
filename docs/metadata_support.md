@@ -72,7 +72,7 @@ Current tracked-gate status:
 
 | Container / input type | Block discovery | Structured decode in `simple_meta_read(...)` | Notes |
 | --- | --- | --- | --- |
-| JPEG | Yes | Yes | EXIF, standard and bare APP1 XMP, extended XMP, ICC, MPF, Photoshop IRB, comments, vendor APP blocks, and bounded JUMBF/C2PA; leading-segment scan supports bounded positional callbacks without reading entropy data |
+| JPEG | Yes | Yes | EXIF, standard and bare APP1 XMP, linked extended XMP with checksum and chunk validation, ICC, MPF, Photoshop IRB, comments, vendor APP blocks, and bounded JUMBF/C2PA; leading-segment scan supports bounded positional callbacks without reading entropy data |
 | PNG | Yes | Yes | EXIF, XMP, ICC, structured PNG text, and bounded JUMBF/C2PA; chunk scan supports bounded positional callbacks without reading pixel payloads |
 | WebP | Yes | Yes | EXIF, XMP, ICC, and bounded JUMBF/C2PA; chunk scan supports bounded positional callbacks without reading image payloads |
 | GIF | Yes | Partial | XMP, ICC, and structured comments; extension scan and payload fetch support bounded positional callbacks without reading raster sub-block payloads |

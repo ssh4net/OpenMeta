@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Decode linked JPEG Extended XMP after validating its packet identifier,
+  chunk ranges and XML. Preserve unrelated JPEG bytes when replacing or
+  stripping standard and extended XMP segments.
+- Allow bounded Extended XMP writing on JPEG when the portable packet exceeds
+  the APP1 standard limit. Enable it with the C++ request field, Python
+  projection option, or metatransfer flag. The default keeps the previous size
+  refusal. Rebuild clients with matching development ABI 4 headers.
+- Preserve supported nested custom XMP fields and RDF property attributes,
+  declare every used prefix, and reject unresolved prefixes before output.
+  Protect existing positional photos from metadump --force output guessing.
+
 - Preserve existing image bytes for empty transfers. Set `emit_empty_xmp`
   to request an empty embedded packet. Repeat matching TIFF and DNG edits
   without appending duplicate metadata.

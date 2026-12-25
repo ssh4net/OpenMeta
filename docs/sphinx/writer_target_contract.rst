@@ -3,9 +3,16 @@ Writer Target Contract
 
 JPEG and PNG transfer planning reports ``replaced_exif_carriers`` and
 ``replaced_xmp_carriers`` in the execution result. These count whole
-destination segments or chunks. JPEG writing uses ordinary APP1 packets.
-Extended XMP support is read-only. General TIFF transfers can append
-metadata even on a repeated request. For byte-identical repeat edits of
+destination segments or chunks. JPEG writes ordinary APP1 XMP by default.
+Opt in to linked Extended XMP for a portable packet above 65,502 bytes with
+``PrepareTransferRequest::jpeg_extended_xmp_max_bytes``,
+``TransferProjectionOptions.jpeg_extended_xmp_max_bytes`` in Python, or
+``metatransfer --jpeg-extended-xmp-max-bytes N``. The cap applies to the
+complete packet and cannot exceed 67,108,864 bytes. A sidecar retains the
+unsplit XML. Reading checks the link, chunk ranges, full identifier and XML
+before exposing extension fields. The MD5 identifier is for interoperability,
+not authenticity. General TIFF transfers can append metadata even on a
+repeated request. For byte-identical repeat edits of
 the primary camera position, see :doc:`gps_editing`.
 
 The 0.8.12 profile lifecycle adds RelatedSoundFile to the 85-tag ExifIFD
