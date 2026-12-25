@@ -11705,6 +11705,7 @@ TEST(MetadataTransferApi, TechnicalIdentityDeletionPersistsAcrossTiffVariants)
                       first, omission_bundle, omission_plan, &omitted)
                       .status,
                   openmeta::TransferStatus::Ok);
+        EXPECT_EQ(omitted, original);
         openmeta::MetaStore omitted_store;
         ASSERT_TRUE(decode_transfer_roundtrip_store(omitted, &omitted_store));
         for (size_t i = 0U; i < tags.size(); ++i) {
@@ -38821,6 +38822,10 @@ TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditRoundTripsSubIfds)
     EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
                                            exif_key_view("subifd1", 0x0101U),
                                            3000U));
+    const auto repeated = openmeta::plan_prepared_bundle_tiff_edit(out, bundle);
+    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok)
+        << repeated.message;
+    EXPECT_EQ(repeated.output_size, out.size());
 }
 
 TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditRoundTripsIfdChain)
@@ -38910,6 +38915,10 @@ TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditRoundTripsIfdChain)
     EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
                                            exif_key_view("ifd2", 0x0101U),
                                            120U));
+    const auto repeated = openmeta::plan_prepared_bundle_tiff_edit(out, bundle);
+    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok)
+        << repeated.message;
+    EXPECT_EQ(repeated.output_size, out.size());
 }
 
 TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditPreservesIfd1TailChain)
@@ -39085,6 +39094,10 @@ TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditPreservesIfdChainTail)
     EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
                                            exif_key_view("ifd2", 0x0100U),
                                            160U));
+    const auto repeated = openmeta::plan_prepared_bundle_tiff_edit(out, bundle);
+    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok)
+        << repeated.message;
+    EXPECT_EQ(repeated.output_size, out.size());
 }
 
 TEST(MetadataTransferApi,
@@ -52576,6 +52589,114 @@ TEST(MetadataTransferApi, ApplyTiffEditRejectsPlanMismatch)
     EXPECT_EQ(applied.errors, 1U);
 }
 
+TEST(MetadataTransferApi, EmptySourcesPreserveValidatedTargetsAndPackages)
+{
+    using namespace openmeta;
+    using Format     = TransferTargetFormat;
+    const auto check = [](Format target, std::vector<std::byte> input) {
+        SCOPED_TRACE(static_cast<unsigned>(target));
+        ASSERT_FALSE(input.empty());
+        MetaStore empty;
+        empty.finalize();
+        PrepareTransferRequest request;
+        request.target_format = target;
+        if (target == Format::Dng)
+            request.dng_target_mode = DngTargetMode::ExistingTarget;
+        PreparedTransferBundle bundle;
+        const auto prepared = prepare_metadata_for_target(empty, request,
+                                                          &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        EXPECT_TRUE(bundle.blocks.empty());
+        EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+        EXPECT_EQ(prepared.property_report.omitted, 0U);
+        ExecutePreparedTransferOptions options;
+        options.edit_requested = true;
+        options.edit_apply     = true;
+        const auto result = execute_prepared_transfer(&bundle, input, options);
+        ASSERT_EQ(result.edit_plan_status, TransferStatus::Ok)
+            << result.edit_plan_message;
+        ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+            << result.edit_apply.message;
+        EXPECT_EQ(result.edit_output_size, input.size());
+        EXPECT_EQ(result.edited_output, input);
+
+        PreparedTransferPackageBatch batch;
+        const auto packaged
+            = build_executed_transfer_package_batch(input, bundle, result,
+                                                    &batch);
+        ASSERT_EQ(packaged.status, TransferStatus::Ok) << packaged.message;
+        BufferByteWriter writer;
+        ASSERT_EQ(write_prepared_transfer_package_batch(batch, writer).status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(writer.out, input);
+
+        input.resize(3U);
+        const auto truncated = execute_prepared_transfer(&bundle, input,
+                                                         options);
+        EXPECT_NE(truncated.edit_plan_status, TransferStatus::Ok);
+        EXPECT_NE(truncated.edit_apply.status, TransferStatus::Ok);
+        EXPECT_TRUE(truncated.edited_output.empty());
+    };
+    check(Format::Jpeg, make_jpeg_with_app11_jumbf("acme"));
+    check(Format::Tiff,
+          make_minimal_exififd_with_makernote_tiff_little_endian());
+    check(Format::Dng, make_minimal_dng_like_tiff_little_endian());
+    check(Format::Png, build_minimal_png_file({}));
+    check(Format::Webp, build_minimal_webp_file({}, 0U));
+    check(Format::Jp2, build_minimal_jp2_file({}));
+    check(Format::Jxl, make_minimal_jxl_file());
+    check(Format::Heif, make_bmff_foreign_meta_existing_exif_xmp_target());
+    check(Format::Avif, make_minimal_avif_file());
+    check(Format::Cr3, make_minimal_cr3_file());
+}
+
+TEST(MetadataTransferApi, EmptyTransferHonoursPacketSidecarFactsAndRemoval)
+{
+    using namespace openmeta;
+    TransferSourceSnapshot empty;
+    empty.store.finalize();
+    ExecutePreparedTransferSnapshotOptions options;
+    options.execute.edit_apply = true;
+    const auto target          = make_jpeg_with_segments({});
+    options.xmp_writeback_mode = XmpWritebackMode::SidecarOnly;
+    const auto sidecar = execute_prepared_transfer_snapshot(empty, target,
+                                                            options);
+    ASSERT_EQ(sidecar.xmp_sidecar_status, TransferStatus::Ok);
+    ASSERT_FALSE(sidecar.xmp_sidecar_output.empty());
+    EXPECT_EQ(sidecar.execute.edited_output, target);
+
+    options.xmp_writeback_mode     = XmpWritebackMode::EmbeddedOnly;
+    options.prepare.emit_empty_xmp = true;
+    const auto seeded = execute_prepared_transfer_snapshot(empty, target,
+                                                           options);
+    ASSERT_EQ(seeded.execute.edit_apply.status, TransferStatus::Ok);
+    ASSERT_GT(seeded.execute.edited_output.size(), target.size());
+    EXPECT_EQ(seeded.prepared.bundle.generated_xmp_sidecar,
+              sidecar.xmp_sidecar_output);
+
+    options.prepare.emit_empty_xmp = false;
+    const auto kept                = execute_prepared_transfer_snapshot(
+        empty, seeded.execute.edited_output, options);
+    EXPECT_EQ(kept.execute.edited_output, seeded.execute.edited_output);
+    options.execute.strip_existing_xmp = true;
+    const auto stripped                = execute_prepared_transfer_snapshot(
+        empty, seeded.execute.edited_output, options);
+    ASSERT_EQ(stripped.execute.edit_apply.status, TransferStatus::Ok);
+    EXPECT_EQ(stripped.execute.edited_output, target);
+
+    options.execute.strip_existing_xmp        = false;
+    options.prepare.exif_requirements.version = 310U;
+    const auto facts = execute_prepared_transfer_snapshot(empty, target,
+                                                          options);
+    ASSERT_EQ(facts.execute.edit_apply.status, TransferStatus::Ok);
+    EXPECT_GT(facts.execute.edited_output.size(), target.size());
+    EXPECT_TRUE(std::any_of(facts.prepared.bundle.blocks.begin(),
+                            facts.prepared.bundle.blocks.end(),
+                            [](const auto& block) {
+                                return block.kind == TransferBlockKind::Exif;
+                            }));
+}
+
 TEST(MetadataTransferApi, PlanTiffEditRejectsNoUpdates)
 {
     openmeta::PreparedTransferBundle bundle;
@@ -52586,6 +52707,13 @@ TEST(MetadataTransferApi, PlanTiffEditRejectsNoUpdates)
         std::span<const std::byte>(input.data(), input.size()), bundle);
     EXPECT_EQ(plan.status, openmeta::TransferStatus::Unsupported);
     EXPECT_TRUE(plan.message.find("no tiff updates") != std::string::npos);
+    openmeta::ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const auto rejected    = openmeta::execute_prepared_transfer(&bundle, input,
+                                                                 options);
+    EXPECT_EQ(rejected.edit_plan_status, openmeta::TransferStatus::Unsupported);
+    EXPECT_TRUE(rejected.edited_output.empty());
 }
 
 TEST(MetadataTransferApi,

@@ -53,6 +53,7 @@
 #include "raf_decode_internal.h"
 #include "transfer_report_internal.h"
 #include "x3f_decode_internal.h"
+#include "xmp_prefix_internal.h"
 #include "xmp_projection_internal.h"
 #include "xmp_structure_internal.h"
 
@@ -1495,6 +1496,11 @@ namespace {
             pos += seg_total;
         }
 
+        if (input.size() - pos < 2U) {
+            out.status  = TransferStatus::Malformed;
+            out.message = "jpeg marker missing after leading metadata";
+            return out;
+        }
         out.scan_end = pos;
         out.status   = TransferStatus::Ok;
         return out;
@@ -9638,11 +9644,10 @@ namespace {
         }
         *out_len           = 0U;
         const uint32_t sz  = tiff_type_size(type);
-        const uint64_t mul = static_cast<uint64_t>(sz) * count;
-        if (sz == 0U || mul > static_cast<uint64_t>(SIZE_MAX)) {
+        if (sz == 0U || count > SIZE_MAX / sz) {
             return false;
         }
-        *out_len = static_cast<size_t>(mul);
+        *out_len = static_cast<size_t>(count) * sz;
         return true;
     }
 
@@ -11972,8 +11977,10 @@ namespace {
     static bool has_ifd_entry_tag(const ParsedTiffIfd& ifd,
                                   uint16_t tag) noexcept
     {
-        ParsedTiffIfdEntry ignored;
-        return find_ifd_entry(ifd, tag, &ignored);
+        return std::any_of(ifd.entries.begin(), ifd.entries.end(),
+                           [tag](const ParsedTiffIfdEntry& entry) {
+                               return entry.tag == tag;
+                           });
     }
 
     static bool remove_ifd_entry_tag(ParsedTiffIfd* ifd, uint16_t tag) noexcept
@@ -14588,6 +14595,39 @@ namespace {
                || bundle.tiff_merge_existing_gps;
     }
 
+    static bool preserve_empty_edit(const PreparedTransferBundle& bundle,
+                                    bool strip_existing_xmp) noexcept
+    {
+        return bundle.empty_source && bundle.blocks.empty()
+               && !strip_existing_xmp && !bundle.remove_existing_icc
+               && !bundle.remove_existing_iptc
+               && !bundle_has_tiff_destination_edit_intent(bundle)
+               && !bundle.tiff_merge_existing_exif
+               && bundle.c2pa_rewrite.state
+                      != TransferC2paRewriteState::SigningMaterialRequired
+               && bundle.c2pa_rewrite.state != TransferC2paRewriteState::Ready;
+    }
+
+    // Call only after the target's structural checks. Use a source range to
+    // preserve padding, flags and other bytes that a rebuild might normalize.
+    static EmitTransferResult
+    unchanged_edit_package(size_t size, const PreparedTransferBundle& bundle,
+                           PreparedTransferPackagePlan* out_plan) noexcept
+    {
+        PreparedTransferPackagePlan plan;
+        plan.contract_version = bundle.contract_version;
+        plan.target_format    = bundle.target_format;
+        plan.input_size       = static_cast<uint64_t>(size);
+        plan.output_size      = plan.input_size;
+        append_package_source_chunk(&plan, 0U, plan.input_size);
+        *out_plan = std::move(plan);
+        EmitTransferResult result;
+        result.status  = TransferStatus::Ok;
+        result.code    = EmitTransferCode::None;
+        result.message = "input preserved without metadata changes";
+        return result;
+    }
+
     static bool has_update_for_tag(const std::vector<TiffTagUpdate>& updates,
                                    uint16_t tag) noexcept
     {
@@ -14952,6 +14992,147 @@ namespace {
                || is_dng_raw_field(entry.tag)
                || is_dng_camera_identity_tag(entry.tag);
     }
+
+    // Compare the final merge against the current reachable directories. The
+    // table shapes are already known. Borrow the old values, never follow a
+    // file-supplied graph recursively and never compare media bytes.
+    struct TiffEditComparison final {
+        std::span<const std::byte> input;
+        TiffEndian endian;
+        const TiffLayout& layout;
+
+        uint64_t word(size_t pos) const noexcept
+        {
+            return layout.bigtiff ? read_u64_tiff(input, pos, endian)
+                                  : read_u32_tiff(input, pos, endian);
+        }
+
+        bool header(size_t pos, uint16_t tag, uint16_t type,
+                    uint64_t count) const noexcept
+        {
+            return read_u16_tiff(input, pos, endian) == tag
+                   && read_u16_tiff(input, pos + 2U, endian) == type
+                   && word(pos + 4U) == count;
+        }
+
+        bool value(size_t field, uint16_t type, uint64_t count,
+                   std::span<const std::byte> bytes,
+                   uint64_t retained_offset = 0U) const noexcept
+        {
+            size_t size = 0U;
+            if (!tiff_type_byte_len(type, count, &size) || size != bytes.size())
+                return false;
+            if (size > layout.inline_value_bytes) {
+                const uint64_t offset = word(field);
+                if (offset < layout.header_size || offset > input.size()
+                    || size > input.size() - offset
+                    || (retained_offset && offset != retained_offset))
+                    return false;
+                field = static_cast<size_t>(offset);
+            }
+            return bytes.empty()
+                   || std::memcmp(input.data() + field, bytes.data(), size)
+                          == 0;
+        }
+
+        // The serializer replaces the Interop pointer in place, or appends
+        // one to the ExifIFD. Its new offset is irrelevant if the child matches.
+        bool directory(uint64_t offset, const ParsedTiffIfd& expected,
+                       uint64_t next,
+                       const ParsedTiffIfd* interop = nullptr) const noexcept
+        {
+            const bool append_interop
+                = interop && !has_ifd_entry_tag(expected, 0xA005U);
+            uint64_t start = 0U;
+            uint64_t count = 0U;
+            if (!expected.present
+                || encoded_tiff_ifd_table(input, endian, layout, offset, &start,
+                                          &count, nullptr)
+                       != TransferStatus::Ok
+                || count
+                       != expected.entries.size() + (append_interop ? 1U : 0U))
+                return false;
+            size_t pos = static_cast<size_t>(start);
+            for (size_t i = 0U; i < count; ++i, pos += layout.ifd_entry_size) {
+                const size_t field = pos + (layout.bigtiff ? 12U : 8U);
+                if (interop
+                    && (i == expected.entries.size()
+                        || expected.entries[i].tag == 0xA005U)) {
+                    if (!header(pos, 0xA005U, layout.bigtiff ? 18U : 4U, 1U)
+                        || !directory(word(field), *interop,
+                                      interop->next_ifd_off))
+                        return false;
+                    interop = nullptr;
+                    continue;
+                }
+                const ParsedTiffIfdEntry& e = expected.entries[i];
+                if (!header(pos, e.tag, e.type, e.count)
+                    || !value(field, e.type, e.count, e.payload,
+                              e.retained_value_offset))
+                    return false;
+            }
+            return word(pos) == next;
+        }
+
+        bool root(size_t pos, std::span<const TiffIfdEntry> entries,
+                  const ParsedTransferExif& desired,
+                  bool rewrite_subifds) const noexcept
+        {
+            for (const TiffIfdEntry& e : entries) {
+                if (!header(pos, e.tag, e.type, e.count))
+                    return false;
+                const size_t field = pos + (layout.bigtiff ? 12U : 8U);
+                pos += layout.ifd_entry_size;
+                if (e.tag == 0x8769U && desired.exif_ifd.present) {
+                    if (!directory(word(field), desired.exif_ifd,
+                                   desired.exif_ifd.next_ifd_off,
+                                   desired.interop_ifd.present
+                                       ? &desired.interop_ifd
+                                       : nullptr))
+                        return false;
+                } else if (e.tag == 0x8825U && desired.gps_ifd.present) {
+                    if (!directory(word(field), desired.gps_ifd,
+                                   desired.gps_ifd.next_ifd_off))
+                        return false;
+                } else if (e.tag == 0x014AU && rewrite_subifds) {
+                    // The caller checks the offset array and each selected child.
+                    continue;
+                } else if (e.has_rewrite_payload) {
+                    if (!value(field, e.type, e.count, e.rewrite_payload))
+                        return false;
+                } else if (e.has_inline_payload
+                           || e.value_or_off != word(field)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool children(std::span<const uint64_t> offsets,
+                      std::span<const ParsedTiffIfd> incoming,
+                      std::span<const ParsedTiffIfd> preserved,
+                      std::span<const uint64_t> subifd_next,
+                      bool pages) const noexcept
+        {
+            if (incoming.empty() && preserved.empty())
+                return true;
+            if (offsets.size() != incoming.size() + preserved.size())
+                return false;
+            for (size_t i = 0; i < offsets.size(); ++i) {
+                const ParsedTiffIfd& child
+                    = i < incoming.size() ? incoming[i]
+                                          : preserved[i - incoming.size()];
+                uint64_t next = child.next_ifd_off;
+                if (pages)
+                    next = i + 1U < offsets.size() ? offsets[i + 1U] : 0U;
+                else if (!next && i < incoming.size() && i < subifd_next.size())
+                    next = subifd_next[i];
+                if (!directory(offsets[i], child, next))
+                    return false;
+            }
+            return true;
+        }
+    };
 
     static bool build_tiff_rewrite_tail(
         std::span<const std::byte> input, TransferTargetFormat target,
@@ -15494,49 +15675,6 @@ namespace {
             final_entries.push_back(std::move(e));
         }
 
-        std::sort(final_entries.begin(), final_entries.end(),
-                  TiffIfdEntryLess {});
-
-        const uint64_t base_offset   = static_cast<uint64_t>(input.size());
-        std::vector<std::byte>& tail = out->tail_bytes;
-        if (!align_tiff_tail(&tail, base_offset, layout, err)) {
-            return false;
-        }
-
-        for (size_t i = 0; i < final_entries.size(); ++i) {
-            TiffIfdEntry& e = final_entries[i];
-            if (!e.has_rewrite_payload) {
-                continue;
-            }
-            if (e.rewrite_payload.size() <= layout.inline_value_bytes) {
-                e.has_inline_payload = true;
-                e.inline_payload     = {
-                    std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0x00 },
-                    std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0x00 },
-                    std::byte { 0x00 }, std::byte { 0x00 },
-                };
-                for (size_t bi = 0; bi < e.rewrite_payload.size(); ++bi) {
-                    e.inline_payload[bi] = e.rewrite_payload[bi];
-                }
-                continue;
-            }
-            if (!align_tiff_tail(&tail, base_offset, layout, err)) {
-                return false;
-            }
-            const uint64_t value_off_u64 = static_cast<uint64_t>(base_offset)
-                                           + static_cast<uint64_t>(tail.size());
-            if (!layout.bigtiff
-                && value_off_u64 > static_cast<uint64_t>(0xFFFFFFFFU)) {
-                if (err) {
-                    *err = "tiff output exceeds classic 32-bit offset range";
-                }
-                return false;
-            }
-            e.value_or_off = value_off_u64;
-            tail.insert(tail.end(), e.rewrite_payload.begin(),
-                        e.rewrite_payload.end());
-        }
-
         std::vector<uint64_t> existing_page_offsets;
         if ((!parsed_exif.page_ifds.empty() || strip_existing_xmp)
             && next_ifd_off != 0U) {
@@ -15777,6 +15915,70 @@ namespace {
             }
         }
 
+        // A removal-only merge can add an ExifIFD pointer. Establish the
+        // same tag order for comparison and emission after all merges.
+        std::stable_sort(final_entries.begin(), final_entries.end(),
+                         TiffIfdEntryLess {});
+        const TiffEditComparison current { input, endian, layout };
+        const bool rewrite_subifds = !parsed_exif.subifds.empty()
+                                     || !preserved_existing_subifds.empty();
+        const bool no_updates
+            = !has_tiff_semantic_updates(updates, exif_app1_payload,
+                                         exif_removals, gps_removals);
+        if (no_updates
+            || (final_entries.size() == count
+                && current.root(entries_off, final_entries, parsed_exif,
+                                rewrite_subifds)
+                && current.children(existing_page_offsets, parsed_exif.page_ifds,
+                                    preserved_existing_page_ifds, {}, true)
+                && current.children(existing_subifd_offsets, parsed_exif.subifds,
+                                    preserved_existing_subifds,
+                                    existing_subifd_tail_next_offsets, false))) {
+            out->endian       = endian;
+            out->new_ifd0_off = ifd0_off_u64;
+            return true;
+        }
+
+        const uint64_t base_offset   = static_cast<uint64_t>(input.size());
+        std::vector<std::byte>& tail = out->tail_bytes;
+        if (!align_tiff_tail(&tail, base_offset, layout, err)) {
+            return false;
+        }
+
+        for (size_t i = 0; i < final_entries.size(); ++i) {
+            TiffIfdEntry& e = final_entries[i];
+            if (!e.has_rewrite_payload) {
+                continue;
+            }
+            if (e.rewrite_payload.size() <= layout.inline_value_bytes) {
+                e.has_inline_payload = true;
+                e.inline_payload     = {
+                    std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0x00 },
+                    std::byte { 0x00 }, std::byte { 0x00 }, std::byte { 0x00 },
+                    std::byte { 0x00 }, std::byte { 0x00 },
+                };
+                for (size_t bi = 0; bi < e.rewrite_payload.size(); ++bi) {
+                    e.inline_payload[bi] = e.rewrite_payload[bi];
+                }
+                continue;
+            }
+            if (!align_tiff_tail(&tail, base_offset, layout, err)) {
+                return false;
+            }
+            const uint64_t value_off_u64 = static_cast<uint64_t>(base_offset)
+                                           + static_cast<uint64_t>(tail.size());
+            if (!layout.bigtiff
+                && value_off_u64 > static_cast<uint64_t>(0xFFFFFFFFU)) {
+                if (err) {
+                    *err = "tiff output exceeds classic 32-bit offset range";
+                }
+                return false;
+            }
+            e.value_or_off = value_off_u64;
+            tail.insert(tail.end(), e.rewrite_payload.begin(),
+                        e.rewrite_payload.end());
+        }
+
         uint64_t interop_ifd_off = 0U;
         if (parsed_exif.interop_ifd.present
             && !append_serialized_ifd(&tail, base_offset,
@@ -16000,6 +16202,46 @@ namespace {
         return true;
     }
 
+    static bool apply_tiff_rewrite_tail(
+        std::span<const std::byte> input, const TiffRewriteTail& rewrite,
+        const std::vector<TiffTagUpdate>& updates, std::vector<std::byte>* out,
+        std::string* err, bool scrub_old_xmp = true,
+        uint64_t max_size = UINT64_MAX) noexcept
+    {
+        if (input.size() > max_size
+            || rewrite.tail_bytes.size() > max_size - input.size()
+            || input.size() > out->max_size()
+            || rewrite.tail_bytes.size() > out->max_size() - input.size()) {
+            if (err) {
+                *err = "tiff output exceeds edit size limit";
+            }
+            return false;
+        }
+        // The input may be a view of the output vector. Finish all reads
+        // before replacing its storage, including the XMP range traversal.
+        std::vector<std::byte> staged;
+        staged.reserve(input.size() + rewrite.tail_bytes.size());
+        staged.insert(staged.end(), input.begin(), input.end());
+        if (!rewrite.tail_bytes.empty() && scrub_old_xmp
+            && has_update_for_tag(updates, 700U)) {
+            std::vector<TiffPayloadRange> ranges;
+            if (collect_reachable_tiff_xmp_payload_ranges(input, &ranges)) {
+                scrub_tiff_payload_ranges(&staged, ranges);
+            }
+        }
+        if (!rewrite.layout.bigtiff) {
+            write_u32_tiff(&staged, 4U,
+                           static_cast<uint32_t>(rewrite.new_ifd0_off),
+                           rewrite.endian);
+        } else {
+            write_u64_tiff(&staged, 8U, rewrite.new_ifd0_off, rewrite.endian);
+        }
+        staged.insert(staged.end(), rewrite.tail_bytes.begin(),
+                      rewrite.tail_bytes.end());
+        out->swap(staged);
+        return true;
+    }
+
     static bool rewrite_tiff_ifd0_tags(
         std::span<const std::byte> input, TransferTargetFormat target,
         const std::vector<TiffTagUpdate>& updates,
@@ -16021,37 +16263,8 @@ namespace {
             return false;
         }
 
-        if (input.size() > max_size
-            || rewrite.tail_bytes.size() > max_size - input.size()
-            || input.size() > out->max_size()
-            || rewrite.tail_bytes.size() > out->max_size() - input.size()) {
-            if (err) {
-                *err = "tiff output exceeds edit size limit";
-            }
-            return false;
-        }
-        // The input may be a view of the output vector. Finish all reads
-        // before replacing its storage, including the XMP range traversal.
-        std::vector<std::byte> staged;
-        staged.reserve(input.size() + rewrite.tail_bytes.size());
-        staged.insert(staged.end(), input.begin(), input.end());
-        if (scrub_old_xmp && has_update_for_tag(updates, 700U)) {
-            std::vector<TiffPayloadRange> ranges;
-            if (collect_reachable_tiff_xmp_payload_ranges(input, &ranges)) {
-                scrub_tiff_payload_ranges(&staged, ranges);
-            }
-        }
-        if (!rewrite.layout.bigtiff) {
-            write_u32_tiff(&staged, 4U,
-                           static_cast<uint32_t>(rewrite.new_ifd0_off),
-                           rewrite.endian);
-        } else {
-            write_u64_tiff(&staged, 8U, rewrite.new_ifd0_off, rewrite.endian);
-        }
-        staged.insert(staged.end(), rewrite.tail_bytes.begin(),
-                      rewrite.tail_bytes.end());
-        out->swap(staged);
-        return true;
+        return apply_tiff_rewrite_tail(input, rewrite, updates, out, err,
+                                       scrub_old_xmp, max_size);
     }
 
     static TransferStatus
@@ -16841,6 +17054,30 @@ has_dirty_tiff_native_edit(const MetaStore& store) noexcept
             return true;
         }
     }
+    return false;
+}
+
+// Validate the caller's owned strings by reference. Preparation wrappers
+// below may need an effective request with different policies. Reject an
+// invalid or excessive map before copying that request or loading a file.
+static bool
+validate_transfer_prefixes(const PrepareTransferRequest& request,
+                           PrepareTransferResult* result) noexcept
+{
+    if (request.xmp_preferred_prefixes.empty())
+        return true;
+    const char* error = request.include_xmp_app1 && request.xmp_portable
+                                && transfer_target_supports_xmp_blocks(
+                                    request.target_format)
+                            ? detail::validate_xmp_namespace_prefixes(
+                                  request.xmp_preferred_prefixes)
+                            : "custom XMP prefixes require portable XMP output";
+    if (!error)
+        return true;
+    result->status  = TransferStatus::InvalidArgument;
+    result->code    = PrepareTransferCode::XmpPackFailed;
+    result->errors  = 1U;
+    result->message = error;
     return false;
 }
 
@@ -17872,7 +18109,12 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         }
     }
 
-    if (request.include_xmp_app1) {
+    bundle.empty_source = store.entries().empty()
+                          && prepared_store.entries().empty()
+                          && !has_target_image_spec && !add_version;
+    if (request.include_xmp_app1
+        && (!bundle.empty_source || request.emit_empty_xmp
+            || !request.xmp_portable)) {
         XmpSidecarRequest xmp_req;
         xmp_req.format       = request.xmp_portable ? XmpSidecarFormat::Portable
                                                     : XmpSidecarFormat::Lossless;
@@ -17890,6 +18132,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
 
         std::vector<std::byte> xmp_packet;
         xmp_req.portable_profile = request.xmp_portable_profile;
+        xmp_req.portable_preferred_prefixes = request.xmp_preferred_prefixes;
         if (tracking && request.xmp_portable)
             trace.portable.resize(prepared_store.entries().size());
         const XmpDumpResult xr
@@ -18622,6 +18865,11 @@ prepare_metadata_for_target(const MetaStore& store,
                             PreparedTransferBundle* out_bundle) noexcept
 {
     const TransferPrepareCapabilities caps {};
+    PrepareTransferResult validation;
+    if (out_bundle && !validate_transfer_prefixes(request, &validation)) {
+        *out_bundle = {};
+        return validation;
+    }
     if (!request.xmp_sync_descriptive_to_native || !out_bundle) {
         return prepare_metadata_for_target_impl(store, request, caps,
                                                 out_bundle);
@@ -18908,6 +19156,14 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
                                      const PrepareTransferRequest& request,
                                      PreparedTransferBundle* out_bundle) noexcept
 {
+    if (!out_bundle)
+        return prepare_metadata_for_target_impl(snapshot.store, request, {},
+                                                nullptr);
+    PrepareTransferResult validation;
+    if (!validate_transfer_prefixes(request, &validation)) {
+        *out_bundle = {};
+        return validation;
+    }
     TransferRawCarrierPassthroughAudit audit;
     TransferPrepareCapabilities caps;
     if (snapshot_raw_passthrough_mode_enabled(request)) {
@@ -25551,7 +25807,8 @@ plan_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
                                     bundle.tiff_exif_removals,
                                     bundle.tiff_gps_removals);
 
-    if (options.require_updates && !has_semantic_updates) {
+    if (options.require_updates && !has_semantic_updates
+        && !preserve_empty_edit(bundle, options.strip_existing_xmp)) {
         plan.status  = TransferStatus::Unsupported;
         plan.message = "no tiff updates";
         return plan;
@@ -25577,20 +25834,13 @@ plan_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
     return plan;
 }
 
-EmitTransferResult
-apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
-                                const PreparedTransferBundle& bundle,
-                                const TiffEditPlan& plan,
-                                std::vector<std::byte>* out_tiff) noexcept
+static EmitTransferResult
+recheck_tiff_edit(std::span<const std::byte> input_tiff,
+                  const PreparedTransferBundle& bundle,
+                  const TiffEditPlan& plan, std::vector<TiffTagUpdate>& updates,
+                  TiffRewriteTail* rewrite) noexcept
 {
     EmitTransferResult out;
-    if (!out_tiff) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.code    = EmitTransferCode::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "out_tiff is null";
-        return out;
-    }
     if (!prepared_tiff_removals_are_valid(bundle)) {
         out.status = TransferStatus::InvalidArgument;
         out.code   = EmitTransferCode::InvalidArgument;
@@ -25613,7 +25863,6 @@ apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
         out.message = "bundle target format is not tiff/dng";
         return out;
     }
-    std::vector<TiffTagUpdate> updates;
     std::string update_error;
     if (!collect_tiff_tag_updates_for_input(input_tiff, bundle,
                                             plan.strip_existing_xmp, &updates,
@@ -25642,47 +25891,55 @@ apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
         return out;
     }
 
-    const std::span<const std::byte> exif_payload_span(exif_app1_payload.data(),
-                                                       exif_app1_payload.size());
-    if (!has_tiff_semantic_updates(updates, exif_payload_span,
-                                   bundle.tiff_exif_removals,
-                                   bundle.tiff_gps_removals)) {
-        if (plan.input_size != static_cast<uint64_t>(input_tiff.size())
-            || plan.output_size != static_cast<uint64_t>(input_tiff.size())) {
-            out.status  = TransferStatus::InvalidArgument;
-            out.code    = EmitTransferCode::PlanMismatch;
-            out.errors  = 1U;
-            out.message = "tiff no-op edit plan size mismatch";
-            return out;
-        }
-        TiffRewriteTail validation;
-        std::string err;
-        if (!build_tiff_rewrite_tail(
-                input_tiff, bundle.target_format, updates, exif_payload_span,
-                bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
-                bundle.tiff_gps_removals, bundle.tiff_merge_existing_gps,
-                &validation, &err)) {
-            out.status  = tiff_edit_status_from_error(err);
-            out.code    = EmitTransferCode::PlanMismatch;
-            out.errors  = 1U;
-            out.message = err;
-            return out;
-        }
-        std::vector<std::byte> unchanged(input_tiff.begin(), input_tiff.end());
-        out_tiff->swap(unchanged);
-        out.status = TransferStatus::Ok;
-        out.code   = EmitTransferCode::None;
+    std::string err;
+    if (!build_tiff_rewrite_tail(input_tiff, bundle.target_format, updates,
+                                 exif_app1_payload, bundle.tiff_exif_removals,
+                                 bundle.tiff_merge_existing_exif,
+                                 bundle.tiff_gps_removals,
+                                 bundle.tiff_merge_existing_gps, rewrite,
+                                 &err)) {
+        out.status  = tiff_edit_status_from_error(err);
+        out.code    = EmitTransferCode::PlanMismatch;
+        out.errors  = 1U;
+        out.message = err;
         return out;
     }
+    if (plan.input_size != input_tiff.size()
+        || plan.output_size < plan.input_size
+        || plan.output_size - plan.input_size != rewrite->tail_bytes.size()) {
+        out.status  = TransferStatus::InvalidArgument;
+        out.code    = EmitTransferCode::PlanMismatch;
+        out.errors  = 1U;
+        out.message = "tiff edit plan size mismatch";
+        return out;
+    }
+    out.status = TransferStatus::Ok;
+    out.code   = EmitTransferCode::None;
+    return out;
+}
 
+EmitTransferResult
+apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
+                                const PreparedTransferBundle& bundle,
+                                const TiffEditPlan& plan,
+                                std::vector<std::byte>* out_tiff) noexcept
+{
+    EmitTransferResult out;
+    if (!out_tiff) {
+        out.status  = TransferStatus::InvalidArgument;
+        out.code    = EmitTransferCode::InvalidArgument;
+        out.errors  = 1U;
+        out.message = "out_tiff is null";
+        return out;
+    }
+    std::vector<TiffTagUpdate> updates;
+    TiffRewriteTail rewrite;
+    out = recheck_tiff_edit(input_tiff, bundle, plan, updates, &rewrite);
+    if (out.status != TransferStatus::Ok)
+        return out;
     std::string err;
-    const bool rewritten = rewrite_tiff_ifd0_tags(
-        input_tiff, bundle.target_format, updates,
-        std::span<const std::byte>(exif_app1_payload.data(),
-                                   exif_app1_payload.size()),
-        bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
-        bundle.tiff_gps_removals, bundle.tiff_merge_existing_gps, out_tiff,
-        &err);
+    const bool rewritten = apply_tiff_rewrite_tail(input_tiff, rewrite, updates,
+                                                   out_tiff, &err);
     if (!rewritten) {
         out.status  = tiff_edit_status_from_error(err);
         out.code    = EmitTransferCode::PlanMismatch;
@@ -25693,7 +25950,8 @@ apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
 
     out.status  = TransferStatus::Ok;
     out.code    = EmitTransferCode::None;
-    out.emitted = plan.tag_updates + (plan.has_exif_ifd ? 1U : 0U);
+    if (!rewrite.tail_bytes.empty())
+        out.emitted = plan.tag_updates + (plan.has_exif_ifd ? 1U : 0U);
     return out;
 }
 
@@ -25712,7 +25970,9 @@ write_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
     }
     out = write_prepared_transfer_package(input_tiff, bundle, package, writer);
     if (out.status == TransferStatus::Ok) {
-        out.emitted = plan.tag_updates + (plan.has_exif_ifd ? 1U : 0U);
+        out.emitted = plan.output_size == plan.input_size
+                          ? 0U
+                          : plan.tag_updates + (plan.has_exif_ifd ? 1U : 0U);
     }
     return out;
 }
@@ -26239,95 +26499,13 @@ build_prepared_bundle_tiff_package(
         out.message = "out_plan is null";
         return out;
     }
-    if (!prepared_tiff_removals_are_valid(bundle)) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.code    = EmitTransferCode::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "prepared TIFF removal list is invalid";
-        return out;
-    }
-    if (plan.status != TransferStatus::Ok) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.code    = EmitTransferCode::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "edit plan status is not ok";
-        return out;
-    }
-    if (!transfer_target_is_tiff_family(bundle.target_format)) {
-        out.status  = TransferStatus::Unsupported;
-        out.code    = EmitTransferCode::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "bundle target format is not tiff/dng";
-        return out;
-    }
-
     std::vector<TiffTagUpdate> updates;
-    std::string update_error;
-    if (!collect_tiff_tag_updates_for_input(input_tiff, bundle,
-                                            plan.strip_existing_xmp, &updates,
-                                            &update_error)) {
-        out.status  = tiff_edit_status_from_error(update_error);
-        out.code    = EmitTransferCode::PlanMismatch;
-        out.errors  = 1U;
-        out.message = update_error;
+    TiffRewriteTail rewrite;
+    out = recheck_tiff_edit(input_tiff, bundle, plan, updates, &rewrite);
+    if (out.status != TransferStatus::Ok)
         return out;
-    }
-    const std::vector<std::byte> exif_app1_payload
-        = first_tiff_exif_app1_payload(bundle);
-    const uint32_t removal_count = static_cast<uint32_t>(
-        bundle.tiff_exif_removals.size() + bundle.tiff_gps_removals.size());
-    const uint32_t expected_tag_updates = static_cast<uint32_t>(
-        updates.size() + removal_count);
-    const bool expected_has_exif_ifd = !exif_app1_payload.empty()
-                                       || !bundle.tiff_exif_removals.empty()
-                                       || !bundle.tiff_gps_removals.empty();
-    if (plan.tag_updates != expected_tag_updates
-        || plan.has_exif_ifd != expected_has_exif_ifd) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.code    = EmitTransferCode::PlanMismatch;
-        out.errors  = 1U;
-        out.message = "tiff edit plan no longer matches bundle";
-        return out;
-    }
-
-    const std::span<const std::byte> exif_payload_span(exif_app1_payload.data(),
-                                                       exif_app1_payload.size());
-    if (!has_tiff_semantic_updates(updates, exif_payload_span,
-                                   bundle.tiff_exif_removals,
-                                   bundle.tiff_gps_removals)) {
-        if (plan.input_size != static_cast<uint64_t>(input_tiff.size())
-            || plan.output_size != static_cast<uint64_t>(input_tiff.size())) {
-            out.status  = TransferStatus::InvalidArgument;
-            out.code    = EmitTransferCode::PlanMismatch;
-            out.errors  = 1U;
-            out.message = "tiff no-op edit plan size mismatch";
-            return out;
-        }
-        TiffRewriteTail validation;
-        std::string err;
-        if (!build_tiff_rewrite_tail(
-                input_tiff, bundle.target_format, updates, exif_payload_span,
-                bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
-                bundle.tiff_gps_removals, bundle.tiff_merge_existing_gps,
-                &validation, &err)) {
-            out.status  = tiff_edit_status_from_error(err);
-            out.code    = EmitTransferCode::PlanMismatch;
-            out.errors  = 1U;
-            out.message = err;
-            return out;
-        }
-        PreparedTransferPackagePlan unchanged;
-        unchanged.contract_version = bundle.contract_version;
-        unchanged.target_format    = bundle.target_format;
-        unchanged.input_size       = static_cast<uint64_t>(input_tiff.size());
-        unchanged.output_size      = static_cast<uint64_t>(input_tiff.size());
-        append_package_source_chunk(&unchanged, 0U,
-                                    static_cast<uint64_t>(input_tiff.size()));
-        *out_plan  = std::move(unchanged);
-        out.status = TransferStatus::Ok;
-        out.code   = EmitTransferCode::None;
-        return out;
-    }
+    if (rewrite.tail_bytes.empty())
+        return unchanged_edit_package(input_tiff.size(), bundle, out_plan);
 
     out_plan->contract_version = bundle.contract_version;
     out_plan->target_format    = bundle.target_format;
@@ -26335,21 +26513,7 @@ build_prepared_bundle_tiff_package(
     out_plan->output_size      = 0U;
     out_plan->chunks.clear();
 
-    TiffRewriteTail rewrite;
     std::string err;
-    if (!build_tiff_rewrite_tail(input_tiff, bundle.target_format, updates,
-                                 exif_payload_span, bundle.tiff_exif_removals,
-                                 bundle.tiff_merge_existing_exif,
-                                 bundle.tiff_gps_removals,
-                                 bundle.tiff_merge_existing_gps, &rewrite,
-                                 &err)) {
-        out.status  = tiff_edit_status_from_error(err);
-        out.code    = EmitTransferCode::PlanMismatch;
-        out.errors  = 1U;
-        out.message = err;
-        return out;
-    }
-
     if (input_tiff.size() < rewrite.layout.header_size) {
         out.status  = TransferStatus::Malformed;
         out.code    = EmitTransferCode::InvalidArgument;
@@ -29954,6 +30118,11 @@ prepare_metadata_for_target_file_impl(
         out.prepare.errors   = 1U;
         out.prepare.message  = "path is empty";
         out.read.scan.status = ScanStatus::Unsupported;
+        return out;
+    }
+
+    if (!validate_transfer_prefixes(options.prepare, &out.prepare)) {
+        out.file_status = TransferFileStatus::InvalidArgument;
         return out;
     }
 
@@ -41267,8 +41436,11 @@ namespace {
         plan.target_format    = bundle.target_format;
         plan.input_size       = static_cast<uint64_t>(input_bmff.size());
 
+        const bool unchanged = !allow_empty_metadata
+                               && preserve_empty_edit(bundle,
+                                                      strip_existing_xmp);
         PreparedTransferBundle meta_bundle = bundle;
-        if (!strip_existing_xmp && !bundle.remove_existing_icc) {
+        if (!unchanged && !strip_existing_xmp && !bundle.remove_existing_icc) {
             bool has_prepared_xmp = false;
             for (size_t i = 0; i < meta_bundle.blocks.size(); ++i) {
                 if (meta_bundle.blocks[i].route == "bmff:item-xmp"
@@ -41376,6 +41548,10 @@ namespace {
                     }
                 }
             }
+            if (unchanged) {
+                offset += box.size;
+                continue;
+            }
             if (box.type == fourcc('m', 'e', 't', 'a')) {
                 if (bmff_meta_has_openmeta_transfer_marker(input_bmff, box)) {
                     removed_metas += 1U;
@@ -41419,6 +41595,11 @@ namespace {
             out.errors  = 1U;
             out.message = "input is not a supported bmff file";
             return out;
+        }
+        if (unchanged) {
+            if (out_removed_meta_boxes)
+                *out_removed_meta_boxes = 0U;
+            return unchanged_edit_package(input_bmff.size(), bundle, out_plan);
         }
         // Opaque CR3 records and track tables can retain absolute file offsets.
         if (preserve_source_offsets && moved_source_box) {
@@ -45298,6 +45479,11 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
         return out;
     }
 
+    if (preserve_empty_edit(bundle, strip_existing_xmp)) {
+        if (out_removed_chunks)
+            *out_removed_chunks = 0U;
+        return unchanged_edit_package(input_webp.size(), bundle, out_plan);
+    }
     uint32_t appended_chunks = 0U;
     bool inserted_exif       = false;
     bool inserted_xmp        = false;
@@ -45602,6 +45788,11 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
         out.message = "png rewrite requires a terminal iend chunk";
         return out;
     }
+    if (preserve_empty_edit(bundle, strip_existing_xmp)) {
+        if (counts)
+            *counts = {};
+        return unchanged_edit_package(input_png.size(), bundle, out_plan);
+    }
     if (appended_chunks == 0U && removed_chunks == 0U
         && !bundle.remove_existing_icc) {
         out.status  = TransferStatus::InvalidArgument;
@@ -45819,6 +46010,11 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
                                     terminal_source_box.size);
     }
 
+    if (preserve_empty_edit(bundle, strip_existing_xmp)) {
+        if (out_removed_boxes)
+            *out_removed_boxes = 0U;
+        return unchanged_edit_package(input_jp2.size(), bundle, out_plan);
+    }
     if (emitted_updates == 0U && removed_boxes == 0U
         && !bundle.remove_existing_icc) {
         out.status  = TransferStatus::InvalidArgument;
@@ -46195,9 +46391,9 @@ build_prepared_bundle_jxl_package(std::span<const std::byte> input_jxl,
 {
     const JxlRewritePolicy policy
         = collect_jxl_rewrite_policy(bundle, strip_existing_xmp);
-    return build_prepared_bundle_jxl_package_impl(input_jxl, bundle, policy,
-                                                  out_plan, out_removed_boxes,
-                                                  false);
+    return build_prepared_bundle_jxl_package_impl(
+        input_jxl, bundle, policy, out_plan, out_removed_boxes,
+        preserve_empty_edit(bundle, strip_existing_xmp));
 }
 
 static EmitTransferResult
@@ -47823,7 +48019,14 @@ execute_prepared_transfer_file(
     const ExecutePreparedTransferFileOptions& options) noexcept
 {
     ExecutePreparedTransferFileResult out;
+    if (!validate_transfer_prefixes(options.prepare.prepare,
+                                    &out.prepared.prepare)) {
+        out.prepared.file_status = TransferFileStatus::InvalidArgument;
+        return out;
+    }
     PrepareTransferFileOptions prepare_options = options.prepare;
+    if (options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly)
+        prepare_options.prepare.emit_empty_xmp = true;
     if (options.xmp_existing_destination_embedded_mode
         == XmpExistingDestinationEmbeddedMode::MergeIfPresent) {
         prepare_options.xmp_existing_destination_embedded_mode
@@ -47962,6 +48165,8 @@ namespace {
         ExecutePreparedTransferFileResult out;
         out.prepared.file_status = TransferFileStatus::Ok;
         out.prepared.code        = PrepareTransferFileCode::None;
+        if (!validate_transfer_prefixes(options.prepare, &out.prepared.prepare))
+            return out;
         out.prepared.entry_count = static_cast<uint32_t>(
             snapshot.store.entries().size());
 
@@ -48273,6 +48478,8 @@ namespace {
             out.prepared.entry_count = static_cast<uint32_t>(
                 store.entries().size());
             PrepareTransferRequest request = options.prepare;
+            if (options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly)
+                request.emit_empty_xmp = true;
             if (actual_image_spec) {
                 request.target_image_spec = *actual_image_spec;
                 if (options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly

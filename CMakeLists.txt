@@ -1099,6 +1099,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_companion_scope_test.cc
     tests/metadata_transfer_api_test.cc
     tests/metadata_projection_test.cc
+    tests/metadata_repeat_edit_test.cc
     tests/prepared_transfer_handoff_test.cc
     tests/sony_raw_gap_test.cc
     tests/minolta_a100_gap_test.cc

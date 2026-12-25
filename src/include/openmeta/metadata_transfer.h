@@ -794,6 +794,10 @@ struct PreparedTransferBundle final {
     /// from omitted ICC output or native ICC tombstones. Fresh emit and
     /// non-edit consumers reject this intent.
     bool remove_existing_icc = false;
+    /// Source had no entries or requested target facts. An edit with no
+    /// remaining operations preserves a validated destination. This does
+    /// not authorize ignoring a block, a removal or a signing request.
+    bool empty_source = false;
 };
 
 /// One opt-in raw source carrier captured next to a decoded snapshot.
@@ -1138,6 +1142,12 @@ struct PrepareTransferRequest final {
     /// Zero requests totals only. Values above 4096 are invalid.
     uint32_t max_omission_details = 64U;
     TransferExifRequirements exif_requirements;
+    /// Request a packet even for an empty source. Explicit sidecar writeback
+    /// enables this automatically. Requires include_xmp_app1 for output.
+    bool emit_empty_xmp = false;
+    /// Preferred names for eligible custom namespaces in portable XMP only.
+    /// This never enables preservation of source properties by itself.
+    std::vector<XmpNamespacePrefix> xmp_preferred_prefixes = {};
 };
 
 /// Result details for preparation.
@@ -1231,15 +1241,18 @@ struct JpegEditPlan final {
 
 /// Options for TIFF edit planning.
 struct PlanTiffEditOptions final {
-    /// If true, fail planning when the bundle has no TIFF-applicable updates.
-    /// If false, a valid bounded TIFF input may produce a byte-identical no-op.
+    /// Require a TIFF update or an explicitly prepared empty source.
+    /// Set false to also allow other bundles without applicable updates.
+    /// All cases still validate the bounded TIFF layout before a no-op.
     bool require_updates    = true;
     bool strip_existing_xmp = false;
 };
 
 /// Planned TIFF edit summary (draft API).
 /// Keep the input and bundle unchanged until application; replan after edits.
-/// This summary does not bind or verify the exact identity of every update.
+/// The counts describe requests. A matching destination has output_size
+/// equal to input_size and apply emits no updates. This summary does not
+/// bind or verify the exact identity of every update.
 struct TiffEditPlan final {
     TransferStatus status   = TransferStatus::Ok;
     uint32_t tag_updates    = 0;

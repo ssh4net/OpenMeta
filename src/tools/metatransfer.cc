@@ -72,6 +72,8 @@ namespace {
             "  --portable             Alias for --format portable\n"
             "  --lossless             Alias for --format lossless\n"
             "  --xmp-profile <compatibility|standard>\n"
+            "  --xmp-prefix <prefix=URI>  preferred custom namespace (repeatable)\n"
+            "  --emit-empty-xmp          generate a packet even with no source fields\n"
             "                         Select portable XMP property names and date handling\n"
             "  --loss-policy <ignore|report|strict>\n"
             "  --max-omission-details N  Limit the list of omitted keys (0..4096)\n"
@@ -418,7 +420,18 @@ namespace {
     {
         const std::string_view v = value ? value : "";
         auto& facts              = request->exif_requirements;
-        if (arg == "--xmp-profile") {
+        if (arg == "--xmp-prefix") {
+            const auto equal = v.find('=');
+            if (equal == std::string_view::npos || !equal
+                || equal > kMaxXmpNamespacePrefixBytes || equal + 1U == v.size()
+                || v.size() - equal - 1U > kMaxXmpNamespaceUriBytes
+                || request->xmp_preferred_prefixes.size()
+                       >= kMaxXmpNamespacePrefixes)
+                return ProjectionArgument::Invalid;
+            request->xmp_preferred_prefixes.push_back(
+                { std::string(v.substr(equal + 1U)),
+                  std::string(v.substr(0, equal)) });
+        } else if (arg == "--xmp-profile") {
             if (v == "compatibility")
                 request->xmp_portable_profile
                     = XmpPortableProfile::Compatibility;
@@ -2111,6 +2124,10 @@ main(int argc, char** argv)
         }
         if (std::strcmp(arg, "--exr-focal-length-is-pinhole") == 0) {
             options.prepare.exr_focal_length_is_pinhole = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--emit-empty-xmp") == 0) {
+            options.prepare.emit_empty_xmp = true;
             continue;
         }
         const auto projection_arg = parse_projection_argument(
@@ -4016,6 +4033,8 @@ main(int argc, char** argv)
                 = XmpExistingDestinationCarrierPrecedence::SidecarWins;
             options.xmp_existing_destination_embedded_path.clear();
         }
+        if (xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly)
+            options.prepare.emit_empty_xmp = true;
         PrepareTransferFileResult prepared
             = prepare_against_target
                   ? prepare_metadata_for_existing_target_file(
