@@ -572,6 +572,11 @@ metadata_creation_field_kind_name(MetadataCreationFieldKind kind) noexcept
     case MetadataCreationFieldKind::GpsMapDatum: return "gps_map_datum";
     case MetadataCreationFieldKind::FocalLengthIn35mmFilm:
         return "focal_length_in_35mm_film";
+    case MetadataCreationFieldKind::LensMake: return "lens_make";
+    case MetadataCreationFieldKind::LensModel: return "lens_model";
+    case MetadataCreationFieldKind::SubjectDistance: return "subject_distance";
+    case MetadataCreationFieldKind::DigitalSourceType:
+        return "digital_source_type";
     }
     return "unknown";
 }

@@ -320,6 +320,165 @@ namespace {
             std::string::npos);
     }
 
+    TEST(MetadataCreation, CreatesLensDistanceSourceAndDateFields)
+    {
+        const std::array fields = {
+            make_metadata_creation_text(MetadataCreationFieldKind::LensMake,
+                                        "Sigma"),
+            make_metadata_creation_text(MetadataCreationFieldKind::LensModel,
+                                        "24mm f/1.4"),
+            make_metadata_creation_urational(
+                MetadataCreationFieldKind::SubjectDistance, 175U, 2U),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DigitalSourceType,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCreation"),
+            make_metadata_creation_text(MetadataCreationFieldKind::CreateDate,
+                                        "2024-02-29"),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DateTimeOriginal,
+                "2024-02-29T23:59:58.123456789-08:30"),
+            make_metadata_creation_text(MetadataCreationFieldKind::ModifyDate,
+                                        "2024-02-29T06:41:42Z"),
+        };
+        MetadataCreationRequest request;
+        request.fields = fields;
+        MetaStore store;
+        const MetadataCreationResult result = create_metadata(request, &store);
+        ASSERT_EQ(result.status, MetadataCreationStatus::Ok);
+        ASSERT_EQ(result.entries_created, fields.size());
+
+        const std::string xmp = dump_created_xmp(store);
+        EXPECT_NE(xmp.find("<exifEX:LensMake>Sigma</exifEX:LensMake>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<exifEX:LensModel>24mm f/1.4</exifEX:LensModel>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<exif:SubjectDistance>175/2</exif:SubjectDistance>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<Iptc4xmpExt:DigitalSourceType>http://cv.iptc.org/"
+                           "newscodes/digitalsourcetype/digitalCreation</"
+                           "Iptc4xmpExt:DigitalSourceType>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<xmp:CreateDate>2024-02-29</xmp:CreateDate>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<exif:DateTimeOriginal>2024-02-29T23:59:58."
+                           "123456789-08:30</exif:DateTimeOriginal>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find(
+                      "<xmp:ModifyDate>2024-02-29T06:41:42Z</xmp:ModifyDate>"),
+                  std::string::npos);
+        EXPECT_STREQ(metadata_creation_field_kind_name(
+                         MetadataCreationFieldKind::LensMake),
+                     "lens_make");
+        EXPECT_STREQ(metadata_creation_field_kind_name(
+                         MetadataCreationFieldKind::LensModel),
+                     "lens_model");
+        EXPECT_STREQ(metadata_creation_field_kind_name(
+                         MetadataCreationFieldKind::SubjectDistance),
+                     "subject_distance");
+        EXPECT_STREQ(metadata_creation_field_kind_name(
+                         MetadataCreationFieldKind::DigitalSourceType),
+                     "digital_source_type");
+    }
+
+    TEST(MetadataCreation, RejectsInvalidLogicalDateDistanceAndSourceType)
+    {
+        const std::array invalid_fields = {
+            make_metadata_creation_text(MetadataCreationFieldKind::CreateDate,
+                                        "2023-02-29"),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DateTimeOriginal,
+                "2024-02-29T12:00:00+24:00"),
+            make_metadata_creation_text(MetadataCreationFieldKind::ModifyDate,
+                                        "2024-02-29T12:00:00.1234567890Z"),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DigitalSourceType,
+                "https://cv.iptc.org/newscodes/digitalsourcetype/digitalCreation"),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DigitalSourceType,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/.."),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DigitalSourceType,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/."),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DigitalSourceType,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCreation?x=1"),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::DigitalSourceType,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCreation#term"),
+            make_metadata_creation_urational(
+                MetadataCreationFieldKind::SubjectDistance, 0U, 1U),
+            make_metadata_creation_urational(
+                MetadataCreationFieldKind::SubjectDistance, UINT32_MAX, 2U),
+        };
+        const std::array sentinel_fields = {
+            make_metadata_creation_text(MetadataCreationFieldKind::Title,
+                                        "Preserve output"),
+        };
+        MetadataCreationRequest sentinel_request;
+        sentinel_request.fields = sentinel_fields;
+        MetaStore store;
+        ASSERT_EQ(create_metadata(sentinel_request, &store).status,
+                  MetadataCreationStatus::Ok);
+        const std::string preserved_xmp = dump_created_xmp(store);
+        for (const MetadataCreationField& field : invalid_fields) {
+            MetadataCreationRequest request;
+            request.fields = std::span<const MetadataCreationField>(&field, 1U);
+            EXPECT_EQ(create_metadata(request, &store).status,
+                      MetadataCreationStatus::InvalidValue);
+            EXPECT_EQ(dump_created_xmp(store), preserved_xmp);
+        }
+
+        const std::array wrong_value_kind_fields = {
+            make_metadata_creation_text(MetadataCreationFieldKind::LensMake,
+                                        "Valid preceding field"),
+            make_metadata_creation_text(
+                MetadataCreationFieldKind::SubjectDistance, "not a rational"),
+        };
+        MetadataCreationRequest wrong_value_kind_request;
+        wrong_value_kind_request.fields = wrong_value_kind_fields;
+        EXPECT_EQ(create_metadata(wrong_value_kind_request, &store).status,
+                  MetadataCreationStatus::WrongValueKind);
+        EXPECT_EQ(dump_created_xmp(store), preserved_xmp);
+    }
+
+    TEST(MetadataCreation, AcceptsHierarchicalDateFormsForEveryDateField)
+    {
+        constexpr std::array date_kinds = {
+            MetadataCreationFieldKind::CreateDate,
+            MetadataCreationFieldKind::DateTimeOriginal,
+            MetadataCreationFieldKind::ModifyDate,
+        };
+        constexpr std::array date_values = {
+            std::string_view("2024"),
+            std::string_view("2024-02"),
+            std::string_view("2024-02-29"),
+        };
+        for (const MetadataCreationFieldKind kind : date_kinds) {
+            for (const std::string_view value : date_values) {
+                const std::array fields = {
+                    make_metadata_creation_text(kind, value),
+                };
+                MetadataCreationRequest request;
+                request.fields = fields;
+                MetaStore store;
+                EXPECT_EQ(create_metadata(request, &store).status,
+                          MetadataCreationStatus::Ok);
+            }
+        }
+    }
+
+    TEST(MetadataCreation, AcceptsUnlistedSafeIptcDigitalSourceToken)
+    {
+        const std::array fields = { make_metadata_creation_text(
+            MetadataCreationFieldKind::DigitalSourceType,
+            "http://cv.iptc.org/newscodes/digitalsourcetype/futureTerm_2027") };
+        MetadataCreationRequest request;
+        request.fields = fields;
+        MetaStore store;
+        EXPECT_EQ(create_metadata(request, &store).status,
+                  MetadataCreationStatus::Ok);
+    }
+
     TEST(MetadataCreation, ExactGpsFormattingAlsoValidatesPublicRationals)
     {
         std::array fields = { make_metadata_creation_angle(

@@ -10432,7 +10432,11 @@ NB_MODULE(_openmeta, m)
                MetadataCreationFieldKind::GpsHorizontalError)
         .value("GpsMapDatum", MetadataCreationFieldKind::GpsMapDatum)
         .value("FocalLengthIn35mmFilm",
-               MetadataCreationFieldKind::FocalLengthIn35mmFilm);
+               MetadataCreationFieldKind::FocalLengthIn35mmFilm)
+        .value("LensMake", MetadataCreationFieldKind::LensMake)
+        .value("LensModel", MetadataCreationFieldKind::LensModel)
+        .value("SubjectDistance", MetadataCreationFieldKind::SubjectDistance)
+        .value("DigitalSourceType", MetadataCreationFieldKind::DigitalSourceType);
 
     nb::enum_<MetadataCreationValueKind>(m, "MetadataCreationValueKind")
         .value("Text", MetadataCreationValueKind::Text)

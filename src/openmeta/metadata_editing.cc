@@ -106,24 +106,33 @@ namespace {
         }
         const std::string_view schema
             = arena_text(store.arena(), entry.key.data.xmp_property.schema_ns);
-        if (schema != descriptor.schema_ns) {
+        const bool primary_schema           = schema == descriptor.schema_ns;
+        const std::string_view alias_schema = descriptor.alias_schema_ns.empty()
+                                                  ? descriptor.schema_ns
+                                                  : descriptor.alias_schema_ns;
+        const bool alias_schema_match = !descriptor.alias_property_path.empty()
+                                        && schema == alias_schema;
+        if (!primary_schema && !alias_schema_match) {
             return false;
         }
         const std::string_view path
             = arena_text(store.arena(),
                          entry.key.data.xmp_property.property_path);
         if (!descriptor.repeated) {
-            if (path == descriptor.property_path
-                || (!descriptor.alias_property_path.empty()
+            if ((primary_schema && path == descriptor.property_path)
+                || (alias_schema_match
                     && path == descriptor.alias_property_path)) {
                 *member = 0U;
                 return true;
             }
-            if (!descriptor.companion_property_path.empty()
+            if (primary_schema && !descriptor.companion_property_path.empty()
                 && path == descriptor.companion_property_path) {
                 *member = 1U;
                 return true;
             }
+            return false;
+        }
+        if (!primary_schema) {
             return false;
         }
         *member = 0U;

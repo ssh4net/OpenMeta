@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "metadata_logical_field_internal.h"
+#include "xmp_datetime_internal.h"
 
 #include <charconv>
 #include <cstdint>
@@ -12,6 +13,9 @@ namespace {
         = "http://purl.org/dc/elements/1.1/";
     static constexpr std::string_view kXmpNsExif
         = "http://ns.adobe.com/exif/1.0/";
+    static constexpr std::string_view kXmpNsExifEX = "http://cipa.jp/exif/1.0/";
+    static constexpr std::string_view kXmpNsIptc4xmpExt
+        = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
     static constexpr std::string_view kXmpNsPhotoshop
         = "http://ns.adobe.com/photoshop/1.0/";
     static constexpr std::string_view kXmpNsTiff
@@ -19,6 +23,8 @@ namespace {
     static constexpr std::string_view kXmpNsXmp = "http://ns.adobe.com/xap/1.0/";
     static constexpr std::string_view kXmpNsXmpRights
         = "http://ns.adobe.com/xap/1.0/rights/";
+    static constexpr std::string_view kIptcDigitalSourceTypePrefix
+        = "http://cv.iptc.org/newscodes/digitalsourcetype/";
 
     static bool xml_code_point_is_valid(uint32_t cp) noexcept
     {
@@ -245,6 +251,24 @@ metadata_logical_field_descriptor(MetadataCreationFieldKind kind,
                  {},
                  "FocalLengthIn35mmFormat" };
         return true;
+    case MetadataCreationFieldKind::LensMake:
+        *out = { kXmpNsExifEX, "LensMake", MetadataCreationValueKind::Text,
+                 false,        {},         "LensMake",
+                 kXmpNsExif };
+        return true;
+    case MetadataCreationFieldKind::LensModel:
+        *out = { kXmpNsExifEX, "LensModel", MetadataCreationValueKind::Text,
+                 false,        {},          "LensModel",
+                 kXmpNsExif };
+        return true;
+    case MetadataCreationFieldKind::SubjectDistance:
+        *out = { kXmpNsExif, "SubjectDistance",
+                 MetadataCreationValueKind::UnsignedRational, false };
+        return true;
+    case MetadataCreationFieldKind::DigitalSourceType:
+        *out = { kXmpNsIptc4xmpExt, "DigitalSourceType",
+                 MetadataCreationValueKind::Text, false };
+        return true;
     }
     return false;
 }
@@ -338,6 +362,29 @@ metadata_logical_angle_is_valid(MetadataCreationFieldKind kind,
                                               format_angle(angle, buffer));
 }
 
+static bool
+metadata_logical_digital_source_type_is_valid(std::string_view value) noexcept
+{
+    if (!value.starts_with(kIptcDigitalSourceTypePrefix)) {
+        return false;
+    }
+    const std::string_view token = value.substr(
+        kIptcDigitalSourceTypePrefix.size());
+    if (token.empty()) {
+        return false;
+    }
+    for (const char character : token) {
+        const bool alpha_numeric = (character >= 'A' && character <= 'Z')
+                                   || (character >= 'a' && character <= 'z')
+                                   || (character >= '0' && character <= '9');
+        if (!alpha_numeric && character != '-' && character != '.'
+            && character != '_' && character != '~') {
+            return false;
+        }
+    }
+    return token != "." && token != "..";
+}
+
 bool
 metadata_logical_field_value_is_valid(const MetadataCreationField& field) noexcept
 {
@@ -385,6 +432,23 @@ metadata_logical_field_value_is_valid(const MetadataCreationField& field) noexce
     case MetadataCreationFieldKind::FocalLengthIn35mmFilm:
         return field.value_kind == MetadataCreationValueKind::UnsignedInteger
                && field.unsigned_value <= UINT16_MAX;  // zero denotes unknown
+    case MetadataCreationFieldKind::CreateDate:
+    case MetadataCreationFieldKind::DateTimeOriginal:
+    case MetadataCreationFieldKind::ModifyDate: {
+        if (field.value_kind != MetadataCreationValueKind::Text) {
+            return false;
+        }
+        xmp_datetime::ParsedXmpDateTime parsed;
+        return xmp_datetime::parse_xmp_datetime(field.text, &parsed, true);
+    }
+    case MetadataCreationFieldKind::SubjectDistance:
+        return field.value_kind == MetadataCreationValueKind::UnsignedRational
+               && field.rational.numer != 0U
+               && field.rational.numer != UINT32_MAX
+               && field.rational.denom != 0U;
+    case MetadataCreationFieldKind::DigitalSourceType:
+        return field.value_kind == MetadataCreationValueKind::Text
+               && metadata_logical_digital_source_type_is_valid(field.text);
     case MetadataCreationFieldKind::Rating:
         return field.signed_value >= -1 && field.signed_value <= 5;
     case MetadataCreationFieldKind::Orientation:

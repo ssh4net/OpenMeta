@@ -11,8 +11,7 @@
 namespace openmeta::detail {
 
 inline constexpr size_t kMetadataLogicalFieldKindCount
-    = static_cast<size_t>(MetadataCreationFieldKind::FocalLengthIn35mmFilm)
-      + 1U;
+    = static_cast<size_t>(MetadataCreationFieldKind::DigitalSourceType) + 1U;
 
 struct MetadataLogicalFieldDescriptor final {
     std::string_view schema_ns;
@@ -21,6 +20,7 @@ struct MetadataLogicalFieldDescriptor final {
     bool repeated                        = false;
     std::string_view companion_property_path;
     std::string_view alias_property_path;
+    std::string_view alias_schema_ns;
 
     MetadataLogicalFieldDescriptor() = default;
 
@@ -28,14 +28,16 @@ struct MetadataLogicalFieldDescriptor final {
                                    std::string_view property,
                                    MetadataCreationValueKind value,
                                    bool is_repeated,
-                                   std::string_view companion = {},
-                                   std::string_view alias     = {}) noexcept
+                                   std::string_view companion    = {},
+                                   std::string_view alias        = {},
+                                   std::string_view alias_schema = {}) noexcept
         : schema_ns(schema)
         , property_path(property)
         , value_kind(value)
         , repeated(is_repeated)
         , companion_property_path(companion)
         , alias_property_path(alias)
+        , alias_schema_ns(alias_schema)
     {
     }
 };

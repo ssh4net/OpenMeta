@@ -30,8 +30,8 @@ static bool
 gps_position_contract_matches()
 {
     static_assert(openmeta::kGpsPositionEditContractVersion == 1U);
-    static_assert(openmeta::kMetadataCreationContractVersion == 2U);
-    static_assert(openmeta::kMetadataEditingContractVersion == 2U);
+    static_assert(openmeta::kMetadataCreationContractVersion == 3U);
+    static_assert(openmeta::kMetadataEditingContractVersion == 3U);
     const auto field = openmeta::make_metadata_creation_angle(
         openmeta::MetadataCreationFieldKind::GpsLatitude, 38.5, 7U);
     if (!field.gps_angle.valid || field.gps_angle.minutes != 30U) {

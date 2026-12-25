@@ -19,7 +19,7 @@ OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
 /// Stable metadata creation contract version.
-inline constexpr uint32_t kMetadataCreationContractVersion = 2U;
+inline constexpr uint32_t kMetadataCreationContractVersion = 3U;
 
 inline constexpr uint32_t kMetadataCreationMaxFields            = 1024U;
 inline constexpr uint32_t kMetadataCreationMaxTextBytesPerField = 1024U * 1024U;
@@ -37,13 +37,19 @@ enum class MetadataCreationFieldKind : uint8_t {
     RightsUsageTerms,
     Credit,
     Source,
+    /// XMP accepts YYYY, YYYY-MM, YYYY-MM-DD, or full ISO date-time with an
+    /// optional fraction and UTC offset.
     CreateDate,
+    /// XMP accepts YYYY, YYYY-MM, YYYY-MM-DD, or full ISO date-time with an
+    /// optional fraction and UTC offset.
     ModifyDate,
     Rating,
     Label,
     CameraMake,
     CameraModel,
     Software,
+    /// XMP accepts YYYY, YYYY-MM, YYYY-MM-DD, or full ISO date-time with an
+    /// optional fraction and UTC offset.
     DateTimeOriginal,
     Orientation,
     PixelWidth,
@@ -61,6 +67,18 @@ enum class MetadataCreationFieldKind : uint8_t {
     GpsHorizontalError,
     GpsMapDatum,
     FocalLengthIn35mmFilm,
+    /// Lens identity uses canonical exifEX properties; edits also recognize
+    /// historical properties in the exif namespace.
+    LensMake,
+    /// Lens identity uses canonical exifEX properties; edits also recognize
+    /// historical properties in the exif namespace.
+    LensModel,
+    /// Positive finite rational subject distance in metres. UINT32_MAX
+    /// numerators are reserved by EXIF as the infinity sentinel.
+    SubjectDistance,
+    /// Canonical IPTC Digital Source Type URI: http://cv.iptc.org/newscodes/
+    /// digitalsourcetype/ followed by one safe, unreserved token.
+    DigitalSourceType,
 };
 
 /// Input value representation for one creation field.

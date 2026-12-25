@@ -38,7 +38,7 @@ edited = source.edit_metadata([
         openmeta.metadata_creation_i32(K.Rating, 5)),
 ])
 
-assert openmeta.METADATA_EDITING_CONTRACT_VERSION == 2
+assert openmeta.METADATA_EDITING_CONTRACT_VERSION == 3
 assert source.entry_count == 5
 assert edited.entry_count == 6
 assert edited.path == ''

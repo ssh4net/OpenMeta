@@ -19,7 +19,7 @@ OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
 /// Stable high-level metadata editing contract version.
-inline constexpr uint32_t kMetadataEditingContractVersion = 2U;
+inline constexpr uint32_t kMetadataEditingContractVersion = 3U;
 
 inline constexpr uint32_t kMetadataEditingMaxOperations            = 1024U;
 inline constexpr uint32_t kMetadataEditingMaxTextBytesPerOperation = 1024U

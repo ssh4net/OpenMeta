@@ -13,6 +13,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string>
 #include <string_view>
@@ -51,6 +52,23 @@ namespace {
         EXPECT_EQ(result.status, XmpDumpStatus::Ok);
         return std::string(reinterpret_cast<const char*>(out.data()),
                            result.written);
+    }
+
+    static EntryId add_logical_test_xmp_text(MetaStore* store, BlockId block,
+                                             std::string_view schema,
+                                             std::string_view path,
+                                             std::string_view value,
+                                             uint32_t order)
+    {
+        if (!store) {
+            return kInvalidEntryId;
+        }
+        Entry entry;
+        entry.key   = make_xmp_property_key(store->arena(), schema, path);
+        entry.value = make_text(store->arena(), value, TextEncoding::Utf8);
+        entry.origin.block          = block;
+        entry.origin.order_in_block = order;
+        return store->add_entry(entry);
     }
 
     TEST(MetadataEditing, AppliesSequentialLogicalOperations)
@@ -310,6 +328,121 @@ namespace {
             = edit_metadata(legacy_set, request, &legacy_removed);
         ASSERT_EQ(remove_result.status, MetadataEditingStatus::Ok);
         EXPECT_EQ(remove_result.entries_removed, 1U);
+    }
+
+    TEST(MetadataEditing, EditsNativeLogicalFieldsAndLegacyLensAliases)
+    {
+        MetaStore base;
+        const BlockId block = base.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        ASSERT_NE(add_logical_test_xmp_text(&base, block,
+                                            "http://ns.adobe.com/exif/1.0/",
+                                            "LensMake", "Old lens maker", 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_logical_test_xmp_text(&base, block,
+                                            "http://cipa.jp/exif/1.0/",
+                                            "LensModel", "Old lens model", 1U),
+                  kInvalidEntryId);
+        Entry distance;
+        distance.key                   = make_xmp_property_key(base.arena(),
+                                                               "http://ns.adobe.com/exif/1.0/",
+                                                               "SubjectDistance");
+        distance.value                 = make_urational(25U, 1U);
+        distance.origin.block          = block;
+        distance.origin.order_in_block = 2U;
+        ASSERT_NE(base.add_entry(distance), kInvalidEntryId);
+        ASSERT_NE(
+            add_logical_test_xmp_text(
+                &base, block, "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+                "DigitalSourceType",
+                "http://cv.iptc.org/newscodes/digitalsourcetype/digitalArt",
+                3U),
+            kInvalidEntryId);
+        ASSERT_NE(add_logical_test_xmp_text(&base, block,
+                                            "http://ns.adobe.com/xap/1.0/",
+                                            "CreateDate", "2025-02", 4U),
+                  kInvalidEntryId);
+        base.finalize();
+
+        const std::array operations = {
+            make_metadata_edit_set(
+                make_metadata_creation_text(MetadataCreationFieldKind::LensMake,
+                                            "New lens maker")),
+            make_metadata_edit_set(make_metadata_creation_text(
+                MetadataCreationFieldKind::LensModel, "New lens model")),
+            make_metadata_edit_set(make_metadata_creation_urational(
+                MetadataCreationFieldKind::SubjectDistance, 175U, 2U)),
+            make_metadata_edit_set(make_metadata_creation_text(
+                MetadataCreationFieldKind::DigitalSourceType,
+                "http://cv.iptc.org/newscodes/digitalsourcetype/algorithmicMedia")),
+            make_metadata_edit_set(make_metadata_creation_text(
+                MetadataCreationFieldKind::CreateDate,
+                "2026-12-25T06:41:42.25+09:00")),
+            make_metadata_edit_remove(MetadataCreationFieldKind::LensModel),
+        };
+        MetadataEditingRequest request;
+        request.operations = operations;
+        MetaStore edited;
+        const MetadataEditingResult result = edit_metadata(base, request,
+                                                           &edited);
+        ASSERT_EQ(result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(result.entries_updated, 5U);
+        EXPECT_EQ(result.entries_removed, 1U);
+        EXPECT_EQ(arena_string(edited.arena(),
+                               edited.entry(0U).key.data.xmp_property.schema_ns),
+                  "http://ns.adobe.com/exif/1.0/");
+        EXPECT_EQ(arena_string(edited.arena(), edited.entry(0U).value.data.span),
+                  "New lens maker");
+        EXPECT_TRUE(any(edited.entry(1U).flags, EntryFlags::Deleted));
+        EXPECT_EQ(edited.entry(2U).value.data.ur.numer, 175U);
+        EXPECT_EQ(edited.entry(2U).value.data.ur.denom, 2U);
+        EXPECT_EQ(arena_string(edited.arena(), edited.entry(3U).value.data.span),
+                  "http://cv.iptc.org/newscodes/digitalsourcetype/"
+                  "algorithmicMedia");
+        EXPECT_EQ(arena_string(edited.arena(), edited.entry(4U).value.data.span),
+                  "2026-12-25T06:41:42.25+09:00");
+        const std::string xmp = dump_portable_xmp(edited);
+        EXPECT_NE(xmp.find("<exif:SubjectDistance>175/2</exif:SubjectDistance>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<Iptc4xmpExt:DigitalSourceType>http://cv.iptc.org/"
+                           "newscodes/digitalsourcetype/algorithmicMedia</"
+                           "Iptc4xmpExt:DigitalSourceType>"),
+                  std::string::npos);
+    }
+
+    TEST(MetadataEditing, RejectsDuplicateLensNamespaceAliasesAndRemovesAll)
+    {
+        MetaStore base;
+        const BlockId block = base.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        for (const std::string_view schema : {
+                 "http://cipa.jp/exif/1.0/",
+                 "http://ns.adobe.com/exif/1.0/",
+             }) {
+            Entry entry;
+            entry.key = make_xmp_property_key(base.arena(), schema, "LensMake");
+            entry.value = make_text(base.arena(), "Lens", TextEncoding::Utf8);
+            entry.origin.block = block;
+            ASSERT_NE(base.add_entry(entry), kInvalidEntryId);
+        }
+        base.finalize();
+
+        const std::array set_operation = { make_metadata_edit_set(
+            make_metadata_creation_text(MetadataCreationFieldKind::LensMake,
+                                        "Replacement")) };
+        MetadataEditingRequest request;
+        request.operations = set_operation;
+        MetaStore output;
+        EXPECT_EQ(edit_metadata(base, request, &output).status,
+                  MetadataEditingStatus::AmbiguousTarget);
+
+        const std::array remove_operation   = { make_metadata_edit_remove_all(
+            MetadataCreationFieldKind::LensMake) };
+        request.operations                  = remove_operation;
+        const MetadataEditingResult removed = edit_metadata(base, request,
+                                                            &output);
+        ASSERT_EQ(removed.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(removed.entries_removed, 2U);
     }
 
     TEST(MetadataEditing, SetPreservesOriginAndWireProvenance)
