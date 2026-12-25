@@ -72,9 +72,10 @@ namespace {
             "  --portable             Alias for --format portable\n"
             "  --lossless             Alias for --format lossless\n"
             "  --xmp-profile <compatibility|standard>\n"
-            "  --xmp-prefix <prefix=URI>  preferred custom namespace (repeatable)\n"
-            "  --emit-empty-xmp          generate a packet even with no source fields\n"
             "                         Select portable XMP property names and date handling\n"
+            "  --xmp-prefix <prefix=URI>  preferred custom namespace (repeatable)\n"
+            "  --jpeg-extended-xmp-max-bytes N  allow Extended XMP and cap portable JPEG XML (1..67108864)\n"
+            "  --emit-empty-xmp          generate a packet even with no source fields\n"
             "  --loss-policy <ignore|report|strict>\n"
             "  --max-omission-details N  Limit the list of omitted keys (0..4096)\n"
             "  --xmp-include-existing Include existing decoded XMP in generated XMP\n"
@@ -420,7 +421,13 @@ namespace {
     {
         const std::string_view v = value ? value : "";
         auto& facts              = request->exif_requirements;
-        if (arg == "--xmp-prefix") {
+        if (arg == "--jpeg-extended-xmp-max-bytes") {
+            uint32_t limit = 0U;
+            if (!value || !parse_u32_arg(value, &limit) || !limit
+                || limit > kMaxJpegExtendedXmpBytes)
+                return ProjectionArgument::Invalid;
+            request->jpeg_extended_xmp_max_bytes = limit;
+        } else if (arg == "--xmp-prefix") {
             const auto equal = v.find('=');
             if (equal == std::string_view::npos || !equal
                 || equal > kMaxXmpNamespacePrefixBytes || equal + 1U == v.size()

@@ -9,6 +9,8 @@
 #include "raf_decode_internal.h"
 #include "x3f_decode_internal.h"
 
+#include "jpeg_xmp_read_internal.h"
+
 #include "openmeta/exr_decode.h"
 #include "openmeta/icc_decode.h"
 #include "openmeta/iptc_iim_decode.h"
@@ -990,6 +992,14 @@ namespace {
     }
 
 
+    static void report_jpeg_xmp_malformed(XmpDecodeResult* result) noexcept
+    {
+        if (result && result->status == XmpDecodeStatus::Ok) {
+            result->status = XmpDecodeStatus::Malformed;
+        }
+    }
+
+
     static void merge_jumbf_status(JumbfDecodeStatus* out,
                                    JumbfDecodeStatus in) noexcept
     {
@@ -1206,6 +1216,55 @@ namespace {
             }
         }
         return UINT64_MAX;
+    }
+
+
+    static uint32_t
+    find_jpeg_xmp_extension_seed(std::span<const std::byte> file_bytes,
+                                 std::span<const ContainerBlockRef> blocks,
+                                 const detail::JpegXmpGuid& guid) noexcept
+    {
+        const uint64_t group = detail::jpeg_xmp_guid_group(guid);
+        for (size_t i = 0U; i < blocks.size(); ++i) {
+            const ContainerBlockRef& block = blocks[i];
+            if (block.format != ContainerFormat::Jpeg
+                || block.kind != ContainerBlockKind::XmpExtended
+                || block.chunking != BlockChunking::JpegXmpExtendedGuidOffset
+                || block.group != group) {
+                continue;
+            }
+            if (block.outer_size < 79U || block.outer_offset > file_bytes.size()
+                || 79U > file_bytes.size() - block.outer_offset) {
+                continue;
+            }
+            detail::JpegXmpGuid physical_guid {};
+            uint32_t full_length  = 0U;
+            uint32_t chunk_offset = 0U;
+            const std::span<const std::byte> prefix
+                = file_bytes.subspan(static_cast<size_t>(block.outer_offset),
+                                     79U);
+            const uint32_t segment_length
+                = (static_cast<uint32_t>(u8(prefix[2])) << 8U)
+                  | static_cast<uint32_t>(u8(prefix[3]));
+            if (!detail::jpeg_xmp_extension_chunk_header(prefix, &physical_guid,
+                                                         &full_length,
+                                                         &chunk_offset)) {
+                continue;
+            }
+            if (physical_guid != guid) {
+                continue;
+            }
+            if (static_cast<uint64_t>(segment_length) + 2U != block.outer_size
+                || !detail::jpeg_xmp_extension_chunk_fields_match(
+                    block, guid, full_length, chunk_offset)) {
+                continue;
+            }
+            if (i > UINT32_MAX) {
+                return UINT32_MAX;
+            }
+            return static_cast<uint32_t>(i);
+        }
+        return UINT32_MAX;
     }
 
 
@@ -1432,6 +1491,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
     const std::span<const ContainerBlockRef> blocks_view(out_blocks.data(),
                                                          static_cast<size_t>(
                                                              blocks_written));
+    detail::JpegXmpLink jpeg_xmp_link;
     exif_internal::CanonAfInfo2ModelClass cr3_model
         = exif_internal::CanonAfInfo2ModelClass::Unknown;
     uint32_t cr3_cmt1_blocks = 0U;
@@ -1445,6 +1505,11 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
     }
     for (uint32_t i = 0; i < blocks_written; ++i) {
         const ContainerBlockRef& block = out_blocks[i];
+        if (block.format == ContainerFormat::Jpeg
+            && block.kind == ContainerBlockKind::XmpExtended) {
+            any_xmp = true;
+            continue;
+        }
         if (block.part_count > 1U && block.part_index != 0U) {
             continue;
         }
@@ -1770,13 +1835,35 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
             }
         } else if (block.kind == ContainerBlockKind::Xmp
                    || block.kind == ContainerBlockKind::XmpExtended) {
-            any_xmp                   = true;
-            const XmpDecodeResult one = decode_xmp_packet(block_bytes, store,
-                                                          EntryFlags::None,
-                                                          options.xmp);
-            merge_xmp_status(&xmp.status, one.status,
+            any_xmp = true;
+            if (block.format != ContainerFormat::Jpeg
+                || block.kind != ContainerBlockKind::Xmp) {
+                const XmpDecodeResult one = decode_xmp_packet(
+                    block_bytes, store, EntryFlags::None, options.xmp);
+                merge_xmp_status(&xmp.status, one.status,
+                                 options.xmp.preserve_custom_structures);
+                xmp.entries_decoded += one.entries_decoded;
+                continue;
+            }
+
+            detail::JpegXmpLink current_link;
+            const XmpDecodeResult main = detail::decode_jpeg_xmp_main_packet(
+                block_bytes, store, EntryFlags::None, options.xmp,
+                &current_link);
+            merge_xmp_status(&xmp.status, main.status,
                              options.xmp.preserve_custom_structures);
-            xmp.entries_decoded += one.entries_decoded;
+            xmp.entries_decoded += main.entries_decoded;
+            if (current_link.present) {
+                if (jpeg_xmp_link.present) {
+                    jpeg_xmp_link.duplicate = true;
+                    jpeg_xmp_link.valid    = false;
+                } else {
+                    jpeg_xmp_link = current_link;
+                }
+                if (main.status != XmpDecodeStatus::Ok) {
+                    jpeg_xmp_link.valid = false;
+                }
+            }
         } else if (block.kind == ContainerBlockKind::Text) {
             const bool payload_decompressed = (block.compression
                                                == BlockCompression::None)
@@ -1940,6 +2027,63 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                     = decode_jumbf_payload(block_bytes, store, EntryFlags::None,
                                            options.jumbf);
                 merge_jumbf_result(&jumbf, one);
+            }
+        }
+    }
+
+    if (jpeg_xmp_link.present) {
+        if (!jpeg_xmp_link.valid || jpeg_xmp_link.duplicate) {
+            report_jpeg_xmp_malformed(&xmp);
+        } else {
+            const uint32_t extension_seed
+                = find_jpeg_xmp_extension_seed(file_bytes, blocks_view,
+                                               jpeg_xmp_link.guid);
+            if (extension_seed == UINT32_MAX) {
+                report_jpeg_xmp_malformed(&xmp);
+            } else {
+                const PayloadResult extension_payload
+                    = extract_payload(file_bytes, blocks_view, extension_seed,
+                                      payload, payload_scratch_indices,
+                                      options.payload);
+                merge_payload_result(&result.payload, extension_payload);
+                if (extension_payload.status == PayloadStatus::Malformed) {
+                    report_jpeg_xmp_malformed(&xmp);
+                } else if (extension_payload.status
+                           == PayloadStatus::OutputTruncated) {
+                    merge_xmp_status(&xmp.status,
+                                     XmpDecodeStatus::OutputTruncated);
+                } else if (extension_payload.status
+                           == PayloadStatus::LimitExceeded) {
+                    merge_xmp_status(&xmp.status,
+                                     XmpDecodeStatus::LimitExceeded);
+                } else if (extension_payload.status
+                           == PayloadStatus::Unsupported) {
+                    merge_xmp_status(&xmp.status, XmpDecodeStatus::Unsupported,
+                                     options.xmp.preserve_custom_structures);
+                } else if (extension_payload.written > payload.size()) {
+                    report_jpeg_xmp_malformed(&xmp);
+                } else {
+                    const std::span<const std::byte> extension_bytes
+                        = payload.first(
+                            static_cast<size_t>(extension_payload.written));
+                    if (!detail::jpeg_extended_xmp_guid_matches(
+                            extension_bytes, jpeg_xmp_link.guid)) {
+                        report_jpeg_xmp_malformed(&xmp);
+                    } else {
+                        const XmpDecodeResult extension
+                            = detail::decode_jpeg_xmp_extension_packet(
+                                extension_bytes, store, EntryFlags::None,
+                                options.xmp);
+                        xmp.entries_decoded += extension.entries_decoded;
+                        if (extension.status == XmpDecodeStatus::Malformed) {
+                            report_jpeg_xmp_malformed(&xmp);
+                        } else {
+                            merge_xmp_status(
+                                &xmp.status, extension.status,
+                                options.xmp.preserve_custom_structures);
+                        }
+                    }
+                }
             }
         }
     }

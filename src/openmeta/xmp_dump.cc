@@ -119,6 +119,13 @@ namespace {
         std::string_view uri;
     };
 
+    // A flattened field decoded from another schema uses nsu_<hex URI>.
+    // Keep rewritten paths alive through deferred array and resource emission.
+    struct PortablePathOverride final {
+        size_t entry;
+        std::string path;
+    };
+
     struct SpanWriter final {
         std::span<std::byte> out;
         uint64_t max_output      = 0;
@@ -130,6 +137,7 @@ namespace {
         std::span<detail::XmpScalarPatchSlot> patch_slots;
         std::span<const XmpNsDecl> patch_namespaces;
         std::span<const EntryId> declared_structure_entries;
+        std::span<const PortablePathOverride> path_overrides;
         std::span<detail::ProjectionOutcome> projection_outcomes;
         XmpPortableProfile profile = XmpPortableProfile::Compatibility;
 
@@ -1476,23 +1484,19 @@ dump_xmp_lossless(const MetaStore& store, std::span<std::byte> out,
 
 namespace {
 
-    static bool is_simple_xmp_property_name(std::string_view s) noexcept
+    static bool is_simple_xmp_property_name(std::string_view name) noexcept
     {
-        if (s.empty()) {
+        if (name.empty())
             return false;
-        }
-        if (s.find('/') != std::string_view::npos) {
+        const auto valid_start = [](unsigned char c) noexcept {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+        };
+        if (!valid_start(static_cast<unsigned char>(name.front())))
             return false;
-        }
-        if (s.find('[') != std::string_view::npos
-            || s.find(']') != std::string_view::npos) {
-            return false;
-        }
-        for (size_t i = 0; i < s.size(); ++i) {
-            const char c  = s[i];
-            const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-                            || (c >= '0' && c <= '9') || c == '_' || c == '-';
-            if (!ok) {
+        for (size_t i = 1U; i < name.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(name[i]);
+            if (!valid_start(c) && !(c >= '0' && c <= '9') && c != '.'
+                && c != '-') {
                 return false;
             }
         }
@@ -1843,26 +1847,6 @@ namespace {
                && (prefix[0] == 'x' || prefix[0] == 'X')
                && (prefix[1] == 'm' || prefix[1] == 'M')
                && (prefix[2] == 'l' || prefix[2] == 'L');
-    }
-
-    static bool preferred_prefix_ncname_ascii(std::string_view prefix) noexcept
-    {
-        if (prefix.empty())
-            return false;
-        const auto name_start = [](unsigned char c) noexcept {
-            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
-                   || c == '_';
-        };
-        if (!name_start(static_cast<unsigned char>(prefix.front())))
-            return false;
-        for (size_t i = 1U; i < prefix.size(); ++i) {
-            const unsigned char c = static_cast<unsigned char>(prefix[i]);
-            if (!name_start(c) && !(c >= '0' && c <= '9') && c != '.'
-                && c != '-') {
-                return false;
-            }
-        }
-        return true;
     }
 
     static bool portable_custom_ns_prefix_for_uri(
@@ -8644,8 +8628,26 @@ namespace {
 
         const std::string_view ns
             = arena_string(arena, e.key.data.xmp_property.schema_ns);
-        const std::string_view name
+        std::string_view name
             = arena_string(arena, e.key.data.xmp_property.property_path);
+        if (!w->path_overrides.empty()) {
+            const auto it = std::lower_bound(w->path_overrides.begin(),
+                                             w->path_overrides.end(),
+                                             current_entry_index,
+                                             [](const PortablePathOverride& a,
+                                                size_t index) {
+                                                 return a.entry < index;
+                                             });
+            if (it != w->path_overrides.end()
+                && it->entry == current_entry_index) {
+                if (it->path.empty()) {
+                    w->record_projection(order,
+                                         detail::ProjectionOutcome::Filtered);
+                    return false;
+                }
+                name = it->path;
+            }
+        }
         std::string_view prefix;
         if (!portable_ns_to_prefix(ns, decls, &prefix)) {
             return false;
@@ -9505,12 +9507,9 @@ namespace {
                                          ? standard_existing_xmp_qualified_component_literal(
                                    portable_child_prefix, portable_child)
                                          : child_name;
+            // The emitter already writes grandchild_prefix and the colon.
             item.grandchild_prefix = portable_grandchild_prefix;
-            item.grandchild
-                = normalized_grandchild
-                      ? standard_existing_xmp_qualified_component_literal(
-                            portable_grandchild_prefix, portable_grandchild)
-                      : grandchild_name;
+            item.grandchild        = portable_grandchild;
             item.leaf_prefix = portable_leaf_prefix;
             item.leaf        = portable_leaf;
             item.order       = order;
@@ -11110,133 +11109,221 @@ namespace {
         return false;
     }
 
-    static void collect_portable_custom_ns_decls(
+    struct PortablePathParts final {
+        std::string_view base;
+        std::string_view child;
+        std::string_view grandchild;
+        std::string_view leaf;
+    };
+
+    // Namespace selection must recognize the same shapes as the flat emitter.
+    // A supported child can be the only occurrence of its parent schema.
+    static bool portable_path_parts(std::string_view path,
+                                    PortablePathParts* parts) noexcept
+    {
+        auto& [base_name, child_name, grandchild_name, leaf_name] = *parts;
+        std::string_view lang;
+        uint32_t item_index       = 0U;
+        uint32_t child_index      = 0U;
+        uint32_t grandchild_index = 0U;
+        if (path.find('/') == std::string_view::npos) {
+            if (is_simple_xmp_property_name(path)) {
+                base_name = path;
+                return true;
+            }
+            return parse_lang_alt_xmp_property_name(path, &base_name, &lang)
+                   || parse_indexed_xmp_property_name(path, &base_name,
+                                                      &item_index);
+        }
+        return parse_structured_xmp_property_name(path, &base_name, &child_name)
+               || parse_indexed_structured_xmp_property_name(path, &base_name,
+                                                             &item_index,
+                                                             &child_name)
+               || parse_structured_lang_alt_xmp_property_name(path, &base_name,
+                                                              &child_name,
+                                                              &lang)
+               || parse_indexed_structured_lang_alt_xmp_property_name(
+                   path, &base_name, &item_index, &child_name, &lang)
+               || parse_structured_indexed_xmp_property_name(path, &base_name,
+                                                             &child_name,
+                                                             &child_index)
+               || parse_indexed_structured_indexed_xmp_property_name(
+                   path, &base_name, &item_index, &child_name, &child_index)
+               || parse_nested_structured_xmp_property_name(path, &base_name,
+                                                            &child_name,
+                                                            &grandchild_name)
+               || parse_nested_structured_lang_alt_xmp_property_name(
+                   path, &base_name, &child_name, &grandchild_name, &lang)
+               || parse_nested_structured_indexed_xmp_property_name(
+                   path, &base_name, &child_name, &grandchild_name,
+                   &grandchild_index)
+               || parse_indexed_nested_structured_xmp_property_name(
+                   path, &base_name, &item_index, &child_name, &grandchild_name)
+               || parse_indexed_nested_structured_lang_alt_xmp_property_name(
+                   path, &base_name, &item_index, &child_name, &grandchild_name,
+                   &lang)
+               || parse_indexed_nested_structured_indexed_xmp_property_name(
+                   path, &base_name, &item_index, &child_name, &grandchild_name,
+                   &grandchild_index)
+               || parse_indexed_structured_indexed_nested_xmp_property_name(
+                   path, &base_name, &item_index, &child_name, &child_index,
+                   &grandchild_name)
+               || parse_indexed_nested_structured_deep_xmp_property_name(
+                   path, &base_name, &item_index, &child_name, &grandchild_name,
+                   &leaf_name);
+    }
+
+    struct PortableNamespaceUse final {
+        std::array<bool, kKnownPortableNamespaces.size()> active {};
+        std::vector<PortablePathOverride> overrides;
+
+        bool mark(std::string_view prefix) noexcept
+        {
+            for (size_t i = 0; i < active.size(); ++i) {
+                if (prefix == kKnownPortableNamespaces[i].prefix) {
+                    active[i] = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        bool used(std::string_view prefix) const noexcept
+        {
+            for (size_t i = 0; i < active.size(); ++i)
+                if (prefix == kKnownPortableNamespaces[i].prefix)
+                    return active[i];
+            return false;
+        }
+    };
+
+    static bool decode_flat_namespace(std::string_view prefix, char* storage,
+                                      std::string_view* uri) noexcept
+    {
+        return detail::xmp_structure_namespace_uri(
+            { prefix.substr(4U), true }, storage,
+            detail::kXmpStructureMaxUriBytes, uri);
+    }
+
+    static bool collect_portable_namespaces(
         const ByteArena& arena, std::span<const Entry> entries,
         const XmpPortableOptions& options,
         const detail::XmpStructureTree& structure_tree,
+        std::span<const EntryId> declared_entries, PortableNamespaceUse* use,
         std::vector<PortableCustomNsDecl>* out) noexcept
     {
-        if (!out) {
-            return;
-        }
-        out->clear();
-        if (!options.include_existing_xmp
-            || options.existing_namespace_policy
-                   != XmpExistingNamespacePolicy::PreserveCustom) {
-            return;
-        }
-
+        if (!options.include_existing_xmp)
+            return true;
+        const bool preserve = options.existing_namespace_policy
+                              == XmpExistingNamespacePolicy::PreserveCustom;
         std::vector<std::string> uris;
         uris.reserve(structure_tree.namespaces.size() + 64U);
         for (size_t i = 0; i < entries.size(); ++i) {
             const Entry& e = entries[i];
             if (e.key.kind != MetaKeyKind::XmpProperty
-                || any(e.flags, EntryFlags::Deleted)) {
+                || any(e.flags, EntryFlags::Deleted)
+                || detail::xmp_structure_is_declaration(e)
+                || std::binary_search(declared_entries.begin(),
+                                      declared_entries.end(),
+                                      static_cast<EntryId>(i)))
                 continue;
-            }
 
-            const std::string_view ns
-                = arena_string(arena, e.key.data.xmp_property.schema_ns);
+            const auto ns = arena_string(arena,
+                                         e.key.data.xmp_property.schema_ns);
             std::string_view prefix;
-            if (xmp_ns_to_portable_prefix(ns, &prefix)
-                || !xmp_namespace_uri_is_xml_attr_safe(ns)) {
+            const bool standard = xmp_ns_to_portable_prefix(ns, &prefix);
+            if (standard)
+                use->mark(prefix);
+            else if (!preserve)
                 continue;
-            }
+            else if (!xmp_namespace_uri_is_xml_attr_safe(ns))
+                return false;
+            else
+                prefix = "#custom";  // Cannot collide with an XML prefix.
 
-            const std::string_view name
+            const auto path
                 = arena_string(arena, e.key.data.xmp_property.property_path);
-            std::string_view portable_name;
-            if (is_simple_xmp_property_name(name)) {
-                portable_name = portable_property_name_for_existing_xmp("omns",
-                                                                        name);
-            } else {
-                std::string_view base_name;
-                std::string_view lang;
-                if (parse_lang_alt_xmp_property_name(name, &base_name, &lang)) {
-                    portable_name
-                        = portable_property_name_for_existing_xmp("omns",
-                                                                  base_name);
-                } else {
-                    uint32_t index = 0U;
-                    if (parse_indexed_xmp_property_name(name, &base_name,
-                                                        &index)) {
-                        portable_name = portable_property_name_for_existing_xmp(
-                            "omns", base_name);
-                    } else {
-                        std::string_view child_name;
-                        std::string_view grandchild_name;
-                        std::string_view lang2;
-                        uint32_t grandchild_index2 = 0U;
-                        if (parse_nested_structured_xmp_property_name(
-                                name, &base_name, &child_name,
-                                &grandchild_name)) {
-                            portable_name
-                                = portable_property_name_for_existing_xmp(
-                                    "omns", base_name);
-                        } else if (parse_nested_structured_lang_alt_xmp_property_name(
-                                       name, &base_name, &child_name,
-                                       &grandchild_name, &lang2)) {
-                            portable_name
-                                = portable_property_name_for_existing_xmp(
-                                    "omns", base_name);
-                        } else if (parse_nested_structured_indexed_xmp_property_name(
-                                       name, &base_name, &child_name,
-                                       &grandchild_name, &index)) {
-                            portable_name
-                                = portable_property_name_for_existing_xmp(
-                                    "omns", base_name);
-                        } else if (parse_structured_xmp_property_name(
-                                       name, &base_name, &child_name)) {
-                            portable_name
-                                = portable_property_name_for_existing_xmp(
-                                    "omns", base_name);
-                        } else {
-                            if (parse_indexed_nested_structured_xmp_property_name(
-                                    name, &base_name, &index, &child_name,
-                                    &grandchild_name)) {
-                                portable_name
-                                    = portable_property_name_for_existing_xmp(
-                                        "omns", base_name);
-                            } else if (
-                                parse_indexed_nested_structured_lang_alt_xmp_property_name(
-                                    name, &base_name, &index, &child_name,
-                                    &grandchild_name, &lang2)) {
-                                portable_name
-                                    = portable_property_name_for_existing_xmp(
-                                        "omns", base_name);
-                            } else if (
-                                parse_indexed_nested_structured_indexed_xmp_property_name(
-                                    name, &base_name, &index, &child_name,
-                                    &grandchild_name, &grandchild_index2)) {
-                                portable_name
-                                    = portable_property_name_for_existing_xmp(
-                                        "omns", base_name);
-                            } else if (
-                                parse_indexed_structured_indexed_nested_xmp_property_name(
-                                    name, &base_name, &index, &child_name,
-                                    &grandchild_index2, &grandchild_name)) {
-                                portable_name
-                                    = portable_property_name_for_existing_xmp(
-                                        "omns", base_name);
-                            } else if (!parse_indexed_structured_xmp_property_name(
-                                           name, &base_name, &index,
-                                           &child_name)) {
-                                continue;
-                            } else {
-                                portable_name
-                                    = portable_property_name_for_existing_xmp(
-                                        "omns", base_name);
-                            }
-                        }
-                    }
-                }
-            }
-            if (portable_name.empty()
-                || xmp_property_is_nonportable_blob("omns", portable_name)
-                || !portable_scalar_like_value_supported(arena, e.value)) {
+            // Non-scalar values are outside the portable property subset.
+            // Reject only unsupported paths that the writer would otherwise
+            // attempt to serialize.
+            if (!portable_scalar_like_value_supported(arena, e.value))
+                continue;
+            // The decoder exposes the envelope's x:xmptk attribute for
+            // inspection. The writer already emits its own toolkit marker.
+            if (ns == kXmpNsX && path == "XMPToolkit") {
+                use->overrides.push_back({ i, {} });
                 continue;
             }
-            (void)append_unique_portable_ns_uri(&uris, ns);
+            PortablePathParts parts;
+            if (!portable_path_parts(path, &parts)) {
+                if (preserve)
+                    return false;
+                continue;
+            }
+            if (!is_simple_xmp_property_name(parts.base))
+                return false;
+            const auto base
+                = portable_property_name_for_existing_xmp(prefix, parts.base);
+            if (base.empty() || xmp_property_is_nonportable_blob(prefix, base)
+                || !portable_scalar_like_value_supported(arena, e.value))
+                continue;
+            if (!standard)
+                (void)append_unique_portable_ns_uri(&uris, ns);
+            if (parts.child.empty())
+                continue;
+
+            std::string_view child_prefix, child;
+            std::string_view grandchild_prefix, grandchild;
+            std::string_view leaf_prefix, leaf;
+            if (!resolve_existing_xmp_structured_child_to_portable(
+                    prefix, base, parts.child, &child_prefix, &child, nullptr))
+                continue;
+            if (!parts.grandchild.empty()
+                && !resolve_existing_xmp_nested_grandchild_to_portable(
+                    prefix, base, child_prefix, child, parts.grandchild,
+                    &grandchild_prefix, &grandchild, nullptr))
+                continue;
+            if (!parts.leaf.empty()
+                && !resolve_existing_xmp_component_to_portable(
+                    prefix, parts.leaf, &leaf_prefix, &leaf))
+                continue;
+
+            bool encoded  = false;
+            bool filtered = false;
+            for (const auto field :
+                 { child_prefix, grandchild_prefix, leaf_prefix }) {
+                if (field.empty() || field == prefix || use->mark(field)
+                    || field == "xml" || field == "rdf" || field == "x")
+                    continue;
+                if (field.starts_with("nsu_")) {
+                    char storage[detail::kXmpStructureMaxUriBytes];
+                    std::string_view uri, known;
+                    if (!decode_flat_namespace(field, storage, &uri))
+                        return false;
+                    if (xmp_ns_to_portable_prefix(uri, &known))
+                        use->mark(known);
+                    else if (!detail::xmp_structure_namespace_is_custom(uri))
+                        return false;
+                    else if (preserve)
+                        (void)append_unique_portable_ns_uri(&uris, uri);
+                    else
+                        filtered = true;
+                    encoded = true;
+                    continue;
+                }
+                // A bare custom prefix has no URI unless explicitly bound.
+                const auto it = std::find_if(options.preferred_prefixes.begin(),
+                                             options.preferred_prefixes.end(),
+                                             [field](const auto& p) {
+                                                 return p.prefix == field;
+                                             });
+                if (!preserve || it == options.preferred_prefixes.end())
+                    return false;
+                (void)append_unique_portable_ns_uri(&uris, it->uri);
+            }
+            if (encoded)
+                use->overrides.push_back(
+                    { i, filtered ? std::string {} : std::string(path) });
         }
 
         for (const detail::XmpStructureNamespace& name_space :
@@ -11298,133 +11385,31 @@ namespace {
             decl.uri    = uris[i];
             out->push_back(std::move(decl));
         }
-    }
 
-    static bool existing_xmp_namespace_is_used(
-        const ByteArena& arena, std::span<const Entry> entries,
-        const XmpPortableOptions& options, std::string_view ns) noexcept
-    {
-        if (!options.include_existing_xmp || ns.empty()) {
-            return false;
-        }
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const Entry& e = entries[i];
-            if (e.key.kind != MetaKeyKind::XmpProperty
-                || any(e.flags, EntryFlags::Deleted)) {
-                continue;
-            }
-            const std::string_view schema_ns
-                = arena_string(arena, e.key.data.xmp_property.schema_ns);
-            if (schema_ns == ns) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static bool
-    existing_xmp_child_prefix_is_used(const ByteArena& arena,
-                                      std::span<const Entry> entries,
-                                      const XmpPortableOptions& options,
-                                      std::string_view wanted_prefix) noexcept
-    {
-        if (!options.include_existing_xmp || wanted_prefix.empty()) {
-            return false;
-        }
-
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const Entry& e = entries[i];
-            if (e.key.kind != MetaKeyKind::XmpProperty
-                || any(e.flags, EntryFlags::Deleted)) {
-                continue;
-            }
-
-            const std::string_view path
-                = arena_string(arena, e.key.data.xmp_property.property_path);
-            const std::string_view schema_ns
-                = arena_string(arena, e.key.data.xmp_property.schema_ns);
-            std::string_view base_name;
-            std::string_view child_name;
-            std::string_view grandchild_name;
-            std::string_view lang;
-            uint32_t item_index       = 0U;
-            uint32_t child_index      = 0U;
-            uint32_t grandchild_index = 0U;
-
-            const bool parsed
-                = parse_structured_xmp_property_name(path, &base_name,
-                                                     &child_name)
-                  || parse_indexed_structured_xmp_property_name(path,
-                                                                &base_name,
-                                                                &item_index,
-                                                                &child_name)
-                  || parse_structured_lang_alt_xmp_property_name(path,
-                                                                 &base_name,
-                                                                 &child_name,
-                                                                 &lang)
-                  || parse_indexed_structured_lang_alt_xmp_property_name(
-                      path, &base_name, &item_index, &child_name, &lang)
-                  || parse_structured_indexed_xmp_property_name(path,
-                                                                &base_name,
-                                                                &child_name,
-                                                                &child_index)
-                  || parse_indexed_structured_indexed_xmp_property_name(
-                      path, &base_name, &item_index, &child_name, &child_index)
-                  || parse_nested_structured_xmp_property_name(path, &base_name,
-                                                               &child_name,
-                                                               &grandchild_name)
-                  || parse_nested_structured_lang_alt_xmp_property_name(
-                      path, &base_name, &child_name, &grandchild_name, &lang)
-                  || parse_nested_structured_indexed_xmp_property_name(
-                      path, &base_name, &child_name, &grandchild_name,
-                      &grandchild_index)
-                  || parse_indexed_nested_structured_xmp_property_name(
-                      path, &base_name, &item_index, &child_name,
-                      &grandchild_name)
-                  || parse_indexed_nested_structured_lang_alt_xmp_property_name(
-                      path, &base_name, &item_index, &child_name,
-                      &grandchild_name, &lang)
-                  || parse_indexed_nested_structured_indexed_xmp_property_name(
-                      path, &base_name, &item_index, &child_name,
-                      &grandchild_name, &grandchild_index)
-                  || parse_indexed_structured_indexed_nested_xmp_property_name(
-                      path, &base_name, &item_index, &child_name, &child_index,
-                      &grandchild_name);
-            if (!parsed) {
-                continue;
-            }
-
-            std::string_view prefix;
-            if (!xmp_ns_to_portable_prefix(schema_ns, &prefix)
-                || prefix.empty()) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix, base_name);
-            std::string_view child_prefix;
-            std::string_view child_leaf;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, child_name, &child_prefix,
-                    &child_leaf, nullptr)) {
-                continue;
-            }
-            if (child_prefix == wanted_prefix) {
-                return true;
-            }
-            if (!grandchild_name.empty()) {
-                std::string_view grandchild_prefix;
-                std::string_view grandchild_leaf;
-                if (resolve_existing_xmp_nested_grandchild_to_portable(
-                        prefix, portable_base, child_prefix, child_leaf,
-                        grandchild_name, &grandchild_prefix, &grandchild_leaf,
-                        nullptr)
-                    && grandchild_prefix == wanted_prefix) {
-                    return true;
-                }
+        // Resolve decoded URI tokens only after deterministic prefix assignment.
+        for (auto& item : use->overrides) {
+            size_t pos = 0U;
+            while ((pos = item.path.find("/nsu_", pos)) != std::string::npos) {
+                ++pos;
+                const size_t end = item.path.find_first_of(":/[", pos);
+                if (end == std::string::npos)
+                    break;
+                if (item.path[end] != ':')
+                    continue;
+                char storage[detail::kXmpStructureMaxUriBytes];
+                std::string_view uri, prefix;
+                if (!decode_flat_namespace(
+                        std::string_view(item.path).substr(pos, end - pos),
+                        storage, &uri)
+                    || (!xmp_ns_to_portable_prefix(uri, &prefix)
+                        && !portable_custom_ns_prefix_for_uri(uri, *out,
+                                                              &prefix)))
+                    return false;
+                item.path.replace(pos, end - pos, prefix);
+                pos += prefix.size();
             }
         }
-        return false;
+        return true;
     }
 
     static bool process_portable_exif_property(
@@ -16065,7 +16050,7 @@ const char* detail::validate_xmp_namespace_prefixes(
             return "preferred namespace URI is not a valid custom namespace";
         if (item.prefix.size() > kMaxXmpNamespacePrefixBytes)
             return "preferred namespace prefix exceeds 64 bytes";
-        if (!preferred_prefix_ncname_ascii(item.prefix))
+        if (!is_simple_xmp_property_name(item.prefix))
             return "preferred namespace prefix is not an ASCII NCName";
         if (prefix_is_xml_reserved(item.prefix))
             return "preferred namespace prefix uses the reserved XML name";
@@ -16142,8 +16127,14 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     const std::span<const Entry> es = store.entries();
 
     std::vector<PortableCustomNsDecl> custom_decls;
-    collect_portable_custom_ns_decls(arena, es, options, structure_tree,
-                                     &custom_decls);
+    PortableNamespaceUse namespace_use;
+    if (!collect_portable_namespaces(arena, es, options, structure_tree,
+                                     structure_entry_ids, &namespace_use,
+                                     &custom_decls)) {
+        r.status = XmpDumpStatus::InvalidMetadata;
+        return r;
+    }
+    w.path_overrides = namespace_use.overrides;
 
     const bool emit_custom_structures
         = options.include_existing_xmp
@@ -16168,8 +16159,7 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     for (size_t i = 0; i < kDecls.size(); ++i) {
         decls.push_back(kDecls[i]);
     }
-    bool uses_exif_ex = existing_xmp_namespace_is_used(arena, es, options,
-                                                       kXmpNsExifEX);
+    bool uses_exif_ex = namespace_use.used("exifEX");
     if (options.profile == XmpPortableProfile::Standard
         && options.include_existing_xmp) {
         for (const Entry& entry : es) {
@@ -16209,47 +16199,15 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     }
     if (uses_exif_ex)
         decls.push_back(XmpNsDecl { "exifEX", kXmpNsExifEX });
-    if (existing_xmp_namespace_is_used(arena, es, options, kXmpNsPlus)) {
-        decls.push_back(XmpNsDecl { "plus", kXmpNsPlus });
-    }
-    if (existing_xmp_namespace_is_used(arena, es, options, kXmpNsDng)) {
-        decls.push_back(XmpNsDecl { "dng", kXmpNsDng });
-    }
-    if (existing_xmp_namespace_is_used(arena, es, options, kXmpNsXmpBJ)) {
-        decls.push_back(XmpNsDecl { "xmpBJ", kXmpNsXmpBJ });
-    }
-    if (existing_xmp_namespace_is_used(arena, es, options, kXmpNsXmpDM)) {
-        decls.push_back(XmpNsDecl { "xmpDM", kXmpNsXmpDM });
-    }
-    if (existing_xmp_namespace_is_used(arena, es, options, kXmpNsIptc4xmpExt)) {
-        decls.push_back(XmpNsDecl { "Iptc4xmpExt", kXmpNsIptc4xmpExt });
-    }
-    if (existing_xmp_namespace_is_used(arena, es, options, kXmpNsXmpTPg)) {
-        decls.push_back(XmpNsDecl { "xmpTPg", kXmpNsXmpTPg });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "stDim")) {
-        decls.push_back(XmpNsDecl { "stDim", kXmpNsStDim });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "stEvt")) {
-        decls.push_back(XmpNsDecl { "stEvt", kXmpNsStEvt });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "stFnt")) {
-        decls.push_back(XmpNsDecl { "stFnt", kXmpNsStFnt });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "stJob")) {
-        decls.push_back(XmpNsDecl { "stJob", kXmpNsStJob });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "stMfs")) {
-        decls.push_back(XmpNsDecl { "stMfs", kXmpNsStMfs });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "stRef")) {
-        decls.push_back(XmpNsDecl { "stRef", kXmpNsStRef });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "stVer")) {
-        decls.push_back(XmpNsDecl { "stVer", kXmpNsStVer });
-    }
-    if (existing_xmp_child_prefix_is_used(arena, es, options, "xmpG")) {
-        decls.push_back(XmpNsDecl { "xmpG", kXmpNsXmpG });
+    // Preserve the declaration order of existing portable packets.
+    for (std::string_view prefix :
+         { "plus", "dng", "xmpBJ", "xmpDM", "Iptc4xmpExt", "xmpTPg", "stDim",
+           "stEvt", "stFnt", "stJob", "stMfs", "stRef", "stVer", "xmpG" }) {
+        if (namespace_use.used(prefix)) {
+            for (const auto& decl : kKnownPortableNamespaces)
+                if (decl.prefix == prefix)
+                    decls.push_back(decl);
+        }
     }
     for (size_t i = 0; i < custom_decls.size(); ++i) {
         if (!ensure_portable_ns_decl(&decls, custom_decls[i].prefix,

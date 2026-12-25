@@ -839,22 +839,12 @@ scan_jpeg_impl(std::span<const std::byte> bytes,
                 block.data_size    = seg_payload_size - 29;
                 block.id           = marker;
                 sink_emit(&sink, block);
-            } else if (has_xmp_packet_hint(bytes, seg_payload_off,
-                                           seg_payload_size)) {
-                ContainerBlockRef block;
-                block.format       = ContainerFormat::Jpeg;
-                block.kind         = ContainerBlockKind::Xmp;
-                block.outer_offset = seg_total_off;
-                block.outer_size   = seg_total_size;
-                block.data_offset  = seg_payload_off;
-                block.data_size    = seg_payload_size;
-                block.id           = marker;
-                sink_emit(&sink, block);
             } else if (match_segment_payload(
                            bytes, seg_payload_off, seg_payload_size,
                            "http://ns.adobe.com/xmp/extension/\0", 35)) {
-                // Extended XMP:
-                // signature (35) + guid (32) + full_len (4) + offset (4) + data...
+                // Extended XMP starts with XML-like content often enough that
+                // its protocol signature must take precedence over the loose
+                // packet hint below.
                 if (seg_payload_size >= 35 + 32 + 8) {
                     const uint64_t guid_off = seg_payload_off + 35;
                     const uint64_t full_off = guid_off + 32;
@@ -875,11 +865,21 @@ scan_jpeg_impl(std::span<const std::byte> bytes,
                         block.logical_offset = part_off;
                         block.logical_size   = full_len;
                         block.group          = fnv1a_64(
-                            bytes.subspan(static_cast<size_t>(guid_off),
-                                                   32));  // stable per GUID.
+                            bytes.subspan(static_cast<size_t>(guid_off), 32));
                         sink_emit(&sink, block);
                     }
                 }
+            } else if (has_xmp_packet_hint(bytes, seg_payload_off,
+                                           seg_payload_size)) {
+                ContainerBlockRef block;
+                block.format       = ContainerFormat::Jpeg;
+                block.kind         = ContainerBlockKind::Xmp;
+                block.outer_offset = seg_total_off;
+                block.outer_size   = seg_total_size;
+                block.data_offset  = seg_payload_off;
+                block.data_size    = seg_payload_size;
+                block.id           = marker;
+                sink_emit(&sink, block);
             } else if (seg_payload_size >= 4
                        && match_segment_payload(bytes, seg_payload_off,
                                                 seg_payload_size, "QVCI", 4)) {
@@ -1320,16 +1320,6 @@ namespace {
                 block.data_size    = seg_payload_size - 29U;
                 block.id           = marker;
                 sink_emit(sink, block);
-            } else if (has_xmp_packet_hint(prefix, 0U, prefix.size())) {
-                ContainerBlockRef block;
-                block.format       = ContainerFormat::Jpeg;
-                block.kind         = ContainerBlockKind::Xmp;
-                block.outer_offset = seg_total_off;
-                block.outer_size   = seg_total_size;
-                block.data_offset  = seg_payload_off;
-                block.data_size    = seg_payload_size;
-                block.id           = marker;
-                sink_emit(sink, block);
             } else if (match(prefix, 0U, "http://ns.adobe.com/xmp/extension/\0",
                              35U)) {
                 if (seg_payload_size >= 75U && prefix.size() >= 75U) {
@@ -1353,6 +1343,16 @@ namespace {
                         sink_emit(sink, block);
                     }
                 }
+            } else if (has_xmp_packet_hint(prefix, 0U, prefix.size())) {
+                ContainerBlockRef block;
+                block.format       = ContainerFormat::Jpeg;
+                block.kind         = ContainerBlockKind::Xmp;
+                block.outer_offset = seg_total_off;
+                block.outer_size   = seg_total_size;
+                block.data_offset  = seg_payload_off;
+                block.data_size    = seg_payload_size;
+                block.id           = marker;
+                sink_emit(sink, block);
             } else if (seg_payload_size >= 4U
                        && match(prefix, 0U, "QVCI", 4U)) {
                 ContainerBlockRef block;

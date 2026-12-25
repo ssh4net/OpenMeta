@@ -162,6 +162,103 @@ TEST(XmpDecodeTest, CameraTextPreservesWhitespaceAcrossXmlFormsAndNamespaces)
     expect_xmp_text_value(store, "urn:unrelated", "LensModel", "trimmed");
 }
 
+TEST(XmpDecodeTest, AbbreviatedFieldsStayUnderTheirRecordAndArrayIndex)
+{
+    constexpr std::string_view packet
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:a='urn:studio' xmlns:b='urn:other' "
+          "xmlns:r='http://ns.adobe.com/xap/1.0/sType/ResourceRef#'>"
+          "<rdf:Description a:Name='root'>"
+          "<a:Group><rdf:Description a:Name='nested' b:Label=' A &amp; B '>"
+          "<a:Child>child</a:Child></rdf:Description></a:Group>"
+          "<a:List><rdf:Seq>"
+          "<rdf:li><a:Item a:Mime='jpeg' r:filePath='one'/></rdf:li>"
+          "<rdf:li><a:Item a:Mime='png'><a:Image b:Height='16'/>"
+          "</a:Item></rdf:li></rdf:Seq></a:List>"
+          "<a:Fields a:Empty='' a:Count='2'/>"
+          "<a:Scalar a:Qualifier='ignored'>text</a:Scalar>"
+          "<a:Uri rdf:resource='urn:value' a:Qualifier='ignored'/>"
+          "</rdf:Description></rdf:RDF>";
+    const auto bytes              = std::as_bytes(std::span(packet));
+    constexpr std::string_view ns = "urn:studio";
+    MetaStore store;
+    const auto result = decode_xmp_packet(bytes, store);
+    ASSERT_EQ(result.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(result.entries_decoded, 12U);
+    store.finalize();
+    expect_xmp_text_value(store, ns, "Name", "root");
+    expect_xmp_text_value(store, ns, "Group/Name", "nested");
+    expect_xmp_text_value(store, ns, "Group/nsu_75726e3a6f74686572:Label",
+                          "A & B");
+    expect_xmp_text_value(store, ns, "Group/Child", "child");
+    expect_xmp_text_value(store, ns, "List[1]/Item/Mime", "jpeg");
+    expect_xmp_text_value(store, ns, "List[1]/Item/stRef:filePath", "one");
+    expect_xmp_text_value(store, ns, "List[2]/Item/Mime", "png");
+    expect_xmp_text_value(store, ns,
+                          "List[2]/Item/Image/nsu_75726e3a6f74686572:Height",
+                          "16");
+    expect_xmp_text_value(store, ns, "Fields/Empty", "");
+    expect_xmp_text_value(store, ns, "Fields/Count", "2");
+    expect_xmp_text_value(store, ns, "Scalar", "text");
+    expect_xmp_text_value(store, ns, "Uri", "urn:value");
+    expect_xmp_missing(store, ns, "Fields");
+    expect_xmp_missing(store, ns, "List[1]/Item");
+    expect_xmp_missing(store, "urn:other", "Label");
+    expect_xmp_missing(store, ns, "Scalar/Qualifier");
+    const auto measured = measure_xmp_packet(bytes);
+    EXPECT_EQ(measured.status, result.status);
+    EXPECT_EQ(measured.entries_decoded, result.entries_decoded);
+    XmpDecodeOptions options;
+    options.decode_description_attributes = false;
+    MetaStore disabled;
+    const auto flat = decode_xmp_packet(bytes, disabled, EntryFlags::None,
+                                        options);
+    EXPECT_EQ(flat.status, XmpDecodeStatus::Ok);
+    disabled.finalize();
+    expect_xmp_missing(disabled, ns, "Group/Name");
+    expect_xmp_missing(disabled, ns, "List[1]/Item/Mime");
+    expect_xmp_text_value(disabled, ns, "Group/Child", "child");
+    expect_xmp_text_value(disabled, ns, "Uri", "urn:value");
+}
+
+TEST(XmpDecodeTest, AbbreviatedFieldsRespectDecodeBudgets)
+{
+    constexpr std::string_view packet
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:s='urn:s' xmlns:q='urn:other'><rdf:Description>"
+          "<s:Record q:Label='text' s:Count='123'/></rdf:Description></rdf:RDF>";
+    const auto bytes = std::as_bytes(std::span(packet));
+    for (int limit = 0; limit < 5; ++limit) {
+        SCOPED_TRACE(limit);
+        XmpDecodeOptions options;
+        switch (limit) {
+        case 0: options.limits.max_properties = 1U; break;
+        case 1: options.limits.max_path_bytes = 10U; break;
+        case 2: options.limits.max_namespace_bytes = 5U; break;
+        case 3: options.limits.max_total_value_bytes = 6U; break;
+        case 4: options.limits.max_arena_bytes = 7U; break;
+        }
+        MetaStore store;
+        const auto result   = decode_xmp_packet(bytes, store, EntryFlags::None,
+                                                options);
+        const auto measured = measure_xmp_packet(bytes, options);
+        EXPECT_EQ(result.status, XmpDecodeStatus::LimitExceeded);
+        EXPECT_EQ(measured.status, result.status);
+        EXPECT_EQ(measured.entries_decoded, result.entries_decoded);
+        EXPECT_LE(result.entries_decoded, 1U);
+    }
+    XmpDecodeOptions options;
+    options.limits.max_value_bytes = 3U;
+    MetaStore limited;
+    const auto truncated = decode_xmp_packet(bytes, limited, EntryFlags::None,
+                                             options);
+    EXPECT_EQ(truncated.status, XmpDecodeStatus::OutputTruncated);
+    limited.finalize();
+    expect_xmp_text_value(limited, "urn:s",
+                          "Record/nsu_75726e3a6f74686572:Label", "tex");
+    expect_xmp_text_value(limited, "urn:s", "Record/Count", "123");
+}
+
 TEST(XmpDecodeTest, RejectsOversizedNamespaceBeforeArenaAmplification)
 {
     const std::string ns(256U, 'n');

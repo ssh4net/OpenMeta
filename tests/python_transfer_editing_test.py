@@ -313,9 +313,85 @@ def test_backing_dng_identity(directory):
         target = output
 
 
+OTHER_URI = "urn:other"
+RDF = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+REF = "http://ns.adobe.com/xap/1.0/sType/ResourceRef#"
+MM = "http://ns.adobe.com/xap/1.0/mm/"
+MFS = "http://ns.adobe.com/xap/1.0/sType/ManifestItem#"
+
+
+def jpeg_with_xmp(packet):
+    body = b"http://ns.adobe.com/xap/1.0/\0" + packet
+    return b"\xff\xd8\xff\xe1" + struct.pack(">H", len(body) + 2) + body + b"\xff\xd9"
+
+
+def test_flat_namespaces():
+    def fields(doc):
+        return [(e.xmp_schema_ns, e.xmp_path) for e in doc if e.value() == b"retained"]
+
+    cases = [
+        (
+            '<s:Group rdf:parseType="Resource">'
+            "<ref:documentID>retained</ref:documentID></s:Group>"
+        ),
+        '<s:Group rdf:parseType="Resource"><b:Detail>retained</b:Detail></s:Group>',
+        (
+            '<s:Group rdf:parseType="Resource"><s:Values><rdf:Seq>'
+            "<rdf:li>retained</rdf:li></rdf:Seq></s:Values></s:Group>"
+        ),
+        (
+            '<s:Group><rdf:Seq><rdf:li rdf:parseType="Resource"><s:Names>'
+            '<rdf:Alt><rdf:li xml:lang="de">retained</rdf:li></rdf:Alt>'
+            "</s:Names></rdf:li></rdf:Seq></s:Group>"
+        ),
+        (
+            '<mm:Manifest><rdf:Bag><rdf:li rdf:parseType="Resource">'
+            '<m:reference rdf:parseType="Resource"><ref:filePath rdf:parseType="Resource">'
+            "<mm:Detail>retained</mm:Detail></ref:filePath></m:reference>"
+            "</rdf:li></rdf:Bag></mm:Manifest>"
+        ),
+        (
+            '<s:Group><rdf:Seq><rdf:li rdf:parseType="Resource">'
+            '<s:Child rdf:parseType="Resource"><ref:Leaf rdf:parseType="Resource">'
+            "<b:Detail>retained</b:Detail></ref:Leaf></s:Child></rdf:li></rdf:Seq></s:Group>"
+        ),
+        '<s:Group rdf:parseType="Resource"><d:Data>retained</d:Data></s:Group>',
+        '<mm:Group rdf:parseType="Resource"><e:Data>retained</e:Data></mm:Group>',
+    ]
+    for body in cases:
+        packet = (
+            f'<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="{RDF}" '
+            f'xmlns:s="{URI}" xmlns:b="{OTHER_URI}" xmlns:ref="{REF}" '
+            f'xmlns:mm="{MM}" xmlns:m="{MFS}" xmlns:e="http://cipa.jp/exif/1.0/" '
+            'xmlns:d="http://ns.adobe.com/dng/1.0/"><rdf:Description rdf:about="">'
+            f"{body}</rdf:Description></rdf:RDF></x:xmpmeta>"
+        ).encode()
+        original = om.read_bytes(jpeg_with_xmp(packet))
+        expect = fields(original)
+        assert len(expect) == 1
+        data, res = original.dump_xmp_portable(
+            include_existing_xmp=True,
+            existing_namespace_policy=CUSTOM,
+            preferred_prefixes={URI: "studio", OTHER_URI: "other"},
+        )
+        assert res.status == om.XmpDumpStatus.Ok
+        ET.fromstring(data)
+        assert data.count(b"retained") == 1 and b"stRef:stRef:" not in data
+        assert fields(om.read_bytes(jpeg_with_xmp(data))) == expect
+        if "<b:Detail>" in body:
+            assert b"<other:Detail>" in data
+        if "<e:Data>" in body:
+            standard, stats = original.dump_xmp_portable(include_existing_xmp=True)
+            assert stats.status == om.XmpDumpStatus.Ok
+            assert b"<exifEX:Data>" in standard
+            ET.fromstring(standard)
+
+
 if __name__ == "__main__":
     test_logical_fields()
     test_prefixes()
+    if "expat" in om.info_lines()[0]:
+        test_flat_namespaces()
     with tempfile.TemporaryDirectory() as folder:
         test_transfer(Path(folder))
         test_backing_dng_identity(Path(folder))

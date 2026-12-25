@@ -35,6 +35,9 @@ namespace openmeta {
 /// Stable metadata transfer contract version.
 inline constexpr uint32_t kMetadataTransferContractVersion = 1U;
 
+/// Maximum serialized portable XMP input for opt-in JPEG partitioning.
+inline constexpr uint32_t kMaxJpegExtendedXmpBytes = 64U * 1024U * 1024U;
+
 /// Version of the codec-facing typed adapter operation contract.
 inline constexpr uint32_t kPreparedTransferAdapterContractVersion = 1U;
 
@@ -1148,6 +1151,12 @@ struct PrepareTransferRequest final {
     /// Preferred names for eligible custom namespaces in portable XMP only.
     /// This never enables preservation of source properties by itself.
     std::vector<XmpNamespacePrefix> xmp_preferred_prefixes = {};
+    /// Zero keeps ordinary APP1 output and the existing overflow error.
+    /// A positive value enables Extended XMP for portable JPEG output and
+    /// caps the complete, unsplit XML packet at this many bytes, up to
+    /// kMaxJpegExtendedXmpBytes. An oversized packet fails preparation.
+    /// Sidecars keep the original, complete packet without a linkage key.
+    uint32_t jpeg_extended_xmp_max_bytes = 0U;
 };
 
 /// Result details for preparation.

@@ -2,6 +2,7 @@
 
 #include "openmeta/xmp_decode.h"
 
+#include "jpeg_xmp_read_internal.h"
 #include "xmp_structure_internal.h"
 
 #include <algorithm>
@@ -37,6 +38,8 @@ namespace {
         = "http://www.w3.org/XML/1998/namespace";
     static constexpr std::string_view kXmpMetaNs = "adobe:ns:meta/";
     static constexpr std::string_view kXmpNsXmp = "http://ns.adobe.com/xap/1.0/";
+    static constexpr std::string_view kXmpNsXmpNote
+        = "http://ns.adobe.com/xmp/note/";
     static constexpr std::string_view kXmpNsTiff
         = "http://ns.adobe.com/tiff/1.0/";
     static constexpr std::string_view kXmpNsExif
@@ -406,12 +409,21 @@ namespace {
         uint64_t hash = 0U;
     };
 
+    struct AbbreviatedField final {
+        std::string path;
+        std::string value;
+        bool truncated = false;
+    };
+
     struct Ctx final {
         MetaStore* store = nullptr;
         BlockId block    = kInvalidBlockId;
         EntryFlags flags = EntryFlags::None;
         XmpDecodeOptions options;
         XmpDecodeResult result;
+        detail::JpegXmpLink* jpeg_xmp_link = nullptr;
+        bool omit_jpeg_xmp_link          = false;
+        bool skip_xmp_toolkit            = false;
 
         XML_Parser parser = nullptr;
 
@@ -428,6 +440,7 @@ namespace {
         std::vector<OwnedStructureNamespace> structure_namespaces;
 
         std::vector<Frame> stack;
+        std::vector<AbbreviatedField> pending_fields;
     };
 
     static bool should_stop(const Ctx* ctx) noexcept
@@ -1133,6 +1146,32 @@ namespace {
         if (schema_ns.empty() || property_path.empty()) {
             return false;
         }
+        if (ctx->omit_jpeg_xmp_link && schema_ns == kXmpNsXmpNote
+            && property_path == "HasExtendedXMP") {
+            if (ctx->jpeg_xmp_link) {
+                detail::JpegXmpLink* link = ctx->jpeg_xmp_link;
+                if (link->present) {
+                    link->duplicate = true;
+                    link->valid = false;
+                } else {
+                    link->present = true;
+                    link->valid   = value.size() == link->guid.size();
+                    if (link->valid) {
+                        for (size_t i = 0U; i < value.size(); ++i) {
+                            const char c = value[i];
+                            if (!((c >= '0' && c <= '9')
+                                  || (c >= 'A' && c <= 'F')
+                                  || (c >= 'a' && c <= 'f'))) {
+                                link->valid = false;
+                                break;
+                            }
+                            link->guid[i] = c;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
         if (schema_ns.size() > ctx->options.limits.max_namespace_bytes) {
             stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
             return false;
@@ -1187,6 +1226,97 @@ namespace {
     }
 
 
+    // The path representation is identical for fields spelled as elements
+    // or abbreviated RDF/XML property attributes.
+    static bool append_property_name(Ctx* ctx, NameParts parts) noexcept
+    {
+        if (parts.uri == ctx->root_schema_ns || parts.uri.empty())
+            return path_append_segment(ctx, parts.local, true);
+        if (custom_structure_scope(ctx)
+            && !register_structure_namespace(ctx, parts.uri))
+            return false;
+        const auto prefix = portable_nested_prefix_for_xmp_ns(parts.uri);
+        if (prefix.empty()) {
+            std::string segment;
+            return assign_unknown_nested_segment(ctx, parts.uri, parts.local,
+                                                 &segment)
+                   && path_append_segment(ctx, segment, true);
+        }
+        return path_append_segment(ctx, prefix, true)
+               && path_append_segment(ctx, ":", false)
+               && path_append_segment(ctx, parts.local, false);
+    }
+
+    // Only the current opening tag can be pending. An ordinary text value or
+    // rdf:value child indicates qualifiers, not fields of a resource. Expat's
+    // attribute pointers expire at the end of this callback.
+    static void collect_abbreviated_fields(Ctx* ctx,
+                                           const XML_Char** atts) noexcept
+    {
+        const auto& limits = ctx->options.limits;
+        for (size_t i = 0; atts[i] && atts[i + 1U]; i += 2U) {
+            const auto name = split_name(atts[i]);
+            if (name.uri == kRdfNs
+                && (name.local == "resource" || name.local == "parseType"
+                    || name.local == "datatype"))
+                return;
+        }
+        const size_t base = ctx->path.size();
+        uint64_t bytes    = 0U;
+        uint64_t total    = ctx->total_value_bytes;
+        for (size_t i = 0; atts[i] && atts[i + 1U]; i += 2U) {
+            const auto name = split_name(atts[i]);
+            if (name.uri.empty() || name.local.empty() || name.uri == kRdfNs
+                || name.uri == kXmlNs || name.uri == kXmpMetaNs)
+                continue;
+            if (name.uri.size() > limits.max_namespace_bytes
+                || ctx->result.entries_decoded >= limits.max_properties
+                || ctx->pending_fields.size()
+                       >= limits.max_properties - ctx->result.entries_decoded) {
+                stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
+                return;
+            }
+            if (!append_property_name(ctx, name))
+                return;
+            auto value = property_text_value(ctx->root_schema_ns, ctx->path,
+                                             atts[i + 1U]);
+            const bool truncated = limits.max_value_bytes != 0U
+                                   && value.size() > limits.max_value_bytes;
+            if (truncated)
+                value = value.substr(0U, limits.max_value_bytes);
+            const uint64_t cost = static_cast<uint64_t>(ctx->path.size())
+                                  + static_cast<uint64_t>(value.size());
+            if (value.size() > UINT64_MAX - total
+                || (limits.max_total_value_bytes != 0U
+                    && total + value.size() > limits.max_total_value_bytes)
+                || cost > UINT64_MAX - bytes
+                || (limits.max_arena_bytes != 0U
+                    && bytes + cost > limits.max_arena_bytes)) {
+                stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
+                return;
+            }
+            bytes += cost;
+            total += value.size();
+            ctx->pending_fields.push_back(
+                { ctx->path, std::string(value), truncated });
+            ctx->path.resize(base);
+        }
+    }
+
+    static bool flush_abbreviated_fields(Ctx* ctx) noexcept
+    {
+        for (const auto& field : ctx->pending_fields) {
+            if (field.truncated)
+                merge_status(&ctx->result, XmpDecodeStatus::OutputTruncated);
+            if (!emit_property_text(ctx, ctx->root_schema_ns, field.path,
+                                    field.value))
+                return false;
+        }
+        ctx->pending_fields.clear();
+        return true;
+    }
+
+
     static void XMLCALL start_element(void* user_data, const XML_Char* name_c,
                                       const XML_Char** atts)
     {
@@ -1214,6 +1344,13 @@ namespace {
                                 || parts.local == "Alt");
         const bool is_li = is_rdf && (parts.local == "li");
 
+        if (!ctx->pending_fields.empty()) {
+            if (is_rdf && (parts.local == "value" || is_seq))
+                ctx->pending_fields.clear();
+            else if (!flush_abbreviated_fields(ctx))
+                return;
+        }
+
         if (ctx->description_depth > 0U && !ctx->path.empty()
             && custom_structure_scope(ctx) && is_rdf && !is_desc && !is_seq
             && !is_li) {
@@ -1238,7 +1375,8 @@ namespace {
         // ExifTool exposes the `x:xmptk` attribute on the `<x:xmpmeta>` root as
         // XMP-x:XMPToolkit. This is outside `rdf:RDF`, but is still useful
         // metadata, and some files contain only this attribute.
-        if (parts.uri == kXmpMetaNs && parts.local == "xmpmeta" && atts) {
+        if (!ctx->skip_xmp_toolkit && parts.uri == kXmpMetaNs
+            && parts.local == "xmpmeta" && atts) {
             for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
                 const std::string_view an(atts[i], std::strlen(atts[i]));
                 const NameParts ap = split_name(an);
@@ -1282,8 +1420,6 @@ namespace {
                 if (!mark_current_path_as_struct(ctx))
                     return;
             }
-            std::string qualified_seg;
-            std::string_view seg = parts.local;
             if (is_root) {
                 ctx->root_schema_is_custom = false;
                 if (ctx->options.preserve_custom_structures) {
@@ -1320,54 +1456,9 @@ namespace {
                     return;
                 }
                 ctx->root_schema_ns.assign(parts.uri.data(), parts.uri.size());
-            } else if (parts.uri != ctx->root_schema_ns) {
-                if (custom_structure_scope(ctx)
-                    && !register_structure_namespace(ctx, parts.uri)) {
-                    return;
-                }
-                std::string_view nested_prefix
-                    = portable_nested_prefix_for_xmp_ns(parts.uri);
-                if (nested_prefix.empty() && !parts.uri.empty()) {
-                    if (!assign_unknown_nested_segment(ctx, parts.uri,
-                                                       parts.local,
-                                                       &qualified_seg)) {
-                        return;
-                    }
-                    seg = qualified_seg;
-                }
-                if (!nested_prefix.empty()) {
-                    if (custom_structure_scope(ctx)) {
-                        const uint64_t prefix_bytes
-                            = static_cast<uint64_t>(nested_prefix.size()) + 1U;
-                        const uint64_t path_bytes
-                            = static_cast<uint64_t>(ctx->path.size())
-                              + (ctx->path.empty() ? 0U : 1U);
-                        const uint64_t local_bytes = static_cast<uint64_t>(
-                            parts.local.size());
-                        const uint32_t max_path = custom_structure_path_limit(
-                            ctx);
-                        if (prefix_bytes > UINT64_MAX - path_bytes
-                            || local_bytes
-                                   > UINT64_MAX - path_bytes - prefix_bytes
-                            || path_bytes + prefix_bytes + local_bytes
-                                   > max_path) {
-                            stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
-                            return;
-                        }
-                    }
-                    qualified_seg.reserve(nested_prefix.size() + 1U
-                                          + parts.local.size());
-                    qualified_seg.assign(nested_prefix.data(),
-                                         nested_prefix.size());
-                    qualified_seg.push_back(':');
-                    qualified_seg.append(parts.local.data(),
-                                         parts.local.size());
-                    seg = qualified_seg;
-                }
             }
-            if (!path_append_segment(ctx, seg, true)) {
+            if (!append_property_name(ctx, parts))
                 return;
-            }
             frame.contributed_to_path = true;
             frame.path_len_after      = static_cast<uint32_t>(ctx->path.size());
 
@@ -1471,10 +1562,21 @@ namespace {
             }
         }
 
+        // Explicit custom structure mode validates its own declaration
+        // grammar and rejects unsupported qualifiers before this point.
+        if (ctx->description_depth > 0U && !ctx->path.empty()
+            && ctx->options.decode_description_attributes && atts && atts[0]
+            && !custom_structure_scope(ctx)
+            && (frame.is_description || frame.is_nonrdf || frame.is_li)) {
+            collect_abbreviated_fields(ctx, atts);
+            if (should_stop(ctx))
+                return;
+        }
+
         ctx->stack.push_back(std::move(frame));
 
         // Decode attributes on rdf:Description as top-level properties.
-        if (ctx->description_depth > 0 && is_desc
+        if (ctx->description_depth > 0 && is_desc && ctx->path.empty()
             && ctx->options.decode_description_attributes && atts) {
             for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
                 const std::string_view an(atts[i], std::strlen(atts[i]));
@@ -1512,6 +1614,12 @@ namespace {
             return;
         }
 
+        if (!ctx->pending_fields.empty()) {
+            if (!flush_abbreviated_fields(ctx))
+                return;
+            // A record containing only attributes is not an empty scalar.
+            ctx->stack.back().had_child_element = true;
+        }
         Frame frame = std::move(ctx->stack.back());
         ctx->stack.pop_back();
 
@@ -1588,6 +1696,8 @@ namespace {
             return;
         }
         const std::string_view chunk(s, static_cast<size_t>(len));
+        if (!ctx->pending_fields.empty() && !xml_whitespace_only(chunk))
+            ctx->pending_fields.clear();
         if (frame_is_custom_structure(ctx, frame)) {
             if (!xml_whitespace_only(chunk)) {
                 frame.nonwhite_text = true;
@@ -1666,9 +1776,12 @@ namespace {
 
 }  // namespace
 
-XmpDecodeResult
-decode_xmp_packet(std::span<const std::byte> xmp_bytes, MetaStore& store,
-                  EntryFlags flags, const XmpDecodeOptions& options) noexcept
+static XmpDecodeResult
+decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
+                       EntryFlags flags, const XmpDecodeOptions& options,
+                       detail::JpegXmpLink* jpeg_xmp_link,
+                       bool omit_jpeg_xmp_link,
+                       bool skip_xmp_toolkit) noexcept
 {
     XmpDecodeResult result;
 
@@ -1701,6 +1814,9 @@ decode_xmp_packet(std::span<const std::byte> xmp_bytes, MetaStore& store,
     }
     ctx.flags                   = flags;
     ctx.options                 = options;
+    ctx.jpeg_xmp_link           = jpeg_xmp_link;
+    ctx.omit_jpeg_xmp_link      = omit_jpeg_xmp_link;
+    ctx.skip_xmp_toolkit        = skip_xmp_toolkit;
     ctx.result.status           = XmpDecodeStatus::Ok;
     ctx.result.entries_decoded  = 0;
     const uint32_t path_reserve = options.preserve_custom_structures
@@ -1790,10 +1906,129 @@ decode_xmp_packet(std::span<const std::byte> xmp_bytes, MetaStore& store,
     (void)store;
     (void)flags;
     (void)options;
+    (void)jpeg_xmp_link;
+    (void)omit_jpeg_xmp_link;
+    (void)skip_xmp_toolkit;
     result.status = XmpDecodeStatus::Unsupported;
     return result;
 #endif
 }
+
+
+XmpDecodeResult
+decode_xmp_packet(std::span<const std::byte> xmp_bytes, MetaStore& store,
+                  EntryFlags flags, const XmpDecodeOptions& options) noexcept
+{
+    return decode_xmp_packet_impl(xmp_bytes, store, flags, options, nullptr,
+                                  false, false);
+}
+
+
+namespace detail {
+
+static XmpDecodeResult
+jpeg_xmp_extension_failure(const XmpDecodeResult& decoded,
+                           XmpDecodeStatus status) noexcept
+{
+    XmpDecodeResult result = decoded;
+    result.status          = status;
+    result.entries_decoded = 0U;
+    return result;
+}
+
+XmpDecodeResult
+decode_jpeg_xmp_main_packet(std::span<const std::byte> packet, MetaStore& store,
+                            EntryFlags flags, const XmpDecodeOptions& options,
+                            JpegXmpLink* link) noexcept
+{
+    if (link) {
+        *link = JpegXmpLink {};
+    }
+    return decode_xmp_packet_impl(packet, store, flags, options, link, true,
+                                  false);
+}
+
+
+XmpDecodeResult
+decode_jpeg_xmp_extension_packet(std::span<const std::byte> packet,
+                                 MetaStore& store, EntryFlags flags,
+                                 const XmpDecodeOptions& options) noexcept
+{
+    MetaStore decoded_store;
+    const XmpDecodeResult decoded = decode_xmp_packet_impl(
+        packet, decoded_store, flags, options, nullptr, true, true);
+    if (decoded.status != XmpDecodeStatus::Ok) {
+        return jpeg_xmp_extension_failure(decoded, decoded.status);
+    }
+    if (decoded_store.entries().empty()) {
+        return decoded;
+    }
+    if (store.is_finalized()) {
+        return jpeg_xmp_extension_failure(decoded,
+                                          XmpDecodeStatus::LimitExceeded);
+    }
+
+    const size_t entry_count = decoded_store.entries().size();
+    for (const Entry& entry : decoded_store.entries()) {
+        if (entry.key.kind != MetaKeyKind::XmpProperty) {
+            return jpeg_xmp_extension_failure(decoded,
+                                              XmpDecodeStatus::Malformed);
+        }
+    }
+    const size_t arena_bytes = decoded_store.arena().bytes().size();
+    const size_t target_entries = store.entries().size();
+    const uint32_t target_blocks = store.block_count();
+    const size_t target_arena_bytes = store.arena().bytes().size();
+    if (entry_count > static_cast<size_t>(UINT32_MAX) - target_entries
+        || target_blocks == UINT32_MAX
+        || arena_bytes > static_cast<size_t>(UINT32_MAX) - target_arena_bytes) {
+        return jpeg_xmp_extension_failure(decoded,
+                                          XmpDecodeStatus::LimitExceeded);
+    }
+
+    const uint32_t entry_capacity
+        = static_cast<uint32_t>(target_entries + entry_count);
+    const uint32_t block_capacity = target_blocks + 1U;
+    store.reserve(block_capacity, entry_capacity,
+                  target_arena_bytes + arena_bytes);
+    if (store.resource_limit_exceeded()) {
+        return jpeg_xmp_extension_failure(decoded,
+                                          XmpDecodeStatus::LimitExceeded);
+    }
+
+    const BlockId block = store.add_block(BlockInfo {});
+    if (block == kInvalidBlockId) {
+        return jpeg_xmp_extension_failure(decoded,
+                                          XmpDecodeStatus::LimitExceeded);
+    }
+    const ByteSpan copied_arena
+        = store.arena().append(decoded_store.arena().bytes());
+    if (copied_arena.size != arena_bytes) {
+        return jpeg_xmp_extension_failure(decoded,
+                                          XmpDecodeStatus::LimitExceeded);
+    }
+
+    for (const Entry& source_entry : decoded_store.entries()) {
+        Entry entry = source_entry;
+        entry.origin.block = block;
+        entry.key.data.xmp_property.schema_ns.offset
+            += copied_arena.offset;
+        entry.key.data.xmp_property.property_path.offset
+            += copied_arena.offset;
+        if (entry.value.kind == MetaValueKind::Array
+            || entry.value.kind == MetaValueKind::Bytes
+            || entry.value.kind == MetaValueKind::Text) {
+            entry.value.data.span.offset += copied_arena.offset;
+        }
+        if (store.add_entry(entry) == kInvalidEntryId) {
+            return jpeg_xmp_extension_failure(decoded,
+                                              XmpDecodeStatus::LimitExceeded);
+        }
+    }
+    return decoded;
+}
+
+}  // namespace detail
 
 XmpDecodeResult
 measure_xmp_packet(std::span<const std::byte> xmp_bytes,

@@ -87,6 +87,18 @@ set(_protected_png_output "${WORK_DIR}/protected_raster_output.png")
 set(_protected_webp_output "${WORK_DIR}/protected_raster_output.webp")
 file(MAKE_DIRECTORY "${_dump_dir}")
 
+execute_process(
+  COMMAND "${_openmeta_test_python}"
+    "${CMAKE_CURRENT_LIST_DIR}/cli_jpeg_extended_xmp_test.py" "${METATRANSFER_BIN}"
+  RESULT_VARIABLE _rv_jpeg_xmp
+  OUTPUT_VARIABLE _out_jpeg_xmp
+  ERROR_VARIABLE _err_jpeg_xmp
+)
+if(NOT _rv_jpeg_xmp EQUAL 0)
+  message(FATAL_ERROR
+    "JPEG Extended XMP checks failed (${_rv_jpeg_xmp})\n${_out_jpeg_xmp}\n${_err_jpeg_xmp}")
+endif()
+
 #Minimal JPEG with APP1 Exif payload:
 #SOI + APP1(Exif + tiny TIFF IFD0 with DateTime ASCII tag) + EOI.
 execute_process(

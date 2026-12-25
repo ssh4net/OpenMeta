@@ -3,6 +3,7 @@
 #include "bmff_fields_decode_internal.h"
 #include "bmff_raster_codec_internal.h"
 #include "bmp_edit_internal.h"
+#include "container_edit_scan_internal.h"
 #include "crt_file_compat.h"
 #include "exr_capture_transfer_internal.h"
 #include "gps_edit_internal.h"
@@ -20,6 +21,8 @@
 #include "iptc_iim_serialize_internal.h"
 #include "jp2_metadata_internal.h"
 #include "jpeg_photoshop_irb.h"
+#include "jpeg_xmp_read_internal.h"
+#include "jpeg_xmp_split_internal.h"
 #include "jxl_raster_internal.h"
 #include "metadata_patch_internal.h"
 #include "openmeta/console_format.h"
@@ -1352,10 +1355,16 @@ namespace {
         std::vector<std::byte> photoshop_residual;
     };
 
+    struct JpegXmpRange final {
+        size_t offset;
+        size_t size;
+    };
+
     struct JpegScanResult final {
         TransferStatus status = TransferStatus::Ok;
         size_t scan_end       = 0;
         std::vector<ExistingJpegSegment> leading_segments;
+        std::vector<JpegXmpRange> later_xmp;
         std::string message;
     };
 
@@ -1390,6 +1399,13 @@ namespace {
         return true;
     }
 
+    static bool is_jpeg_xmp_payload(std::span<const std::byte> payload) noexcept
+    {
+        return has_prefix(payload, "http://ns.adobe.com/xap/1.0/\0", 29U)
+               || has_prefix(payload, "http://ns.adobe.com/xmp/extension/\0",
+                             35U);
+    }
+
     static std::string
     detect_existing_jpeg_route(uint8_t marker,
                                std::span<const std::byte> payload,
@@ -1400,9 +1416,7 @@ namespace {
         if (marker == 0xE1U && has_prefix(payload, "Exif\0\0", 6U)) {
             known = true;
             route = "jpeg:app1-exif";
-        } else if (marker == 0xE1U
-                   && has_prefix(payload, "http://ns.adobe.com/xap/1.0/\0",
-                                 29U)) {
+        } else if (marker == 0xE1U && is_jpeg_xmp_payload(payload)) {
             known = true;
             route = "jpeg:app1-xmp";
         } else if (marker == 0xEBU && has_prefix(payload, "JP\0\0", 4U)
@@ -1433,8 +1447,80 @@ namespace {
         return route;
     }
 
+    // Extended chunks can be separated by quantization tables or scans.
+    // Only a real APP1 marker can select a range for removal. Leave thumbnail
+    // data, unrelated APP1 segments and entropy-coded bytes alone.
+    static void scan_later_jpeg_xmp(std::span<const std::byte> input,
+                                    JpegScanResult* scan) noexcept
+    {
+        const auto tail = input.subspan(scan->scan_end);
+        const std::string_view text(reinterpret_cast<const char*>(tail.data()),
+                                    tail.size());
+        // A URI in image data or an unrelated vendor field does not
+        // require a second marker walk. Look for a possible APP1 envelope
+        // first, then let the JPEG scanner validate its physical location.
+        size_t candidate = 4U;
+        for (;;) {
+            candidate = text.find("http://ns.adobe.com/x", candidate);
+            if (candidate == std::string_view::npos)
+                return;
+            if (text[candidate - 4U] == '\xFF' && text[candidate - 3U] == '\xE1'
+                && is_jpeg_xmp_payload(tail.subspan(candidate)))
+                break;
+            ++candidate;
+        }
+
+        std::array<ContainerBlockRef, 32> local {};
+        std::vector<ContainerBlockRef> expanded;
+        std::span<ContainerBlockRef> blocks = local;
+        auto result = detail::scan_editable_metadata(ContainerFormat::Jpeg,
+                                                     input, blocks);
+        if (result.status == ScanStatus::OutputTruncated
+            && result.needed <= 4096U) {
+            expanded.resize(result.needed);
+            blocks = expanded;
+            result = detail::scan_editable_metadata(ContainerFormat::Jpeg,
+                                                    input, blocks);
+        }
+        if (result.status != ScanStatus::Ok) {
+            scan->status = result.status == ScanStatus::OutputTruncated
+                               ? TransferStatus::LimitExceeded
+                               : TransferStatus::Malformed;
+            scan->message
+                = "could not bound JPEG XMP markers after leading metadata";
+            return;
+        }
+        for (const auto& b : blocks.first(result.written)) {
+            if (b.outer_offset < scan->scan_end || b.id != 0xFFE1U
+                || (b.kind != ContainerBlockKind::Xmp
+                    && b.kind != ContainerBlockKind::XmpExtended))
+                continue;
+            const size_t start = static_cast<size_t>(b.outer_offset);
+            const size_t size  = static_cast<size_t>(b.outer_size);
+            if (size >= 4U
+                && is_jpeg_xmp_payload(input.subspan(start + 4U, size - 4U)))
+                scan->later_xmp.push_back({ start, size });
+        }
+    }
+
+    // Reuse precisely the same kept ranges for vector, package and binding.
+    template<class Append>
+    static void append_jpeg_tail(const JpegScanResult& scan, size_t input_size,
+                                 Append append)
+    {
+        size_t cursor = scan.scan_end;
+        for (const auto& range : scan.later_xmp) {
+            if (cursor < range.offset)
+                append(cursor, range.offset - cursor);
+            cursor = range.offset + range.size;
+        }
+        if (cursor < input_size)
+            append(cursor, input_size - cursor);
+    }
+
     static JpegScanResult
-    scan_leading_jpeg_segments(std::span<const std::byte> input) noexcept
+    scan_leading_jpeg_segments(std::span<const std::byte> input,
+                               bool manage_xmp = false) noexcept
     {
         JpegScanResult out;
         if (input.size() < 2U) {
@@ -1503,6 +1589,8 @@ namespace {
         }
         out.scan_end = pos;
         out.status   = TransferStatus::Ok;
+        if (manage_xmp)
+            scan_later_jpeg_xmp(input, &out);
         return out;
     }
 
@@ -1764,13 +1852,14 @@ namespace {
         plan.leading_scan_end   = scan.scan_end;
         plan.strip_existing_xmp = options.strip_existing_xmp;
         if (desired.size() > UINT32_MAX
-            || scan.leading_segments.size() > UINT32_MAX) {
+            || scan.leading_segments.size()
+                   > UINT32_MAX - scan.later_xmp.size()) {
             plan.status  = TransferStatus::LimitExceeded;
             plan.message = "jpeg segment count exceeds limit";
             return plan;
         }
         plan.emitted_segments   = static_cast<uint32_t>(desired.size());
-        bool in_place_possible  = true;
+        bool in_place_possible  = scan.later_xmp.empty();
         uint32_t in_place_count = 0;
         uint64_t replaced_bytes = 0;
         for (size_t i = 0; i < desired.size(); ++i) {
@@ -1806,16 +1895,22 @@ namespace {
         }
         size_t desired_iptc  = 0U;
         size_t existing_iptc = 0U;
+        size_t desired_xmp   = 0U;
+        size_t existing_xmp  = 0U;
         for (const PlannedJpegSegment& segment : desired) {
             desired_iptc += segment.route == "jpeg:app13-iptc" ? 1U : 0U;
+            desired_xmp += segment.route == "jpeg:app1-xmp" ? 1U : 0U;
         }
         for (const ExistingJpegSegment& segment : scan.leading_segments) {
+            existing_xmp += segment.route == "jpeg:app1-xmp" ? 1U : 0U;
             existing_iptc += segment.route == "jpeg:app13-iptc"
                                      && !segment.preserve_photoshop
                                  ? 1U
                                  : 0U;
         }
-        if (desired_iptc != 0U && desired_iptc != existing_iptc) {
+        // A same-size main packet can still leave obsolete extension chunks.
+        if ((desired_xmp && desired_xmp != existing_xmp)
+            || (desired_iptc && desired_iptc != existing_iptc)) {
             in_place_possible = false;
         }
         plan.in_place_possible = in_place_possible;
@@ -1860,7 +1955,7 @@ namespace {
             return plan;
         }
 
-        const bool replace_xmp = route_in_desired("jpeg:app1-xmp", desired);
+        const bool replace_xmp          = desired_xmp != 0U;
         uint32_t residual_segments      = 0U;
         uint64_t residual_bytes         = 0U;
         uint32_t replaced_segments      = 0;
@@ -1889,6 +1984,12 @@ namespace {
             }
         }
 
+        for (const auto& range : scan.later_xmp) {
+            ++replaced_segments;
+            if (replace_xmp)
+                ++plan.replaced_xmp_carriers;
+            replaced_bytes += range.size;
+        }
         uint64_t added_bytes = residual_bytes;
         for (size_t i = 0; i < desired.size(); ++i) {
             added_bytes += static_cast<uint64_t>(4U
@@ -2131,7 +2232,8 @@ namespace {
             desired_ops.push_back(op);
         }
 
-        JpegScanResult scan = scan_leading_jpeg_segments(input_jpeg);
+        JpegScanResult scan = scan_leading_jpeg_segments(
+            input_jpeg, route_in_desired("jpeg:app1-xmp", desired));
         if (scan.status != TransferStatus::Ok) {
             if (failure_status) {
                 *failure_status = scan.status;
@@ -2224,9 +2326,11 @@ namespace {
             }
             return false;
         }
-        append_c2pa_rewrite_source_chunk(
-            rewrite, static_cast<uint64_t>(scan.scan_end),
-            static_cast<uint64_t>(input_jpeg.size() - scan.scan_end));
+        append_jpeg_tail(scan, input_jpeg.size(),
+                         [&](size_t start, size_t size) {
+                             append_c2pa_rewrite_source_chunk(rewrite, start,
+                                                              size);
+                         });
         if (failure_status) {
             *failure_status = TransferStatus::Ok;
         }
@@ -17061,17 +17165,24 @@ has_dirty_tiff_native_edit(const MetaStore& store) noexcept
 // below may need an effective request with different policies. Reject an
 // invalid or excessive map before copying that request or loading a file.
 static bool
-validate_transfer_prefixes(const PrepareTransferRequest& request,
-                           PrepareTransferResult* result) noexcept
+validate_transfer_xmp_options(const PrepareTransferRequest& request,
+                              PrepareTransferResult* result) noexcept
 {
-    if (request.xmp_preferred_prefixes.empty())
-        return true;
-    const char* error = request.include_xmp_app1 && request.xmp_portable
-                                && transfer_target_supports_xmp_blocks(
-                                    request.target_format)
-                            ? detail::validate_xmp_namespace_prefixes(
-                                  request.xmp_preferred_prefixes)
-                            : "custom XMP prefixes require portable XMP output";
+    const char* error = nullptr;
+    if (request.jpeg_extended_xmp_max_bytes > kMaxJpegExtendedXmpBytes) {
+        error = "JPEG XMP limit exceeds 64 MiB";
+    } else if (request.jpeg_extended_xmp_max_bytes != 0U
+               && (request.target_format != TransferTargetFormat::Jpeg
+                   || !request.include_xmp_app1 || !request.xmp_portable)) {
+        error = "Extended XMP requires portable JPEG XMP output";
+    } else if (!request.xmp_preferred_prefixes.empty()) {
+        error = request.include_xmp_app1 && request.xmp_portable
+                        && transfer_target_supports_xmp_blocks(
+                            request.target_format)
+                    ? detail::validate_xmp_namespace_prefixes(
+                          request.xmp_preferred_prefixes)
+                    : "custom XMP prefixes require portable XMP output";
+    }
     if (!error)
         return true;
     result->status  = TransferStatus::InvalidArgument;
@@ -17079,6 +17190,73 @@ validate_transfer_prefixes(const PrepareTransferRequest& request,
     result->errors  = 1U;
     result->message = error;
     return false;
+}
+
+static bool
+has_jpeg_xmp_link(const MetaStore& store) noexcept
+{
+    for (const Entry& entry : store.entries()) {
+        if (entry.key.kind != MetaKeyKind::XmpProperty
+            || any(entry.flags, EntryFlags::Deleted))
+            continue;
+        const auto& prop = entry.key.data.xmp_property;
+        if (arena_string(store.arena(), prop.schema_ns)
+                == "http://ns.adobe.com/xmp/note/"
+            && arena_string(store.arena(), prop.property_path)
+                   == "HasExtendedXMP")
+            return true;
+    }
+    return false;
+}
+
+// XMP Part 3, 1.1.3.1. Each prepared payload is an entire APP1 body.
+// All pieces use the existing XMP route and follow the main packet in order.
+static constexpr size_t kStandardJpegXmpBytes = 65502U;
+
+static const char*
+append_extended_jpeg_xmp(std::span<const std::byte> packet,
+                         PreparedTransferBundle* bundle) noexcept
+{
+    detail::JpegXmpPartition parts;
+    if (const char* error = detail::partition_jpeg_xmp(packet, &parts))
+        return error;
+    if (parts.standard.empty() || parts.standard.size() > kStandardJpegXmpBytes
+        || parts.extended.empty()
+        || parts.extended.size() > kMaxJpegExtendedXmpBytes)
+        return "invalid JPEG XMP partition size";
+
+    constexpr char signature[] = "http://ns.adobe.com/xmp/extension/";
+    constexpr size_t overhead  = sizeof(signature) + 32U + 4U + 4U;
+    constexpr size_t capacity  = kMaxJpegSegmentPayload - overhead;
+    static_assert(capacity == 65458U);
+    const auto append_block = [bundle]() -> std::vector<std::byte>& {
+        PreparedTransferBlock& b = bundle->blocks.emplace_back();
+        b.kind                   = TransferBlockKind::Xmp;
+        b.order                  = 110U;
+        b.route                  = "jpeg:app1-xmp";
+        return b.payload;
+    };
+    auto& main = append_block();
+    main.reserve(29U + parts.standard.size());
+    append_ascii_bytes(&main, "http://ns.adobe.com/xap/1.0/");
+    main.push_back(std::byte { 0 });
+    main.insert(main.end(), parts.standard.begin(), parts.standard.end());
+
+    const std::span<const std::byte> extended(parts.extended);
+    for (size_t offset = 0; offset < extended.size();) {
+        const auto chunk
+            = extended.subspan(offset,
+                               std::min(capacity, extended.size() - offset));
+        auto& payload = append_block();
+        payload.reserve(overhead + chunk.size());
+        append_ascii_bytes(&payload, { signature, sizeof(signature) });
+        append_ascii_bytes(&payload, { parts.guid.data(), parts.guid.size() });
+        append_u32be(&payload, static_cast<uint32_t>(extended.size()));
+        append_u32be(&payload, static_cast<uint32_t>(offset));
+        payload.insert(payload.end(), chunk.begin(), chunk.end());
+        offset += chunk.size();
+    }
+    return nullptr;
 }
 
 static PrepareTransferResult
@@ -18133,6 +18311,17 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         std::vector<std::byte> xmp_packet;
         xmp_req.portable_profile = request.xmp_portable_profile;
         xmp_req.portable_preferred_prefixes = request.xmp_preferred_prefixes;
+        const uint32_t jpeg_limit       = request.jpeg_extended_xmp_max_bytes;
+        xmp_req.limits.max_output_bytes = jpeg_limit;
+        if (jpeg_limit && request.xmp_include_existing
+            && has_jpeg_xmp_link(prepared_store)) {
+            r.status    = TransferStatus::InvalidArgument;
+            r.code      = PrepareTransferCode::XmpPackFailed;
+            r.errors    = 1U;
+            r.message   = "HasExtendedXMP is reserved for JPEG packet linkage";
+            *out_bundle = {};
+            return r;
+        }
         if (tracking && request.xmp_portable)
             trace.portable.resize(prepared_store.entries().size());
         const XmpDumpResult xr
@@ -18147,8 +18336,23 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 r.warnings += 1U;
                 append_message(&r.message, "xmp/text_sanitized");
             }
-            bundle.generated_xmp_sidecar = xmp_packet;
-            if (!portable_image) {
+            const bool partition = jpeg_limit
+                                   && xmp_packet.size() > kStandardJpegXmpBytes;
+            if (partition) {
+                if (const char* error = append_extended_jpeg_xmp(xmp_packet,
+                                                                 &bundle)) {
+                    r.status    = TransferStatus::Unsupported;
+                    r.code      = PrepareTransferCode::XmpPackFailed;
+                    r.errors    = 1U;
+                    r.message   = error;
+                    *out_bundle = {};
+                    return r;
+                }
+                bundle.generated_xmp_sidecar = std::move(xmp_packet);
+            } else {
+                bundle.generated_xmp_sidecar = xmp_packet;
+            }
+            if (!portable_image && !partition) {
                 PreparedTransferBlock b;
                 b.kind  = TransferBlockKind::Xmp;
                 b.order = 110U;
@@ -18188,6 +18392,18 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 }
                 bundle.blocks.push_back(std::move(b));
             }
+        } else if (jpeg_limit && xr.status != XmpDumpStatus::Ok) {
+            const bool limited = xr.status == XmpDumpStatus::LimitExceeded
+                                 || xr.status == XmpDumpStatus::OutputTruncated;
+            r.status = limited ? TransferStatus::LimitExceeded
+                               : TransferStatus::Unsupported;
+            r.code   = PrepareTransferCode::XmpPackFailed;
+            r.errors = 1U;
+            r.message
+                = limited ? "portable JPEG XMP exceeds the requested byte limit"
+                          : "could not serialize portable JPEG XMP";
+            *out_bundle = {};
+            return r;
         } else if (xr.status != XmpDumpStatus::Ok) {
             PreparedTransferPolicyDecision* exif_xmp_decision
                 = find_policy_decision(&bundle,
@@ -18866,7 +19082,7 @@ prepare_metadata_for_target(const MetaStore& store,
 {
     const TransferPrepareCapabilities caps {};
     PrepareTransferResult validation;
-    if (out_bundle && !validate_transfer_prefixes(request, &validation)) {
+    if (out_bundle && !validate_transfer_xmp_options(request, &validation)) {
         *out_bundle = {};
         return validation;
     }
@@ -19160,7 +19376,7 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
         return prepare_metadata_for_target_impl(snapshot.store, request, {},
                                                 nullptr);
     PrepareTransferResult validation;
-    if (!validate_transfer_prefixes(request, &validation)) {
+    if (!validate_transfer_xmp_options(request, &validation)) {
         *out_bundle = {};
         return validation;
     }
@@ -21809,21 +22025,8 @@ namespace {
         payload_scratch.read_window    = scratch.read_window;
         payload_scratch.compressed     = scratch.compressed_payload;
         payload_scratch.window_options = scratch.window_options;
-        for (uint32_t i = 0U; i < blocks.size(); ++i) {
-            const ContainerBlockRef& block = blocks[i];
-            if (block.part_count > 1U && block.part_index != 0U) {
-                continue;
-            }
-            if (block.format == ContainerFormat::Raf
-                && block.kind == ContainerBlockKind::Exif && block.id == 0U) {
-                if (!decode_snapshot_source_tiff_block(source, block, scratch,
-                                                       decode_options,
-                                                       read_limits,
-                                                       &ifd_write_pos, out)) {
-                    return false;
-                }
-                continue;
-            }
+        const auto read_payload        = [&](uint32_t i,
+                                      std::span<const std::byte>* bytes) {
             if (!require_random_access_budget(read_limits, &out->input)) {
                 out->status = TransferStatus::LimitExceeded;
                 out->code
@@ -21862,8 +22065,65 @@ namespace {
                                       DecodeFailed;
                 return false;
             }
-            const std::span<const std::byte> bytes = scratch.payload.first(
+            *bytes = scratch.payload.first(
                 static_cast<size_t>(payload.payload.written));
+            return true;
+        };
+        detail::JpegXmpLink link;
+        for (uint32_t i = 0U; i < blocks.size(); ++i) {
+            const ContainerBlockRef& block = blocks[i];
+            if (block.part_count > 1U && block.part_index != 0U) {
+                continue;
+            }
+            if (block.format == ContainerFormat::Raf
+                && block.kind == ContainerBlockKind::Exif && block.id == 0U) {
+                if (!decode_snapshot_source_tiff_block(source, block, scratch,
+                                                       decode_options,
+                                                       read_limits,
+                                                       &ifd_write_pos, out)) {
+                    return false;
+                }
+                continue;
+            }
+            // Extension segments may precede the main packet. Only fetch a
+            // complete group after its main packet has supplied the link.
+            if (block.kind == ContainerBlockKind::XmpExtended)
+                continue;
+            std::span<const std::byte> bytes;
+            if (!read_payload(i, &bytes))
+                return false;
+            if (block.format == ContainerFormat::Jpeg
+                && block.kind == ContainerBlockKind::Xmp) {
+                detail::JpegXmpLink current;
+                const XmpDecodeResult decoded
+                    = detail::decode_jpeg_xmp_main_packet(bytes,
+                                                          out->snapshot.store,
+                                                          EntryFlags::None,
+                                                          decode_options.xmp,
+                                                          &current);
+                merge_xmp_decode_result(&out->read.xmp, decoded);
+                if (current.present) {
+                    if (link.present)
+                        link.duplicate = true;
+                    else
+                        link = current;
+                    if (decoded.status != XmpDecodeStatus::Ok)
+                        link.valid = false;
+                }
+                if (decode_options.xmp.preserve_custom_structures
+                    && decoded.status != XmpDecodeStatus::Ok) {
+                    out->status
+                        = decoded.status == XmpDecodeStatus::LimitExceeded
+                                  || decoded.status
+                                         == XmpDecodeStatus::OutputTruncated
+                              ? TransferStatus::LimitExceeded
+                              : TransferStatus::Malformed;
+                    out->code
+                        = ReadTransferSourceSnapshotRandomAccessCode::DecodeFailed;
+                    return false;
+                }
+                continue;
+            }
             std::span<const std::byte> outer_prefix;
             if (block.kind == ContainerBlockKind::Text) {
                 if (block.data_offset < block.outer_offset) {
@@ -21952,6 +22212,82 @@ namespace {
                                           entry_start))
                                 : exif_internal::CanonAfInfo2ModelClass::Unknown;
             }
+        }
+
+        if (link.present) {
+            const auto link_failure = [&](XmpDecodeStatus status) {
+                out->read.xmp.status = status;
+                out->status          = status == XmpDecodeStatus::LimitExceeded
+                                      || status
+                                             == XmpDecodeStatus::OutputTruncated
+                                           ? TransferStatus::LimitExceeded
+                                           : TransferStatus::Malformed;
+                out->code
+                    = ReadTransferSourceSnapshotRandomAccessCode::DecodeFailed;
+                return false;
+            };
+            if (!link.valid || link.duplicate)
+                return link_failure(out->read.xmp.status == XmpDecodeStatus::Ok
+                                        ? XmpDecodeStatus::Malformed
+                                        : out->read.xmp.status);
+
+            const uint64_t group = detail::jpeg_xmp_guid_group(link.guid);
+            bool found           = false;
+            for (uint32_t i = 0U; i < blocks.size(); ++i) {
+                const ContainerBlockRef& b = blocks[i];
+                if (b.kind != ContainerBlockKind::XmpExtended
+                    || b.group != group)
+                    continue;
+                // group is an index hint. Require the real 32-byte identifier,
+                // then verify it against the reassembled serialized XML.
+                std::array<std::byte, 79> header {};
+                if (!require_random_access_budget(read_limits, &out->input,
+                                                  header.size())) {
+                    out->status = TransferStatus::LimitExceeded;
+                    out->code
+                        = ReadTransferSourceSnapshotRandomAccessCode::DecodeFailed;
+                    return false;
+                }
+                RandomAccessReadState io;
+                const auto rc = random_access_read_exact(
+                    source, b.outer_offset, header, &io,
+                    remaining_random_access_limits(read_limits, out->input));
+                merge_random_access_state(&out->input, io);
+                if (rc != RandomAccessReadCode::Ok) {
+                    out->status = map_random_access_failure_status(out->input);
+                    out->code   = map_random_access_failure_code(
+                        out->input,
+                        ReadTransferSourceSnapshotRandomAccessCode::DecodeFailed);
+                    return false;
+                }
+                detail::JpegXmpGuid guid;
+                uint32_t full_size = 0U;
+                uint32_t offset    = 0U;
+                if (!detail::jpeg_xmp_extension_chunk_header(header, &guid,
+                                                             &full_size,
+                                                             &offset))
+                    return link_failure(XmpDecodeStatus::Malformed);
+                if (guid != link.guid)
+                    continue;
+                if (full_size != b.logical_size || offset != b.logical_offset)
+                    return link_failure(XmpDecodeStatus::Malformed);
+                std::span<const std::byte> bytes;
+                if (!read_payload(i, &bytes))
+                    return false;
+                if (!detail::jpeg_extended_xmp_guid_matches(bytes, link.guid))
+                    return link_failure(XmpDecodeStatus::Malformed);
+                const XmpDecodeResult decoded
+                    = detail::decode_jpeg_xmp_extension_packet(
+                        bytes, out->snapshot.store, EntryFlags::None,
+                        decode_options.xmp);
+                merge_xmp_decode_result(&out->read.xmp, decoded);
+                if (decoded.status != XmpDecodeStatus::Ok)
+                    return link_failure(decoded.status);
+                found = true;
+                break;
+            }
+            if (!found)
+                return link_failure(XmpDecodeStatus::Malformed);
         }
 
         if (preserve_carriers
@@ -25524,7 +25860,9 @@ plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     }
     plan.emitted_segments = static_cast<uint32_t>(desired.size());
 
-    JpegScanResult scan     = scan_leading_jpeg_segments(input_jpeg);
+    JpegScanResult scan = scan_leading_jpeg_segments(
+        input_jpeg, options.strip_existing_xmp
+                        || route_in_desired("jpeg:app1-xmp", desired));
     plan.leading_scan_end   = static_cast<uint64_t>(scan.scan_end);
     plan.strip_existing_xmp = options.strip_existing_xmp;
     if (scan.status != TransferStatus::Ok) {
@@ -25592,7 +25930,9 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         return desired_status;
     }
 
-    JpegScanResult scan = scan_leading_jpeg_segments(input_jpeg);
+    JpegScanResult scan = scan_leading_jpeg_segments(
+        input_jpeg,
+        plan.strip_existing_xmp || route_in_desired("jpeg:app1-xmp", desired));
     if (scan.status != TransferStatus::Ok) {
         out.status  = scan.status;
         out.code    = EmitTransferCode::InvalidArgument;
@@ -25728,12 +26068,11 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         out.emitted = static_cast<uint32_t>(desired.size());
     }
 
-    if (scan.scan_end <= input_jpeg.size()) {
-        const std::ptrdiff_t scan_end = static_cast<std::ptrdiff_t>(
-            scan.scan_end);
-        staged.insert(staged.end(), input_jpeg.begin() + scan_end,
-                      input_jpeg.end());
-    }
+    append_jpeg_tail(scan, input_jpeg.size(), [&](size_t start, size_t size) {
+        const auto kept = input_jpeg.subspan(start, size);
+        staged.insert(staged.end(), kept.begin(), kept.end());
+    });
+    out.skipped += static_cast<uint32_t>(scan.later_xmp.size());
 
     *out_jpeg  = std::move(staged);
     out.status = TransferStatus::Ok;
@@ -26308,7 +26647,9 @@ build_prepared_bundle_jpeg_package(
         desired_ops.push_back(op);
     }
 
-    JpegScanResult scan = scan_leading_jpeg_segments(input_jpeg);
+    JpegScanResult scan = scan_leading_jpeg_segments(
+        input_jpeg,
+        plan.strip_existing_xmp || route_in_desired("jpeg:app1-xmp", desired));
     if (scan.status != TransferStatus::Ok) {
         out.status  = scan.status;
         out.code    = EmitTransferCode::InvalidArgument;
@@ -26474,10 +26815,9 @@ build_prepared_bundle_jpeg_package(
         out.message = "jpeg rewrite scan end is out of range";
         return out;
     }
-    append_package_source_chunk(destination,
-                                static_cast<uint64_t>(scan.scan_end),
-                                static_cast<uint64_t>(input_jpeg.size()
-                                                      - scan.scan_end));
+    append_jpeg_tail(scan, input_jpeg.size(), [&](size_t start, size_t size) {
+        append_package_source_chunk(destination, start, size);
+    });
 
     *out_plan             = std::move(staged);
     out_plan->output_size = plan.output_size;
@@ -30121,7 +30461,7 @@ prepare_metadata_for_target_file_impl(
         return out;
     }
 
-    if (!validate_transfer_prefixes(options.prepare, &out.prepare)) {
+    if (!validate_transfer_xmp_options(options.prepare, &out.prepare)) {
         out.file_status = TransferFileStatus::InvalidArgument;
         return out;
     }
@@ -48019,8 +48359,8 @@ execute_prepared_transfer_file(
     const ExecutePreparedTransferFileOptions& options) noexcept
 {
     ExecutePreparedTransferFileResult out;
-    if (!validate_transfer_prefixes(options.prepare.prepare,
-                                    &out.prepared.prepare)) {
+    if (!validate_transfer_xmp_options(options.prepare.prepare,
+                                       &out.prepared.prepare)) {
         out.prepared.file_status = TransferFileStatus::InvalidArgument;
         return out;
     }
@@ -48165,7 +48505,8 @@ namespace {
         ExecutePreparedTransferFileResult out;
         out.prepared.file_status = TransferFileStatus::Ok;
         out.prepared.code        = PrepareTransferFileCode::None;
-        if (!validate_transfer_prefixes(options.prepare, &out.prepared.prepare))
+        if (!validate_transfer_xmp_options(options.prepare,
+                                           &out.prepared.prepare))
             return out;
         out.prepared.entry_count = static_cast<uint32_t>(
             snapshot.store.entries().size());

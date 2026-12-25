@@ -451,6 +451,8 @@ set(OPENMETA_SOURCES
   src/openmeta/bmp_edit.cc
   src/openmeta/netpbm_transfer.cc
   src/openmeta/jpeg_photoshop_irb.cc
+  src/openmeta/jpeg_xmp_guid.cc
+  src/openmeta/jpeg_xmp_split.cc
   src/openmeta/prepared_transfer_handoff.cc
   src/openmeta/metadata_patch.cc
   src/openmeta/metadata_logical_field_internal.cc
@@ -703,10 +705,11 @@ if(OPENMETA_BUILD_TOOLS)
 
   if(TARGET metaread)
     add_custom_target(openmeta_gate_metaread_safe_text_smoke
-      DEPENDS metaread metadump metatransfer metavalidate
+      DEPENDS metaread metadump thumdump metatransfer metavalidate
       COMMAND ${CMAKE_COMMAND}
         "-DMETAREAD_BIN=$<TARGET_FILE:metaread>"
         "-DMETADUMP_BIN=$<TARGET_FILE:metadump>"
+        "-DTHUMDUMP_BIN=$<TARGET_FILE:thumdump>"
         "-DMETATRANSFER_BIN=$<TARGET_FILE:metatransfer>"
         "-DMETAVALIDATE_BIN=$<TARGET_FILE:metavalidate>"
         "-DOPENMETA_PYTHON_EXECUTABLE=${OPENMETA_PYTHON_EXECUTABLE}"
@@ -1099,6 +1102,8 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_companion_scope_test.cc
     tests/metadata_transfer_api_test.cc
     tests/metadata_projection_test.cc
+    tests/jpeg_extended_xmp_read_test.cc
+    tests/jpeg_extended_xmp_transfer_test.cc
     tests/metadata_repeat_edit_test.cc
     tests/prepared_transfer_handoff_test.cc
     tests/sony_raw_gap_test.cc
@@ -1127,11 +1132,11 @@ if(OPENMETA_BUILD_TESTS)
     tests/xmp_dump_test.cc
   )
   if(OPENMETA_LIB_TARGET STREQUAL "openmeta_shared")
-    # This test probes a private formatter. Static linkage can resolve it from
-    # the archive, but a shared library correctly keeps the implementation
-    # hidden, so compile the test-only copy into the test executable.
+    # Shared libraries hide these private helpers. Compile them into the
+    # test executable for the formatter and packet identifier probes.
     target_sources(openmeta_tests PRIVATE
-      src/openmeta/interop_value_format_internal.cc)
+      src/openmeta/interop_value_format_internal.cc
+      src/openmeta/jpeg_xmp_guid.cc)
     # These mixed suites include direct private probes. Keep their public tests
     # linked to the shared library while excluding only those probes.
     set_source_files_properties(
@@ -1147,6 +1152,7 @@ if(OPENMETA_BUILD_TESTS)
     target_sources(openmeta_tests PRIVATE
       tests/ciff_raw_gap_test.cc
       tests/jpeg_photoshop_irb_test.cc
+      tests/jpeg_xmp_split_test.cc
       tests/nikon_capture_decode_test.cc
       tests/quick_exif_test.cc
       tests/quick_headers_test.cc
@@ -1306,6 +1312,7 @@ if(OPENMETA_BUILD_TESTS)
       COMMAND ${CMAKE_COMMAND}
         "-DMETAREAD_BIN=$<TARGET_FILE:metaread>"
         "-DMETADUMP_BIN=$<TARGET_FILE:metadump>"
+        "-DTHUMDUMP_BIN=$<TARGET_FILE:thumdump>"
         "-DMETATRANSFER_BIN=$<TARGET_FILE:metatransfer>"
         "-DMETAVALIDATE_BIN=$<TARGET_FILE:metavalidate>"
         "-DOPENMETA_PYTHON_EXECUTABLE=${OPENMETA_PYTHON_EXECUTABLE}"
@@ -1420,7 +1427,8 @@ if(OPENMETA_BUILD_TESTS)
   endif()
 
   if(TARGET openmeta_python)
-    foreach(_openmeta_python_test IN ITEMS metadata_numeric_results document_editing gps_edit transfer_projection transfer_editing)
+    foreach(_openmeta_python_test IN ITEMS metadata_numeric_results document_editing
+            gps_edit transfer_projection transfer_editing jpeg_extended_xmp)
       add_test(
         NAME openmeta_python_${_openmeta_python_test}
         COMMAND ${CMAKE_COMMAND} -E env
@@ -1429,6 +1437,13 @@ if(OPENMETA_BUILD_TESTS)
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_${_openmeta_python_test}_test.py"
       )
     endforeach()
+    add_test(
+      NAME openmeta_python_dump_paths
+      COMMAND ${CMAKE_COMMAND} -E env
+        "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
+        "${Python_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_dump_paths_test.py"
+    )
   endif()
 
   if(OPENMETA_TEST_RUNTIME_LIBRARY_PATH)

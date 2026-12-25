@@ -51,6 +51,7 @@ struct PyTransferProjectionOptions final {
     TransferExifRequirements exif_requirements;
     std::vector<XmpNamespacePrefix> xmp_preferred_prefixes;
     bool emit_empty_xmp = false;
+    uint32_t jpeg_extended_xmp_max_bytes = 0U;
 };
 
 static void
@@ -62,6 +63,7 @@ apply_projection(PrepareTransferRequest& request,
     request.xmp_portable_profile   = options->xmp_portable_profile;
     request.xmp_preferred_prefixes = options->xmp_preferred_prefixes;
     request.emit_empty_xmp         = options->emit_empty_xmp;
+    request.jpeg_extended_xmp_max_bytes = options->jpeg_extended_xmp_max_bytes;
     request.loss_policy            = options->loss_policy;
     request.max_omission_details   = options->max_omission_details;
     request.exr_mode               = options->exr_mode;
@@ -213,6 +215,10 @@ bind_projection_options(nb::module_& m)
         .def(nb::init<>())
         .def_rw("xmp_portable_profile", &Options::xmp_portable_profile)
         .def_rw("emit_empty_xmp", &Options::emit_empty_xmp)
+        .def_rw(
+            "jpeg_extended_xmp_max_bytes",
+            &Options::jpeg_extended_xmp_max_bytes,
+            "Portable JPEG XMP byte limit. Set 1 to 67108864 to allow Extended XMP, or 0 for ordinary APP1 only.")
         .def_prop_rw(
             "xmp_preferred_prefixes",
             [](const Options& options) {

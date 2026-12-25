@@ -3398,6 +3398,159 @@ TEST(XmpDump, PortableCanPreserveCustomExistingNamespaces)
               std::string_view::npos);
 }
 
+TEST(XmpDump, PortableFlatCustomFieldsDeclareTheirOwnAndEveryNestedNamespace)
+{
+    struct Case final {
+        std::string_view path;
+        std::string_view expected;
+        std::string_view declaration;
+    };
+    // Each value is deliberately alone. A second scalar in the same schema
+    // used to hide missing discovery of several nested property shapes.
+    constexpr Case cases[] = {
+        { "Group/Names[1]", "<rdf:Seq>", "<studio:Names>" },
+        { "Group/Names[@xml:lang=de]", "<rdf:Alt>", "xml:lang=\"de\"" },
+        { "Group[1]/Names[1]", "<studio:Names>", "<rdf:Seq>" },
+        { "Group[1]/Names[@xml:lang=de]", "<studio:Names>", "<rdf:Alt>" },
+        { "Group[1]/Child/Leaf/Value", "<studio:Value>", "<studio:Leaf " },
+        { "Group/stRef:documentID", "<stRef:documentID>", "xmlns:stRef=" },
+        { "Group[1]/Child/stRef:Leaf/Sub", "<stRef:Leaf ", "xmlns:stRef=" },
+        { "Group[1]/Child/Name/stRef:filePath", "<stRef:filePath>",
+          "xmlns:stRef=" },
+        { "Group[1]/Child[1]/plus:Leaf", "<plus:Leaf>", "xmlns:plus=" },
+        { "Group/Child/plus:Leaf[1]", "<plus:Leaf>", "xmlns:plus=" },
+        { "Group[1]/Child/stRef:Leaf[@xml:lang=de]", "<stRef:Leaf>",
+          "xmlns:stRef=" },
+        { "Group/extra:Value", "<extra:Value>", "xmlns:extra=\"urn:other\"" },
+        { "Group/nsu_75726e3a6f74686572:Value", "<extra:Value>",
+          "xmlns:extra=\"urn:other\"" },
+        { "Group[1]/Child/nsu_75726e3a6f74686572:Value/stEvt:when",
+          "<extra:Value ", "xmlns:stEvt=" },
+        { "Group/nsu_687474703a2f2f6e732e61646f62652e636f6d2f646e672f312e302f:Field",
+          "<dng:Field>", "xmlns:dng=" },
+        { "Group/nsu_687474703a2f2f636970612e6a702f657869662f312e302f:Field",
+          "<exifEX:Field>", "xmlns:exifEX=" },
+        { "Group/Render.id", "<studio:Render.id>", "<studio:Group " },
+    };
+    XmpPortableOptions options;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    options.preferred_prefixes = { { "urn:studio", "studio" },
+                                   { "urn:other", "extra" } };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.path);
+        MetaStore store;
+        Entry e;
+        e.origin.block = store.add_block(BlockInfo {});
+        e.key   = make_xmp_property_key(store.arena(), "urn:studio", c.path);
+        e.value = make_text(store.arena(), "keep.Value", TextEncoding::Utf8);
+        (void)store.add_entry(e);
+        store.finalize();
+        const auto measured = dump_xmp_portable(store, {}, options);
+        ASSERT_EQ(measured.status, XmpDumpStatus::OutputTruncated);
+        std::vector<std::byte> output(static_cast<size_t>(measured.needed));
+        const auto dumped = dump_xmp_portable(store, output, options);
+        ASSERT_EQ(dumped.status, XmpDumpStatus::Ok);
+        EXPECT_EQ(dumped.written, measured.needed);
+        const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                                   output.size());
+        EXPECT_EQ(count_substring(xml, "xmlns:studio=\"urn:studio\""), 1U);
+        EXPECT_EQ(count_substring(xml, "keep.Value"), 1U);
+        EXPECT_NE(xml.find(c.expected), std::string_view::npos);
+        EXPECT_NE(xml.find(c.declaration), std::string_view::npos);
+        EXPECT_EQ(xml.find("stRef:stRef:"), std::string_view::npos);
+    }
+}
+
+TEST(XmpDump, PortableFlatDeepResourcesQualifyGrandchildOnlyOnce)
+{
+    constexpr std::string_view mm = "http://ns.adobe.com/xap/1.0/mm/";
+    for (std::string_view path :
+         { "Manifest[1]/reference/filePath/Detail",
+           "Manifest[1]/stMfs:reference/stRef:filePath/Detail" }) {
+        SCOPED_TRACE(path);
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        for (const auto property :
+             { path, std::string_view("Pantry[1]/plus:Media") }) {
+            Entry field;
+            field.key   = make_xmp_property_key(store.arena(), mm, property);
+            field.value = make_text(store.arena(), "data", TextEncoding::Utf8);
+            field.origin.block = block;
+            (void)store.add_entry(field);
+        }
+        store.finalize();
+        XmpPortableOptions options;
+        options.include_existing_xmp = true;
+        std::array<std::byte, 4096> buffer {};
+        const auto result = dump_xmp_portable(store, buffer, options);
+        ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+        const std::string_view xml(reinterpret_cast<const char*>(buffer.data()),
+                                   static_cast<size_t>(result.written));
+        for (std::string_view token :
+             { "xmlns:stRef=", "xmlns:stMfs=", "xmlns:plus=",
+               "<stMfs:reference ", "<stRef:filePath ", "</stRef:filePath>",
+               "<xmpMM:Detail>data</xmpMM:Detail>",
+               "<plus:Media>data</plus:Media>" })
+            EXPECT_EQ(count_substring(xml, token), 1U) << token;
+        EXPECT_EQ(xml.find("stRef:stRef:"), std::string_view::npos);
+    }
+}
+
+TEST(XmpDump, PortableFlatUnresolvedPrefixesFailBeforeWriting)
+{
+    for (const auto path :
+         { "Group/missing:Value", "Group/omns:Value",
+           "Group[1]/Name/missing:Value/Leaf", "Group/nsu_123:Bad",
+           "stRef:Group[1]", "Group/Child/bad:Leaf[1]" }) {
+        SCOPED_TRACE(path);
+        MetaStore store;
+        Entry e;
+        e.origin.block = store.add_block(BlockInfo {});
+        e.key   = make_xmp_property_key(store.arena(), "urn:studio", path);
+        e.value = make_text(store.arena(), "invalid field", TextEncoding::Utf8);
+        (void)store.add_entry(e);
+        store.finalize();
+        XmpPortableOptions options;
+        options.include_existing_xmp = true;
+        std::array<std::byte, 4096> buffer {};
+        ASSERT_EQ(dump_xmp_portable(store, buffer, options).status,
+                  XmpDumpStatus::Ok);
+        const auto original = buffer;
+        options.existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        const auto result = dump_xmp_portable(store, buffer, options);
+        EXPECT_EQ(result.status, XmpDumpStatus::InvalidMetadata);
+        EXPECT_EQ(result.written, 0U);
+        EXPECT_EQ(buffer, original);
+    }
+}
+
+TEST(XmpDump, PortableCustomUnsupportedPathFailsWithoutPublishingOutput)
+{
+    MetaStore store;
+    Entry entry;
+    entry.origin.block = store.add_block(BlockInfo {});
+    entry.key          = make_xmp_property_key(
+        store.arena(), "urn:record",
+        "Container/nsu_75726e3a636f6e7461696e6572:Directory[1]/"
+                 "nsu_75726e3a6974656d:Mime");
+    entry.value = make_text(store.arena(), "image/jpeg", TextEncoding::Utf8);
+    (void)store.add_entry(entry);
+    store.finalize();
+    XmpPortableOptions options;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    std::array<std::byte, 4096> output {};
+    const auto before = output;
+    const auto result = dump_xmp_portable(store, output, options);
+    EXPECT_EQ(result.status, XmpDumpStatus::InvalidMetadata);
+    EXPECT_EQ(result.written, 0U);
+    EXPECT_EQ(output, before);
+}
+
 TEST(XmpDump, PortablePreferredCustomPrefixesKeepSortedFallbackStable)
 {
     MetaStore store;
