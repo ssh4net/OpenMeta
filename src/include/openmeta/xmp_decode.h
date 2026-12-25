@@ -60,6 +60,11 @@ struct XmpDecodeLimits final {
 
     /// Cumulative bytes copied into the destination store (0 = unlimited).
     uint64_t max_arena_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    /// Total bytes charged to XMP decode work (0 = the safe 256 MiB default).
+    /// Expat's live allocation ceiling is min(this effective limit,
+    /// max(8 MiB, 4 * input bytes)).
+    uint64_t max_total_decode_work_bytes = 0U;
 };
 
 /// Decoder options for \ref decode_xmp_packet.
@@ -78,6 +83,8 @@ struct XmpDecodeOptions final {
 struct XmpDecodeResult final {
     XmpDecodeStatus status   = XmpDecodeStatus::Ok;
     uint32_t entries_decoded = 0;
+    /// Cumulative bytes charged to decode work, clamped to its limit.
+    uint64_t decode_work_bytes = 0U;
 };
 
 /**

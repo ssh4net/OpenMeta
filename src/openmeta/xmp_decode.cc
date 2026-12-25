@@ -4,13 +4,16 @@
 
 #include "jpeg_xmp_read_internal.h"
 #include "xmp_structure_internal.h"
+#include "xmp_probe_internal.h"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +24,157 @@
 
 namespace openmeta {
 namespace {
+
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+
+    static constexpr uint64_t kDefaultDecodeWorkBytes = 256ULL * 1024ULL
+                                                        * 1024ULL;
+    static constexpr uint64_t kMinimumExpatMemoryBytes = 8ULL * 1024ULL
+                                                         * 1024ULL;
+
+    struct ExpatAllocationScope final {
+        ExpatAllocationScope* previous = nullptr;
+        uint64_t max_bytes             = 0U;
+        uint64_t allocated_bytes       = 0U;
+        bool limit_exceeded            = false;
+        bool allocation_failed         = false;
+        bool ownership_violation       = false;
+
+        explicit ExpatAllocationScope(uint64_t limit) noexcept;
+        ~ExpatAllocationScope();
+        ExpatAllocationScope(const ExpatAllocationScope&)            = delete;
+        ExpatAllocationScope& operator=(const ExpatAllocationScope&) = delete;
+    };
+
+    struct alignas(std::max_align_t) ExpatAllocationHeader final {
+        size_t payload_bytes        = 0U;
+        ExpatAllocationScope* owner = nullptr;
+    };
+
+    static thread_local ExpatAllocationScope* g_expat_allocation_scope = nullptr;
+
+    ExpatAllocationScope::ExpatAllocationScope(uint64_t limit) noexcept
+        : previous(g_expat_allocation_scope)
+        , max_bytes(limit)
+    {
+        g_expat_allocation_scope = this;
+    }
+
+    ExpatAllocationScope::~ExpatAllocationScope()
+    {
+        if (g_expat_allocation_scope == this) {
+            g_expat_allocation_scope = previous;
+        } else if (g_expat_allocation_scope) {
+            g_expat_allocation_scope->ownership_violation = true;
+        }
+    }
+
+    static bool expat_allocation_size(size_t payload_bytes,
+                                      uint64_t* total_bytes) noexcept
+    {
+        if (!total_bytes
+            || payload_bytes > std::numeric_limits<size_t>::max()
+                                   - sizeof(ExpatAllocationHeader)) {
+            return false;
+        }
+        *total_bytes = static_cast<uint64_t>(payload_bytes)
+                       + static_cast<uint64_t>(sizeof(ExpatAllocationHeader));
+        return true;
+    }
+
+    static void* XMLCALL expat_budget_malloc(size_t payload_bytes)
+    {
+        ExpatAllocationScope* scope = g_expat_allocation_scope;
+        uint64_t total_bytes        = 0U;
+        if (!scope || !expat_allocation_size(payload_bytes, &total_bytes)) {
+            if (scope)
+                scope->allocation_failed = true;
+            return nullptr;
+        }
+        if (scope->allocated_bytes > scope->max_bytes
+            || total_bytes > scope->max_bytes - scope->allocated_bytes) {
+            scope->limit_exceeded = true;
+            return nullptr;
+        }
+        auto* header = static_cast<ExpatAllocationHeader*>(
+            std::malloc(static_cast<size_t>(total_bytes)));
+        if (!header) {
+            scope->allocation_failed = true;
+            return nullptr;
+        }
+        header->payload_bytes = payload_bytes;
+        header->owner         = scope;
+        scope->allocated_bytes += total_bytes;
+        return header + 1;
+    }
+
+    static void* XMLCALL expat_budget_realloc(void* ptr, size_t payload_bytes)
+    {
+        if (!ptr)
+            return expat_budget_malloc(payload_bytes);
+
+        ExpatAllocationScope* scope = g_expat_allocation_scope;
+        auto* header = static_cast<ExpatAllocationHeader*>(ptr) - 1;
+        if (!scope || header->owner != scope
+            || header->payload_bytes + sizeof(ExpatAllocationHeader)
+                   > scope->allocated_bytes) {
+            if (scope)
+                scope->ownership_violation = true;
+            return nullptr;
+        }
+        if (payload_bytes == 0U) {
+            scope->allocated_bytes -= static_cast<uint64_t>(
+                header->payload_bytes + sizeof(ExpatAllocationHeader));
+            std::free(header);
+            return nullptr;
+        }
+
+        uint64_t total_bytes = 0U;
+        if (!expat_allocation_size(payload_bytes, &total_bytes)) {
+            scope->allocation_failed = true;
+            return nullptr;
+        }
+        const uint64_t old_bytes = static_cast<uint64_t>(
+            header->payload_bytes + sizeof(ExpatAllocationHeader));
+        const uint64_t remaining_bytes = scope->allocated_bytes - old_bytes;
+        if (remaining_bytes > scope->max_bytes
+            || total_bytes > scope->max_bytes - remaining_bytes) {
+            scope->limit_exceeded = true;
+            return nullptr;
+        }
+        auto* resized = static_cast<ExpatAllocationHeader*>(
+            std::realloc(header, static_cast<size_t>(total_bytes)));
+        if (!resized) {
+            scope->allocation_failed = true;
+            return nullptr;
+        }
+        resized->payload_bytes = payload_bytes;
+        resized->owner         = scope;
+        scope->allocated_bytes = remaining_bytes + total_bytes;
+        return resized + 1;
+    }
+
+    static void XMLCALL expat_budget_free(void* ptr)
+    {
+        if (!ptr)
+            return;
+        ExpatAllocationScope* scope = g_expat_allocation_scope;
+        auto* header = static_cast<ExpatAllocationHeader*>(ptr) - 1;
+        if (!scope || header->owner != scope
+            || header->payload_bytes + sizeof(ExpatAllocationHeader)
+                   > scope->allocated_bytes) {
+            if (scope)
+                scope->ownership_violation = true;
+            return;
+        }
+        scope->allocated_bytes -= static_cast<uint64_t>(
+            header->payload_bytes + sizeof(ExpatAllocationHeader));
+        std::free(header);
+    }
+
+    static const XML_Memory_Handling_Suite kExpatMemorySuite
+        = { &expat_budget_malloc, &expat_budget_realloc, &expat_budget_free };
+#endif
 
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
 
@@ -259,30 +413,122 @@ namespace {
     }
 
 
-    static size_t find_xmpmeta_close_end(std::string_view s) noexcept
+    static size_t find_xml_markup_end(std::string_view s, size_t open,
+                                      bool declaration) noexcept
     {
-        size_t search = 0;
-        while (search < s.size()) {
-            const size_t open = s.find("</", search);
-            if (open == std::string_view::npos) {
-                return std::string_view::npos;
+        char quote            = 0;
+        uint32_t subset_depth = 0U;
+        for (size_t i = open + 1U; i < s.size(); ++i) {
+            const char c = s[i];
+            if (quote != 0) {
+                if (c == quote)
+                    quote = 0;
+                continue;
             }
-            const size_t name_begin = open + 2U;
-            const size_t gt         = s.find('>', name_begin);
-            if (gt == std::string_view::npos) {
+            if (c == '\'' || c == '"') {
+                quote = c;
+                continue;
+            }
+            if (declaration && c == '[') {
+                ++subset_depth;
+                continue;
+            }
+            if (declaration && c == ']' && subset_depth > 0U) {
+                --subset_depth;
+                continue;
+            }
+            if (c == '>' && subset_depth == 0U)
+                return i;
+        }
+        return std::string_view::npos;
+    }
+
+    static size_t find_xmp_packet_root_close_end(std::string_view s) noexcept
+    {
+        size_t search = 0U;
+        size_t depth  = 0U;
+        bool saw_root = false;
+        std::string_view root_name;
+        while (search < s.size()) {
+            const size_t open = s.find('<', search);
+            if (open == std::string_view::npos)
                 return std::string_view::npos;
+
+            if (s.substr(open).starts_with("<!--")) {
+                const size_t close = s.find("-->", open + 4U);
+                if (close == std::string_view::npos)
+                    return std::string_view::npos;
+                search = close + 3U;
+                continue;
+            }
+            if (s.substr(open).starts_with("<?")) {
+                const size_t close = s.find("?>", open + 2U);
+                if (close == std::string_view::npos)
+                    return std::string_view::npos;
+                search = close + 2U;
+                continue;
+            }
+            if (s.substr(open).starts_with("<![CDATA[")) {
+                const size_t close = s.find("]]>", open + 9U);
+                if (close == std::string_view::npos)
+                    return std::string_view::npos;
+                search = close + 3U;
+                continue;
+            }
+            if (s.substr(open).starts_with("<!")) {
+                const size_t close = find_xml_markup_end(s, open, true);
+                if (close == std::string_view::npos)
+                    return std::string_view::npos;
+                search = close + 1U;
+                continue;
             }
 
-            const std::string_view qname = s.substr(name_begin,
-                                                    gt - name_begin);
-            const size_t colon           = qname.rfind(':');
-            const std::string_view local = (colon == std::string_view::npos)
-                                               ? qname
-                                               : qname.substr(colon + 1U);
-            if (local == "xmpmeta") {
-                return gt + 1U;
+            const bool closing      = s.substr(open).starts_with("</");
+            const size_t name_begin = open + (closing ? 2U : 1U);
+            size_t name_end         = name_begin;
+            while (name_end < s.size() && !is_ascii_ws(s[name_end])
+                   && s[name_end] != '/' && s[name_end] != '>') {
+                ++name_end;
             }
-            search = gt + 1U;
+            if (name_end == name_begin)
+                return std::string_view::npos;
+
+            const size_t close = find_xml_markup_end(s, open, false);
+            if (close == std::string_view::npos)
+                return std::string_view::npos;
+            const std::string_view qname = s.substr(name_begin,
+                                                    name_end - name_begin);
+            if (!saw_root) {
+                if (closing)
+                    return std::string_view::npos;
+                const size_t colon           = qname.rfind(':');
+                const std::string_view local = colon == std::string_view::npos
+                                                   ? qname
+                                                   : qname.substr(colon + 1U);
+                if (local != "xmpmeta" && local != "RDF")
+                    return std::string_view::npos;
+                root_name   = qname;
+                saw_root    = true;
+                size_t last = close;
+                while (last > open && is_ascii_ws(s[last - 1U]))
+                    --last;
+                if (last > open && s[last - 1U] == '/')
+                    return close + 1U;
+                depth = 1U;
+            } else if (closing) {
+                if (depth == 1U) {
+                    return qname == root_name ? close + 1U
+                                              : std::string_view::npos;
+                }
+                --depth;
+            } else {
+                size_t last = close;
+                while (last > open && is_ascii_ws(s[last - 1U]))
+                    --last;
+                if (last == open || s[last - 1U] != '/')
+                    ++depth;
+            }
+            search = close + 1U;
         }
         return std::string_view::npos;
     }
@@ -309,22 +555,15 @@ namespace {
         // from container-specific storage (e.g. ISO-BMFF `mime` items).
         const std::string_view tail = s.substr(begin);
         {
-            static constexpr std::string_view kCloseRdf = "</rdf:RDF>";
-
-            size_t pos = find_xmpmeta_close_end(tail);
+            const size_t pos = find_xmp_packet_root_close_end(tail);
             if (pos != std::string_view::npos) {
                 end = begin + pos;
             } else {
-                pos = tail.find(kCloseRdf);
-                if (pos != std::string_view::npos) {
-                    end = begin + pos + kCloseRdf.size();
-                } else {
-                    const size_t last_gt = s.rfind('>');
-                    if (last_gt == std::string_view::npos || last_gt < begin) {
-                        return {};
-                    }
-                    end = last_gt + 1;
+                const size_t last_gt = s.rfind('>');
+                if (last_gt == std::string_view::npos || last_gt < begin) {
+                    return {};
                 }
+                end = last_gt + 1;
             }
         }
 
@@ -383,6 +622,7 @@ namespace {
     struct Frame final {
         bool is_rdf                        = false;
         bool is_description                = false;
+        bool skip_subtree                  = false;
         bool is_array_container            = false;
         bool is_alt_container              = false;
         bool is_li                         = false;
@@ -466,6 +706,102 @@ namespace {
         merge_status(&ctx->result, status);
         if (ctx->parser) {
             XML_StopParser(ctx->parser, XML_FALSE);
+        }
+    }
+
+    static uint64_t
+    effective_decode_work_limit(const XmpDecodeLimits& limits) noexcept
+    {
+        return limits.max_total_decode_work_bytes == 0U
+                   ? kDefaultDecodeWorkBytes
+                   : limits.max_total_decode_work_bytes;
+    }
+
+    static uint64_t effective_expat_memory_limit(uint64_t work_limit,
+                                                 uint64_t input_bytes) noexcept
+    {
+        const uint64_t scaled_input = input_bytes > UINT64_MAX / 4U
+                                          ? UINT64_MAX
+                                          : input_bytes * 4U;
+        return std::min(work_limit,
+                        std::max(kMinimumExpatMemoryBytes, scaled_input));
+    }
+
+    static bool charge_decode_work(Ctx* ctx, uint64_t bytes) noexcept
+    {
+        if (!ctx)
+            return false;
+        const uint64_t limit = effective_decode_work_limit(ctx->options.limits);
+        const uint64_t used  = ctx->result.decode_work_bytes;
+        if (used > limit || bytes > limit - used) {
+            ctx->result.decode_work_bytes = limit;
+            stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
+            return false;
+        }
+        ctx->result.decode_work_bytes = used + bytes;
+        return true;
+    }
+
+    static bool cstr_view(Ctx* ctx, const XML_Char* value,
+                          std::string_view* out) noexcept
+    {
+        if (!ctx || !out)
+            return false;
+        if (!value) {
+            *out = {};
+            return true;
+        }
+        const uint64_t limit = effective_decode_work_limit(ctx->options.limits);
+        const uint64_t used  = ctx->result.decode_work_bytes;
+        const uint64_t remaining = used <= limit ? limit - used : 0U;
+        const size_t scan_limit  = remaining > static_cast<uint64_t>(SIZE_MAX)
+                                       ? SIZE_MAX
+                                       : static_cast<size_t>(remaining);
+        size_t length            = 0U;
+        while (length < scan_limit && value[length] != '\0')
+            ++length;
+        if (length == scan_limit
+            && (remaining >= static_cast<uint64_t>(SIZE_MAX)
+                || value[length] != '\0')) {
+            ctx->result.decode_work_bytes = limit;
+            stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
+            return false;
+        }
+        if (!charge_decode_work(ctx, static_cast<uint64_t>(length)))
+            return false;
+        *out = std::string_view(value, length);
+        return true;
+    }
+
+    static bool cstr_name_parts(Ctx* ctx, const XML_Char* value,
+                                NameParts* out) noexcept
+    {
+        if (!out)
+            return false;
+        std::string_view name;
+        if (!cstr_view(ctx, value, &name))
+            return false;
+        if (!charge_decode_work(ctx, static_cast<uint64_t>(name.size())))
+            return false;
+        *out = split_name(name);
+        return true;
+    }
+
+    static void XMLCALL start_namespace_decl(void* user_data,
+                                             const XML_Char* prefix,
+                                             const XML_Char* uri)
+    {
+        Ctx* ctx = reinterpret_cast<Ctx*>(user_data);
+        if (should_stop(ctx))
+            return;
+        std::string_view prefix_view;
+        std::string_view uri_view;
+        if (!cstr_view(ctx, prefix, &prefix_view)
+            || !cstr_view(ctx, uri, &uri_view)) {
+            return;
+        }
+        if (uri_view.size() > ctx->options.limits.max_namespace_bytes) {
+            stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
         }
     }
 
@@ -656,7 +992,7 @@ namespace {
         return true;
     }
 
-    static bool find_xml_lang_attr(const XML_Char** atts,
+    static bool find_xml_lang_attr(Ctx* ctx, const XML_Char** atts,
                                    std::string_view* out_lang) noexcept
     {
         if (!atts || !out_lang) {
@@ -664,13 +1000,16 @@ namespace {
         }
         *out_lang = {};
         for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-            const std::string_view an(atts[i], std::strlen(atts[i]));
-            const NameParts ap = split_name(an);
+            NameParts ap;
+            if (!cstr_name_parts(ctx, atts[i], &ap))
+                return false;
             if (ap.uri != kXmlNs || ap.local != "lang") {
                 continue;
             }
-            *out_lang = trim_ascii_ws(
-                std::string_view(atts[i + 1], std::strlen(atts[i + 1])));
+            std::string_view value;
+            if (!cstr_view(ctx, atts[i + 1], &value))
+                return false;
+            *out_lang = trim_ascii_ws(value);
             return !out_lang->empty();
         }
         return false;
@@ -1066,9 +1405,12 @@ namespace {
         if (!custom_structure_scope(ctx) || !atts)
             return true;
         for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-            const NameParts name = split_name(
-                std::string_view(atts[i], std::strlen(atts[i])));
-            const std::string_view value(atts[i + 1], std::strlen(atts[i + 1]));
+            NameParts name;
+            std::string_view value;
+            if (!cstr_name_parts(ctx, atts[i], &name)
+                || !cstr_view(ctx, atts[i + 1], &value)) {
+                return false;
+            }
             if (name.uri == kRdfNs && name.local == "parseType"
                 && value == "Resource" && !*parse_type_resource) {
                 *parse_type_resource = true;
@@ -1106,7 +1448,9 @@ namespace {
         *parse_type_resource = false;
         if (!custom_structure_scope(ctx))
             return true;
-        const bool has_language = find_xml_lang_attr(atts, language);
+        const bool has_language = find_xml_lang_attr(ctx, atts, language);
+        if (should_stop(ctx))
+            return false;
         if (in_lang_alt && !has_language) {
             stop_parser(ctx, XmpDecodeStatus::Unsupported);
             return false;
@@ -1118,9 +1462,12 @@ namespace {
         if (!atts)
             return true;
         for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-            const NameParts name = split_name(
-                std::string_view(atts[i], std::strlen(atts[i])));
-            const std::string_view value(atts[i + 1], std::strlen(atts[i + 1]));
+            NameParts name;
+            std::string_view value;
+            if (!cstr_name_parts(ctx, atts[i], &name)
+                || !cstr_view(ctx, atts[i + 1], &value)) {
+                return false;
+            }
             if (name.uri == kXmlNs && name.local == "lang" && in_lang_alt)
                 continue;
             if (name.uri == kRdfNs && name.local == "parseType"
@@ -1255,7 +1602,9 @@ namespace {
     {
         const auto& limits = ctx->options.limits;
         for (size_t i = 0; atts[i] && atts[i + 1U]; i += 2U) {
-            const auto name = split_name(atts[i]);
+            NameParts name;
+            if (!cstr_name_parts(ctx, atts[i], &name))
+                return;
             if (name.uri == kRdfNs
                 && (name.local == "resource" || name.local == "parseType"
                     || name.local == "datatype"))
@@ -1265,7 +1614,12 @@ namespace {
         uint64_t bytes    = 0U;
         uint64_t total    = ctx->total_value_bytes;
         for (size_t i = 0; atts[i] && atts[i + 1U]; i += 2U) {
-            const auto name = split_name(atts[i]);
+            NameParts name;
+            std::string_view attribute_value;
+            if (!cstr_name_parts(ctx, atts[i], &name)
+                || !cstr_view(ctx, atts[i + 1U], &attribute_value)) {
+                return;
+            }
             if (name.uri.empty() || name.local.empty() || name.uri == kRdfNs
                 || name.uri == kXmlNs || name.uri == kXmpMetaNs)
                 continue;
@@ -1279,7 +1633,7 @@ namespace {
             if (!append_property_name(ctx, name))
                 return;
             auto value = property_text_value(ctx->root_schema_ns, ctx->path,
-                                             atts[i + 1U]);
+                                             attribute_value);
             const bool truncated = limits.max_value_bytes != 0U
                                    && value.size() > limits.max_value_bytes;
             if (truncated)
@@ -1334,8 +1688,9 @@ namespace {
             ctx->stack.back().had_child_element = true;
         }
 
-        const std::string_view name(name_c, std::strlen(name_c));
-        const NameParts parts = split_name(name);
+        NameParts parts;
+        if (!cstr_name_parts(ctx, name_c, &parts))
+            return;
         const bool is_rdf     = (parts.uri == kRdfNs);
         const bool is_xml     = (parts.uri == kXmlNs);
         const bool is_desc    = is_rdf && (parts.local == "Description");
@@ -1344,11 +1699,26 @@ namespace {
                                 || parts.local == "Alt");
         const bool is_li = is_rdf && (parts.local == "li");
 
+        if (!ctx->stack.empty() && ctx->stack.back().skip_subtree) {
+            Frame skipped;
+            skipped.skip_subtree    = true;
+            skipped.path_len_before = static_cast<uint32_t>(ctx->path.size());
+            ctx->stack.push_back(std::move(skipped));
+            return;
+        }
+
         if (!ctx->pending_fields.empty()) {
             if (is_rdf && (parts.local == "value" || is_seq))
                 ctx->pending_fields.clear();
-            else if (!flush_abbreviated_fields(ctx))
+            else if (!flush_abbreviated_fields(ctx)) {
+                ctx->pending_fields.clear();
+                Frame skipped;
+                skipped.skip_subtree    = true;
+                skipped.path_len_before = static_cast<uint32_t>(
+                    ctx->path.size());
+                ctx->stack.push_back(std::move(skipped));
                 return;
+            }
         }
 
         if (ctx->description_depth > 0U && !ctx->path.empty()
@@ -1378,11 +1748,13 @@ namespace {
         if (!ctx->skip_xmp_toolkit && parts.uri == kXmpMetaNs
             && parts.local == "xmpmeta" && atts) {
             for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-                const std::string_view an(atts[i], std::strlen(atts[i]));
-                const NameParts ap = split_name(an);
+                NameParts ap;
+                std::string_view av;
+                if (!cstr_name_parts(ctx, atts[i], &ap)
+                    || !cstr_view(ctx, atts[i + 1], &av)) {
+                    return;
+                }
                 if (ap.uri == kXmpMetaNs && ap.local == "xmptk") {
-                    const std::string_view av(atts[i + 1],
-                                              std::strlen(atts[i + 1]));
                     const std::string_view trimmed = trim_ascii_ws(av);
                     (void)emit_property_text(ctx, kXmpMetaNs, "XMPToolkit",
                                              trimmed);
@@ -1477,11 +1849,13 @@ namespace {
             // If the property uses rdf:resource, emit it as the value immediately.
             if (!custom_structure_scope(ctx) && atts) {
                 for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-                    const std::string_view an(atts[i], std::strlen(atts[i]));
-                    const NameParts ap = split_name(an);
+                    NameParts ap;
+                    std::string_view av;
+                    if (!cstr_name_parts(ctx, atts[i], &ap)
+                        || !cstr_view(ctx, atts[i + 1], &av)) {
+                        return;
+                    }
                     if (ap.uri == kRdfNs && ap.local == "resource") {
-                        const std::string_view av(atts[i + 1],
-                                                  std::strlen(atts[i + 1]));
                         const std::string_view trimmed
                             = property_text_value(ctx->root_schema_ns,
                                                   ctx->path, av);
@@ -1540,7 +1914,7 @@ namespace {
                                 stop_parser(ctx, XmpDecodeStatus::Unsupported);
                             return;
                         }
-                    } else if (find_xml_lang_attr(atts, &lang)
+                    } else if (find_xml_lang_attr(ctx, atts, &lang)
                                && path_append_lang_alt(ctx, lang)) {
                         // Keep the historical indexed fallback for non-language Alt items.
                     } else if (!path_append_index(ctx, container->li_counter)) {
@@ -1579,13 +1953,15 @@ namespace {
         if (ctx->description_depth > 0 && is_desc && ctx->path.empty()
             && ctx->options.decode_description_attributes && atts) {
             for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-                const std::string_view an(atts[i], std::strlen(atts[i]));
-                const NameParts ap = split_name(an);
+                NameParts ap;
+                std::string_view av;
+                if (!cstr_name_parts(ctx, atts[i], &ap)
+                    || !cstr_view(ctx, atts[i + 1], &av)) {
+                    return;
+                }
                 if (ap.uri.empty() || ap.local.empty()) {
                     continue;
                 }
-                const std::string_view av(atts[i + 1],
-                                          std::strlen(atts[i + 1]));
                 const std::string_view trimmed
                     = property_text_value(ap.uri, ap.local, av);
                 if (ap.uri == kRdfNs) {
@@ -1613,15 +1989,49 @@ namespace {
             stop_parser(ctx, XmpDecodeStatus::Malformed);
             return;
         }
+        if (ctx->stack.back().skip_subtree) {
+            ctx->stack.pop_back();
+            return;
+        }
 
+        bool flush_failed = false;
         if (!ctx->pending_fields.empty()) {
-            if (!flush_abbreviated_fields(ctx))
-                return;
-            // A record containing only attributes is not an empty scalar.
-            ctx->stack.back().had_child_element = true;
+            if (!flush_abbreviated_fields(ctx)) {
+                ctx->pending_fields.clear();
+                flush_failed = true;
+            } else {
+                // A record containing only attributes is not an empty scalar.
+                ctx->stack.back().had_child_element = true;
+            }
         }
         Frame frame = std::move(ctx->stack.back());
         ctx->stack.pop_back();
+
+        if (flush_failed) {
+            if (frame.contributed_to_path) {
+                if (frame.path_len_before <= ctx->path.size()) {
+                    ctx->path.resize(frame.path_len_before);
+                } else {
+                    stop_parser(ctx, XmpDecodeStatus::Malformed);
+                    return;
+                }
+                if (ctx->path.empty()) {
+                    ctx->root_schema_ns.clear();
+                    ctx->root_schema_is_custom = false;
+                }
+            }
+            if (frame.is_description) {
+                if (ctx->description_depth == 0U) {
+                    stop_parser(ctx, XmpDecodeStatus::Malformed);
+                    return;
+                }
+                ctx->description_depth -= 1U;
+            }
+            return;
+        }
+
+        if (!charge_decode_work(ctx, static_cast<uint64_t>(frame.text.size())))
+            return;
 
         if (custom_structure_scope(ctx) && frame.text_exceeds_structure_budget
             && !frame_is_custom_structure(ctx, frame)) {
@@ -1692,9 +2102,13 @@ namespace {
         }
 
         Frame& frame = ctx->stack.back();
+        if (frame.skip_subtree)
+            return;
         if (ctx->description_depth == 0 || ctx->path.empty()) {
             return;
         }
+        if (!charge_decode_work(ctx, static_cast<uint64_t>(len)))
+            return;
         const std::string_view chunk(s, static_cast<size_t>(len));
         if (!ctx->pending_fields.empty() && !xml_whitespace_only(chunk))
             ctx->pending_fields.clear();
@@ -1774,7 +2188,79 @@ namespace {
 
 #endif  // OPENMETA_HAS_EXPAT
 
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    struct XmpRootProbe final {
+        XML_Parser parser = nullptr;
+        bool rdf          = false;
+    };
+
+    static void XMLCALL probe_xmp_root(void* user, const XML_Char* name,
+                                       const XML_Char**)
+    {
+        XmpRootProbe* probe = static_cast<XmpRootProbe*>(user);
+        probe->rdf          = std::string_view(name)
+                     == "http://www.w3.org/1999/02/22-rdf-syntax-ns#|RDF";
+        XML_StopParser(probe->parser, XML_FALSE);
+    }
+
+    static void XMLCALL reject_probe_doctype(void* user, const XML_Char*,
+                                             const XML_Char*, const XML_Char*,
+                                             int)
+    {
+        XML_StopParser(static_cast<XmpRootProbe*>(user)->parser, XML_FALSE);
+    }
+#endif
+
 }  // namespace
+
+bool
+detail::looks_like_xmp_packet(std::span<const std::byte> bytes,
+                              uint64_t work_left, bool* limited) noexcept
+{
+    if (bytes.empty()) {
+        return false;
+    }
+    const size_t n = (bytes.size() < 8192U) ? bytes.size() : 8192U;
+    const std::string_view head(reinterpret_cast<const char*>(bytes.data()), n);
+    if (head.find("<x:xmpmeta") != std::string_view::npos
+        || head.find("<xmp:xmpmeta") != std::string_view::npos
+        || head.find("<rdf:RDF") != std::string_view::npos
+        || head.find("xmlns:rdf=") != std::string_view::npos) {
+        return true;
+    }
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    // Only probe possible standalone RDF. A URI inside a comment, a
+    // payload or an unrelated root must not turn the file into XMP.
+    if (head.find("RDF") != std::string_view::npos
+        && head.find("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+               != std::string_view::npos) {
+        XmpRootProbe probe;
+        ExpatAllocationScope scope(effective_expat_memory_limit(work_left, n));
+        probe.parser = XML_ParserCreate_MM(nullptr, &kExpatMemorySuite, "|");
+        if (!probe.parser) {
+            *limited = true;
+            return false;
+        }
+        XML_SetUserData(probe.parser, &probe);
+        XML_SetStartElementHandler(probe.parser, &probe_xmp_root);
+        XML_SetStartDoctypeDeclHandler(probe.parser, &reject_probe_doctype);
+        (void)XML_Parse(probe.parser, head.data(), static_cast<int>(n),
+                        XML_FALSE);
+        XML_ParserFree(probe.parser);
+        if (scope.limit_exceeded || scope.allocation_failed
+            || scope.ownership_violation) {
+            *limited = true;
+            return false;
+        }
+        return probe.rdf;
+    }
+#else
+    (void)work_left;
+    (void)limited;
+#endif
+    return false;
+}
+
 
 static XmpDecodeResult
 decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
@@ -1799,6 +2285,14 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
     }
 
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    const uint64_t work_limit  = effective_decode_work_limit(options.limits);
+    const uint64_t input_bytes = static_cast<uint64_t>(xmp_bytes.size());
+    result.decode_work_bytes   = std::min(work_limit, input_bytes);
+    if (xmp_bytes.size() > work_limit) {
+        result.status = XmpDecodeStatus::LimitExceeded;
+        return result;
+    }
+
     const std::span<const std::byte> pkt = normalize_xmp_packet(xmp_bytes);
     if (pkt.empty()) {
         result.status = XmpDecodeStatus::Unsupported;
@@ -1817,8 +2311,9 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
     ctx.jpeg_xmp_link           = jpeg_xmp_link;
     ctx.omit_jpeg_xmp_link      = omit_jpeg_xmp_link;
     ctx.skip_xmp_toolkit        = skip_xmp_toolkit;
+    ctx.result                  = result;
     ctx.result.status           = XmpDecodeStatus::Ok;
-    ctx.result.entries_decoded  = 0;
+    ctx.result.entries_decoded  = 0U;
     const uint32_t path_reserve = options.preserve_custom_structures
                                       ? std::min(options.limits.max_path_bytes,
                                                  kDecodeStructureMaxPathBytes)
@@ -1828,25 +2323,31 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
     if (options.preserve_custom_structures)
         ctx.structure_namespaces.reserve(kDecodeStructureMaxNamespaces);
 
-    ctx.parser = XML_ParserCreateNS(nullptr, '|');
+    ExpatAllocationScope allocation_scope(
+        effective_expat_memory_limit(work_limit, input_bytes));
+    ctx.parser = XML_ParserCreate_MM(nullptr, &kExpatMemorySuite, "|");
     if (!ctx.parser) {
-        result.status = XmpDecodeStatus::Malformed;
+        result = ctx.result;
+        if (allocation_scope.allocated_bytes != 0U)
+            allocation_scope.ownership_violation = true;
+        result.status = allocation_scope.limit_exceeded
+                                || allocation_scope.allocation_failed
+                            ? XmpDecodeStatus::LimitExceeded
+                            : XmpDecodeStatus::Malformed;
         return result;
     }
 
     XML_SetUserData(ctx.parser, &ctx);
+    XML_SetNamespaceDeclHandler(ctx.parser, &start_namespace_decl, nullptr);
     XML_SetElementHandler(ctx.parser, &start_element, &end_element);
     XML_SetCharacterDataHandler(ctx.parser, &char_data);
     XML_SetStartDoctypeDeclHandler(ctx.parser, &start_doctype_decl);
     XML_SetEntityDeclHandler(ctx.parser, &entity_decl);
     XML_SetExternalEntityRefHandler(ctx.parser, &external_entity_ref_handler);
     (void)XML_SetParamEntityParsing(ctx.parser, XML_PARAM_ENTITY_PARSING_NEVER);
-#    if defined(XML_DTD) || (defined(XML_GE) && XML_GE == 1)
-    (void)XML_SetBillionLaughsAttackProtectionMaximumAmplification(ctx.parser,
-                                                                   32.0f);
-    (void)XML_SetBillionLaughsAttackProtectionActivationThreshold(
-        ctx.parser, 8ULL * 1024ULL);
-#    endif
+    // The parser aborts on DOCTYPE and entity declarations. Keep the
+    // allocation and work budgets independent of Expat's build-only DTD
+    // feature macros, which are not part of every installed header.
 #    if OPENMETA_EXPAT_HAS_REPARSE_DEFERRAL
     (void)XML_SetReparseDeferralEnabled(ctx.parser, XML_TRUE);
 #    endif
@@ -1860,9 +2361,14 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
         stop_parser(&ctx, XmpDecodeStatus::LimitExceeded);
     } else {
         const XML_Status st = XML_Parse(ctx.parser, data, size, XML_TRUE);
-        if (st == XML_STATUS_ERROR
-            && (ctx.result.status == XmpDecodeStatus::Ok
-                || ctx.result.status == XmpDecodeStatus::OutputTruncated)) {
+        if (allocation_scope.limit_exceeded) {
+            merge_status(&ctx.result, XmpDecodeStatus::LimitExceeded);
+        } else if (allocation_scope.ownership_violation) {
+            merge_status(&ctx.result, XmpDecodeStatus::Malformed);
+        } else if (st == XML_STATUS_ERROR
+                   && (ctx.result.status == XmpDecodeStatus::Ok
+                       || ctx.result.status
+                              == XmpDecodeStatus::OutputTruncated)) {
             // Treat "not XML" as Unsupported, otherwise Malformed.
             const enum XML_Error err = XML_GetErrorCode(ctx.parser);
             if (err == XML_ERROR_SYNTAX || err == XML_ERROR_NO_ELEMENTS) {
@@ -1875,6 +2381,15 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
 
     XML_ParserFree(ctx.parser);
     ctx.parser = nullptr;
+
+    if (allocation_scope.limit_exceeded)
+        merge_status(&ctx.result, XmpDecodeStatus::LimitExceeded);
+    if (allocation_scope.allocation_failed)
+        merge_status(&ctx.result, XmpDecodeStatus::LimitExceeded);
+    if (allocation_scope.allocated_bytes != 0U)
+        allocation_scope.ownership_violation = true;
+    if (allocation_scope.ownership_violation)
+        merge_status(&ctx.result, XmpDecodeStatus::Malformed);
 
     if (options.preserve_custom_structures
         && ctx.result.status == XmpDecodeStatus::Ok) {

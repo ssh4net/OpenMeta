@@ -221,6 +221,25 @@ TEST(XmpDecodeTest, AbbreviatedFieldsStayUnderTheirRecordAndArrayIndex)
     expect_xmp_text_value(disabled, ns, "Uri", "urn:value");
 }
 
+TEST(XmpDecodeTest, UnnamespacedRecordKeepsFollowingPropertiesBalanced)
+{
+    constexpr std::string_view packet
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+          "<record dc:rights='record-only'><dc:creator>record child</dc:creator>"
+          "</record><dc:rights>actual rights</dc:rights>"
+          "</rdf:Description></rdf:RDF>";
+    MetaStore store;
+    const XmpDecodeResult result
+        = decode_xmp_packet(std::as_bytes(std::span(packet)), store);
+    ASSERT_EQ(result.status, XmpDecodeStatus::Ok);
+    ASSERT_EQ(result.entries_decoded, 1U);
+    store.finalize();
+    expect_xmp_text_value(store, "http://purl.org/dc/elements/1.1/", "rights",
+                          "actual rights");
+    expect_xmp_missing(store, "http://purl.org/dc/elements/1.1/", "creator");
+}
+
 TEST(XmpDecodeTest, AbbreviatedFieldsRespectDecodeBudgets)
 {
     constexpr std::string_view packet
@@ -285,6 +304,69 @@ TEST(XmpDecodeTest, RejectsOversizedNamespaceBeforeArenaAmplification)
     EXPECT_LE(store.arena().bytes().size(), 128U);
 }
 
+TEST(XmpDecodeTest, WorkBudgetCountsExpandedNamesOutsideDescription)
+{
+    const std::string ns(8192U, 'n');
+    std::string xmp = "<x:xmpmeta xmlns:x='adobe:ns:meta/' xmlns:v='urn:" + ns
+                      + "'>";
+    for (uint32_t i = 0U; i < 16U; ++i)
+        xmp += "<v:empty/>";
+    xmp += "</x:xmpmeta>";
+
+    XmpDecodeOptions options;
+    options.limits.max_namespace_bytes         = 16384U;
+    options.limits.max_total_decode_work_bytes = 128U * 1024U;
+    MetaStore store;
+    const XmpDecodeResult result
+        = decode_xmp_packet(std::as_bytes(std::span(xmp)), store,
+                            EntryFlags::None, options);
+
+    EXPECT_EQ(result.status, XmpDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.entries_decoded, 0U);
+    EXPECT_EQ(result.decode_work_bytes,
+              options.limits.max_total_decode_work_bytes);
+}
+
+TEST(XmpDecodeTest, WorkBudgetChargesInputBeforeParse)
+{
+    constexpr std::string_view packet = "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>";
+    XmpDecodeOptions options;
+    options.limits.max_total_decode_work_bytes = 1U;
+    MetaStore store;
+    const XmpDecodeResult result
+        = decode_xmp_packet(std::as_bytes(std::span(packet)), store,
+                            EntryFlags::None, options);
+
+    EXPECT_EQ(result.status, XmpDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.decode_work_bytes, 1U);
+}
+
+TEST(XmpDecodeTest, ExpatMemoryBudgetRejectsOrdinaryPacketAtLowLimit)
+{
+    constexpr std::string_view packet
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+          "<dc:title>recovered</dc:title></rdf:Description></rdf:RDF>";
+    XmpDecodeOptions options;
+    options.limits.max_total_decode_work_bytes = 2048U;
+    MetaStore store;
+    const XmpDecodeResult result
+        = decode_xmp_packet(std::as_bytes(std::span(packet)), store,
+                            EntryFlags::None, options);
+
+    EXPECT_EQ(result.status, XmpDecodeStatus::LimitExceeded);
+    EXPECT_LE(result.decode_work_bytes,
+              options.limits.max_total_decode_work_bytes);
+
+    MetaStore recovered_store;
+    const XmpDecodeResult recovered
+        = decode_xmp_packet(std::as_bytes(std::span(packet)), recovered_store);
+    ASSERT_EQ(recovered.status, XmpDecodeStatus::Ok);
+    recovered_store.finalize();
+    expect_xmp_text_value(recovered_store, "http://purl.org/dc/elements/1.1/",
+                          "title", "recovered");
+}
+
 TEST(XmpDecodeTest, TrimsXmpMetaCloseWithAlternatePrefix)
 {
     std::string xmp
@@ -307,6 +389,29 @@ TEST(XmpDecodeTest, TrimsXmpMetaCloseWithAlternatePrefix)
     const XmpDecodeResult r = decode_xmp_packet(bytes, store);
     EXPECT_EQ(r.status, XmpDecodeStatus::Ok);
     EXPECT_EQ(r.entries_decoded, 1U);
+}
+
+TEST(XmpDecodeTest, EnvelopeCloseIgnoresNestedXmpmetaProperty)
+{
+    std::string xmp
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+          "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+          "<dc:xmpmeta>property value</dc:xmpmeta>"
+          "<dc:rights>actual rights</dc:rights>"
+          "</rdf:Description></rdf:RDF></x:xmpmeta>";
+    xmp.append("\0\0padding", 9U);
+
+    MetaStore store;
+    const XmpDecodeResult result
+        = decode_xmp_packet(std::as_bytes(std::span(xmp)), store);
+    ASSERT_EQ(result.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(result.entries_decoded, 2U);
+    store.finalize();
+    expect_xmp_text_value(store, "http://purl.org/dc/elements/1.1/", "xmpmeta",
+                          "property value");
+    expect_xmp_text_value(store, "http://purl.org/dc/elements/1.1/", "rights",
+                          "actual rights");
 }
 
 TEST(XmpDecodeTest, NamespaceRebindingDoesNotLeakBetweenPackets)
@@ -2110,6 +2215,7 @@ TEST(XmpDecodeTest, EstimateMatchesDecodeCounters)
     const XmpDecodeResult decoded = decode_xmp_packet(bytes, store);
     EXPECT_EQ(decoded.status, estimate.status);
     EXPECT_EQ(decoded.entries_decoded, estimate.entries_decoded);
+    EXPECT_EQ(decoded.decode_work_bytes, estimate.decode_work_bytes);
 }
 
 TEST(XmpDecodeTest, EstimateRespectsPropertyLimitOverride)

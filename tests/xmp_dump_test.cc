@@ -151,6 +151,16 @@ TEST(XmpDump, SidecarApiPortableUsesFormatSwitch)
     exp.origin.order_in_block = 1;
     (void)store.add_entry(exp);
 
+    for (uint16_t tag : std::array<uint16_t, 6> { 0x014A, 0x0190, 0x8769,
+                                                  0x8825, 0xA005, 0xC6F5 }) {
+        Entry pointer;
+        pointer.key          = make_exif_tag_key(store.arena(),
+                                        tag == 0xA005U ? "exififd" : "ifd0",
+                                                 tag);
+        pointer.value        = make_u32(44U);
+        pointer.origin.block = block;
+        ASSERT_NE(store.add_entry(pointer), kInvalidEntryId);
+    }
     store.finalize();
 
     XmpSidecarOptions opts;
@@ -166,6 +176,9 @@ TEST(XmpDump, SidecarApiPortableUsesFormatSwitch)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              out.size());
+    EXPECT_EQ(s.find("ExifTag"), std::string_view::npos);
+    EXPECT_EQ(s.find("GPSTag"), std::string_view::npos);
+    EXPECT_EQ(s.find(">44</"), std::string_view::npos);
     EXPECT_NE(s.find("<tiff:Make>Canon</tiff:Make>"), std::string_view::npos);
     EXPECT_NE(s.find("<exif:ExposureTime>1/1250</exif:ExposureTime>"),
               std::string_view::npos);

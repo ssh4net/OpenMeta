@@ -1580,6 +1580,12 @@ namespace {
         if (ifd.empty() || is_makernote_ifd(ifd)) {
             return false;
         }
+        // Directory pointers identify byte positions in this TIFF only.
+        // Check numbers before resolving aliases such as ExifTag and GPSTag.
+        if (tag == 0x014AU || tag == 0x0190U || tag == 0x8769U || tag == 0x8825U
+            || tag == 0xA005U || tag == 0xC6F5U) {
+            return false;
+        }
         if (ifd == "exififd" || ifd.ends_with("_exififd")) {
             if (ifd != "exififd" && detail::is_exif_ifd_image_layout_tag(tag)) {
                 return false;
