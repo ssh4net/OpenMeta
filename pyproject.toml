@@ -1,5 +1,5 @@
 [build-system]
-requires = ["scikit-build-core>=0.5"]
+requires = ["scikit-build-core>=0.10", "nanobind>=2.5"]
 build-backend = "scikit_build_core.build"
 
 [project]
@@ -13,6 +13,8 @@ dynamic = ["version"]
 [tool.scikit-build]
 minimum-version = "build-system.requires"
 cmake.version = "CMakeLists.txt"
+install.components = ["python"]
+wheel.packages = []
 
 [tool.scikit-build.metadata.version]
 provider = "scikit_build_core.metadata.regex"

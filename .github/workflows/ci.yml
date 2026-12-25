@@ -6,6 +6,7 @@ on:
       - ".github/workflows/ci.yml"
       - "CMakeLists.txt"
       - "VERSION"
+      - "pyproject.toml"
       - "cmake/**"
       - "src/**"
       - "tests/**"
@@ -16,6 +17,7 @@ on:
       - ".github/workflows/ci.yml"
       - "CMakeLists.txt"
       - "VERSION"
+      - "pyproject.toml"
       - "cmake/**"
       - "src/**"
       - "tests/**"
@@ -164,6 +166,20 @@ jobs:
 
       - name: Run tests once
         run: ctest --test-dir build --output-on-failure
+
+      - name: Verify the installed Python wheel in a clean environment
+        env:
+          # Exercise the configuration-specific paths used by Visual Studio.
+          CMAKE_GENERATOR: Ninja Multi-Config
+        run: |
+          python -m pip wheel . --no-deps --wheel-dir "$RUNNER_TEMP/wheels"
+          python -m venv "$RUNNER_TEMP/openmeta-venv"
+          python_bin="$RUNNER_TEMP/openmeta-venv/bin/python"
+          "$python_bin" -m pip install --no-deps "$RUNNER_TEMP"/wheels/openmeta-*.whl
+          "$python_bin" -I tests/python_wheel_test.py "$RUNNER_TEMP"/wheels/openmeta-*.whl
+          "$python_bin" -I tests/python_document_editing_test.py
+          "$python_bin" -I tests/python_gps_edit_test.py
+          "$python_bin" -I tests/python_metadata_numeric_results_test.py
 
   linux-fuzzy-search:
     runs-on: ubuntu-latest

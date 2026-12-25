@@ -1417,13 +1417,15 @@ if(OPENMETA_BUILD_TESTS)
   endif()
 
   if(TARGET openmeta_python)
-    add_test(
-      NAME openmeta_python_metadata_numeric_results
-      COMMAND ${CMAKE_COMMAND} -E env
-        "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
-        "${Python_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_metadata_numeric_results_test.py"
-    )
+    foreach(_openmeta_python_test IN ITEMS metadata_numeric_results document_editing gps_edit)
+      add_test(
+        NAME openmeta_python_${_openmeta_python_test}
+        COMMAND ${CMAKE_COMMAND} -E env
+          "PYTHONPATH=${CMAKE_CURRENT_BINARY_DIR}/python"
+          "${Python_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/python_${_openmeta_python_test}_test.py"
+      )
+    endforeach()
   endif()
 
   if(OPENMETA_TEST_RUNTIME_LIBRARY_PATH)

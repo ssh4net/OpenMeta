@@ -140,9 +140,15 @@ configure_file(
   COPYONLY
 )
 
+set(_openmeta_py_target_dir "${_openmeta_py_build_dir}")
+if(SKBUILD AND _openmeta_generator_is_multi_config)
+  # Each wheel builds one configuration. A generator expression suppresses
+  # the extra Release/Debug directory so stubgen can import the package.
+  set(_openmeta_py_target_dir "$<1:${_openmeta_py_build_dir}>")
+endif()
 set_target_properties(openmeta_python PROPERTIES
-  LIBRARY_OUTPUT_DIRECTORY "${_openmeta_py_build_dir}"
-  RUNTIME_OUTPUT_DIRECTORY "${_openmeta_py_build_dir}"
+  LIBRARY_OUTPUT_DIRECTORY "${_openmeta_py_target_dir}"
+  RUNTIME_OUTPUT_DIRECTORY "${_openmeta_py_target_dir}"
 )
 
 # Install into the wheel/site-packages root.
@@ -163,19 +169,47 @@ if(OPENMETA_BUILD_WHEEL AND NOT DEFINED SKBUILD_PLATLIB_DIR)
 endif()
 
 if(_openmeta_install_python_module)
+  # The wheel installs only this component. A normal SDK install continues
+  # to include headers, libraries and the exported CMake package.
   install(
     TARGETS openmeta_python
-    LIBRARY DESTINATION "${_openmeta_py_install_dir}"
-    RUNTIME DESTINATION "${_openmeta_py_install_dir}"
+    LIBRARY DESTINATION "${_openmeta_py_install_dir}" COMPONENT python
+    RUNTIME DESTINATION "${_openmeta_py_install_dir}" COMPONENT python
   )
   install(
     FILES "${CMAKE_CURRENT_SOURCE_DIR}/openmeta/__init__.py"
-    DESTINATION "${_openmeta_py_install_dir}"
+    DESTINATION "${_openmeta_py_install_dir}" COMPONENT python
   )
 
   install(
     DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/openmeta/python"
-    DESTINATION "${_openmeta_py_install_dir}"
+    DESTINATION "${_openmeta_py_install_dir}" COMPONENT python
     FILES_MATCHING PATTERN "*.py"
   )
+endif()
+
+if(SKBUILD)
+  # Stub generation imports the module for the selected Python ABI. Ordinary
+  # cross builds of the SDK must never execute a target extension.
+  set(_openmeta_raw_stub "${CMAKE_CURRENT_BINARY_DIR}/_openmeta.raw.pyi")
+  set(_openmeta_stub "${_openmeta_py_build_dir}/_openmeta.pyi")
+  set(_openmeta_marker "${_openmeta_py_build_dir}/py.typed")
+  nanobind_add_stub(openmeta_python_raw_stub
+    MODULE openmeta._openmeta
+    OUTPUT "${_openmeta_raw_stub}"
+    PYTHON_PATH "${CMAKE_BINARY_DIR}/python"
+    MARKER_FILE "${_openmeta_marker}"
+    DEPENDS openmeta_python
+  )
+  add_custom_command(
+    OUTPUT "${_openmeta_stub}"
+    COMMAND "${Python_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/normalize_stub.py"
+            "${_openmeta_raw_stub}" "${_openmeta_stub}"
+    DEPENDS openmeta_python_raw_stub "${_openmeta_raw_stub}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/normalize_stub.py"
+    VERBATIM
+  )
+  add_custom_target(openmeta_python_stub ALL DEPENDS "${_openmeta_stub}")
+  install(FILES "${_openmeta_stub}" "${_openmeta_marker}"
+          DESTINATION "${_openmeta_py_install_dir}" COMPONENT python)
 endif()

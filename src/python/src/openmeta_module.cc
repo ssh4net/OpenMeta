@@ -10,6 +10,7 @@
 #include "openmeta/exif_value_names.h"
 #include "openmeta/exr_adapter.h"
 #include "openmeta/geotiff_key_names.h"
+#include "openmeta/gps_edit.h"
 #include "openmeta/icc_interpret.h"
 #include "openmeta/interop_export.h"
 #include "openmeta/libraw_adapter.h"
@@ -35,6 +36,7 @@
 #include "../../openmeta/crt_file_compat.h"
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/shared_ptr.h>
 #include <nanobind/stl/string.h>
@@ -47,6 +49,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -3672,6 +3675,8 @@ namespace {
             transfer_status_name(exec.edit_plan_status));
         out["edit_plan_message"]      = nb::str(exec.edit_plan_message.c_str(),
                                                 exec.edit_plan_message.size());
+        out["replaced_exif_carriers"] = nb::int_(exec.replaced_exif_carriers);
+        out["replaced_xmp_carriers"] = nb::int_(exec.replaced_xmp_carriers);
         out["edit_apply_status"]      = exec.edit_apply.status;
         out["edit_apply_status_name"] = nb::str(
             transfer_status_name(exec.edit_apply.status));
@@ -5707,6 +5712,8 @@ namespace {
             transfer_status_name(exec.edit_plan_status));
         out["edit_plan_message"]      = nb::str(exec.edit_plan_message.c_str(),
                                                 exec.edit_plan_message.size());
+        out["replaced_exif_carriers"] = nb::int_(exec.replaced_exif_carriers);
+        out["replaced_xmp_carriers"] = nb::int_(exec.replaced_xmp_carriers);
         out["edit_apply_status"]      = exec.edit_apply.status;
         out["edit_apply_status_name"] = nb::str(
             transfer_status_name(exec.edit_apply.status));
@@ -6290,6 +6297,7 @@ namespace {
 struct PyDocument final {
     std::string path;
     MappedFile file;
+    std::vector<std::byte> owned_file_bytes;
     std::span<const std::byte> file_bytes;
     std::vector<ContainerBlockRef> blocks;
     std::vector<ExifIfdRef> ifds;
@@ -6297,7 +6305,57 @@ struct PyDocument final {
     std::vector<uint32_t> payload_parts;
     MetaStore store;
     SimpleMetaResult result;
+    bool has_translation_result = false;
+    std::string translation_family;
+    uint32_t translation_source_properties  = 0U;
+    uint32_t translation_groups_translated  = 0U;
+    uint32_t translation_groups_preserved   = 0U;
+    uint32_t translation_groups_unchanged   = 0U;
+    uint32_t translation_entries_added      = 0U;
+    uint32_t translation_entries_updated    = 0U;
+    uint32_t translation_entries_removed    = 0U;
+    bool has_translation_utf8_charset_added = false;
+    bool translation_utf8_charset_added     = false;
 };
+
+template<class TranslationResult>
+static void
+record_translation_result(PyDocument& document, const char* family,
+                          const TranslationResult& result)
+{
+    document.has_translation_result        = true;
+    document.translation_family            = family;
+    document.translation_source_properties = result.source_properties;
+    document.translation_groups_translated = result.groups_translated;
+    document.translation_groups_preserved  = result.groups_preserved;
+    document.translation_groups_unchanged  = result.groups_unchanged;
+    document.translation_entries_added     = result.entries_added;
+    document.translation_entries_updated   = result.entries_updated;
+    document.translation_entries_removed   = result.entries_removed;
+}
+
+static nb::object
+document_translation_result_to_python(const PyDocument& document)
+{
+    if (!document.has_translation_result) {
+        return nb::none();
+    }
+
+    nb::dict result;
+    result["family"]            = nb::str(document.translation_family.c_str(),
+                                          document.translation_family.size());
+    result["source_properties"] = document.translation_source_properties;
+    result["groups_translated"] = document.translation_groups_translated;
+    result["groups_preserved"]  = document.translation_groups_preserved;
+    result["groups_unchanged"]  = document.translation_groups_unchanged;
+    result["entries_added"]     = document.translation_entries_added;
+    result["entries_updated"]   = document.translation_entries_updated;
+    result["entries_removed"]   = document.translation_entries_removed;
+    if (document.has_translation_utf8_charset_added) {
+        result["utf8_charset_added"] = document.translation_utf8_charset_added;
+    }
+    return result;
+}
 
 struct PyMetadataCreationField final {
     MetadataCreationFieldKind kind       = MetadataCreationFieldKind::Title;
@@ -6307,7 +6365,12 @@ struct PyMetadataCreationField final {
     int32_t signed_value    = 0;
     uint32_t numer          = 0U;
     uint32_t denom          = 1U;
+    MetadataCreationGpsAngle gps_angle;
+    MetadataCreationGpsAltitude gps_altitude;
+    MetadataCreationGpsDirection gps_direction;
 };
+
+#include "gps_edit_bindings.inc"
 
 struct PyMetadataEditingOperation final {
     MetadataEditingOperationKind kind = MetadataEditingOperationKind::Add;
@@ -6326,6 +6389,9 @@ metadata_creation_field_view(const PyMetadataCreationField& source) noexcept
     field.signed_value   = source.signed_value;
     field.rational.numer = source.numer;
     field.rational.denom = source.denom;
+    field.gps_angle      = source.gps_angle;
+    field.gps_altitude   = source.gps_altitude;
+    field.gps_direction  = source.gps_direction;
     return field;
 }
 
@@ -6519,6 +6585,8 @@ edit_metadata_document(std::shared_ptr<PyDocument> source,
     return document;
 }
 
+#include "typed_metadata_bindings.inc"
+
 static std::shared_ptr<PyDocument>
 translate_creation_dates_document(
     std::shared_ptr<PyDocument> source,
@@ -6565,6 +6633,7 @@ translate_creation_dates_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "creation_dates", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6614,6 +6683,7 @@ translate_gps_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "gps", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6665,6 +6735,7 @@ translate_gps_navigation_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "gps_navigation", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6715,6 +6786,7 @@ translate_gps_destination_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "gps_destination", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6767,6 +6839,7 @@ translate_gps_quality_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "gps_quality", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6818,6 +6891,7 @@ translate_gps_text_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "gps_text", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6870,6 +6944,7 @@ translate_technical_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "technical", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6925,6 +7000,7 @@ translate_camera_text_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "camera_text", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -6978,6 +7054,7 @@ translate_apex_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "apex", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7032,6 +7109,7 @@ translate_environment_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "environment", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7083,6 +7161,7 @@ translate_image_encoding_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "image_encoding", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7130,6 +7209,7 @@ translate_composite_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "composite", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7196,6 +7276,7 @@ translate_exif_text_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "exif_text", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7256,6 +7337,7 @@ translate_development_correction_metadata_document(
 
     auto document = std::make_shared<PyDocument>();
     document->store = std::move(translated);
+    record_translation_result(*document, "development_correction", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7306,6 +7388,7 @@ translate_learning_opt_out_in_metadata_document(
 
     auto document = std::make_shared<PyDocument>();
     document->store = std::move(translated);
+    record_translation_result(*document, "learning_opt_out_in", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7358,6 +7441,7 @@ translate_xmp_profile_metadata_document(
 
     auto document = std::make_shared<PyDocument>();
     document->store = std::move(translated);
+    record_translation_result(*document, "xmp_profile", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7416,6 +7500,7 @@ translate_structured_capture_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "structured_capture", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7468,6 +7553,7 @@ translate_capture_additional_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "capture_additional", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7518,6 +7604,7 @@ translate_capture_spatial_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "capture_spatial", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7566,6 +7653,7 @@ translate_identity_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "identity", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7618,6 +7706,7 @@ translate_capture_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "capture", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7681,6 +7770,7 @@ translate_capture_settings_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "capture_settings", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7732,6 +7822,7 @@ translate_capture_rational_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "capture_rational", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7779,6 +7870,7 @@ translate_flash_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "flash", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7824,6 +7916,7 @@ translate_light_source_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "light_source", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7869,6 +7962,7 @@ translate_sensitivity_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "sensitivity", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7918,6 +8012,7 @@ translate_image_geometry_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "image_geometry", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -7975,6 +8070,10 @@ translate_descriptive_metadata_document(
 
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "descriptive", result);
+    document->has_translation_utf8_charset_added = true;
+    document->translation_utf8_charset_added
+        = result.utf8_charset_added;
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8026,6 +8125,10 @@ translate_location_metadata_document(
     }
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "location", result);
+    document->has_translation_utf8_charset_added = true;
+    document->translation_utf8_charset_added
+        = result.utf8_charset_added;
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8081,6 +8184,10 @@ translate_structured_location_metadata_document(
     }
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "structured_location", result);
+    document->has_translation_utf8_charset_added = true;
+    document->translation_utf8_charset_added
+        = result.utf8_charset_added;
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8135,6 +8242,10 @@ translate_location_to_structured_metadata_document(
     }
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "location_to_structured", result);
+    document->has_translation_utf8_charset_added = true;
+    document->translation_utf8_charset_added
+        = result.utf8_charset_added;
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8184,6 +8295,10 @@ translate_editorial_metadata_document(
     }
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "editorial", result);
+    document->has_translation_utf8_charset_added = true;
+    document->translation_utf8_charset_added
+        = result.utf8_charset_added;
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8257,6 +8372,10 @@ translate_iptc_metadata_document(
     }
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "iptc", result);
+    document->has_translation_utf8_charset_added = true;
+    document->translation_utf8_charset_added
+        = result.utf8_charset_added;
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8326,6 +8445,7 @@ translate_iptc_to_xmp_document(
     }
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "iptc_to_xmp", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8372,6 +8492,7 @@ translate_iptc_dates_to_xmp_document(
     }
     auto document                        = std::make_shared<PyDocument>();
     document->store                      = std::move(translated);
+    record_translation_result(*document, "iptc_dates_to_xmp", result);
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
@@ -8822,17 +8943,10 @@ struct PyEntry final {
     EntryId id = kInvalidEntryId;
 };
 
-static std::shared_ptr<PyDocument>
-read_document(const std::string& path, bool include_pointer_tags,
-              bool decode_makernote, bool decompress, bool include_xmp_sidecar,
-              bool verify_c2pa, C2paVerifyBackend verify_backend,
-              bool verify_require_trusted_chain,
-              bool verify_require_resolved_references, uint64_t max_file_bytes,
-              const OpenMetaResourcePolicy* policy_ptr)
+static OpenMetaResourcePolicy
+make_read_resource_policy(uint64_t max_file_bytes,
+                          const OpenMetaResourcePolicy* policy_ptr)
 {
-    auto doc  = std::make_shared<PyDocument>();
-    doc->path = path;
-
     OpenMetaResourcePolicy policy;
     policy.max_file_bytes = max_file_bytes;
     if (policy_ptr) {
@@ -8841,7 +8955,17 @@ read_document(const std::string& path, bool include_pointer_tags,
             policy.max_file_bytes = max_file_bytes;
         }
     }
+    return policy;
+}
 
+static SimpleMetaDecodeOptions
+make_read_decode_options(const OpenMetaResourcePolicy& policy,
+                         bool include_pointer_tags, bool decode_makernote,
+                         bool decompress, bool verify_c2pa,
+                         C2paVerifyBackend verify_backend,
+                         bool verify_require_trusted_chain,
+                         bool verify_require_resolved_references)
+{
     SimpleMetaDecodeOptions decode_options;
     apply_resource_policy(policy, &decode_options.exif,
                           &decode_options.payload);
@@ -8859,6 +8983,133 @@ read_document(const std::string& path, bool include_pointer_tags,
         = verify_require_trusted_chain;
     decode_options.jumbf.verify_require_resolved_references
         = verify_require_resolved_references;
+    return decode_options;
+}
+
+static void
+decode_document_bytes(PyDocument& doc, std::span<const std::byte> bytes,
+                      const SimpleMetaDecodeOptions& decode_options)
+{
+    doc.file_bytes = bytes;
+    doc.blocks.resize(128U);
+    doc.ifds.resize(256U);
+    doc.payload.resize(1024U * 1024U);
+    doc.payload_parts.resize(16384U);
+
+    for (;;) {
+        doc.store  = MetaStore();
+        doc.result = simple_meta_read(
+            doc.file_bytes, doc.store,
+            std::span<ContainerBlockRef>(doc.blocks.data(), doc.blocks.size()),
+            std::span<ExifIfdRef>(doc.ifds.data(), doc.ifds.size()),
+            std::span<std::byte>(doc.payload.data(), doc.payload.size()),
+            std::span<uint32_t>(doc.payload_parts.data(),
+                                doc.payload_parts.size()),
+            decode_options);
+
+        if (doc.result.scan.status == ScanStatus::OutputTruncated
+            && doc.result.scan.needed > doc.blocks.size()) {
+            doc.blocks.resize(doc.result.scan.needed);
+            continue;
+        }
+        if (doc.result.payload.status == PayloadStatus::OutputTruncated
+            && doc.result.payload.needed > doc.payload.size()) {
+            doc.payload.resize(static_cast<size_t>(doc.result.payload.needed));
+            continue;
+        }
+        break;
+    }
+
+    doc.blocks.resize(doc.result.scan.written);
+    const uint32_t ifds_written = doc.result.exif.ifds_written;
+    if (ifds_written < doc.ifds.size()) {
+        doc.ifds.resize(ifds_written);
+    }
+}
+
+struct PythonBufferGuard final {
+    PythonBufferGuard()                                    = default;
+    PythonBufferGuard(const PythonBufferGuard&)            = delete;
+    PythonBufferGuard& operator=(const PythonBufferGuard&) = delete;
+
+    Py_buffer view {};
+    bool acquired = false;
+
+    ~PythonBufferGuard()
+    {
+        if (acquired) {
+            PyBuffer_Release(&view);
+        }
+    }
+};
+
+static std::shared_ptr<PyDocument>
+read_document_bytes(nb::handle input, bool include_pointer_tags,
+                    bool decode_makernote, bool decompress, bool verify_c2pa,
+                    C2paVerifyBackend verify_backend,
+                    bool verify_require_trusted_chain,
+                    bool verify_require_resolved_references,
+                    uint64_t max_file_bytes,
+                    const OpenMetaResourcePolicy* policy_ptr)
+{
+    const OpenMetaResourcePolicy policy
+        = make_read_resource_policy(max_file_bytes, policy_ptr);
+    auto doc = std::make_shared<PyDocument>();
+
+    {
+        PythonBufferGuard buffer;
+        if (PyObject_GetBuffer(input.ptr(), &buffer.view, PyBUF_CONTIG_RO)
+            != 0) {
+            throw nb::python_error();
+        }
+        buffer.acquired = true;
+        if (buffer.view.len < 0 || (buffer.view.len && !buffer.view.buf)) {
+            throw std::invalid_argument("invalid buffer data or byte size");
+        }
+        const size_t byte_count = static_cast<size_t>(buffer.view.len);
+        if (policy.max_file_bytes != 0U
+            && static_cast<uint64_t>(byte_count) > policy.max_file_bytes) {
+            throw std::runtime_error("file too large");
+        }
+
+        doc->owned_file_bytes.resize(byte_count);
+        if (byte_count != 0U) {
+            std::memcpy(doc->owned_file_bytes.data(), buffer.view.buf,
+                        byte_count);
+        }
+    }
+
+    const SimpleMetaDecodeOptions decode_options
+        = make_read_decode_options(policy, include_pointer_tags,
+                                   decode_makernote, decompress, verify_c2pa,
+                                   verify_backend, verify_require_trusted_chain,
+                                   verify_require_resolved_references);
+    {
+        nb::gil_scoped_release gil_release;
+        decode_document_bytes(*doc, doc->owned_file_bytes, decode_options);
+        doc->store.finalize();
+    }
+    return doc;
+}
+
+static std::shared_ptr<PyDocument>
+read_document(const std::string& path, bool include_pointer_tags,
+              bool decode_makernote, bool decompress, bool include_xmp_sidecar,
+              bool verify_c2pa, C2paVerifyBackend verify_backend,
+              bool verify_require_trusted_chain,
+              bool verify_require_resolved_references, uint64_t max_file_bytes,
+              const OpenMetaResourcePolicy* policy_ptr)
+{
+    auto doc  = std::make_shared<PyDocument>();
+    doc->path = path;
+
+    const OpenMetaResourcePolicy policy
+        = make_read_resource_policy(max_file_bytes, policy_ptr);
+    const SimpleMetaDecodeOptions decode_options
+        = make_read_decode_options(policy, include_pointer_tags,
+                                   decode_makernote, decompress, verify_c2pa,
+                                   verify_backend, verify_require_trusted_chain,
+                                   verify_require_resolved_references);
 
     // Release the GIL while performing file I/O and metadata decoding so callers
     // (and internal comparison tools) can read in parallel from multiple Python
@@ -8880,12 +9131,7 @@ read_document(const std::string& path, bool include_pointer_tags,
         }
         throw std::runtime_error("failed to map file");
     }
-    doc->file_bytes = doc->file.bytes();
-
-    doc->blocks.resize(128);
-    doc->ifds.resize(256);
-    doc->payload.resize(1024 * 1024);
-    doc->payload_parts.resize(16384);
+    decode_document_bytes(*doc, doc->file.bytes(), decode_options);
 
     auto merge_xmp_status = [](XmpDecodeStatus* out,
                                XmpDecodeStatus in) noexcept {
@@ -8921,31 +9167,6 @@ read_document(const std::string& path, bool include_pointer_tags,
             return;
         }
     };
-
-    for (;;) {
-        doc->store  = MetaStore();
-        doc->result = simple_meta_read(
-            doc->file_bytes, doc->store,
-            std::span<ContainerBlockRef>(doc->blocks.data(), doc->blocks.size()),
-            std::span<ExifIfdRef>(doc->ifds.data(), doc->ifds.size()),
-            std::span<std::byte>(doc->payload.data(), doc->payload.size()),
-            std::span<uint32_t>(doc->payload_parts.data(),
-                                doc->payload_parts.size()),
-            decode_options);
-
-        if (doc->result.scan.status == ScanStatus::OutputTruncated
-            && doc->result.scan.needed > doc->blocks.size()) {
-            doc->blocks.resize(doc->result.scan.needed);
-            continue;
-        }
-        if (doc->result.payload.status == PayloadStatus::OutputTruncated
-            && doc->result.payload.needed > doc->payload.size()) {
-            doc->payload.resize(
-                static_cast<size_t>(doc->result.payload.needed));
-            continue;
-        }
-        break;
-    }
 
     if (include_xmp_sidecar) {
         std::string sidecar_a;
@@ -8993,12 +9214,6 @@ read_document(const std::string& path, bool include_pointer_tags,
             merge_xmp_status(&doc->result.xmp.status, one.status);
             doc->result.xmp.entries_decoded += one.entries_decoded;
         }
-    }
-
-    doc->blocks.resize(doc->result.scan.written);
-    const uint32_t ifds_written = doc->result.exif.ifds_written;
-    if (ifds_written < doc->ifds.size()) {
-        doc->ifds.resize(ifds_written);
     }
 
     doc->store.finalize();
@@ -10219,13 +10434,27 @@ NB_MODULE(_openmeta, m)
         .value("ExposureTime", MetadataCreationFieldKind::ExposureTime)
         .value("FNumber", MetadataCreationFieldKind::FNumber)
         .value("IsoSensitivity", MetadataCreationFieldKind::IsoSensitivity)
-        .value("FocalLength", MetadataCreationFieldKind::FocalLength);
+        .value("FocalLength", MetadataCreationFieldKind::FocalLength)
+        .value("GpsLatitude", MetadataCreationFieldKind::GpsLatitude)
+        .value("GpsLongitude", MetadataCreationFieldKind::GpsLongitude)
+        .value("GpsAltitude", MetadataCreationFieldKind::GpsAltitude)
+        .value("GpsTimestamp", MetadataCreationFieldKind::GpsTimestamp)
+        .value("GpsImageDirection",
+               MetadataCreationFieldKind::GpsImageDirection)
+        .value("GpsHorizontalError",
+               MetadataCreationFieldKind::GpsHorizontalError)
+        .value("GpsMapDatum", MetadataCreationFieldKind::GpsMapDatum)
+        .value("FocalLengthIn35mmFilm",
+               MetadataCreationFieldKind::FocalLengthIn35mmFilm);
 
     nb::enum_<MetadataCreationValueKind>(m, "MetadataCreationValueKind")
         .value("Text", MetadataCreationValueKind::Text)
         .value("UnsignedInteger", MetadataCreationValueKind::UnsignedInteger)
         .value("SignedInteger", MetadataCreationValueKind::SignedInteger)
-        .value("UnsignedRational", MetadataCreationValueKind::UnsignedRational);
+        .value("UnsignedRational", MetadataCreationValueKind::UnsignedRational)
+        .value("GpsAngle", MetadataCreationValueKind::GpsAngle)
+        .value("GpsAltitude", MetadataCreationValueKind::GpsAltitude)
+        .value("GpsDirection", MetadataCreationValueKind::GpsDirection);
 
     nb::enum_<MetadataCreationStatus>(m, "MetadataCreationStatus")
         .value("Ok", MetadataCreationStatus::Ok)
@@ -10248,7 +10477,11 @@ NB_MODULE(_openmeta, m)
         .def_ro("unsigned_value", &PyMetadataCreationField::unsigned_value)
         .def_ro("signed_value", &PyMetadataCreationField::signed_value)
         .def_ro("numer", &PyMetadataCreationField::numer)
-        .def_ro("denom", &PyMetadataCreationField::denom);
+        .def_ro("denom", &PyMetadataCreationField::denom)
+        .def_ro("gps_angle", &PyMetadataCreationField::gps_angle)
+        .def_ro("gps_altitude", &PyMetadataCreationField::gps_altitude)
+        .def_ro("gps_direction", &PyMetadataCreationField::gps_direction);
+    bind_gps_editing(m);
 
     m.attr("METADATA_CREATION_MAX_FIELDS") = nb::int_(
         kMetadataCreationMaxFields);
@@ -11769,8 +12002,12 @@ NB_MODULE(_openmeta, m)
           "max_snapshot_arena_bytes"_a = 64ULL * 1024ULL * 1024ULL,
           "max_binding_bytes"_a        = 0ULL);
 
+    bind_typed_metadata(m);
+
     nb::class_<PyDocument>(m, "Document")
         .def_prop_ro("path", [](const PyDocument& d) { return d.path; })
+        .def_prop_ro("translation_result",
+                     &document_translation_result_to_python)
         .def_prop_ro("file_size",
                      [](const PyDocument& d) {
                          return static_cast<uint64_t>(d.file_bytes.size());
@@ -11893,6 +12130,19 @@ NB_MODULE(_openmeta, m)
              "max_text_bytes_per_operation"_a
              = kMetadataEditingMaxTextBytesPerOperation,
              "max_total_text_bytes"_a = kMetadataEditingMaxTotalTextBytes)
+        .def("edit_metadata_typed", &edit_metadata_typed_document,
+             "operations"_a,
+             "add_policy"_a      = MetadataTypedEditingAddPolicy::FailIfPresent,
+             "max_operations"_a  = kMetadataTypedEditingMaxOperations,
+             "max_entries"_a     = 200000U,
+             "max_key_bytes"_a   = kPyMetadataTypedMaxKeyBytes,
+             "max_arena_bytes"_a = 64ULL * 1024ULL * 1024ULL,
+             "max_value_bytes"_a = kPyMetadataTypedMaxValueBytes,
+             "max_request_bytes"_a = 8ULL * 1024ULL * 1024ULL,
+             "validate"_a          = true,
+             "Apply exact EXIF/XMP typed operations transactionally. "
+             "Set and remove default to one unambiguous occurrence. "
+             "Validation and request limits apply before output is published.")
         .def("translate_creation_dates", &translate_creation_dates_document,
              "source_mode"_a = MetadataDateTranslationSourceMode::DirtyOnly,
              "conflict_policy"_a
@@ -11902,18 +12152,25 @@ NB_MODULE(_openmeta, m)
              "date_created_to_iptc_created"_a         = true,
              "date_time_original_to_exif_original"_a  = true,
              "max_added_entries"_a = kMetadataDateTranslationMaxAddedEntries,
-             "max_operations"_a    = kMetadataDateTranslationMaxOperations)
-        .def("translate_gps_metadata", &translate_gps_metadata_document,
-             "source_mode"_a = MetadataGpsTranslationSourceMode::DirtyOnly,
-             "conflict_policy"_a
-             = MetadataGpsTranslationConflictPolicy::FailOnConflict,
-             "latitude_to_exif"_a = true, "longitude_to_exif"_a = true,
-             "altitude_to_exif"_a  = true,
-             "max_added_entries"_a = kMetadataGpsTranslationMaxAddedEntries,
-             "max_operations"_a    = kMetadataGpsTranslationMaxOperations,
-             "max_text_bytes_per_property"_a
-             = kMetadataGpsTranslationMaxTextBytesPerProperty,
-             "max_total_text_bytes"_a = kMetadataGpsTranslationMaxTotalTextBytes)
+             "max_operations"_a    = kMetadataDateTranslationMaxOperations,
+             "Translate selected XMP creation dates into EXIF or IPTC. "
+             "DirtyOnly is the default source mode. "
+             "The returned Document.translation_result contains success counters.")
+        .def(
+            "translate_gps_metadata", &translate_gps_metadata_document,
+            "source_mode"_a = MetadataGpsTranslationSourceMode::DirtyOnly,
+            "conflict_policy"_a
+            = MetadataGpsTranslationConflictPolicy::FailOnConflict,
+            "latitude_to_exif"_a = true, "longitude_to_exif"_a = true,
+            "altitude_to_exif"_a  = true,
+            "max_added_entries"_a = kMetadataGpsTranslationMaxAddedEntries,
+            "max_operations"_a    = kMetadataGpsTranslationMaxOperations,
+            "max_text_bytes_per_property"_a
+            = kMetadataGpsTranslationMaxTextBytesPerProperty,
+            "max_total_text_bytes"_a = kMetadataGpsTranslationMaxTotalTextBytes,
+            "Translate XMP position fields into native EXIF GPS entries. "
+            "DirtyOnly is the default. All includes clean active properties. "
+            "The returned Document.translation_result contains group and entry counts.")
         .def("translate_gps_navigation_metadata",
              &translate_gps_navigation_metadata_document,
              "source_mode"_a = MetadataGpsTranslationSourceMode::DirtyOnly,
@@ -11927,7 +12184,10 @@ NB_MODULE(_openmeta, m)
              "max_text_bytes_per_property"_a
              = kMetadataGpsTranslationMaxTextBytesPerProperty,
              "max_total_text_bytes"_a
-             = kMetadataGpsNavigationTranslationMaxTotalTextBytes)
+             = kMetadataGpsNavigationTranslationMaxTotalTextBytes,
+             "Translate GPS time, speed, track and direction into EXIF. "
+             "DirtyOnly is the default. All includes clean active properties. "
+             "Read success counters from Document.translation_result.")
         .def("translate_gps_destination_metadata",
              &translate_gps_destination_metadata_document,
              "source_mode"_a = MetadataGpsTranslationSourceMode::DirtyOnly,
@@ -11941,7 +12201,10 @@ NB_MODULE(_openmeta, m)
              "max_text_bytes_per_property"_a
              = kMetadataGpsTranslationMaxTextBytesPerProperty,
              "max_total_text_bytes"_a
-             = kMetadataGpsDestinationTranslationMaxTotalTextBytes)
+             = kMetadataGpsDestinationTranslationMaxTotalTextBytes,
+             "Translate GPS destination fields into EXIF. "
+             "DirtyOnly is the default. All includes clean active properties. "
+             "Read success counters from Document.translation_result.")
         .def("translate_gps_quality_metadata",
              &translate_gps_quality_metadata_document,
              "source_mode"_a = MetadataGpsTranslationSourceMode::DirtyOnly,
@@ -11956,7 +12219,10 @@ NB_MODULE(_openmeta, m)
              "max_text_bytes_per_property"_a
              = kMetadataGpsTranslationMaxTextBytesPerProperty,
              "max_total_text_bytes"_a
-             = kMetadataGpsQualityTranslationMaxTotalTextBytes)
+             = kMetadataGpsQualityTranslationMaxTotalTextBytes,
+             "Translate GPS status and quality fields into EXIF. "
+             "DirtyOnly is the default. All includes clean active properties. "
+             "Read success counters from Document.translation_result.")
         .def("translate_gps_text_metadata",
              &translate_gps_text_metadata_document,
              "source_mode"_a = MetadataGpsTranslationSourceMode::DirtyOnly,
@@ -11970,7 +12236,10 @@ NB_MODULE(_openmeta, m)
              "max_text_bytes_per_property"_a
              = kMetadataGpsTextTranslationMaxTextBytesPerProperty,
              "max_total_text_bytes"_a
-             = kMetadataGpsTextTranslationMaxTotalTextBytes)
+             = kMetadataGpsTextTranslationMaxTotalTextBytes,
+             "Translate GPS text fields into EXIF. "
+             "DirtyOnly is the default. All includes clean active properties. "
+             "Read success counters from Document.translation_result.")
         .def("translate_technical_metadata",
              &translate_technical_metadata_document,
              "source_mode"_a = MetadataTechnicalTranslationSourceMode::DirtyOnly,
@@ -12059,11 +12328,11 @@ NB_MODULE(_openmeta, m)
              "source_mode"_a = MetadataCaptureTranslationSourceMode::DirtyOnly,
              "conflict_policy"_a
              = MetadataCaptureTranslationConflictPolicy::FailOnConflict,
-             "development_type_to_exif"_a = true,
-             "development_type_description_to_exif"_a = true,
-             "distortion_correction_to_exif"_a = true,
+             "development_type_to_exif"_a                = true,
+             "development_type_description_to_exif"_a    = true,
+             "distortion_correction_to_exif"_a           = true,
              "chromatic_aberration_correction_to_exif"_a = true,
-             "shading_correction_to_exif"_a = true,
+             "shading_correction_to_exif"_a              = true,
              "noise_reduction_to_exif"_a = true, "exif_version"_a = 0U,
              "max_added_entries"_a
              = kMetadataDevelopmentCorrectionTranslationMaxAddedEntries,
@@ -12093,9 +12362,9 @@ NB_MODULE(_openmeta, m)
              = MetadataCaptureTranslationConflictPolicy::FailOnConflict,
              "image_description_to_exif"_a = true, "artist_to_exif"_a = true,
              "copyright_to_exif"_a = true, "color_space_to_exif"_a = true,
-             "related_sound_file_to_exif"_a = true, "max_added_entries"_a
-             = kMetadataProfileTranslationMaxAddedEntries,
-             "max_operations"_a = kMetadataCaptureTranslationMaxOperations,
+             "related_sound_file_to_exif"_a = true,
+             "max_added_entries"_a = kMetadataProfileTranslationMaxAddedEntries,
+             "max_operations"_a    = kMetadataCaptureTranslationMaxOperations,
              "max_text_bytes_per_property"_a
              = kMetadataProfileTranslationMaxTextBytesPerProperty,
              "max_total_text_bytes"_a
@@ -12398,31 +12667,20 @@ NB_MODULE(_openmeta, m)
              = kMetadataDescriptiveTranslationMaxTotalTextBytes)
         .def("translate_iptc_to_xmp", &translate_iptc_to_xmp_document,
              "source_mode"_a = MetadataDescriptiveTranslationSourceMode::All,
-             "conflict_policy"_a = MetadataIptcToXmpConflictPolicy::FailOnConflict,
-             "title"_a = true,
-             "description"_a = true,
-             "creators"_a = true,
-             "keywords"_a = true,
-             "copyright"_a = true,
-             "credit"_a = true,
-             "source"_a = true,
-             "city"_a = true,
-             "sublocation"_a = true,
-             "state"_a = true,
-             "country"_a = true,
-             "country_code"_a = true,
-             "headline"_a = true,
-             "instructions"_a = true,
-             "transmission_reference"_a = true,
-             "authors_position"_a = true,
-             "caption_writer"_a = true,
-             "category"_a = true,
-             "supplemental_categories"_a = true,
-             "urgency"_a = true,
+             "conflict_policy"_a
+             = MetadataIptcToXmpConflictPolicy::FailOnConflict,
+             "title"_a = true, "description"_a = true, "creators"_a = true,
+             "keywords"_a = true, "copyright"_a = true, "credit"_a = true,
+             "source"_a = true, "city"_a = true, "sublocation"_a = true,
+             "state"_a = true, "country"_a = true, "country_code"_a = true,
+             "headline"_a = true, "instructions"_a = true,
+             "transmission_reference"_a = true, "authors_position"_a = true,
+             "caption_writer"_a = true, "category"_a = true,
+             "supplemental_categories"_a = true, "urgency"_a = true,
              "max_source_properties"_a = kMetadataIptcToXmpMaxSourceProperties,
-             "max_added_entries"_a = kMetadataIptcToXmpMaxAddedEntries,
-             "max_operations"_a = kMetadataIptcToXmpMaxOperations,
-             "max_total_text_bytes"_a = kMetadataIptcToXmpMaxTotalTextBytes)
+             "max_added_entries"_a     = kMetadataIptcToXmpMaxAddedEntries,
+             "max_operations"_a        = kMetadataIptcToXmpMaxOperations,
+             "max_total_text_bytes"_a  = kMetadataIptcToXmpMaxTotalTextBytes)
         .def("translate_iptc_dates_to_xmp",
              &translate_iptc_dates_to_xmp_document,
              "source_mode"_a = MetadataDateTranslationSourceMode::All,
@@ -12438,7 +12696,7 @@ NB_MODULE(_openmeta, m)
         .def("phaseone_raw_processing", &document_phaseone_raw_processing)
         .def("vendor_raw_processing", &document_vendor_raw_processing)
         .def("metadata_query", &document_metadata_query,
-             "kind"_a = MetadataQueryKind::Crop,
+             "kind"_a    = MetadataQueryKind::Crop,
              "options"_a = PyMetadataQueryOptions {})
         .def("fuzzy_search", &document_fuzzy_search, "query"_a,
              "minimum_score"_a = 80U, "max_results"_a = 16U)
@@ -12463,7 +12721,7 @@ NB_MODULE(_openmeta, m)
         .def("interpret_metadata", &document_interpret_metadata,
              "options"_a = PyMetadataQueryOptions {})
         .def("interpret_metadata_query", &document_interpret_metadata_query,
-             "kind"_a = MetadataQueryKind::Crop,
+             "kind"_a    = MetadataQueryKind::Crop,
              "options"_a = PyMetadataQueryOptions {})
         .def("resolve_metadata_concepts", &document_resolve_metadata_concepts,
              "options"_a = PyMetadataQueryOptions {})
@@ -12471,7 +12729,7 @@ NB_MODULE(_openmeta, m)
              &document_resolve_metadata_concepts_with_raw_descriptor,
              "raw_descriptor"_a, "options"_a = PyMetadataQueryOptions {})
         .def("resolve_metadata_concept", &document_resolve_metadata_concept,
-             "kind"_a = MetadataConceptKind::Orientation,
+             "kind"_a    = MetadataConceptKind::Orientation,
              "options"_a = PyMetadataQueryOptions {})
         .def("resolve_metadata_concept",
              &document_resolve_metadata_concept_with_raw_descriptor, "kind"_a,
@@ -12483,18 +12741,18 @@ NB_MODULE(_openmeta, m)
              &document_makernote_layout_transfer_audit)
         .def("transfer_concept_diagnostics",
              &document_transfer_concept_diagnostics,
-             "safety"_a = TransferSafetyMode::RenderedImage,
+             "safety"_a  = TransferSafetyMode::RenderedImage,
              "options"_a = PyMetadataQueryOptions {})
         .def("transfer_concept_diagnostics",
              &document_transfer_concept_diagnostics_with_raw_descriptor,
              "safety"_a, "raw_descriptor"_a,
              "options"_a = PyMetadataQueryOptions {})
         .def("dng_ccm_fields", &document_dng_ccm_fields,
-            "require_dng_context"_a        = true,
-            "include_reduction_matrices"_a = true, "max_fields"_a = 128U,
-            "max_values_per_field"_a = 256U,
-            "validation_mode"_a      = CcmValidationMode::DngSpecWarnings,
-            "scope"_a                = PyMetadataQueryScope {})
+             "require_dng_context"_a        = true,
+             "include_reduction_matrices"_a = true, "max_fields"_a = 128U,
+             "max_values_per_field"_a = 256U,
+             "validation_mode"_a      = CcmValidationMode::DngSpecWarnings,
+             "scope"_a                = PyMetadataQueryScope {})
         .def(
             "ocio_metadata_tree",
             [](std::shared_ptr<PyDocument> d, ExportNameStyle style,
@@ -12705,7 +12963,8 @@ NB_MODULE(_openmeta, m)
     m.def("create_metadata", &create_metadata_document, "fields"_a,
           "max_fields"_a               = kMetadataCreationMaxFields,
           "max_text_bytes_per_field"_a = kMetadataCreationMaxTextBytesPerField,
-          "max_total_text_bytes"_a     = kMetadataCreationMaxTotalTextBytes);
+          "max_total_text_bytes"_a     = kMetadataCreationMaxTotalTextBytes,
+          "Create a fresh portable XMP metadata document from logical fields.");
 
     nb::class_<PyEntry>(m, "Entry")
         .def_prop_ro("key_kind",
@@ -13086,7 +13345,40 @@ NB_MODULE(_openmeta, m)
         "verify_c2pa"_a = false, "verify_backend"_a = C2paVerifyBackend::Auto,
         "verify_require_trusted_chain"_a       = false,
         "verify_require_resolved_references"_a = false,
-        "max_file_bytes"_a = 0ULL, "policy"_a = nb::none());
+        "max_file_bytes"_a = 0ULL, "policy"_a = nb::none(),
+        "Read a metadata document from a file path. "
+        "XMP sidecars are read only when include_xmp_sidecar is true. "
+        "max_file_bytes and policy bound decoding.");
+
+    m.def(
+        "read_bytes",
+        [](nb::object buffer, bool include_pointer_tags, bool decode_makernote,
+           bool decompress, bool verify_c2pa, C2paVerifyBackend verify_backend,
+           bool verify_require_trusted_chain,
+           bool verify_require_resolved_references, uint64_t max_file_bytes,
+           nb::object policy_obj) {
+            OpenMetaResourcePolicy policy;
+            const OpenMetaResourcePolicy* policy_ptr = nullptr;
+            if (!policy_obj.is_none()) {
+                policy     = nb::cast<OpenMetaResourcePolicy>(policy_obj);
+                policy_ptr = &policy;
+            }
+            return read_document_bytes(buffer, include_pointer_tags,
+                                       decode_makernote, decompress,
+                                       verify_c2pa, verify_backend,
+                                       verify_require_trusted_chain,
+                                       verify_require_resolved_references,
+                                       max_file_bytes, policy_ptr);
+        },
+        "buffer"_a, "include_pointer_tags"_a = true,
+        "decode_makernote"_a = false, "decompress"_a = true,
+        "verify_c2pa"_a = false, "verify_backend"_a = C2paVerifyBackend::Auto,
+        "verify_require_trusted_chain"_a       = false,
+        "verify_require_resolved_references"_a = false,
+        "max_file_bytes"_a = 0ULL, "policy"_a = nb::none(),
+        "Decode a contiguous bytes-like buffer using the read() decode and "
+        "resource policies. The document owns an immutable snapshot. "
+        "This call never discovers sidecars.");
 
     m.def(
         "validate",
@@ -13631,7 +13923,11 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a     = nb::none(),
         "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a    = false,
-        "xmp_merge_custom_lang_alt"_a      = false);
+        "xmp_merge_custom_lang_alt"_a      = false,
+        "Transfer metadata from a source file into output_path. "
+        "XMP-to-EXIF GPS translation uses DirtyOnly by default. "
+        "Some target writers replace the whole EXIF carrier, including JPEG APP1 and PNG eXIf. "
+        "The result reports replaced_exif_carriers and replaced_xmp_carriers.");
 
     m.def(
         "unsafe_transfer_file",
@@ -14121,7 +14417,11 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a   = false);
+        "xmp_merge_custom_lang_alt"_a   = false,
+        "Transfer a metadata snapshot into output_path. "
+        "XMP-to-EXIF GPS translation uses DirtyOnly by default. "
+        "Some target writers replace the whole EXIF carrier, including JPEG APP1 and PNG eXIf. "
+        "The result reports replaced_exif_carriers and replaced_xmp_carriers.");
 
     m.def(
         "unsafe_transfer_snapshot_file",
