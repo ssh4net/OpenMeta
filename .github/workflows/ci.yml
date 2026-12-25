@@ -33,6 +33,22 @@ concurrency:
 jobs:
   linux-core:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - build_type: Release
+            compiler: g++
+            c2pa: "OFF"
+            compile_options: ""
+            link_options: ""
+          - build_type: Debug
+            compiler: clang++
+            c2pa: "ON"
+            compile_options: >-
+              -fsanitize=address,undefined -fno-omit-frame-pointer
+              -fstack-protector-strong -D_GLIBCXX_ASSERTIONS -D_FORTIFY_SOURCE=2
+            link_options: -fsanitize=address,undefined
     steps:
       - name: Checkout
         uses: actions/checkout@v6
@@ -42,6 +58,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             ninja-build \
+            clang \
+            libssl-dev \
             libgtest-dev \
             zlib1g-dev \
             libbrotli-dev \
@@ -50,7 +68,13 @@ jobs:
       - name: Configure
         run: >
           cmake -S . -B build -G Ninja
-          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+          -DCMAKE_CXX_COMPILER=${{ matrix.compiler }}
+          -DCMAKE_CXX_FLAGS="${{ matrix.compile_options }}"
+          -DCMAKE_CXX_FLAGS_DEBUG="-O1 -g1"
+          -DCMAKE_EXE_LINKER_FLAGS="${{ matrix.link_options }}"
+          -DOPENMETA_ENABLE_C2PA_VERIFY=${{ matrix.c2pa }}
+          -DOPENMETA_C2PA_VERIFY_BACKEND=openssl
           -DOPENMETA_BUILD_STATIC=ON
           -DOPENMETA_BUILD_SHARED=OFF
           -DOPENMETA_BUILD_TESTS=ON
@@ -61,6 +85,9 @@ jobs:
         run: cmake --build build --parallel
 
       - name: Run tests once
+        env:
+          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
         run: ctest --test-dir build --output-on-failure
 
   linux-shared:

@@ -140,9 +140,11 @@ plan. Only a successful result reports the published byte count in
   cap. Set both limits when the host needs a fixed input and output budget.
 - A changed TIFF directory is appended to preserve existing offsets. A
   different edit can grow the file or reach the JPEG size limit. A repeat
-  of the same position edit returns identical bytes. **Removal is logical.**
-  Old values can remain in unreachable bytes. Use a separate sanitization
-  workflow before disclosing an image that contained sensitive coordinates.
+  of the same position edit returns identical bytes. The writer clears
+  superseded values when it can separate their storage from retained data.
+  Shared ranges, other carriers and opaque records can still hold copies.
+  Use a separate sanitization workflow before disclosing an image that
+  contained sensitive coordinates.
 
 Use [creation](creation.md) and [editing](editing.md) for exact DMS or
 rational values, single-axis store edits, GPS time, direction, horizontal

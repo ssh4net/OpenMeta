@@ -198,8 +198,35 @@ openmeta::SimpleMetaResult result = openmeta::simple_meta_read(
 store.finalize();
 ```
 
-The caller owns the scratch buffers. That is deliberate: the API stays
-deterministic and easy to reuse in hot paths.
+The caller owns the scratch buffers and can reuse them across files.
+
+### Bounded vector read
+
+Use the growing overload for a file whose descriptor counts and payload sizes
+are unknown. Reuse the vectors between files and give each input its own
+store. Keep the input bytes stable until the call returns.
+
+```cpp
+std::vector<openmeta::ContainerBlockRef> blocks(256);
+std::vector<openmeta::ExifIfdRef> ifds(128);
+std::vector<std::byte> payload(1U << 20);
+std::vector<uint32_t> parts(options.payload.limits.max_parts);
+const auto result = openmeta::simple_meta_read_growing(
+    file_bytes, store, blocks, ifds, payload, parts, options);
+```
+
+The helper sizes the block array before decoding. It can grow the IFD and
+payload vectors during at most four decode passes. A retry starts with the
+original store and consumes the same work and decompression allowances.
+A terminal result can include earlier valid entries. Check each family
+you require before publishing output. The caller supplies the part-index
+array and must size it for the maximum number of parts.
+
+A scan reports block counts. A payload result reports bytes. Only
+`OutputTruncated` describes a caller buffer that can grow. Stop on
+`LimitExceeded`, even if a `needed` field is nonzero.
+The [resource limits](../SECURITY.md#read-budgets) describe defaults,
+override rules and the stack size used in the HEIF test.
 
 ## 2. Query By Exact Key
 

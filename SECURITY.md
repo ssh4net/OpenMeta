@@ -57,6 +57,75 @@ decode when you need to enforce stricter deployment-specific depth policy.
 For cross-decoder policy setup, start from `recommended_resource_policy()` and
 override only what your application needs.
 
+## Read budgets
+
+Use a maintained Expat build for XMP processing. We recommend Expat 2.7.2
+or later, or a vendor build with equivalent fixes. The decoder rejects
+DOCTYPE declarations and limits live parser allocations independently
+of optional Expat features.
+
+Start with `recommended_resource_policy()`. A high-level read shares its work,
+decompression, and JUMBF allowances across carriers and scratch retries.
+
+| Limit | Default |
+| --- | ---: |
+| Container descriptors | 65,536 |
+| Parts in one assembled payload | 16,384 |
+| Output per payload | 64 MiB |
+| Decompressed bytes per payload | 16 MiB |
+| Decompressed bytes per read | 64 MiB |
+| Maximum decompressed to compressed size ratio | 1,024 |
+| Charged decode work per read | 256 MiB |
+| JUMBF semantic work per read | 1,048,576 units |
+| CBOR key path length / total path bytes | 16 KiB / 16 MiB |
+
+A nonzero policy-level `max_decompression_ratio` or
+`max_total_decode_work_bytes` overrides its payload-level setting.
+Zero on these new limits selects a bounded default. The optional
+`max_file_bytes` cap remains disabled at zero. Setting
+`max_output_bytes` to zero removes that individual ceiling while the
+decompression limits remain active. The vector read helper bounds its
+own scratch growth independently.
+
+Standalone ICC, IPTC-IIM, Photoshop IRB and OpenEXR decoders constrain the
+whole destination store, including entries already present. Their new
+`max_total_entries` and `max_arena_bytes` fields default to 200,000 and
+64 MiB. Zero selects those defaults. Nested decoders keep any tighter
+existing limits. Discard partial results after a limit failure.
+
+The work counter charges payload processing, multipart lookups, and EXIF
+and XMP decoding. JUMBF uses separate semantic and path counters. The
+counters are deterministic units of work. They do not measure elapsed time
+or total process memory. `max_decode_millis` is reserved. Enforce hard
+deadlines and process memory limits in the host when required.
+
+The remaining XMP work allowance also caps live Expat allocations. The
+parser uses the smaller of that allowance and the larger of 8 MiB or
+four times the input size. A very small allowance can prevent parser
+initialization even when the entire input fits. Leave room for the parser
+when choosing limits from measured work counters.
+
+Use `simple_meta_read_growing` for bounded retries. It allows four decode
+passes and never re-appends an earlier pass to the store. With caller-owned
+fixed buffers, retry only `OutputTruncated`. The scan's `needed` counts
+descriptors, the EXIF result's `ifds_needed` counts directories and the
+payload result's `needed` counts bytes. `LimitExceeded` is terminal.
+A scan past the hard cap reports at most 65,537 descriptors. Never use
+that sentinel as an allocation request. Treat partial metadata as incomplete.
+For example, an EXIF limit can stop a read before a later XMP packet is
+visited. An empty XMP result in this case cannot establish that the file
+has no XMP.
+
+With MakerNote decoding enabled, OpenMeta expands only the first eligible
+MakerNote in each EXIF directory. It keeps subsequent original tags subject
+to the same store limits. This avoids repeated expansion when several tags
+refer to one directory. Derived fields found only in later notes are omitted.
+
+For HEIF reads, provide at least 256 KiB of available thread stack plus
+space for caller frames, callbacks and any instrumentation. The regression
+test exercises a small HEIF image on a 256 KiB thread. Measure the full
+call chain for the host's compiler, build options and enabled features.
+
 ## Store Edits and File Inputs
 
 `commit` retains inherited store ceilings. A failed entry insertion or arena
@@ -74,6 +143,31 @@ two; invalid alignment returns an empty span and sets the arena failure flag.
 checks the opened descriptor/handle type. POSIX opens are nonblocking so a FIFO
 cannot block before type validation. Type checks do not sandbox filesystem paths;
 hosts remain responsible for path authorization and directory trust.
+
+For XMP sidecars the tools, validator and Python reader check regular file
+type and apply the smaller of the file cap and the XMP packet cap. An
+unset packet cap selects 64 MiB for sidecars. Decode work is shared
+with the image and all its sidecars. `MappedFile::open_with_size` reports
+the observed byte count on the same handle even when a limit rejects it.
+
+Keep mapped files stable while parsing. Another process can invalidate a
+mapping by truncating its backing file. For incoming uploads or mutable
+inputs, finish reading the bytes into owned memory before parsing. In Python
+use `openmeta.read_bytes` with an explicit input cap.
+
+Built-in output writers stage files exclusively in the destination directory.
+Existing links and non-regular targets are refused on replacement. On POSIX
+an overwrite preserves the owner's user ID, group ID and ordinary permission
+bits or fails before publication. Set-ID bits are omitted. A file replacement
+does not promise to preserve extended attributes or ACLs. Use a trusted
+destination directory and serialize competing changes to the same path.
+Windows library paths accept UTF-8. For legacy narrow names that are not UTF-8
+the native code page is used.
+
+TIFF and GPS edits clear superseded value ranges when the writer can prove
+they are unused. Shared, opaque and unrelated data can retain copies. See
+[the TIFF output contract](docs/writer_target_contract.md#tiff-and-dng)
+before distributing files with sensitive content.
 
 ## Output & Export Safety Requirements
 

@@ -290,8 +290,19 @@ when the selected directories, tag types, counts and payloads already match
 the final merge. The plan keeps its requested tag counts. Apply emits zero
 updates and the package uses one source range. Removing an absent field
 also avoids growth when the final directories match. A real change can
-append new directories and values. This operation does not compact a file
-or guarantee erasure of previous metadata.
+append new directories and values.
+
+Direct application and package output clear superseded inline and external
+TIFF values when the writer can prove that the bytes are no longer in use.
+Live values, image strips, tiles and embedded previews take priority over
+cleanup. Shared ranges, opaque records, other metadata carriers and bytes
+from edits made before this rewrite can still hold copies. Use a separate
+sanitization workflow when publishing requires complete removal.
+
+Planning limits each inspected directory to 4,096 entries and bounds the
+whole traversal at 65,536 entries and 64 MiB of value data. A SubIFDs array
+can name at most 64 directories. The planner checks the array and its
+offsets before allocating storage for the rewrite.
 
 The planner validates the bounded layout and inspected directories. Pixel
 decoding and full TIFF or camera RAW conformance checks remain with the host.

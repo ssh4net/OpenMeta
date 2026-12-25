@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- Bound metadata scan counts, automatic scratch growth, decompression and
+  decoder work across each read. Add `simple_meta_read_growing` and expose
+  the read counters and limits in Python. Rebuild consumers with matching
+  headers and binaries for the expanded development ABI 4 structures.
+- Limit MakerNote directory walks, reuse camera model lookups and decode
+  each EXIF directory's MakerNote once. Bound standalone ICC, IPTC-IIM,
+  Photoshop IRB and EXR stores. Report a limit when insertion fails.
+- Stream derived HEIF property reads over resolved extents and move large
+  BMFF tables off the stack. Read both widths of property associations.
+- Read standard JUMBF description labels and nested XMP properties correctly.
+  Keep shared EXIF scratch intact until embedded XMP has been read.
+- Bound TIFF and BMFF metadata rewrites. Clear superseded TIFF and GPS
+  values when the original storage is no longer shared with live data.
+- Publish tool outputs from exclusive temporary files. Preserve ordinary
+  POSIX permissions and ownership on overwrite, and handle UTF-8 Windows
+  file paths consistently. Escape text and names for terminal output
+  and keep JSON valid for paths containing non-UTF-8 bytes.
+- Check sidecar file type and size before mapping and share the remaining
+  decode budget with embedded metadata. Use `MappedFile::open_with_size`
+  for size diagnostics from the handle used to read the file.
+
 - Decode linked JPEG Extended XMP after validating its packet identifier,
   chunk ranges and XML. Preserve unrelated JPEG bytes when replacing or
   stripping standard and extended XMP segments.

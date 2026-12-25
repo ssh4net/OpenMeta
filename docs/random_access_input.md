@@ -233,6 +233,16 @@ transport with partial-read semantics must complete its retry loop inside the
 callback or return the actual shorter count. OpenMeta performs range and budget
 checks before invoking the callback.
 
+### Decode and I/O limits
+
+The positional snapshot reader also applies the metadata
+[read budgets](../SECURITY.md#read-budgets). These are independent of
+`RandomAccessReadLimits`. A source can finish every requested read while
+decoding still reaches a limit. Check both the I/O result and the scan or
+decode status. A compressed payload uses the same decompression ceilings
+as a memory-backed read. A terminal limit cannot be resolved by increasing
+the caller's scratch array.
+
 ## TIFF/DNG Decode Example
 
 ```cpp

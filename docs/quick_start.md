@@ -7,6 +7,30 @@ limit before it copies a contiguous buffer. The document owns the snapshot,
 including bytes used for later payload extraction. It cannot discover a
 sidecar. Use `read(path, include_xmp_sidecar=True)` to opt in to that search.
 
+For incoming files, set limits before reading. This example applies a 32 MiB
+file limit, an 8 MiB XMP packet limit and a 64 MiB work allowance. Adjust
+them to the files your application accepts.
+
+```python
+import openmeta
+
+policy = openmeta.ResourcePolicy()
+policy.max_file_bytes = 32 << 20
+policy.xmp_limits.max_input_bytes = 8 << 20
+policy.max_total_decode_work_bytes = 64 << 20
+doc = openmeta.read("file.jpg", policy=policy, include_xmp_sidecar=True)
+statuses = (doc.scan_status, doc.payload_status, doc.exif_status,
+            doc.xmp_status, doc.exr_status, doc.jumbf_status)
+if any(status.name == "LimitExceeded" for status in statuses):
+    raise ValueError("Incomplete metadata at the configured limit")
+print(doc.decode_passes, doc.decode_work_bytes, doc.decompressed_bytes)
+```
+
+An oversized file or sidecar raises `RuntimeError` before decoding it.
+A decoder can instead return a partial document. Check the status of
+each metadata family you depend on. See the [read budgets](../SECURITY.md#read-budgets)
+for the defaults and the meaning of each counter.
+
 A standalone XMP packet can have `scan_status == ScanStatus.Unsupported`
 because it has no image container. Check `xmp_status` and
 `xmp_entries_decoded` for the XML result. A bare RDF root may use another
@@ -133,7 +157,10 @@ Notes:
 
 - `simple_meta_read(...)` appends decoded entries to `MetaStore`.
 - Call `store.finalize()` before exact-key lookups.
-- The caller owns the scratch buffers. That is intentional.
+- The caller owns the scratch buffers. Check the scan, payload and individual
+  decoder statuses before treating the result as complete.
+- For automatic scratch growth use the
+  [bounded vector read](host_integration.md#bounded-vector-read).
 
 ## 4. Query Metadata
 
