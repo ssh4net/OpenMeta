@@ -204,4 +204,28 @@ TEST(IccDecodeTest, EstimateMatchesDecodeCounters)
     EXPECT_EQ(decoded.entries_decoded, estimate.entries_decoded);
 }
 
+
+TEST(IccDecodeTest, StopsAtCallerStoreEntryLimit)
+{
+    std::vector<std::byte> icc(132U, std::byte { 0 });
+    write_u32be(static_cast<uint32_t>(icc.size()), 0U, &icc);
+    write_u32be(fourcc('a', 'c', 's', 'p'), 36U, &icc);
+    write_u32be(0U, 128U, &icc);
+
+    MetaStore control_store;
+    const IccDecodeResult control = decode_icc_profile(icc, control_store,
+                                                       IccDecodeOptions {});
+    ASSERT_EQ(control.status, IccDecodeStatus::Ok);
+    ASSERT_GT(control.entries_decoded, 2U);
+
+    IccDecodeOptions options;
+    options.limits.max_total_entries = 2U;
+    MetaStore limited_store;
+    const IccDecodeResult limited = decode_icc_profile(icc, limited_store,
+                                                       options);
+    EXPECT_EQ(limited.status, IccDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.entries_decoded, 2U);
+    EXPECT_EQ(limited_store.entries().size(), 2U);
+}
+
 }  // namespace openmeta

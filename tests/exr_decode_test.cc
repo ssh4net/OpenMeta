@@ -224,6 +224,22 @@ TEST(ExrDecode, DecodesSinglePartHeaderAttributes)
 }
 
 
+TEST(ExrDecode, StopsAtCallerStoreEntryLimit)
+{
+    const std::vector<std::byte> exr = build_exr_single_part();
+
+    ExrDecodeOptions options;
+    options.limits.max_total_entries = 1U;
+    MetaStore store;
+    const ExrDecodeResult result = decode_exr_header(exr, store,
+                                                     EntryFlags::None, options);
+    EXPECT_EQ(result.status, ExrDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.parts_decoded, 1U);
+    EXPECT_EQ(result.entries_decoded, 1U);
+    EXPECT_EQ(store.entries().size(), 1U);
+}
+
+
 TEST(ExrDecode, DecodesMultipartHeaders)
 {
     const std::vector<std::byte> exr = build_exr_multipart_two_names();

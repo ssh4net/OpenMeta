@@ -44,6 +44,10 @@ struct ExrDecodeLimits final {
     uint32_t max_type_name_bytes       = 1024;
     uint32_t max_attribute_bytes       = 8U * 1024U * 1024U;
     uint64_t max_total_attribute_bytes = 64ULL * 1024ULL * 1024ULL;
+    /// Cumulative entries stored by this decode. Zero selects the safe default.
+    uint32_t max_total_entries = 200000U;
+    /// Cumulative destination arena bytes. Zero selects the safe default.
+    uint64_t max_arena_bytes = 64ULL * 1024ULL * 1024ULL;
 };
 
 /// Decoder options for \ref decode_exr_header.

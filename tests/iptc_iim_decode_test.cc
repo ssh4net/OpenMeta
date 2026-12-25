@@ -112,6 +112,66 @@ TEST(IptcIimDecodeTest, EnforcesMaxDatasetsLimit)
     EXPECT_EQ(r.status, IptcIimDecodeStatus::LimitExceeded);
 }
 
+
+TEST(IptcIimDecodeTest, StopsAtCallerStoreEntryLimit)
+{
+    const std::array<std::byte, 12> bytes = {
+        std::byte { 0x1C }, std::byte { 0x02 }, std::byte { 0x19 },
+        std::byte { 0x00 }, std::byte { 0x01 }, std::byte { 'a' },
+        std::byte { 0x1C }, std::byte { 0x02 }, std::byte { 0x1A },
+        std::byte { 0x00 }, std::byte { 0x01 }, std::byte { 'b' },
+    };
+
+    IptcIimDecodeOptions one_entry;
+    one_entry.limits.max_total_entries = 1U;
+    MetaStore limited_store;
+    const IptcIimDecodeResult limited
+        = decode_iptc_iim(bytes, limited_store, EntryFlags::None, one_entry);
+    EXPECT_EQ(limited.status, IptcIimDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.entries_decoded, 1U);
+    EXPECT_EQ(limited_store.entries().size(), 1U);
+
+    const std::array<std::byte, 6> first_dataset = {
+        std::byte { 0x1C }, std::byte { 0x02 }, std::byte { 0x19 },
+        std::byte { 0x00 }, std::byte { 0x01 }, std::byte { 'x' },
+    };
+    MetaStore inherited_store;
+    const IptcIimDecodeResult initial = decode_iptc_iim(first_dataset,
+                                                        inherited_store);
+    ASSERT_EQ(initial.status, IptcIimDecodeStatus::Ok);
+    ASSERT_EQ(inherited_store.entries().size(), 1U);
+
+    IptcIimDecodeOptions two_entries;
+    two_entries.limits.max_total_entries = 2U;
+    const IptcIimDecodeResult inherited
+        = decode_iptc_iim(bytes, inherited_store, EntryFlags::None,
+                          two_entries);
+    EXPECT_EQ(inherited.status, IptcIimDecodeStatus::LimitExceeded);
+    EXPECT_EQ(inherited.entries_decoded, 1U);
+    EXPECT_EQ(inherited_store.entries().size(), 2U);
+}
+
+
+TEST(IptcIimDecodeTest, StopsWhenCallerArenaLimitIsTooSmall)
+{
+    const std::array<std::byte, 7> bytes = {
+        std::byte { 0x1C }, std::byte { 0x02 }, std::byte { 0x19 },
+        std::byte { 0x00 }, std::byte { 0x02 }, std::byte { 'x' },
+        std::byte { 'y' },
+    };
+    IptcIimDecodeOptions options;
+    options.limits.max_arena_bytes   = 1U;
+    options.limits.max_total_entries = 4U;
+    options.limits.max_dataset_bytes = 2U;
+
+    MetaStore store;
+    const IptcIimDecodeResult result
+        = decode_iptc_iim(bytes, store, EntryFlags::None, options);
+    EXPECT_EQ(result.status, IptcIimDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.entries_decoded, 0U);
+    EXPECT_TRUE(store.entries().empty());
+}
+
 TEST(IptcIimDecodeTest, EstimateMatchesDecodeCounters)
 {
     const std::array<std::byte, 6> bytes = {

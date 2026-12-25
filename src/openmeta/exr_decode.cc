@@ -2,6 +2,8 @@
 
 #include "openmeta/exr_decode.h"
 
+#include "decoder_store_limits_internal.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -558,6 +560,10 @@ namespace {
                             static_cast<size_t>(attribute_size));
         *io_offset += static_cast<uint64_t>(attribute_size);
 
+        if (!store.check_entry_capacity()) {
+            return ExrDecodeStatus::LimitExceeded;
+        }
+
         Entry entry;
         entry.key   = make_exr_attribute_key(store.arena(), part_index, name);
         entry.value = decode_exr_value(type_name, value_bytes, store,
@@ -573,7 +579,10 @@ namespace {
                 type_name);
         }
         entry.flags = flags;
-        store.add_entry(entry);
+        if (store.add_entry(entry) == kInvalidEntryId
+            || store.resource_limit_exceeded()) {
+            return ExrDecodeStatus::LimitExceeded;
+        }
 
         *io_order_in_block += 1U;
         *io_part_attr_count += 1U;
@@ -623,6 +632,13 @@ decode_exr_header(std::span<const std::byte> exr_bytes, MetaStore& store,
         return result;
     }
 
+    if (!decoder_store_limits_internal::constrain_store(
+            store, options.limits.max_total_entries,
+            options.limits.max_arena_bytes)) {
+        result.status = ExrDecodeStatus::LimitExceeded;
+        return result;
+    }
+
     result.status = ExrDecodeStatus::Ok;
 
     const bool multipart = (flags_only & kExrMultipartFlag) != 0U;
@@ -634,7 +650,11 @@ decode_exr_header(std::span<const std::byte> exr_bytes, MetaStore& store,
     uint32_t total_attr_count = 0U;
     uint64_t total_attr_bytes = 0U;
 
-    BlockId part_block   = store.add_block(BlockInfo {});
+    BlockId part_block = store.add_block(BlockInfo {});
+    if (part_block == kInvalidBlockId || store.resource_limit_exceeded()) {
+        result.status = ExrDecodeStatus::LimitExceeded;
+        return result;
+    }
     result.parts_decoded = 1U;
 
     while (true) {
@@ -668,7 +688,12 @@ decode_exr_header(std::span<const std::byte> exr_bytes, MetaStore& store,
                 return result;
             }
 
-            part_block           = store.add_block(BlockInfo {});
+            part_block = store.add_block(BlockInfo {});
+            if (part_block == kInvalidBlockId
+                || store.resource_limit_exceeded()) {
+                result.status = ExrDecodeStatus::LimitExceeded;
+                return result;
+            }
             result.parts_decoded = part_index + 1U;
             order_in_block       = 0U;
             part_attr_count      = 0U;
@@ -895,6 +920,14 @@ namespace {
             return result;
         }
 
+        if (!measure
+            && !decoder_store_limits_internal::constrain_store(
+                *store, options.limits.max_total_entries,
+                options.limits.max_arena_bytes)) {
+            result.decode.status = ExrDecodeStatus::LimitExceeded;
+            return result;
+        }
+
         result.decode.status        = ExrDecodeStatus::Ok;
         const bool multipart        = (flags_only & kExrMultipartFlag) != 0U;
         uint64_t offset             = 8U;
@@ -905,6 +938,12 @@ namespace {
         uint64_t total_attr_bytes   = 0U;
         BlockId part_block          = measure ? kInvalidBlockId
                                               : store->add_block(BlockInfo {});
+        if (!measure
+            && (part_block == kInvalidBlockId
+                || store->resource_limit_exceeded())) {
+            result.decode.status = ExrDecodeStatus::LimitExceeded;
+            return result;
+        }
         result.decode.parts_decoded = 1U;
 
         while (offset < exr.size && result.input.ok()) {
@@ -931,8 +970,14 @@ namespace {
                     result.decode.status = ExrDecodeStatus::LimitExceeded;
                     return result;
                 }
-                part_block                  = measure ? kInvalidBlockId
-                                                      : store->add_block(BlockInfo {});
+                part_block = measure ? kInvalidBlockId
+                                     : store->add_block(BlockInfo {});
+                if (!measure
+                    && (part_block == kInvalidBlockId
+                        || store->resource_limit_exceeded())) {
+                    result.decode.status = ExrDecodeStatus::LimitExceeded;
+                    return result;
+                }
                 result.decode.parts_decoded = part_index + 1U;
                 order_in_block              = 0U;
                 part_attr_count             = 0U;
@@ -992,6 +1037,10 @@ namespace {
             }
 
             if (!measure) {
+                if (!store->check_entry_capacity()) {
+                    result.decode.status = ExrDecodeStatus::LimitExceeded;
+                    return result;
+                }
                 std::span<const std::byte> value_bytes;
                 if (source_value(&source, offset, attribute_size,
                                  &value_bytes)) {
@@ -1013,7 +1062,8 @@ namespace {
                             = store->arena().append_string(type_name);
                     }
                     entry.flags = flags;
-                    if (store->add_entry(entry) == kInvalidEntryId) {
+                    if (store->add_entry(entry) == kInvalidEntryId
+                        || store->resource_limit_exceeded()) {
                         result.decode.status = ExrDecodeStatus::LimitExceeded;
                         return result;
                     }

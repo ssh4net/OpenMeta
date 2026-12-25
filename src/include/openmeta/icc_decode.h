@@ -34,6 +34,11 @@ struct IccDecodeLimits final {
     uint32_t max_tags            = 1U << 16;
     uint32_t max_tag_bytes       = 32U * 1024U * 1024U;
     uint64_t max_total_tag_bytes = 64ULL * 1024ULL * 1024ULL;
+    /// Cumulative entries stored by this decode and nested decoders.
+    /// Zero selects the safe default entry ceiling.
+    uint32_t max_total_entries = 200000U;
+    /// Cumulative destination arena bytes. Zero selects the safe default.
+    uint64_t max_arena_bytes = 64ULL * 1024ULL * 1024ULL;
 };
 
 /// Decoder options for \ref decode_icc_profile.

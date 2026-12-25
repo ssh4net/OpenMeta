@@ -347,6 +347,27 @@ TEST(MetaStoreTest, CommitAppendsNewEntry)
 }
 
 
+TEST(MetaStoreTest, EntryCapacityUsesInheritedLimitsWithoutReserving)
+{
+    MetaStore store;
+    store.constrain_resources(1U, 1024U);
+    store.constrain_resources(10U, 4096U);
+    ASSERT_TRUE(store.check_entry_capacity());
+    ASSERT_TRUE(store.check_entry_capacity());
+    ASSERT_NE(store.add_entry(Entry {}), kInvalidEntryId);
+    EXPECT_FALSE(store.resource_limit_exceeded());
+    EXPECT_FALSE(store.check_entry_capacity());
+    EXPECT_TRUE(store.resource_limit_exceeded());
+    EXPECT_EQ(store.entries().size(), 1U);
+    EXPECT_EQ(store.add_entry(Entry {}), kInvalidEntryId);
+
+    MetaStore finalized;
+    finalized.finalize();
+    EXPECT_FALSE(finalized.check_entry_capacity());
+    EXPECT_FALSE(finalized.resource_limit_exceeded());
+}
+
+
 TEST(MetaStoreTest, CommitRollsBackSequentialEditsAtInheritedEntryLimit)
 {
     MetaStore store;

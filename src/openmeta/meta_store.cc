@@ -55,14 +55,24 @@ MetaStore::add_block(const BlockInfo& info)
 }
 
 
-EntryId
-MetaStore::add_entry(const Entry& entry)
+bool
+MetaStore::check_entry_capacity() noexcept
 {
     if (finalized_) {
-        return kInvalidEntryId;
+        return false;
     }
     if (entries_.size() >= max_entries_ || arena_.limit_exceeded()) {
         entry_limit_exceeded_ = true;
+        return false;
+    }
+    return !entry_limit_exceeded_;
+}
+
+
+EntryId
+MetaStore::add_entry(const Entry& entry)
+{
+    if (!check_entry_capacity()) {
         return kInvalidEntryId;
     }
     const EntryId id = static_cast<EntryId>(entries_.size());

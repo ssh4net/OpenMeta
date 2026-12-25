@@ -147,6 +147,10 @@ public:
     // Build phase (not thread-safe, not allowed after finalize).
     /// Adds a new block and returns its id.
     BlockId add_block(const BlockInfo& info);
+    /// Checks space for one entry before copying its key or value into the
+    /// arena. A resource refusal sets resource_limit_exceeded() as add_entry
+    /// would. This does not reserve a slot. A finalized store returns false.
+    bool check_entry_capacity() noexcept;
     /// Appends an entry and returns its id.
     EntryId add_entry(const Entry& entry);
 

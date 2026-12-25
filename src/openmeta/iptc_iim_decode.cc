@@ -2,6 +2,8 @@
 
 #include "openmeta/iptc_iim_decode.h"
 
+#include "decoder_store_limits_internal.h"
+
 namespace openmeta {
 namespace {
 
@@ -71,7 +73,17 @@ decode_iptc_iim(std::span<const std::byte> iptc_bytes, MetaStore& store,
         return result;
     }
 
+    if (!decoder_store_limits_internal::constrain_store(
+            store, options.limits.max_total_entries,
+            options.limits.max_arena_bytes)) {
+        result.status = IptcIimDecodeStatus::LimitExceeded;
+        return result;
+    }
     const BlockId block = store.add_block(BlockInfo {});
+    if (block == kInvalidBlockId || store.resource_limit_exceeded()) {
+        result.status = IptcIimDecodeStatus::LimitExceeded;
+        return result;
+    }
 
     uint64_t total_value_bytes = 0;
     uint64_t p                 = 0;
@@ -121,6 +133,10 @@ decode_iptc_iim(std::span<const std::byte> iptc_bytes, MetaStore& store,
             = iptc_bytes.subspan(static_cast<size_t>(value_off),
                                  static_cast<size_t>(value_len));
 
+        if (!store.check_entry_capacity()) {
+            result.status = IptcIimDecodeStatus::LimitExceeded;
+            return result;
+        }
         Entry entry;
         entry.key                   = make_iptc_dataset_key(record, dataset);
         entry.value                 = make_bytes(store.arena(), payload);
@@ -130,8 +146,12 @@ decode_iptc_iim(std::span<const std::byte> iptc_bytes, MetaStore& store,
         entry.origin.wire_count     = static_cast<uint32_t>(value_len);
         entry.flags                 = flags;
 
-        (void)store.add_entry(entry);
-        result.entries_decoded += 1;
+        if (store.add_entry(entry) == kInvalidEntryId
+            || store.resource_limit_exceeded()) {
+            result.status = IptcIimDecodeStatus::LimitExceeded;
+            return result;
+        }
+        result.entries_decoded += 1U;
         order += 1;
 
         p = value_off + value_len;
