@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/exr_adapter.h"
+#include "exr_attribute_rules_internal.h"
 #include "exr_capture_transfer_internal.h"
+#include "exr_projection_internal.h"
 #include "metadata_text_fields_internal.h"
 
 #include <algorithm>
@@ -10,9 +12,11 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <span>
 #include <string_view>
+#include <utility>
 
 namespace openmeta {
 namespace {
@@ -101,55 +105,6 @@ namespace {
     {
         append_u32le(out, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
         append_u32le(out, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFULL));
-    }
-
-    static bool read_u64le(std::span<const std::byte> bytes, size_t* off,
-                           uint64_t* out) noexcept
-    {
-        if (!off || !out || *off > bytes.size() || bytes.size() - *off < 8U) {
-            return false;
-        }
-        const size_t i = *off;
-        uint64_t v     = 0U;
-        for (size_t b = 0; b < 8U; ++b) {
-            v |= (static_cast<uint64_t>(
-                      static_cast<uint8_t>(bytes[i + b]))
-                  << (b * 8U));
-        }
-        *off += 8U;
-        *out = v;
-        return true;
-    }
-
-    static bool parse_prepared_exr_string_attribute_payload(
-        std::span<const std::byte> bytes, std::string* out_name,
-        std::vector<std::byte>* out_value) noexcept
-    {
-        if (!out_name || !out_value) {
-            return false;
-        }
-        size_t off        = 0U;
-        uint64_t name_len = 0U;
-        if (!read_u64le(bytes, &off, &name_len)
-            || name_len > bytes.size() - off) {
-            return false;
-        }
-        const size_t name_size = static_cast<size_t>(name_len);
-        out_name->assign(reinterpret_cast<const char*>(bytes.data() + off),
-                         name_size);
-        off += name_size;
-
-        uint64_t value_len = 0U;
-        if (!read_u64le(bytes, &off, &value_len)
-            || value_len > bytes.size() - off) {
-            return false;
-        }
-        const size_t value_size = static_cast<size_t>(value_len);
-        out_value->assign(bytes.begin() + static_cast<std::ptrdiff_t>(off),
-                          bytes.begin()
-                              + static_cast<std::ptrdiff_t>(off + value_size));
-        off += value_size;
-        return off == bytes.size();
     }
 
     template<typename T>
@@ -294,6 +249,14 @@ namespace {
         CaptureDate,
         UtcOffset,
         Aperture,
+        SubjectDistance,
+        FocalLength,
+        LensMake,
+        LensModel,
+        CameraMake,
+        CameraModel,
+        CameraSerialNumber,
+        LensSerialNumber,
         Comments,
         Owner,
         Longitude,
@@ -317,6 +280,7 @@ namespace {
         Date,
         Offset,
         ImageDescription,
+        LensText,
         RightsOwner,
         GpsCoordinate,
         GpsAltitude,
@@ -345,6 +309,22 @@ namespace {
               ExrCaptureConversion::Offset },
             { ExrCaptureField::Aperture, "aperture", "float", 9U, 0x829DU, 5U,
               ExrCaptureConversion::Rational },
+            { ExrCaptureField::SubjectDistance, "focus", "float", 9U, 0x9206U,
+              5U, ExrCaptureConversion::Rational },
+            { ExrCaptureField::FocalLength, "nominalFocalLength", "float", 9U,
+              0x920AU, 5U, ExrCaptureConversion::Rational },
+            { ExrCaptureField::LensMake, "lensMake", "string", 20U, 0xA433U, 2U,
+              ExrCaptureConversion::LensText },
+            { ExrCaptureField::LensModel, "lensModel", "string", 20U, 0xA434U,
+              2U, ExrCaptureConversion::LensText },
+            { ExrCaptureField::CameraMake, "cameraMake", "string", 20U, 0x010FU,
+              2U, ExrCaptureConversion::LensText, "ifd0" },
+            { ExrCaptureField::CameraModel, "cameraModel", "string", 20U,
+              0x0110U, 2U, ExrCaptureConversion::LensText, "ifd0" },
+            { ExrCaptureField::CameraSerialNumber, "cameraSerialNumber",
+              "string", 20U, 0xA431U, 2U, ExrCaptureConversion::LensText },
+            { ExrCaptureField::LensSerialNumber, "lensSerialNumber", "string",
+              20U, 0xA435U, 2U, ExrCaptureConversion::LensText },
             { ExrCaptureField::Comments, "comments", "string", 20U, 0x010EU, 2U,
               ExrCaptureConversion::ImageDescription, "ifd0" },
             { ExrCaptureField::Owner,
@@ -380,6 +360,8 @@ namespace {
         uint32_t text_size = 0U;
         char gps_reference   = 'N';
         uint8_t altitude_ref = 0U;
+        uint32_t iso_speed   = 0U;
+        bool iso_is_extended = false;
         bool ready = false;
     };
 
@@ -636,38 +618,7 @@ namespace {
 
     static bool valid_exr_capture_date(std::string_view text) noexcept
     {
-        if (text.size() != 19U || text[4] != ':' || text[7] != ':'
-            || text[10] != ' ' || text[13] != ':' || text[16] != ':') {
-            return false;
-        }
-        for (size_t i = 0U; i < text.size(); ++i) {
-            if (i != 4U && i != 7U && i != 10U && i != 13U && i != 16U
-                && !is_ascii_digit(text[i])) {
-                return false;
-            }
-        }
-
-        const uint32_t year = static_cast<uint32_t>(text[0] - '0') * 1000U
-                              + static_cast<uint32_t>(text[1] - '0') * 100U
-                              + static_cast<uint32_t>(text[2] - '0') * 10U
-                              + static_cast<uint32_t>(text[3] - '0');
-        const uint32_t month = read_two_digits(text, 5U);
-        const uint32_t day = read_two_digits(text, 8U);
-        if (year == 0U || month == 0U || month > 12U
-            || read_two_digits(text, 11U) > 23U
-            || read_two_digits(text, 14U) > 59U
-            || read_two_digits(text, 17U) > 59U) {
-            return false;
-        }
-        static constexpr std::array<uint8_t, 12U> kDaysPerMonth = {
-            31U, 28U, 31U, 30U, 31U, 30U,
-            31U, 31U, 30U, 31U, 30U, 31U,
-        };
-        const bool leap = year % 400U == 0U
-                          || (year % 4U == 0U && year % 100U != 0U);
-        const uint32_t max_day
-            = month == 2U && leap ? 29U : kDaysPerMonth[month - 1U];
-        return day > 0U && day <= max_day;
+        return detail::exr_camera_date_valid(text);
     }
 
     static bool exr_f32_to_urational(float value, URational* out) noexcept
@@ -813,6 +764,7 @@ namespace {
             std::memcpy(plan->text.data(), date.data(), date.size());
             plan->text_size = static_cast<uint32_t>(date.size());
         } else if (mapping.conversion == ExrCaptureConversion::ImageDescription
+                   || mapping.conversion == ExrCaptureConversion::LensText
                    || mapping.conversion == ExrCaptureConversion::RightsOwner) {
             bool too_long = false;
             if (!exr_text_value(source, entry, &plan->source_text, &too_long)) {
@@ -827,6 +779,19 @@ namespace {
                 && plan->source_text.empty()) {
                 result->skipped_invalid_value += 1U;
                 return;
+            }
+            if (mapping.conversion == ExrCaptureConversion::LensText
+                && plan->source_text.empty()) {
+                result->skipped_invalid_value += 1U;
+                return;
+            }
+            if (mapping.conversion == ExrCaptureConversion::LensText) {
+                for (char value : plan->source_text) {
+                    if (static_cast<unsigned char>(value) >= 128U) {
+                        result->skipped_unrepresentable += 1U;
+                        return;
+                    }
+                }
             }
         } else {
             if (entry.value.kind != MetaValueKind::Scalar
@@ -859,12 +824,20 @@ namespace {
                     result->skipped_invalid_value += 1U;
                     return;
                 }
-                if (value > static_cast<float>(UINT16_MAX)
-                    || std::trunc(value) != value) {
+                if (std::trunc(value) != value
+                    || static_cast<double>(value)
+                           > static_cast<double>(UINT32_MAX)) {
                     result->skipped_unrepresentable += 1U;
                     return;
                 }
-                plan->value = make_u16(static_cast<uint16_t>(value));
+                plan->iso_speed = static_cast<uint32_t>(value);
+                if (plan->iso_speed >= UINT16_MAX) {
+                    plan->value           = make_u16(UINT16_MAX);
+                    plan->iso_is_extended = true;
+                } else {
+                    plan->value = make_u16(
+                        static_cast<uint16_t>(plan->iso_speed));
+                }
                 break;
             case ExrCaptureConversion::Offset: {
                 std::array<char, 6U> offset {};
@@ -907,6 +880,7 @@ namespace {
                 break;
             }
             case ExrCaptureConversion::ImageDescription:
+            case ExrCaptureConversion::LensText:
             case ExrCaptureConversion::RightsOwner: return;
             }
         }
@@ -939,6 +913,12 @@ namespace {
             }
             const std::string_view ifd
                 = arena_string(arena, entry.key.data.exif_tag.ifd);
+            if (ifd == "exififd" && entry.key.data.exif_tag.tag >= 0x8830U
+                && entry.key.data.exif_tag.tag <= 0x8835U) {
+                tags.present[exr_capture_field_index(ExrCaptureField::IsoSpeed)]
+                    = true;
+                continue;
+            }
             const ExrCaptureMapping* mapping = nullptr;
             for (const ExrCaptureMapping& candidate : kExrCaptureMappings) {
                 if (candidate.exif_tag != 0U
@@ -1042,7 +1022,8 @@ namespace {
         Entry entry;
         entry.key = make_exif_tag_key(destination->arena(), mapping.exif_ifd,
                                       mapping.exif_tag);
-        if (mapping.conversion == ExrCaptureConversion::ImageDescription) {
+        if (mapping.conversion == ExrCaptureConversion::ImageDescription
+            || mapping.conversion == ExrCaptureConversion::LensText) {
             entry.value = make_text(destination->arena(), plan.source_text,
                                     TextEncoding::Utf8);
         } else if (plan.text_size > 0U) {
@@ -1061,11 +1042,36 @@ namespace {
         entry.origin.wire_type.family = WireFamily::Tiff;
         entry.origin.wire_type.code = mapping.exif_type;
         const uint32_t text_size
-            = mapping.conversion == ExrCaptureConversion::ImageDescription
+            = (mapping.conversion == ExrCaptureConversion::ImageDescription
+               || mapping.conversion == ExrCaptureConversion::LensText)
                   ? static_cast<uint32_t>(plan.source_text.size())
                   : plan.text_size;
         entry.origin.wire_count = mapping.exif_type == 2U ? text_size + 1U : 1U;
         entry.flags = EntryFlags::Derived;
+        return destination->add_entry(entry) != kInvalidEntryId
+               && !destination->arena().limit_exceeded();
+    }
+
+    static bool
+    append_exr_capture_exif_scalar(MetaStore* destination, uint16_t tag,
+                                   uint16_t type, const MetaValue& value,
+                                   const ExrCapturePlan& plan) noexcept
+    {
+        if (!destination) {
+            return false;
+        }
+        Entry entry;
+        entry.key   = make_exif_tag_key(destination->arena(), "exififd", tag);
+        entry.value = value;
+        if (destination->arena().limit_exceeded()) {
+            return false;
+        }
+        entry.origin.block            = plan.source_block;
+        entry.origin.order_in_block   = plan.source_order;
+        entry.origin.wire_type.family = WireFamily::Tiff;
+        entry.origin.wire_type.code   = type;
+        entry.origin.wire_count       = 1U;
+        entry.flags                   = EntryFlags::Derived;
         return destination->add_entry(entry) != kInvalidEntryId
                && !destination->arena().limit_exceeded();
     }
@@ -1321,6 +1327,495 @@ namespace {
         return a.part_index < b.part_index;
     }
 
+    enum class ExrProjectionInput : uint8_t {
+        ExposureTime,
+        Aperture,
+        IsoBase,
+        SensitivityType,
+        IsoStandardOutputSensitivity,
+        IsoRecommendedExposureIndex,
+        IsoSpeed,
+        IsoLatitudeYyy,
+        IsoLatitudeZzz,
+        CaptureDate,
+        UtcOffset,
+        SubjectDistance,
+        FocalLength,
+        LensMake,
+        LensModel,
+        CameraMake,
+        CameraModel,
+        CameraSerialNumber,
+        LensSerialNumber,
+        Owner,
+        Comments,
+        Count,
+    };
+
+    struct ExrProjectionInputSpec final {
+        ExrProjectionInput field;
+        std::string_view ifd;
+        uint16_t tag = 0U;
+    };
+
+    static constexpr size_t kExrProjectionInputCount = static_cast<size_t>(
+        ExrProjectionInput::Count);
+
+    static constexpr std::array<ExrProjectionInputSpec, kExrProjectionInputCount>
+        kExrProjectionInputSpecs = { {
+            { ExrProjectionInput::ExposureTime, "exififd", 0x829AU },
+            { ExrProjectionInput::Aperture, "exififd", 0x829DU },
+            { ExrProjectionInput::IsoBase, "exififd", 0x8827U },
+            { ExrProjectionInput::SensitivityType, "exififd", 0x8830U },
+            { ExrProjectionInput::IsoStandardOutputSensitivity, "exififd",
+              0x8831U },
+            { ExrProjectionInput::IsoRecommendedExposureIndex, "exififd",
+              0x8832U },
+            { ExrProjectionInput::IsoSpeed, "exififd", 0x8833U },
+            { ExrProjectionInput::IsoLatitudeYyy, "exififd", 0x8834U },
+            { ExrProjectionInput::IsoLatitudeZzz, "exififd", 0x8835U },
+            { ExrProjectionInput::CaptureDate, "exififd", 0x9003U },
+            { ExrProjectionInput::UtcOffset, "exififd", 0x9011U },
+            { ExrProjectionInput::SubjectDistance, "exififd", 0x9206U },
+            { ExrProjectionInput::FocalLength, "exififd", 0x920AU },
+            { ExrProjectionInput::LensMake, "exififd", 0xA433U },
+            { ExrProjectionInput::LensModel, "exififd", 0xA434U },
+            { ExrProjectionInput::CameraMake, "ifd0", 0x010FU },
+            { ExrProjectionInput::CameraModel, "ifd0", 0x0110U },
+            { ExrProjectionInput::CameraSerialNumber, "exififd", 0xA431U },
+            { ExrProjectionInput::LensSerialNumber, "exififd", 0xA435U },
+            { ExrProjectionInput::Owner, "exififd", 0xA430U },
+            { ExrProjectionInput::Comments, "ifd0", 0x010EU },
+        } };
+
+    struct ExrProjectionCandidate final {
+        const Entry* entry                = nullptr;
+        EntryId id                        = kInvalidEntryId;
+        bool deleted                      = false;
+        bool ambiguous                    = false;
+        detail::ProjectionOutcome outcome = detail::ProjectionOutcome::Unmapped;
+
+        bool ready() const noexcept { return entry && !ambiguous && !deleted; }
+    };
+
+    using ExrProjectionCandidates
+        = std::array<ExrProjectionCandidate, kExrProjectionInputCount>;
+
+    static size_t exr_projection_input_index(ExrProjectionInput field) noexcept
+    {
+        return static_cast<size_t>(field);
+    }
+
+    static const ExrProjectionInputSpec*
+    exr_projection_spec(const MetaStore& store, const Entry& entry) noexcept
+    {
+        if (entry.key.kind != MetaKeyKind::ExifTag) {
+            return nullptr;
+        }
+        const std::string_view ifd = arena_string(store.arena(),
+                                                  entry.key.data.exif_tag.ifd);
+        for (const ExrProjectionInputSpec& spec : kExrProjectionInputSpecs) {
+            if (spec.ifd == ifd && spec.tag == entry.key.data.exif_tag.tag) {
+                return &spec;
+            }
+        }
+        return nullptr;
+    }
+
+    static bool exr_projection_value_equal(const ByteArena& arena,
+                                           const Entry& a,
+                                           const Entry& b) noexcept
+    {
+        if (a.origin.wire_type.family != b.origin.wire_type.family
+            || a.origin.wire_type.code != b.origin.wire_type.code
+            || (a.origin.wire_count != 0U && b.origin.wire_count != 0U
+                && a.origin.wire_count != b.origin.wire_count)
+            || a.value.kind != b.value.kind
+            || a.value.elem_type != b.value.elem_type
+            || a.value.text_encoding != b.value.text_encoding
+            || a.value.count != b.value.count) {
+            return false;
+        }
+        if (a.value.kind == MetaValueKind::Scalar) {
+            switch (a.value.elem_type) {
+            case MetaElementType::U8:
+            case MetaElementType::U16:
+            case MetaElementType::U32:
+            case MetaElementType::U64:
+                return a.value.data.u64 == b.value.data.u64;
+            case MetaElementType::I8:
+            case MetaElementType::I16:
+            case MetaElementType::I32:
+            case MetaElementType::I64:
+                return a.value.data.i64 == b.value.data.i64;
+            case MetaElementType::F32:
+                return a.value.data.f32_bits == b.value.data.f32_bits;
+            case MetaElementType::F64:
+                return a.value.data.f64_bits == b.value.data.f64_bits;
+            case MetaElementType::URational:
+                return a.value.data.ur.numer == b.value.data.ur.numer
+                       && a.value.data.ur.denom == b.value.data.ur.denom;
+            case MetaElementType::SRational:
+                return a.value.data.sr.numer == b.value.data.sr.numer
+                       && a.value.data.sr.denom == b.value.data.sr.denom;
+            }
+        }
+        if (a.value.kind == MetaValueKind::Empty) {
+            return true;
+        }
+        const std::span<const std::byte> a_bytes = arena.span(
+            a.value.data.span);
+        const std::span<const std::byte> b_bytes = arena.span(
+            b.value.data.span);
+        return a_bytes.size() == b_bytes.size()
+               && (a_bytes.empty()
+                   || std::memcmp(a_bytes.data(), b_bytes.data(), a_bytes.size())
+                          == 0);
+    }
+
+    static void
+    collect_exr_projection_candidates(const MetaStore& store,
+                                      ExrProjectionCandidates* out) noexcept
+    {
+        if (!out) {
+            return;
+        }
+        *out                                 = {};
+        const std::span<const Entry> entries = store.entries();
+        for (EntryId id = 0U; id < entries.size(); ++id) {
+            const Entry& entry                 = entries[id];
+            const ExrProjectionInputSpec* spec = exr_projection_spec(store,
+                                                                     entry);
+            if (!spec) {
+                continue;
+            }
+            ExrProjectionCandidate& candidate
+                = (*out)[exr_projection_input_index(spec->field)];
+            if (any(entry.flags, EntryFlags::Deleted)) {
+                candidate.deleted = true;
+                continue;
+            }
+            if (!candidate.entry) {
+                candidate.entry = &entry;
+                candidate.id    = id;
+            } else if (!exr_projection_value_equal(store.arena(),
+                                                   *candidate.entry, entry)) {
+                candidate.ambiguous = true;
+            } else if (entry.origin.block < candidate.entry->origin.block
+                       || (entry.origin.block == candidate.entry->origin.block
+                           && entry.origin.order_in_block
+                                  < candidate.entry->origin.order_in_block)) {
+                candidate.entry = &entry;
+                candidate.id    = id;
+            }
+        }
+    }
+
+    static bool exr_projection_wire_matches(const Entry& entry, uint16_t code,
+                                            uint32_t count) noexcept
+    {
+        if (entry.origin.wire_type.family == WireFamily::None) {
+            return entry.origin.wire_type.code == 0U
+                   && entry.origin.wire_count == 0U;
+        }
+        return entry.origin.wire_type.family == WireFamily::Tiff
+               && entry.origin.wire_type.code == code
+               && (entry.origin.wire_count == 0U
+                   || entry.origin.wire_count == count);
+    }
+
+    static bool exr_projection_u16(const Entry* entry, uint16_t* out) noexcept
+    {
+        if (!entry || !out || !exr_projection_wire_matches(*entry, 3U, 1U)
+            || entry->value.kind != MetaValueKind::Scalar
+            || entry->value.elem_type != MetaElementType::U16
+            || entry->value.count != 1U || entry->value.data.u64 > UINT16_MAX) {
+            return false;
+        }
+        *out = static_cast<uint16_t>(entry->value.data.u64);
+        return true;
+    }
+
+    static bool exr_projection_u32(const Entry* entry, uint32_t* out) noexcept
+    {
+        if (!entry || !out || !exr_projection_wire_matches(*entry, 4U, 1U)
+            || entry->value.kind != MetaValueKind::Scalar
+            || entry->value.elem_type != MetaElementType::U32
+            || entry->value.count != 1U || entry->value.data.u64 > UINT32_MAX) {
+            return false;
+        }
+        *out = static_cast<uint32_t>(entry->value.data.u64);
+        return true;
+    }
+
+    static bool exr_projection_urational(const Entry* entry,
+                                         float* out) noexcept
+    {
+        if (!entry || !out || !exr_projection_wire_matches(*entry, 5U, 1U)
+            || entry->value.kind != MetaValueKind::Scalar
+            || entry->value.elem_type != MetaElementType::URational
+            || entry->value.count != 1U || entry->value.data.ur.denom == 0U
+            || entry->value.data.ur.numer == 0U) {
+            return false;
+        }
+        const double value = static_cast<double>(entry->value.data.ur.numer)
+                             / static_cast<double>(entry->value.data.ur.denom);
+        const float converted = static_cast<float>(value);
+        if (!std::isfinite(converted) || converted <= 0.0F) {
+            return false;
+        }
+        *out = converted;
+        return true;
+    }
+
+    static bool exr_projection_text(const MetaStore& store, const Entry* entry,
+                                    uint16_t wire_code,
+                                    std::string_view* out) noexcept
+    {
+        if (!entry || !out || entry->value.kind != MetaValueKind::Text
+            || (entry->value.text_encoding != TextEncoding::Ascii
+                && entry->value.text_encoding != TextEncoding::Utf8)) {
+            return false;
+        }
+        const std::span<const std::byte> bytes = store.arena().span(
+            entry->value.data.span);
+        if (bytes.size() != entry->value.count || bytes.size() > 65536U
+            || has_nul(bytes) || bytes.size() >= static_cast<size_t>(UINT32_MAX)
+            || !exr_projection_wire_matches(
+                *entry, wire_code, static_cast<uint32_t>(bytes.size() + 1U))) {
+            return false;
+        }
+        const std::string_view text
+            = bytes.empty() ? std::string_view {}
+                            : std::string_view(reinterpret_cast<const char*>(
+                                                   bytes.data()),
+                                               bytes.size());
+        size_t offset = 0U;
+        while (offset < text.size()) {
+            uint32_t code = 0U;
+            if (!detail::capture_utf8_next(text, &offset, &code)
+                || !detail::capture_xml_character(code)
+                || (entry->value.text_encoding == TextEncoding::Ascii
+                    && code >= 128U)) {
+                return false;
+            }
+        }
+        *out = text;
+        return true;
+    }
+
+    static bool exr_projection_offset_seconds(std::string_view text,
+                                              float* out) noexcept
+    {
+        if (!out || text.size() != 6U || (text[0] != '+' && text[0] != '-')
+            || text[3] != ':' || !is_ascii_digit(text[1])
+            || !is_ascii_digit(text[2]) || !is_ascii_digit(text[4])
+            || !is_ascii_digit(text[5])) {
+            return false;
+        }
+        const uint32_t hours   = read_two_digits(text, 1U);
+        const uint32_t minutes = read_two_digits(text, 4U);
+        if (hours > 14U || minutes > 59U || (hours == 14U && minutes != 0U)) {
+            return false;
+        }
+        const float magnitude = static_cast<float>(hours * 3600U
+                                                   + minutes * 60U);
+        *out                  = text[0] == '+' ? -magnitude : magnitude;
+        return true;
+    }
+
+    using ExrField    = ExrProjectionInput;
+    using ExrOutcome  = detail::ProjectionOutcome;
+    using ExrIdentity = std::pair<uint32_t, std::string_view>;
+
+    // Keys borrow names from the immutable source arena or string literals,
+    // never from the growing vector of owned attributes. Indices stay valid
+    // until the final stable sort by part.
+    struct ExrProjectionOutput final {
+        ExrAdapterBatch batch;
+        std::map<ExrIdentity, size_t> by_name;
+        uint32_t part                = 0U;
+        bool conflicting_native_date = false;
+
+        ExrOutcome add(uint32_t index, std::string_view name,
+                       std::string_view type,
+                       std::vector<std::byte> bytes) noexcept
+        {
+            if (!detail::exr_metadata_payload_allowed(name, type, bytes, false))
+                return ExrOutcome::Invalid;
+            const ExrIdentity key { index, name };
+            const auto found = by_name.find(key);
+            if (found != by_name.end()) {
+                const auto& old = batch.attributes[found->second];
+                return old.type_name == type && old.value == bytes
+                           ? ExrOutcome::Equivalent
+                           : ExrOutcome::Conflict;
+            }
+            if (batch.attributes.size() >= detail::kMaximumExrBatchAttributes)
+                return ExrOutcome::Unrepresentable;
+            by_name.emplace(key, batch.attributes.size());
+            batch.attributes.push_back({ index, std::string(name),
+                                         std::string(type), std::move(bytes),
+                                         false });
+            return ExrOutcome::Emitted;
+        }
+
+        ExrOutcome number(std::string_view name, float value) noexcept
+        {
+            std::vector<std::byte> bytes;
+            bytes.reserve(4U);
+            append_u32le(&bytes, std::bit_cast<uint32_t>(value));
+            return add(part, name, "float", std::move(bytes));
+        }
+
+        ExrOutcome text(std::string_view name, std::string_view text) noexcept
+        {
+            if (text.empty())
+                return ExrOutcome::Invalid;
+            const auto bytes = std::as_bytes(
+                std::span(text.data(), text.size()));
+            return add(part, name, "string", { bytes.begin(), bytes.end() });
+        }
+    };
+
+    static ExrOutcome project_native_exr(const MetaStore& store,
+                                         const Entry& entry,
+                                         const PrepareTransferRequest& request,
+                                         ExrProjectionOutput& output) noexcept
+    {
+        const auto& key = entry.key.data.exr_attribute;
+        const auto name = arena_string(store.arena(), key.name);
+        if (detail::omit_exr_metadata_name(name, request.omit_gps,
+                                           request.omit_personal))
+            return ExrOutcome::Filtered;
+        std::string_view type;
+        bool opaque = false;
+        if (!detail::exr_metadata_name_allowed(name)
+            || !resolve_exr_type_name(store, entry, &type, &opaque))
+            return ExrOutcome::Invalid;
+        if (opaque
+            || (type != "string" && type != "int" && type != "float"
+                && type != "double" && type != "rational"))
+            return detail::exr_metadata_expected_type(name).empty()
+                       ? ExrOutcome::Unmapped
+                       : ExrOutcome::Invalid;
+        std::vector<std::byte> bytes;
+        if (!encode_exr_attribute_value(store, entry, type, false, &bytes))
+            return ExrOutcome::Invalid;
+        const ExrOutcome status = output.add(key.part_index, name, type,
+                                             std::move(bytes));
+        if (key.part_index == output.part && name == "capDate"
+            && status == ExrOutcome::Conflict)
+            output.conflicting_native_date = true;
+        return status;
+    }
+
+    // EXR isoSpeed represents one actual speed. Do not infer one from
+    // standard output sensitivity or recommended exposure index alone.
+    static ExrOutcome project_exr_iso(const ExrProjectionCandidates& candidates,
+                                      ExrProjectionOutput& output) noexcept
+    {
+        const auto get =
+            [&](ExrField field) noexcept -> const ExrProjectionCandidate& {
+            return candidates[exr_projection_input_index(field)];
+        };
+        const auto& base  = get(ExrField::IsoBase);
+        const auto& type  = get(ExrField::SensitivityType);
+        const auto& speed = get(ExrField::IsoSpeed);
+        const auto& sos   = get(ExrField::IsoStandardOutputSensitivity);
+        const auto& rei   = get(ExrField::IsoRecommendedExposureIndex);
+        const auto& yyy   = get(ExrField::IsoLatitudeYyy);
+        const auto& zzz   = get(ExrField::IsoLatitudeZzz);
+        if (base.ambiguous || type.ambiguous || speed.ambiguous || base.deleted
+            || type.deleted || speed.deleted)
+            return ExrOutcome::Ambiguous;
+        uint16_t short_value = 0U;
+        if (!type.entry) {
+            if (speed.entry)
+                return ExrOutcome::Invalid;
+            if (!base.entry)
+                return ExrOutcome::Unmapped;
+            if (!exr_projection_u16(base.entry, &short_value) || !short_value)
+                return ExrOutcome::Invalid;
+            if (sos.entry || rei.entry || yyy.entry || zzz.entry || sos.deleted
+                || rei.deleted || yyy.deleted || zzz.deleted)
+                return ExrOutcome::Unmapped;
+            if (short_value == UINT16_MAX)
+                return ExrOutcome::Unrepresentable;
+            return output.number("isoSpeed", static_cast<float>(short_value));
+        }
+        uint16_t kind = 0U;
+        if (!exr_projection_u16(type.entry, &kind) || !kind || kind > 7U)
+            return ExrOutcome::Invalid;
+        if (kind != 3U && kind != 5U && kind != 6U && kind != 7U)
+            return ExrOutcome::Unmapped;
+
+        uint32_t exact = 0U;
+        if (!exr_projection_u16(base.entry, &short_value)
+            || !exr_projection_u32(speed.entry, &exact) || !exact
+            || short_value != std::min<uint32_t>(exact, UINT16_MAX))
+            return ExrOutcome::Invalid;
+        const auto agrees = [exact](const ExrProjectionCandidate& field,
+                                    bool required) noexcept {
+            if (field.ambiguous || field.deleted)
+                return false;
+            if (!required)
+                return !field.entry;
+            uint32_t value = 0U;
+            return exr_projection_u32(field.entry, &value) && value == exact;
+        };
+        if (!agrees(sos, kind == 5U || kind == 7U)
+            || !agrees(rei, kind == 6U || kind == 7U))
+            return ExrOutcome::Invalid;
+        if (yyy.entry || zzz.entry || yyy.deleted || zzz.deleted) {
+            uint32_t value = 0U;
+            if (!yyy.ready() || !zzz.ready()
+                || !exr_projection_u32(yyy.entry, &value)
+                || !exr_projection_u32(zzz.entry, &value))
+                return ExrOutcome::Invalid;
+        }
+        const float value = static_cast<float>(exact);
+        // Compare as double. Rounding UINT32_MAX to float can produce 2^32.
+        if (static_cast<double>(value) != static_cast<double>(exact))
+            return ExrOutcome::Unrepresentable;
+        return output.number("isoSpeed", value);
+    }
+
+    static void project_exr_date(const MetaStore& store,
+                                 ExrProjectionCandidate& date,
+                                 ExrProjectionCandidate& zone,
+                                 ExrProjectionOutput& output) noexcept
+    {
+        if (date.ready()) {
+            std::string_view text;
+            date.outcome = exr_projection_text(store, date.entry, 2U, &text)
+                               ? output.text("capDate", text)
+                               : ExrOutcome::Invalid;
+            if (output.conflicting_native_date)
+                date.outcome = ExrOutcome::Conflict;
+        }
+        if (!zone.ready())
+            return;
+        if (date.ambiguous || date.deleted) {
+            zone.outcome = ExrOutcome::Ambiguous;
+            return;
+        }
+        if (date.outcome != ExrOutcome::Emitted
+            && date.outcome != ExrOutcome::Equivalent) {
+            // Do not attach the source offset to another photographer's date.
+            if (output.by_name.contains({ output.part, "capDate" }))
+                zone.outcome = ExrOutcome::Conflict;
+            return;
+        }
+        std::string_view offset;
+        float seconds = 0.0F;
+        zone.outcome  = exr_projection_text(store, zone.entry, 2U, &offset)
+                               && exr_projection_offset_seconds(offset,
+                                                                 &seconds)
+                            ? output.number("utcOffset", seconds)
+                            : ExrOutcome::Invalid;
+    }
+
 }  // namespace
 
 
@@ -1343,7 +1838,8 @@ build_exr_attribute_batch(const MetaStore& store, ExrAdapterBatch* out,
     const std::span<const Entry> entries = store.entries();
     for (size_t i = 0; i < entries.size(); ++i) {
         const Entry& entry = entries[i];
-        if (entry.key.kind != MetaKeyKind::ExrAttribute) {
+        if (entry.key.kind != MetaKeyKind::ExrAttribute
+            || any(entry.flags, EntryFlags::Deleted)) {
             continue;
         }
 
@@ -1398,6 +1894,136 @@ build_exr_attribute_batch(const MetaStore& store, ExrAdapterBatch* out,
 }
 
 ExrAdapterResult
+detail::project_exr_camera_attributes(
+    const MetaStore& store, const PrepareTransferRequest& request,
+    std::span<detail::ProjectionOutcome> outcomes,
+    ExrAdapterBatch* out) noexcept
+{
+    ExrAdapterResult result;
+    if (!out || request.target_format != TransferTargetFormat::Exr
+        || request.exr_mode == TransferExrMode::FlatText
+        || (!outcomes.empty() && outcomes.size() != store.entries().size())) {
+        result.status  = ExrAdapterStatus::InvalidArgument;
+        result.errors  = 1U;
+        result.message = "invalid exr projection request";
+        return result;
+    }
+
+    ExrProjectionOutput output;
+    output.part = request.exr_target_part;
+    output.batch.attributes.reserve(
+        std::min(store.entries().size(), detail::kMaximumExrBatchAttributes));
+    const auto entries = store.entries();
+    for (EntryId id = 0U; id < entries.size(); ++id) {
+        const Entry& entry = entries[id];
+        if (entry.key.kind != MetaKeyKind::ExrAttribute
+            || any(entry.flags, EntryFlags::Deleted))
+            continue;
+        const auto status = project_native_exr(store, entry, request, output);
+        if (!outcomes.empty())
+            outcomes[id] = status;
+        if (status != ExrOutcome::Emitted)
+            ++result.skipped;
+    }
+
+    ExrProjectionCandidates candidates {};
+    collect_exr_projection_candidates(store, &candidates);
+    const auto get = [&](ExrField field) noexcept -> ExrProjectionCandidate& {
+        return candidates[exr_projection_input_index(field)];
+    };
+    const auto rational = [&](ExrField field, std::string_view name) noexcept {
+        auto& candidate = get(field);
+        if (!candidate.ready())
+            return;
+        float value = 0.0F;
+        if (!exr_projection_urational(candidate.entry, &value)
+            || (field == ExrField::SubjectDistance
+                && candidate.entry->value.data.ur.numer == UINT32_MAX)) {
+            candidate.outcome = ExrOutcome::Invalid;
+            return;
+        }
+        candidate.outcome = output.number(name, value);
+    };
+    rational(ExrField::ExposureTime, "expTime");
+    rational(ExrField::Aperture, "aperture");
+    const auto iso = project_exr_iso(candidates, output);
+    get(ExrField::IsoBase).outcome         = iso;
+    get(ExrField::SensitivityType).outcome = iso;
+    // An SOS/REI-only type leaves the base and type available as text.
+    // A separate ISOSpeed tag in that group contradicts the declared type.
+    get(ExrField::IsoSpeed).outcome
+        = iso == ExrOutcome::Unmapped ? ExrOutcome::Invalid : iso;
+    project_exr_date(store, get(ExrField::CaptureDate),
+                     get(ExrField::UtcOffset), output);
+    if (request.exr_subject_distance_is_focus)
+        rational(ExrField::SubjectDistance, "focus");
+    rational(ExrField::FocalLength, request.exr_focal_length_is_pinhole
+                                        ? "pinholeFocalLength"
+                                        : "nominalFocalLength");
+
+    struct TextField final {
+        ExrField field;
+        std::string_view name;
+        bool personal = false;
+    };
+    static constexpr TextField text_fields[] = {
+        { ExrField::LensMake, "lensMake" },
+        { ExrField::LensModel, "lensModel" },
+        { ExrField::CameraMake, "cameraMake" },
+        { ExrField::CameraModel, "cameraModel" },
+        { ExrField::CameraSerialNumber, "cameraSerialNumber", true },
+        { ExrField::LensSerialNumber, "lensSerialNumber", true },
+        { ExrField::Owner, "owner", true },
+        { ExrField::Comments, "comments" },
+    };
+    for (const auto& spec : text_fields) {
+        auto& candidate = get(spec.field);
+        if (spec.personal && request.omit_personal) {
+            candidate.outcome = ExrOutcome::Filtered;
+            continue;
+        }
+        if (!candidate.ready())
+            continue;
+        std::string_view text;
+        candidate.outcome = exr_projection_text(store, candidate.entry, 2U,
+                                                &text)
+                                ? output.text(spec.name, text)
+                                : ExrOutcome::Invalid;
+    }
+
+    // Resolve all contributors in one pass instead of rescanning the store
+    // for every property. The three ISO tags are distinct contributors.
+    // Only another entry for the same field is a duplicate.
+    for (EntryId id = 0U; id < entries.size(); ++id) {
+        const auto& entry = entries[id];
+        if (any(entry.flags, EntryFlags::Deleted))
+            continue;
+        const auto* spec = exr_projection_spec(store, entry);
+        if (!spec)
+            continue;
+        const auto& field = get(spec->field);
+        auto status       = field.outcome;
+        if (status != ExrOutcome::Filtered
+            && (field.ambiguous || field.deleted))
+            status = ExrOutcome::Ambiguous;
+        if (status == ExrOutcome::Emitted && field.id != id)
+            status = ExrOutcome::Equivalent;
+        if (!outcomes.empty())
+            outcomes[id] = status;
+        if (status != ExrOutcome::Emitted && status != ExrOutcome::Unmapped)
+            ++result.skipped;
+    }
+    auto& attributes = output.batch.attributes;
+    std::stable_sort(attributes.begin(), attributes.end(),
+                     exr_attribute_part_less);
+    result.exported = static_cast<uint32_t>(attributes.size());
+    *out            = std::move(output.batch);
+    result.status   = ExrAdapterStatus::Ok;
+    return result;
+}
+
+
+ExrAdapterResult
 build_prepared_exr_attribute_batch(const PreparedTransferBundle& bundle,
                                    ExrAdapterBatch* out,
                                    const ExrAdapterOptions& options) noexcept
@@ -1410,10 +2036,6 @@ build_prepared_exr_attribute_batch(const PreparedTransferBundle& bundle,
         return result;
     }
 
-    out->encoding_version = kExrCanonicalEncodingVersion;
-    out->options          = options;
-    out->attributes.clear();
-
     if (bundle.target_format != TransferTargetFormat::Exr) {
         result.status  = ExrAdapterStatus::Unsupported;
         result.errors  = 1U;
@@ -1421,40 +2043,53 @@ build_prepared_exr_attribute_batch(const PreparedTransferBundle& bundle,
         return result;
     }
 
-    out->attributes.reserve(bundle.blocks.size());
-    for (size_t i = 0; i < bundle.blocks.size(); ++i) {
-        const PreparedTransferBlock& block = bundle.blocks[i];
+    const auto fail = [&](const char* message) noexcept {
+        ExrAdapterResult failed;
+        failed.status  = ExrAdapterStatus::Unsupported;
+        failed.errors  = 1U;
+        failed.message = message;
+        return failed;
+    };
+    const size_t typed_count = static_cast<size_t>(
+        std::count_if(bundle.blocks.begin(), bundle.blocks.end(),
+                      [](const PreparedTransferBlock& block) noexcept {
+                          return block.route == "exr:attribute-typed";
+                      }));
+    if (typed_count > detail::kMaximumExrBatchAttributes)
+        return fail("prepared exr attribute count exceeds limit");
+    ExrAdapterBatch batch;
+    batch.options = options;
+    batch.attributes.reserve(bundle.blocks.size());
+    // Borrow only from the immutable prepared blocks. Legacy-only batches
+    // preserve their original order, repeated keys and count limit.
+    std::map<ExrIdentity, bool> seen;
+    for (const auto& block : bundle.blocks) {
+        const bool typed = block.route == "exr:attribute-typed";
         if (block.kind != TransferBlockKind::ExrAttribute
-            || block.route != "exr:attribute-string") {
-            result.status  = ExrAdapterStatus::Unsupported;
-            result.errors  = 1U;
-            result.message = "prepared bundle contains unsupported exr block";
-            return result;
+            || (!typed && block.route != "exr:attribute-string"))
+            return fail("prepared bundle contains unsupported exr block");
+        ExrPreparedAttributeView view;
+        if (!detail::decode_prepared_exr_attribute(block, &view))
+            return fail("prepared exr attribute payload is malformed");
+        if (typed_count != 0U) {
+            const auto [it, added]
+                = seen.try_emplace(ExrIdentity { view.part_index, view.name },
+                                   typed);
+            if (!added && (typed || it->second))
+                return fail("prepared exr attributes collide");
         }
-
-        std::string name;
-        std::vector<std::byte> value;
-        if (!parse_prepared_exr_string_attribute_payload(
-                std::span<const std::byte>(block.payload.data(),
-                                           block.payload.size()),
-                &name, &value)) {
-            result.status  = ExrAdapterStatus::Unsupported;
-            result.errors  = 1U;
-            result.message = "prepared exr attribute payload is malformed";
-            return result;
-        }
-
-        ExrAdapterAttribute attr;
-        attr.part_index = 0U;
-        attr.name       = std::move(name);
-        attr.type_name  = "string";
-        attr.value      = std::move(value);
-        attr.is_opaque  = false;
-        out->attributes.push_back(std::move(attr));
+        batch.attributes.push_back({ view.part_index,
+                                     std::string(view.name),
+                                     std::string(view.type_name),
+                                     { view.value.begin(), view.value.end() },
+                                     view.is_opaque });
     }
-
+    if (typed_count != 0U)
+        std::stable_sort(batch.attributes.begin(), batch.attributes.end(),
+                         exr_attribute_part_less);
+    result.exported = static_cast<uint32_t>(batch.attributes.size());
+    *out            = std::move(batch);
     result.status   = ExrAdapterStatus::Ok;
-    result.exported = static_cast<uint32_t>(out->attributes.size());
     return result;
 }
 
@@ -1727,6 +2362,12 @@ append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
             || mapping.conversion == ExrCaptureConversion::GpsAltitude) {
             continue;
         }
+        if (omit_owner
+            && (mapping.conversion == ExrCaptureConversion::RightsOwner
+                || mapping.field == ExrCaptureField::CameraSerialNumber
+                || mapping.field == ExrCaptureField::LensSerialNumber)) {
+            continue;
+        }
         const bool appended
             = mapping.conversion == ExrCaptureConversion::RightsOwner
                   ? append_exr_owner_xmp_entry(destination, plan)
@@ -1736,6 +2377,18 @@ append_exr_capture_metadata(const MetaStore& source, uint32_t selected_part,
             return result;
         }
         ++result.entries_added;
+        if (mapping.conversion == ExrCaptureConversion::Iso
+            && plan.iso_is_extended) {
+            if (!append_exr_capture_exif_scalar(destination, 0x8830U, 3U,
+                                                make_u16(3U), plan)
+                || !append_exr_capture_exif_scalar(destination, 0x8833U, 4U,
+                                                   make_u32(plan.iso_speed),
+                                                   plan)) {
+                result.append_ok = false;
+                return result;
+            }
+            result.entries_added += 2U;
+        }
     }
 
     const ExrCapturePlan* gps_version_source = nullptr;

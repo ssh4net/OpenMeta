@@ -8,6 +8,7 @@
 #include "openmeta/metadata_concepts.h"
 #include "openmeta/resource_policy.h"
 #include "openmeta/simple_meta.h"
+#include "openmeta/validate.h"
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
 
@@ -115,6 +116,7 @@ enum class PrepareTransferCode : uint16_t {
     IccPackFailed,
     IptcPackFailed,
     RequestedMetadataNotSerializable,
+    PropertyLoss,
 };
 
 /// Stable emit error code for \ref EmitTransferResult.
@@ -1004,6 +1006,68 @@ validate_transfer_target_image_spec_for_edit(
     const TransferTargetImageSpec& spec,
     std::string* out_message = nullptr) noexcept;
 
+/// How to project camera metadata into OpenEXR attributes.
+enum class TransferExrMode : uint8_t {
+    FlatText,          ///< Existing host-style names and string values.
+    Standard,          ///< Native EXR entries and typed camera attributes.
+    StandardWithText,  ///< Also retain unmapped fields with a safe text mapping.
+};
+
+/// Reporting policy for selected EXIF, portable XMP and EXR projections.
+enum class TransferLossPolicy : uint8_t {
+    Ignore,  ///< Skip diagnostics. Output selection is unchanged.
+    Report,  ///< Report omitted properties while allowing partial output.
+    Strict,  ///< Refuse unplanned omissions before publishing a bundle.
+};
+
+enum class TransferPropertyRoute : uint8_t { Exif, Xmp, Exr, Iptc };
+enum class TransferOmissionReason : uint8_t {
+    Unmapped,
+    Filtered,
+    Invalid,
+    Ambiguous,
+    Conflict,
+    Unrepresentable,
+};
+
+/// One lost contribution. Entry ids refer to the resolved input to preparation.
+struct TransferPropertyOmission final {
+    EntryId source_entry          = kInvalidEntryId;
+    TransferPropertyRoute route   = TransferPropertyRoute::Xmp;
+    TransferOmissionReason reason = TransferOmissionReason::Unmapped;
+    /// The value was also represented on another selected route.
+    bool retained_elsewhere = false;
+    /// Bounded display key only. Never includes the property value.
+    std::string key;
+};
+
+/// Counts include omissions beyond the detail limit. A value lost on two
+/// selected routes contributes two omissions and one affected entry.
+struct TransferPropertyReport final {
+    uint64_t omitted            = 0U;
+    uint64_t filtered           = 0U;
+    uint64_t retained_elsewhere = 0U;
+    uint32_t affected_entries   = 0U;
+    bool truncated              = false;
+    std::vector<TransferPropertyOmission> details;
+};
+
+const char*
+transfer_property_route_name(TransferPropertyRoute route) noexcept;
+const char*
+transfer_omission_reason_name(TransferOmissionReason reason) noexcept;
+
+/// Host-selected facts for a fresh EXIF block. No values are inferred from
+/// the source camera. Version 300 means 0300, 310 means 0310.
+struct TransferExifRequirements final {
+    MetadataTargetProfile profile = MetadataTargetProfile::None;
+    uint32_t version              = 0U;
+    /// Explicit JPEG or YCbCr TIFF chroma positioning (1 or 2).
+    uint16_t ycbcr_positioning = 0U;
+    /// For YCbCr TIFF only. The supported pairs are {2,1} and {2,2}.
+    std::array<uint16_t, 2> ycbcr_subsampling {};
+};
+
 /// Request options for preparation.
 struct PrepareTransferRequest final {
     TransferTargetFormat target_format = TransferTargetFormat::Jpeg;
@@ -1062,6 +1126,18 @@ struct PrepareTransferRequest final {
     /// from regenerated metadata. Free-form text and retained target data
     /// remain under the caller's policy.
     bool omit_personal = false;
+    TransferExrMode exr_mode = TransferExrMode::FlatText;
+    /// Destination part for projected camera facts. Native keys retain their part.
+    uint32_t exr_target_part = 0U;
+    /// Only the host can declare that the subject is on the plane of focus.
+    bool exr_subject_distance_is_focus = false;
+    /// Interpret the physical focal length as the projection focal length.
+    bool exr_focal_length_is_pinhole        = false;
+    XmpPortableProfile xmp_portable_profile = XmpPortableProfile::Compatibility;
+    TransferLossPolicy loss_policy          = TransferLossPolicy::Report;
+    /// Zero requests totals only. Values above 4096 are invalid.
+    uint32_t max_omission_details = 64U;
+    TransferExifRequirements exif_requirements;
 };
 
 /// Result details for preparation.
@@ -1074,6 +1150,7 @@ struct PrepareTransferResult final {
     /// Generated XMP contains visible byte escapes in text or key fields.
     /// Also reports a warning with the issue code `xmp/text_sanitized`.
     bool xmp_text_sanitized = false;
+    TransferPropertyReport property_report;
 };
 
 /// Explicit resource ceilings for target-bound C2PA context preparation.
@@ -1921,6 +1998,7 @@ struct EmittedExrAttributeSummary final {
     std::string type_name;
     uint32_t count = 0;
     uint64_t bytes = 0;
+    uint32_t part_index = 0U;
 };
 
 /// One emitted ISO-BMFF metadata item summary entry.
@@ -2404,6 +2482,7 @@ struct ExrPreparedAttribute final {
     std::string type_name;
     std::vector<std::byte> value;
     bool is_opaque = false;
+    uint32_t part_index = 0U;
 };
 
 /// Zero-copy EXR attribute view for prepared transfer emission.
@@ -2412,6 +2491,7 @@ struct ExrPreparedAttributeView final {
     std::string_view type_name;
     std::span<const std::byte> value;
     bool is_opaque = false;
+    uint32_t part_index = 0U;
 };
 
 /**
@@ -2431,6 +2511,7 @@ public:
         owned.type_name.assign(attr.type_name.data(), attr.type_name.size());
         owned.value.assign(attr.value.begin(), attr.value.end());
         owned.is_opaque = attr.is_opaque;
+        owned.part_index = attr.part_index;
         return set_attribute(owned);
     }
 };
@@ -2722,9 +2803,10 @@ emit_prepared_bundle_jp2(const PreparedTransferBundle& bundle,
  *
  * Route mapping:
  * - `exr:attribute-string` -> EXR `string` header attribute
+ * - `exr:attribute-typed` -> part-indexed EXR metadata attribute
  *
- * This first-class EXR target is intentionally bounded to safe flattened
- * string attributes. It does not rewrite complete EXR files.
+ * The mode selects flat text or typed camera and native metadata.
+ * The host EXR writer owns pixel layout and complete file emission.
  */
 EmitTransferResult
 emit_prepared_bundle_exr(const PreparedTransferBundle& bundle,

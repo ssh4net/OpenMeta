@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../src/openmeta/xmp_projection_internal.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_store.h"
 #include "openmeta/meta_value.h"
@@ -11386,5 +11387,619 @@ TEST(XmpDump, PortableEditorialFallbackRespectsProvidersAndDeletions)
         EXPECT_EQ(count_substring(xml, ">Preferred<"), providers ? 1U : 0U);
         EXPECT_EQ(count_substring(xml, ">Texte<"), providers ? 1U : 0U);
     }
+}
+
+TEST(XmpDump, StandardProfileCanonicalizesAliasesAndTracksActualClaims)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry image_length;
+    image_length.key   = make_exif_tag_key(store.arena(), "ifd0", 0x0101U);
+    image_length.value = make_u32(2048U);
+    image_length.origin.block     = block;
+    const EntryId image_length_id = store.add_entry(image_length);
+    ASSERT_NE(image_length_id, kInvalidEntryId);
+
+    Entry matching_height_alias;
+    matching_height_alias.key
+        = make_xmp_property_key(store.arena(), "http://ns.adobe.com/tiff/1.0/",
+                                "ImageHeight");
+    matching_height_alias.value            = make_text(store.arena(), "2048",
+                                                       TextEncoding::Utf8);
+    matching_height_alias.origin.block     = block;
+    const EntryId matching_height_alias_id = store.add_entry(
+        matching_height_alias);
+    ASSERT_NE(matching_height_alias_id, kInvalidEntryId);
+
+    Entry conflicting_height_alias;
+    conflicting_height_alias.key
+        = make_xmp_property_key(store.arena(), "http://ns.adobe.com/tiff/1.0/",
+                                "ImageHeight");
+    conflicting_height_alias.value            = make_text(store.arena(), "2049",
+                                                          TextEncoding::Utf8);
+    conflicting_height_alias.origin.block     = block;
+    const EntryId conflicting_height_alias_id = store.add_entry(
+        conflicting_height_alias);
+    ASSERT_NE(conflicting_height_alias_id, kInvalidEntryId);
+
+    Entry exif_width;
+    exif_width.key   = make_exif_tag_key(store.arena(), "exififd", 0xA002U);
+    exif_width.value = make_u32(3840U);
+    exif_width.origin.block     = block;
+    const EntryId exif_width_id = store.add_entry(exif_width);
+    ASSERT_NE(exif_width_id, kInvalidEntryId);
+
+    Entry authored_width_alias;
+    authored_width_alias.key
+        = make_xmp_property_key(store.arena(), "http://ns.adobe.com/exif/1.0/",
+                                "ExifImageWidth");
+    authored_width_alias.value            = make_text(store.arena(), "3840",
+                                                      TextEncoding::Utf8);
+    authored_width_alias.origin.block     = block;
+    const EntryId authored_width_alias_id = store.add_entry(
+        authored_width_alias);
+    ASSERT_NE(authored_width_alias_id, kInvalidEntryId);
+
+    Entry focal_length_35mm;
+    focal_length_35mm.key          = make_exif_tag_key(store.arena(), "exififd",
+                                                       0xA405U);
+    focal_length_35mm.value        = make_u16(50U);
+    focal_length_35mm.origin.block = block;
+    const EntryId focal_length_35mm_id = store.add_entry(focal_length_35mm);
+    ASSERT_NE(focal_length_35mm_id, kInvalidEntryId);
+
+    Entry authored_focal_alias;
+    authored_focal_alias.key
+        = make_xmp_property_key(store.arena(), "http://ns.adobe.com/exif/1.0/",
+                                "FocalLengthIn35mmFormat");
+    authored_focal_alias.value            = make_text(store.arena(), "50",
+                                                      TextEncoding::Utf8);
+    authored_focal_alias.origin.block     = block;
+    const EntryId authored_focal_alias_id = store.add_entry(
+        authored_focal_alias);
+    ASSERT_NE(authored_focal_alias_id, kInvalidEntryId);
+
+    Entry exposure_bias;
+    exposure_bias.key   = make_exif_tag_key(store.arena(), "exififd", 0x9204U);
+    exposure_bias.value = make_srational(1, 2);
+    exposure_bias.origin.block     = block;
+    const EntryId exposure_bias_id = store.add_entry(exposure_bias);
+    ASSERT_NE(exposure_bias_id, kInvalidEntryId);
+
+    Entry authored_exposure_alias;
+    authored_exposure_alias.key
+        = make_xmp_property_key(store.arena(), "http://ns.adobe.com/exif/1.0/",
+                                "ExposureCompensation");
+    authored_exposure_alias.value            = make_text(store.arena(), "1/2",
+                                                         TextEncoding::Utf8);
+    authored_exposure_alias.origin.block     = block;
+    const EntryId authored_exposure_alias_id = store.add_entry(
+        authored_exposure_alias);
+    ASSERT_NE(authored_exposure_alias_id, kInvalidEntryId);
+
+    Entry sensitivity;
+    sensitivity.key   = make_exif_tag_key(store.arena(), "exififd", 0x8827U);
+    sensitivity.value = make_u16(400U);
+    sensitivity.origin.block     = block;
+    const EntryId sensitivity_id = store.add_entry(sensitivity);
+    ASSERT_NE(sensitivity_id, kInvalidEntryId);
+
+    Entry sensitivity_alias;
+    sensitivity_alias.key
+        = make_xmp_property_key(store.arena(), "http://ns.adobe.com/exif/1.0/",
+                                "ISO");
+    sensitivity_alias.value            = make_text(store.arena(), "400",
+                                                   TextEncoding::Utf8);
+    sensitivity_alias.origin.block     = block;
+    const EntryId sensitivity_alias_id = store.add_entry(sensitivity_alias);
+    ASSERT_NE(sensitivity_alias_id, kInvalidEntryId);
+
+    Entry color_space;
+    color_space.key   = make_exif_tag_key(store.arena(), "exififd", 0xA001U);
+    color_space.value = make_u16(2U);
+    color_space.origin.block     = block;
+    const EntryId color_space_id = store.add_entry(color_space);
+    ASSERT_NE(color_space_id, kInvalidEntryId);
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.portable_profile     = XmpPortableProfile::Standard;
+    request.include_existing_xmp = true;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Unmapped);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+
+    EXPECT_EQ(count_substring(xml, "<tiff:ImageLength>"), 1U);
+    EXPECT_NE(xml.find("<tiff:ImageLength>2048</tiff:ImageLength>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("<tiff:ImageHeight>"), std::string_view::npos);
+    EXPECT_EQ(count_substring(xml, "<exif:PixelXDimension>"), 1U);
+    EXPECT_NE(xml.find("<exif:PixelXDimension>3840</exif:PixelXDimension>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:ExifImageWidth>"), std::string_view::npos);
+    EXPECT_EQ(count_substring(xml, "<exif:FocalLengthIn35mmFilm>"), 1U);
+    EXPECT_NE(
+        xml.find("<exif:FocalLengthIn35mmFilm>50</exif:FocalLengthIn35mmFilm>"),
+        std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:FocalLengthIn35mmFormat>"),
+              std::string_view::npos);
+    EXPECT_EQ(count_substring(xml, "<exif:ExposureBiasValue>"), 1U);
+    EXPECT_NE(xml.find("<exif:ExposureBiasValue>1/2</exif:ExposureBiasValue>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:ExposureCompensation>"), std::string_view::npos);
+    EXPECT_EQ(count_substring(xml, "<exifEX:PhotographicSensitivity>"), 1U);
+    EXPECT_NE(
+        xml.find(
+            "<exifEX:PhotographicSensitivity>400</exifEX:PhotographicSensitivity>"),
+        std::string_view::npos);
+    EXPECT_NE(xml.find("<exif:ColorSpace>2</exif:ColorSpace>"),
+              std::string_view::npos);
+
+    EXPECT_EQ(outcomes[image_length_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[matching_height_alias_id],
+              detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[conflicting_height_alias_id],
+              detail::ProjectionOutcome::Conflict);
+    EXPECT_EQ(outcomes[exif_width_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[authored_width_alias_id],
+              detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[focal_length_35mm_id],
+              detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[authored_focal_alias_id],
+              detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[exposure_bias_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[authored_exposure_alias_id],
+              detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[sensitivity_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[sensitivity_alias_id],
+              detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[color_space_id], detail::ProjectionOutcome::Emitted);
+}
+
+TEST(XmpDump, StandardProfileNormalizesStandaloneLegacyNumbersBeforeClaiming)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    const auto input    = [&](std::string_view name, std::string_view value) {
+        Entry e;
+        e.key          = make_xmp_property_key(store.arena(),
+                                                  "http://ns.adobe.com/exif/1.0/", name);
+        e.value        = make_text(store.arena(), value, TextEncoding::Utf8);
+        e.origin.block = block;
+        return store.add_entry(e);
+    };
+    const auto bad           = input("ISO", "not an ISO speed");
+    const auto high          = input("ISO", "100000");
+    const auto valid         = input("ISOSpeedRatings", "0400");
+    const auto duplicate     = input("ISO", "400");
+    const auto colour        = input("ColorSpace", "sRGB");
+    const auto colour_number = input("ColorSpace", "1");
+    const auto width         = input("ExifImageWidth", "00023");
+    const auto height        = input("ExifImageHeight", "-1");
+    store.finalize();
+
+    using Outcome = detail::ProjectionOutcome;
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.portable_profile     = XmpPortableProfile::Standard;
+    request.include_existing_xmp = true;
+    request.include_exif         = false;
+    request.include_iptc         = false;
+    std::vector<std::byte> output;
+    std::vector<Outcome> outcomes(store.entries().size());
+    ASSERT_EQ(detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes)
+                  .status,
+              XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(xml.find("xmlns:exifEX="), std::string_view::npos);
+    EXPECT_EQ(count_substring(xml, "<exifEX:PhotographicSensitivity>"), 1U);
+    EXPECT_NE(xml.find("<exifEX:PhotographicSensitivity>400<"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<exif:ColorSpace>1<"), std::string_view::npos);
+    EXPECT_NE(xml.find("<exif:PixelXDimension>23<"), std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:PixelYDimension>"), std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:ISO>"), std::string_view::npos);
+    EXPECT_EQ(outcomes[bad], Outcome::Invalid);
+    EXPECT_EQ(outcomes[high], Outcome::Unrepresentable);
+    EXPECT_EQ(outcomes[valid], Outcome::Emitted);
+    EXPECT_EQ(outcomes[duplicate], Outcome::Equivalent);
+    EXPECT_EQ(outcomes[colour], Outcome::Emitted);
+    EXPECT_EQ(outcomes[colour_number], Outcome::Equivalent);
+    EXPECT_EQ(outcomes[width], Outcome::Emitted);
+    EXPECT_EQ(outcomes[height], Outcome::Invalid);
+}
+
+TEST(XmpDump, StandardProfileEmitsExtendedSensitivityAsItsTypedGroup)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    auto add_exif = [&](uint16_t tag, MetaValue value) {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store.arena(), "exififd", tag);
+        entry.value        = value;
+        entry.origin.block = block;
+        const EntryId id   = store.add_entry(entry);
+        EXPECT_NE(id, kInvalidEntryId);
+        return id;
+    };
+    const EntryId sensitivity_id     = add_exif(0x8827U, make_u16(65535U));
+    const EntryId type_id            = add_exif(0x8830U, make_u16(3U));
+    const EntryId iso_speed_id       = add_exif(0x8833U, make_u32(100000U));
+    const EntryId conflicting_iso_id = add_exif(0x8833U, make_u32(100001U));
+    const EntryId invalid_base_id    = add_exif(0x8827U, make_u32(70000U));
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format           = XmpSidecarFormat::Portable;
+    request.portable_profile = XmpPortableProfile::Standard;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Unmapped);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(
+        xml.find(
+            "<exifEX:PhotographicSensitivity>65535</exifEX:PhotographicSensitivity>"),
+        std::string_view::npos);
+    EXPECT_NE(xml.find("<exifEX:SensitivityType>3</exifEX:SensitivityType>"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<exifEX:ISOSpeed>100000</exifEX:ISOSpeed>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:ISO>"), std::string_view::npos);
+    EXPECT_EQ(outcomes[sensitivity_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[type_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[iso_speed_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[conflicting_iso_id],
+              detail::ProjectionOutcome::Conflict);
+    EXPECT_EQ(outcomes[invalid_base_id], detail::ProjectionOutcome::Invalid);
+}
+
+TEST(XmpDump, StandardProfileComposesScopedExifDateCompanions)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    auto add_exif = [&](std::string_view ifd, uint16_t tag,
+                        std::string_view text) {
+        Entry entry;
+        entry.key   = make_exif_tag_key(store.arena(), ifd, tag);
+        entry.value = make_text(store.arena(), text, TextEncoding::Ascii);
+        entry.origin.block = block;
+        const EntryId id   = store.add_entry(entry);
+        EXPECT_NE(id, kInvalidEntryId);
+        return id;
+    };
+    const EntryId modify_date        = add_exif("ifd0", 0x0132U,
+                                                "2010:11:14 16:25:16");
+    const EntryId modify_subsecond   = add_exif("exififd", 0x9290U, "789");
+    const EntryId modify_offset      = add_exif("exififd", 0x9010U, "+09:00");
+    const EntryId original_date      = add_exif("exififd", 0x9003U,
+                                                "2015:02:03 04:05:06");
+    const EntryId original_subsecond = add_exif("exififd", 0x9291U, "0012");
+    const EntryId original_offset    = add_exif("exififd", 0x9011U, "-05:30");
+    const EntryId conflicting_original_offset = add_exif("exififd", 0x9011U,
+                                                         "-06:00");
+    const EntryId digitized_date              = add_exif("exififd", 0x9004U,
+                                                         "2015:02:03 04:05:07");
+    const EntryId invalid_digitized_subsecond = add_exif("exififd", 0x9292U,
+                                                         "4x");
+    const EntryId digitized_offset = add_exif("exififd", 0x9012U, "+01:00");
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format           = XmpSidecarFormat::Portable;
+    request.portable_profile = XmpPortableProfile::Standard;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Unmapped);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(
+        xml.find("<tiff:DateTime>2010-11-14T16:25:16.789+09:00</tiff:DateTime>"),
+        std::string_view::npos);
+    EXPECT_NE(
+        xml.find(
+            "<xmp:ModifyDate>2010-11-14T16:25:16.789+09:00</xmp:ModifyDate>"),
+        std::string_view::npos);
+    EXPECT_NE(
+        xml.find(
+            "<exif:DateTimeOriginal>2015-02-03T04:05:06.0012</exif:DateTimeOriginal>"),
+        std::string_view::npos);
+    EXPECT_NE(xml.find(
+                  "<xmp:CreateDate>2015-02-03T04:05:07+01:00</xmp:CreateDate>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:OffsetTime>"), std::string_view::npos);
+    EXPECT_EQ(xml.find("<exif:SubSecTime>"), std::string_view::npos);
+
+    EXPECT_EQ(outcomes[modify_date], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[modify_subsecond], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[modify_offset], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[original_date], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[original_subsecond], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[original_offset], detail::ProjectionOutcome::Ambiguous);
+    EXPECT_EQ(outcomes[conflicting_original_offset],
+              detail::ProjectionOutcome::Ambiguous);
+    EXPECT_EQ(outcomes[digitized_date], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[invalid_digitized_subsecond],
+              detail::ProjectionOutcome::Invalid);
+    EXPECT_EQ(outcomes[digitized_offset], detail::ProjectionOutcome::Emitted);
+}
+
+TEST(XmpDump,
+     StandardProfileRetainsAnExplicitZoneAndReportsAllConflictingOffsets)
+{
+    for (bool agrees : { false, true }) {
+        SCOPED_TRACE(agrees);
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        const auto input    = [&](uint16_t tag, std::string_view text) {
+            Entry e;
+            e.key   = make_exif_tag_key(store.arena(), "exififd", tag);
+            e.value = make_text(store.arena(), text, TextEncoding::Ascii);
+            e.origin.block = block;
+            return store.add_entry(e);
+        };
+        const auto date     = input(0x9003U, "2024:02:29 03:04:05Z");
+        const auto fraction = input(0x9291U, "0007");
+        const auto zone     = agrees ? "+00:00" : "-03:30";
+        const auto first    = input(0x9011U, zone);
+        const auto second   = input(0x9011U, zone);
+        const auto invalid  = input(0x9004U, "2023:02:29 03:04:05");
+        store.finalize();
+
+        using Outcome = detail::ProjectionOutcome;
+        XmpSidecarRequest request;
+        request.format           = XmpSidecarFormat::Portable;
+        request.portable_profile = XmpPortableProfile::Standard;
+        std::vector<std::byte> output, plain;
+        std::vector<Outcome> outcomes(store.entries().size());
+        ASSERT_EQ(detail::dump_xmp_sidecar_tracked(store, &output, request,
+                                                   outcomes)
+                      .status,
+                  XmpDumpStatus::Ok);
+        ASSERT_EQ(dump_xmp_sidecar(store, &plain, request).status,
+                  XmpDumpStatus::Ok);
+        EXPECT_EQ(plain, output);
+        const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                                   output.size());
+        EXPECT_NE(xml.find("<exif:DateTimeOriginal>2024-02-29T03:04:05.0007Z<"),
+                  std::string_view::npos);
+        EXPECT_EQ(xml.find("2023-02-29"), std::string_view::npos);
+        EXPECT_EQ(outcomes[date], Outcome::Emitted);
+        EXPECT_EQ(outcomes[fraction], Outcome::Emitted);
+        for (const auto id : { first, second })
+            EXPECT_EQ(outcomes[id],
+                      agrees ? Outcome::Equivalent : Outcome::Conflict);
+        EXPECT_EQ(outcomes[invalid], Outcome::Invalid);
+    }
+}
+
+TEST(XmpDump, StandardProfileTracksIptcDateContributions)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const auto add_iptc = [&](uint16_t dataset, std::string_view value) {
+        Entry entry;
+        entry.key   = make_iptc_dataset_key(2U, dataset);
+        entry.value = make_text(store.arena(), value, TextEncoding::Ascii);
+        entry.origin.block = block;
+        const EntryId id   = store.add_entry(entry);
+        EXPECT_NE(id, kInvalidEntryId);
+        return id;
+    };
+    const EntryId date_id             = add_iptc(55U, "20240229");
+    const EntryId duplicate_date_id   = add_iptc(55U, "20240229");
+    const EntryId conflicting_date_id = add_iptc(55U, "20240301");
+    const EntryId invalid_date_id     = add_iptc(55U, "20230229");
+    const EntryId time_id             = add_iptc(60U, "123501+0900");
+    const EntryId duplicate_time_id   = add_iptc(60U, "123501+0900");
+    const EntryId conflicting_time_id = add_iptc(60U, "123502+0900");
+    const EntryId invalid_time_id     = add_iptc(60U, "246000+0900");
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.portable_profile     = XmpPortableProfile::Standard;
+    request.include_exif         = false;
+    request.include_iptc         = true;
+    request.include_existing_xmp = false;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Unmapped);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(
+        xml.find(
+            "<photoshop:DateCreated>2024-02-29T12:35:01+09:00</photoshop:DateCreated>"),
+        std::string_view::npos);
+    EXPECT_EQ(outcomes[date_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[duplicate_date_id],
+              detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[conflicting_date_id],
+              detail::ProjectionOutcome::Conflict);
+    EXPECT_EQ(outcomes[invalid_date_id], detail::ProjectionOutcome::Invalid);
+    EXPECT_EQ(outcomes[time_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[duplicate_time_id],
+              detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[conflicting_time_id],
+              detail::ProjectionOutcome::Conflict);
+    EXPECT_EQ(outcomes[invalid_time_id], detail::ProjectionOutcome::Invalid);
+}
+
+TEST(XmpDump, StandardProfileDoesNotJoinDateCompanionsWithoutKnownScope)
+{
+    MetaStore store;
+    Entry date;
+    date.key   = make_exif_tag_key(store.arena(), "exififd", 0x9003U);
+    date.value = make_text(store.arena(), "2024:08:29 12:35:01",
+                           TextEncoding::Ascii);
+    const EntryId date_id = store.add_entry(date);
+    ASSERT_NE(date_id, kInvalidEntryId);
+
+    Entry offset;
+    offset.key   = make_exif_tag_key(store.arena(), "exififd", 0x9011U);
+    offset.value = make_text(store.arena(), "+09:00", TextEncoding::Ascii);
+    const EntryId offset_id = store.add_entry(offset);
+    ASSERT_NE(offset_id, kInvalidEntryId);
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format           = XmpSidecarFormat::Portable;
+    request.portable_profile = XmpPortableProfile::Standard;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Unmapped);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(
+        xml.find(
+            "<exif:DateTimeOriginal>2024-08-29T12:35:01</exif:DateTimeOriginal>"),
+        std::string_view::npos);
+    EXPECT_EQ(xml.find("2024-08-29T12:35:01+09:00"), std::string_view::npos);
+    EXPECT_EQ(outcomes[date_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[offset_id], detail::ProjectionOutcome::Unmapped);
+}
+
+TEST(XmpDump, StandardProfileTracksStructuredXmpDuplicatesAfterGrouping)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const auto add_city = [&](std::string_view value) {
+        Entry entry;
+        entry.key = make_xmp_property_key(
+            store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+            "LocationCreated/City");
+        entry.value = make_text(store.arena(), value, TextEncoding::Utf8);
+        entry.origin.block = block;
+        const EntryId id   = store.add_entry(entry);
+        EXPECT_NE(id, kInvalidEntryId);
+        return id;
+    };
+    const EntryId city_id             = add_city("Osaka");
+    const EntryId equivalent_city_id  = add_city("Osaka");
+    const EntryId conflicting_city_id = add_city("Kyoto");
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.portable_profile     = XmpPortableProfile::Standard;
+    request.include_exif         = false;
+    request.include_iptc         = false;
+    request.include_existing_xmp = true;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Unmapped);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(xml.find("<Iptc4xmpCore:City>Osaka</Iptc4xmpCore:City>"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<Iptc4xmpCore:City>Kyoto</Iptc4xmpCore:City>"),
+              std::string_view::npos);
+    EXPECT_EQ(outcomes[city_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[equivalent_city_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[conflicting_city_id],
+              detail::ProjectionOutcome::Emitted);
+}
+
+TEST(XmpDump, TrackedStructuredAliasSuppressionUsesTheAcceptedChild)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    Entry legacy_identifier;
+    legacy_identifier.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+                                "LocationShown[1]/GPSLatitude");
+    legacy_identifier.value        = make_text(store.arena(), "legacy-id",
+                                               TextEncoding::Utf8);
+    legacy_identifier.origin.block = block;
+    const EntryId legacy_id        = store.add_entry(legacy_identifier);
+    ASSERT_NE(legacy_id, kInvalidEntryId);
+
+    Entry canonical_identifier;
+    canonical_identifier.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+                                "LocationShown[1]/exif:GPSLatitude");
+    canonical_identifier.value        = make_text(store.arena(), "canonical-id",
+                                                  TextEncoding::Utf8);
+    canonical_identifier.origin.block = block;
+    const EntryId canonical_id        = store.add_entry(canonical_identifier);
+    ASSERT_NE(canonical_id, kInvalidEntryId);
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.portable_profile     = XmpPortableProfile::Standard;
+    request.include_exif         = false;
+    request.include_iptc         = false;
+    request.include_existing_xmp = true;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Unmapped);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(xml.find("<exif:GPSLatitude>canonical-id</exif:GPSLatitude>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("legacy-id"), std::string_view::npos);
+    EXPECT_EQ(outcomes[legacy_id], detail::ProjectionOutcome::Conflict);
+    EXPECT_EQ(outcomes[canonical_id], detail::ProjectionOutcome::Emitted);
+}
+
+TEST(XmpDump, TrackedSidecarDoesNotPublishObservationsOnLimitFailure)
+{
+    MetaStore store;
+    Entry title;
+    title.key   = make_xmp_property_key(store.arena(),
+                                        "http://purl.org/dc/elements/1.1/",
+                                        "title[@xml:lang=x-default]");
+    title.value = make_text(store.arena(), "A title", TextEncoding::Utf8);
+    ASSERT_NE(store.add_entry(title), kInvalidEntryId);
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format                  = XmpSidecarFormat::Portable;
+    request.portable_profile        = XmpPortableProfile::Standard;
+    request.initial_output_bytes    = 64U;
+    request.limits.max_output_bytes = 64U;
+    std::vector<std::byte> output { std::byte { 0x2a } };
+    std::vector<detail::ProjectionOutcome> outcomes(
+        store.entries().size(), detail::ProjectionOutcome::Conflict);
+    const XmpDumpResult result
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    EXPECT_EQ(result.status, XmpDumpStatus::LimitExceeded);
+    ASSERT_EQ(outcomes.size(), 1U);
+    EXPECT_EQ(outcomes[0], detail::ProjectionOutcome::Conflict);
 }
 }  // namespace openmeta

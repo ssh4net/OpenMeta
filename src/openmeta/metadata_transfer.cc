@@ -42,14 +42,18 @@
 
 #include "crw_ciff_decode_internal.h"
 #include "exif_tiff_decode_internal.h"
+#include "exr_attribute_rules_internal.h"
+#include "exr_projection_internal.h"
 #include "icc_serialize_internal.h"
 #include "interop_safety_internal.h"
 #include "interop_value_format_internal.h"
 #include "meta_store_resource_internal.h"
-#include "mrw_decode_internal.h"
 #include "metadata_logical_field_internal.h"
+#include "mrw_decode_internal.h"
 #include "raf_decode_internal.h"
+#include "transfer_report_internal.h"
 #include "x3f_decode_internal.h"
+#include "xmp_projection_internal.h"
 #include "xmp_structure_internal.h"
 
 #include <algorithm>
@@ -63,6 +67,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <new>
 #include <string>
 #include <string_view>
@@ -308,8 +313,8 @@ namespace {
 
     static bool format_decoded_text_bytes_for_projection(
         std::span<const std::byte> raw, TextEncoding encoding,
-        uint32_t max_value_bytes, std::string_view field_name,
-        std::string_view key_path, std::string* out) noexcept
+        std::string_view field_name, std::string_view key_path,
+        std::string* out) noexcept
     {
         if (!out) {
             return false;
@@ -326,20 +331,19 @@ namespace {
             out->clear();
             return false;
         }
-        truncate_utf8_for_limit(out, max_value_bytes);
         return true;
     }
 
-    static bool format_user_comment_bytes_for_projection(
-        std::span<const std::byte> raw, uint32_t version, EntryFlags flags,
-        uint32_t max_value_bytes, std::string* out) noexcept
+    static bool
+    format_user_comment_bytes_for_projection(std::span<const std::byte> raw,
+                                             uint32_t version, EntryFlags flags,
+                                             std::string* out) noexcept
     {
         detail::UserCommentView view;
         return detail::user_comment_view(
                    raw, version, !any(flags, EntryFlags::ValueBigEndian), &view)
                && format_decoded_text_bytes_for_projection(view.text,
                                                            view.encoding,
-                                                           max_value_bytes,
                                                            "UserComment",
                                                            "UserComment", out);
     }
@@ -347,7 +351,7 @@ namespace {
     static bool format_text_like_bytes_for_projection(
         std::string_view field_name, std::string_view key_path,
         const Entry& entry, std::span<const std::byte> raw, uint32_t version,
-        bool version_valid, uint32_t max_value_bytes, std::string* out) noexcept
+        bool version_valid, std::string* out) noexcept
     {
         if (!out || entry.key.kind != MetaKeyKind::ExifTag) {
             return false;
@@ -356,7 +360,6 @@ namespace {
             return version_valid
                    && format_user_comment_bytes_for_projection(raw, version,
                                                                entry.flags,
-                                                               max_value_bytes,
                                                                out);
 
         const std::span<const std::byte> trimmed = trim_trailing_nul_bytes(raw);
@@ -365,18 +368,17 @@ namespace {
         }
 
         if (format_decoded_text_bytes_for_projection(
-                trimmed, TextEncoding::Ascii, max_value_bytes, field_name,
-                key_path, out)) {
+                trimmed, TextEncoding::Ascii, field_name, key_path, out)) {
             return true;
         }
         return format_decoded_text_bytes_for_projection(trimmed,
                                                         TextEncoding::Utf8,
-                                                        max_value_bytes,
                                                         field_name, key_path,
                                                         out);
     }
 
     static bool format_small_byte_sequence_text(std::span<const std::byte> raw,
+                                                uint32_t limit,
                                                 std::string* out) noexcept
     {
         if (!out || raw.empty()) {
@@ -390,6 +392,8 @@ namespace {
         }
         out->push_back('[');
         for (size_t i = 0U; i < raw.size(); ++i) {
+            if (limit && out->size() > limit)
+                break;
             if (i != 0U) {
                 out->append(", ");
             }
@@ -435,15 +439,14 @@ namespace {
                 out->push_back(static_cast<char>(c));
             }
             if (!out->empty()) {
-                truncate_utf8_for_limit(out, max_value_bytes);
                 return true;
             }
         }
 
-        if (!format_small_byte_sequence_text(raw, out)) {
+        if (!format_small_byte_sequence_text(raw, max_value_bytes, out)) {
             return false;
         }
-        truncate_utf8_for_limit(out, max_value_bytes);
+
         return true;
     }
 
@@ -465,8 +468,11 @@ namespace {
         ExrStringAttributeCollectSafeSink(
             const ByteArena& arena, std::span<const Entry> entries,
             std::vector<ExrProjectedTextAttribute>* out,
-            uint32_t max_value_bytes) noexcept
+            uint32_t max_value_bytes,
+            std::span<detail::ProjectionOutcome> outcomes) noexcept
             : arena_(arena)
+            , entries_(entries)
+            , outcomes_(outcomes)
             , out_(out)
             , max_value_bytes_(max_value_bytes)
         {
@@ -480,6 +486,13 @@ namespace {
                 return;
             }
 
+            // visit_metadata borrows its entries from this exact store.
+            const size_t index = static_cast<size_t>(item.entry
+                                                     - entries_.data());
+            if (!outcomes_.empty()
+                && outcomes_[index] != detail::ProjectionOutcome::Unmapped)
+                return;
+            bool truncated = false;
             std::string value_text;
             bool has_value         = false;
             const MetaValue& value = item.entry->value;
@@ -492,6 +505,8 @@ namespace {
                                                item.name, item.name,
                                                &value_text, error_);
                 if (s == SafeTextStatus::Error) {
+                    truncated = max_value_bytes_
+                                && raw.size() > max_value_bytes_;
                     format_safe_bytes_hex_for_projection(raw, max_value_bytes_,
                                                          &value_text);
                     if (error_) {
@@ -500,6 +515,8 @@ namespace {
                     has_value = !value_text.empty();
                 } else {
                     has_value = (s == SafeTextStatus::Ok);
+                    truncated = max_value_bytes_
+                                && value_text.size() > max_value_bytes_;
                     truncate_utf8_for_limit(&value_text, max_value_bytes_);
                 }
             } else if (value.kind == MetaValueKind::Bytes) {
@@ -510,9 +527,14 @@ namespace {
                                                           &value_text)
                     || format_text_like_bytes_for_projection(
                         item.name, item.name, *item.entry, raw, version_,
-                        version_valid_, max_value_bytes_, &value_text)) {
+                        version_valid_, &value_text)) {
+                    truncated = max_value_bytes_
+                                && value_text.size() > max_value_bytes_;
+                    truncate_utf8_for_limit(&value_text, max_value_bytes_);
                     has_value = !value_text.empty();
                 } else {
+                    truncated = max_value_bytes_
+                                && raw.size() > max_value_bytes_;
                     format_safe_bytes_hex_for_projection(raw, max_value_bytes_,
                                                          &value_text);
                     has_value = !value_text.empty();
@@ -520,6 +542,9 @@ namespace {
             } else {
                 has_value = interop_internal::format_value_for_text(
                     arena_, value, max_value_bytes_, &value_text);
+                // Only the numeric array formatter can add this suffix.
+                truncated = value.kind == MetaValueKind::Array
+                            && value_text.ends_with("...]");
             }
 
             if (!has_value && !exr_projected_name_is_numeric_unknown(item.name)
@@ -538,6 +563,11 @@ namespace {
                 return;
             }
 
+            if (!outcomes_.empty()) {
+                outcomes_[index]
+                    = truncated ? detail::ProjectionOutcome::Unrepresentable
+                                : detail::ProjectionOutcome::Emitted;
+            }
             ExrProjectedTextAttribute attribute;
             attribute.name.assign(item.name.data(), item.name.size());
             attribute.value = std::move(value_text);
@@ -552,6 +582,8 @@ namespace {
         uint32_t version_   = 0U;
         bool version_valid_ = true;
         const ByteArena& arena_;
+        std::span<const Entry> entries_;
+        std::span<detail::ProjectionOutcome> outcomes_;
         std::vector<ExrProjectedTextAttribute>* out_;
         uint32_t max_value_bytes_;
         InteropSafetyError* error_  = nullptr;
@@ -560,7 +592,8 @@ namespace {
 
     static InteropSafetyStatus collect_exr_projected_string_attributes_safe(
         const MetaStore& store, std::vector<ExrProjectedTextAttribute>* out,
-        uint32_t max_value_bytes, InteropSafetyError* error) noexcept
+        uint32_t max_value_bytes, InteropSafetyError* error,
+        std::span<detail::ProjectionOutcome> outcomes) noexcept
     {
         if (!out) {
             if (error) {
@@ -580,7 +613,7 @@ namespace {
         options.include_makernotes = true;
 
         ExrStringAttributeCollectSafeSink sink(store.arena(), store.entries(),
-                                               out, max_value_bytes);
+                                               out, max_value_bytes, outcomes);
         sink.set_error(error);
         visit_metadata(store, options, sink);
         return sink.status();
@@ -1154,9 +1187,10 @@ namespace {
     static void append_string_le(std::vector<std::byte>* out,
                                  std::string_view value) noexcept;
 
-    static bool exr_string_attribute_from_route(std::string_view route) noexcept
+    static bool exr_attribute_from_route(std::string_view route) noexcept
     {
-        return route == "exr:attribute-string";
+        return route == "exr:attribute-string"
+               || route == "exr:attribute-typed";
     }
 
     static void
@@ -1176,69 +1210,71 @@ namespace {
                            value.size()));
     }
 
-    static bool parse_exr_string_attribute_payload_view(
-        std::span<const std::byte> bytes, std::string_view* out_name,
-        std::span<const std::byte>* out_value) noexcept
-    {
-        size_t off        = 0U;
-        uint64_t name_len = 0U;
-        if (!read_u64le(bytes, &off, &name_len)) {
-            return false;
-        }
-        if (name_len > bytes.size() - off) {
-            return false;
-        }
-        const size_t name_size = static_cast<size_t>(name_len);
-        if (out_name) {
-            *out_name = std::string_view(reinterpret_cast<const char*>(
-                                             bytes.data() + off),
-                                         name_size);
-        }
-        off += name_size;
-
-        uint64_t value_len = 0U;
-        if (!read_u64le(bytes, &off, &value_len)) {
-            return false;
-        }
-        if (value_len > bytes.size() - off) {
-            return false;
-        }
-        const size_t value_size = static_cast<size_t>(value_len);
-        if (out_value) {
-            *out_value = bytes.subspan(off, value_size);
-        }
-        off += value_size;
-        return off == bytes.size();
-    }
-
+    // Legacy payloads are length-prefixed name/value pairs. Typed payloads
+    // prepend a part index and a length-prefixed type. No borrowed pointer
+    // survives past the lifetime of the immutable block.
     static bool
-    exr_attribute_name_exists(const std::vector<std::string>& used_names,
-                              std::string_view candidate) noexcept
+    parse_exr_attribute_payload_view(std::string_view route,
+                                     std::span<const std::byte> bytes,
+                                     ExrPreparedAttributeView* out) noexcept
     {
-        for (size_t i = 0; i < used_names.size(); ++i) {
-            if (used_names[i] == candidate) {
-                return true;
-            }
+        size_t pos      = 0U;
+        const auto blob = [&](std::span<const std::byte>* dst) noexcept {
+            uint64_t size = 0U;
+            if (!read_u64le(bytes, &pos, &size) || size > bytes.size() - pos)
+                return false;
+            *dst = bytes.subspan(pos, static_cast<size_t>(size));
+            pos += static_cast<size_t>(size);
+            return true;
+        };
+        const auto text = [&](std::string_view* dst) noexcept {
+            std::span<const std::byte> item;
+            if (!blob(&item) || item.empty() || item.size() > 255U)
+                return false;
+            *dst = { reinterpret_cast<const char*>(item.data()), item.size() };
+            return true;
+        };
+        ExrPreparedAttributeView attr;
+        const bool typed = route == "exr:attribute-typed";
+        if (typed) {
+            uint64_t part = 0U;
+            if (!read_u64le(bytes, &pos, &part) || part > UINT32_MAX
+                || !text(&attr.type_name))
+                return false;
+            attr.part_index = static_cast<uint32_t>(part);
+        } else if (route == "exr:attribute-string") {
+            attr.type_name = "string";
+        } else {
+            return false;
         }
-        return false;
+        if (!text(&attr.name) || !blob(&attr.value) || pos != bytes.size())
+            return false;
+        if (typed ? !detail::exr_metadata_payload_allowed(attr.name,
+                                                          attr.type_name,
+                                                          attr.value, false)
+                  : !exr_projected_attribute_name_is_safe(attr.name))
+            return false;
+        if (out)
+            *out = attr;
+        return true;
     }
 
+    // Remember each base name's next suffix to keep duplicate-heavy input
+    // bounded by the number of emitted names, including literal "#2" keys.
+    using ExrNameMap = std::map<std::string, uint32_t, std::less<>>;
     static std::string
-    make_unique_exr_attribute_name(const std::vector<std::string>& used_names,
-                                   std::string_view base_name) noexcept
+    make_unique_exr_attribute_name(ExrNameMap& names,
+                                   const std::string& base) noexcept
     {
-        if (!exr_attribute_name_exists(used_names, base_name)) {
-            return std::string(base_name);
+        auto [it, inserted] = names.try_emplace(base, 2U);
+        if (inserted)
+            return base;
+        while (it->second != 0U) {
+            std::string name = base + "#" + std::to_string(it->second++);
+            if (names.try_emplace(name, 2U).second)
+                return name;
         }
-        for (uint32_t suffix = 2U; suffix != 0U; ++suffix) {
-            std::string candidate(base_name);
-            candidate.push_back('#');
-            candidate += std::to_string(suffix);
-            if (!exr_attribute_name_exists(used_names, candidate)) {
-                return candidate;
-            }
-        }
-        return std::string(base_name);
+        return {};
     }
 
     static bool transfer_target_is_bmff(TransferTargetFormat target) noexcept
@@ -7850,12 +7886,13 @@ namespace {
         bool include_subifds, bool inject_minimal_dng_version,
         bool honor_wire_type_hints, uint64_t max_output_bytes,
         bool collect_patch_source_slots, bool explicit_empty_gps_ifd = false,
-        bool explicit_empty_exif_ifd        = false,
-        bool dirty_supported_gps_only       = false,
-        bool include_gps_version_for_update = false,
-        bool skip_clean_dng_version         = false,
-        const TransferTargetFormat* rendered_target = nullptr,
-        bool suppress_ifd0_icc_tag = false) noexcept
+        bool explicit_empty_exif_ifd                  = false,
+        bool dirty_supported_gps_only                 = false,
+        bool include_gps_version_for_update           = false,
+        bool skip_clean_dng_version                   = false,
+        const TransferTargetFormat* rendered_target   = nullptr,
+        bool suppress_ifd0_icc_tag                    = false,
+        std::span<detail::ProjectionOutcome> outcomes = {}) noexcept
     {
         ExifPackBuild out;
 
@@ -7877,9 +7914,17 @@ namespace {
                 continue;
             }
             out.source_count += 1U;
+            using Outcome   = detail::ProjectionOutcome;
+            const auto mark = [&](Outcome state) noexcept {
+                if (!outcomes.empty())
+                    outcomes[source_entry] = state;
+            };
+            // Layout tags, generated pointers and policy drops are intentional.
+            mark(Outcome::Filtered);
 
             std::string_view ifd_name;
             if (!ifd_name_for_entry(store, e, &ifd_name)) {
+                mark(Outcome::Invalid);
                 out.skipped_count += 1U;
                 continue;
             }
@@ -7887,6 +7932,7 @@ namespace {
             const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd_name);
             if (ifd_ref.slot == ExifIfdSlot::Unsupported && !ifd_ref.is_page
                 && !ifd_ref.is_subifd) {
+                mark(Outcome::Unmapped);
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
@@ -7917,6 +7963,7 @@ namespace {
                             && arena_string(store.arena(), value.data.span)
                                    == arena_string(store.arena(),
                                                    e.value.data.span)) {
+                            mark(Outcome::Equivalent);
                             out.source_count -= 1U;
                             continue;
                         }
@@ -7950,6 +7997,7 @@ namespace {
             }
             if (!ifd_ref.is_page && !ifd_ref.is_subifd
                 && is_unmaterialized_ifd_pointer_tag(ifd_ref.slot, tag)) {
+                mark(Outcome::Unmapped);
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
@@ -7973,8 +8021,31 @@ namespace {
                     packed_entry                 = &normalized;
                 }
             }
+            // Decoders can retain historical nonconforming data. Never
+            // produce a fresh LONG PhotographicSensitivity or a zero f-number,
+            // including when a host has disabled generic input validation.
+            if (ifd_ref.slot == ExifIfdSlot::ExifIfd && !ifd_ref.is_page
+                && !ifd_ref.is_subifd
+                && ((tag == 0x8827U
+                     && (e.value.elem_type != MetaElementType::U16
+                         || (e.value.kind != MetaValueKind::Scalar
+                             && e.value.kind != MetaValueKind::Array)
+                         || !e.value.count
+                         || (e.value.kind == MetaValueKind::Scalar
+                             && e.value.data.u64 > UINT16_MAX)
+                         || (honor_wire_type_hints
+                             && e.origin.wire_type.family == WireFamily::Tiff
+                             && e.origin.wire_type.code != 3U)))
+                    || (tag == 0x829DU
+                        && !detail::exif_fnumber_valid(store.arena(),
+                                                       e.value)))) {
+                mark(Outcome::Invalid);
+                note_exif_pack_skip(ifd_name, &out);
+                continue;
+            }
             if (!encode_tiff_value(store, *packed_entry, honor_wire_type_hints,
                                    &encoded)) {
+                mark(Outcome::Unrepresentable);
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
@@ -7992,6 +8063,7 @@ namespace {
                 dst = &page_ifds[ifd_ref.page_index - 1U];
             } else if (ifd_ref.is_subifd) {
                 if (!include_subifds) {
+                    mark(Outcome::Unmapped);
                     note_exif_pack_skip(ifd_name, &out);
                     continue;
                 }
@@ -8005,12 +8077,14 @@ namespace {
                 dst = select_ifd(&ifd0, &exififd, &gpsifd, &interopifd,
                                  ifd_ref.slot);
                 if (!dst) {
+                    mark(Outcome::Unmapped);
                     note_exif_pack_skip(ifd_name, &out);
                     continue;
                 }
             }
             dst->present = true;
             dst->entries.push_back(std::move(encoded));
+            mark(Outcome::Emitted);
             out.serialized_count += 1U;
         }
 
@@ -9187,18 +9261,23 @@ namespace {
         return out;
     }
 
-    static IptcPackBuild
-    build_jpeg_iptc_app13_payload(const MetaStore& store) noexcept
+    static IptcPackBuild build_jpeg_iptc_app13_payload(
+        const MetaStore& store, detail::TransferProjectionTrace* trace) noexcept
     {
         IptcPackBuild out;
 
         std::vector<std::byte> iptc_iim;
         if (has_dirty_iptc_dataset(store)
             || !first_photoshop_iptc_payload(store, &iptc_iim)) {
+            if (trace) {
+                trace->native_iptc = true;
+                trace->native.resize(store.entries().size());
+            }
             const IptcIimSerializeResult serialized
-                = detail::build_iptc_iim_payload(store,
-                                                 IptcIimSerializeOptions {},
-                                                 true, &iptc_iim);
+                = detail::build_iptc_iim_payload(
+                    store, IptcIimSerializeOptions {}, true, &iptc_iim, nullptr,
+                    trace ? std::span(trace->native)
+                          : std::span<detail::ProjectionOutcome> {});
             out.skipped_count = serialized.entries_skipped;
             if (!serialized.ok()) {
                 return out;
@@ -12906,10 +12985,7 @@ namespace {
         if (key.kind == MetaKeyKind::ExrAttribute) {
             const std::string_view name
                 = arena_string(arena, key.data.exr_attribute.name);
-            return (gps
-                    && (name == "latitude" || name == "longitude"
-                        || name == "altitude"))
-                   || (personal && name == "owner");
+            return detail::omit_exr_metadata_name(name, gps, personal);
         }
         if (key.kind != MetaKeyKind::XmpProperty) {
             return false;
@@ -12962,7 +13038,8 @@ namespace {
         std::span<const uint8_t> panasonic_rw2_raw_entries, MetaStore* dst,
         TransferSafetyFilterCounts* out_counts, bool dng,
         bool project_exr_capture, bool normalize_projected_identity,
-        const PrepareTransferRequest& request) noexcept
+        const PrepareTransferRequest& request,
+        std::vector<EntryId>* source_ids) noexcept
     {
         if (!dst) {
             return false;
@@ -13060,6 +13137,8 @@ namespace {
             if (dst->add_entry(copied) == kInvalidEntryId) {
                 return false;
             }
+            if (source_ids)
+                source_ids->push_back(static_cast<EntryId>(i));
         }
 
         if (!panasonic_rw2_raw_entries.empty()
@@ -13260,10 +13339,121 @@ namespace {
                                              value);
     }
 
-    static bool append_transfer_target_image_spec(
-        MetaStore* store, const TransferTargetImageSpec& spec) noexcept
+    static bool validate_transfer_exif_requirements(
+        const MetaStore& store, const PrepareTransferRequest& request,
+        bool* add_version, std::string* error) noexcept
     {
-        if (!store || !transfer_target_image_spec_has_any(spec)) {
+        using P            = MetadataTargetProfile;
+        const auto& facts  = request.exif_requirements;
+        const auto& spec   = request.target_image_spec;
+        const auto& sub    = facts.ycbcr_subsampling;
+        const bool has_sub = sub[0] != 0U || sub[1] != 0U;
+        *add_version       = false;
+        if (facts.profile == P::None && facts.version == 0U
+            && !facts.ycbcr_positioning && !has_sub)
+            return true;
+        const auto fail = [&](const char* message) noexcept {
+            *error = message;
+            return false;
+        };
+        if (!request.include_exif_app1
+            || request.target_format == TransferTargetFormat::Exr
+            || request.target_format == TransferTargetFormat::Dng
+            || request.target_format == TransferTargetFormat::Cr3
+            || uses_portable_image_sidecar(request.target_format))
+            return fail("fresh EXIF requires an enabled rendered EXIF carrier");
+        if (facts.version != 300U && facts.version != 310U)
+            return fail(
+                "fresh EXIF requires an explicit version of 300 or 310");
+        uint32_t version = 0U;
+        if (!detail::exif_store_version(store.arena(), store.entries(), &version)
+            || (version && version != facts.version))
+            return fail("ambiguous or conflicting source ExifVersion");
+        *add_version     = version == 0U;
+        const bool jpeg  = facts.profile == P::ExifJpeg;
+        const bool ycbcr = facts.profile == P::ExifTiffYCbCr;
+        if (facts.profile > P::ExifTiffYCbCr
+            || (jpeg && request.target_format != TransferTargetFormat::Jpeg)
+            || (!jpeg && facts.profile != P::None
+                && request.target_format != TransferTargetFormat::Tiff))
+            return fail("EXIF profile does not match the transfer target");
+        if (jpeg || ycbcr) {
+            if (facts.ycbcr_positioning != 1U && facts.ycbcr_positioning != 2U)
+                return fail(
+                    "YCbCrPositioning must be 1 or 2 for this EXIF profile");
+        } else if (facts.ycbcr_positioning) {
+            return fail("unexpected YCbCrPositioning for this EXIF profile");
+        }
+        if (ycbcr ? !(sub[0] == 2U && (sub[1] == 1U || sub[1] == 2U)) : has_sub)
+            return fail(
+                "only YCbCr TIFF accepts explicit 2x1 or 2x2 chroma subsampling");
+        if (facts.profile == P::None)
+            return true;
+        if (!spec.has_dimensions || !spec.has_samples_per_pixel
+            || spec.samples_per_pixel != 3U || !spec.has_exif_color_space
+            || (spec.exif_color_space != 1U && spec.exif_color_space != 65535U))
+            return fail(
+                "EXIF profile requires dimensions, three samples and ColorSpace 1 or 65535");
+        for (uint16_t i = 0U; i < spec.bits_per_sample_count; ++i)
+            if (spec.bits_per_sample[i] != 8U)
+                return fail("EXIF profile requires 8-bit samples");
+        for (uint16_t i = 0U; i < spec.sample_format_count; ++i)
+            if (spec.sample_format[i] != 1U)
+                return fail("EXIF profile requires unsigned samples");
+        if (jpeg
+            && (spec.has_photometric_interpretation || spec.has_compression
+                || spec.has_planar_configuration))
+            return fail("EXIF JPEG does not accept TIFF storage claims");
+        if (!jpeg
+            && (!spec.bits_per_sample_count
+                || !spec.has_photometric_interpretation || !spec.has_compression
+                || (facts.profile == P::ExifTiffRgbPlanar
+                    && !spec.has_planar_configuration)))
+            return fail(
+                "EXIF TIFF profile requires explicit bits, photometric interpretation, compression and planar layout when applicable");
+        return true;
+    }
+
+    static bool
+    check_assembled_exif_profile(const MetaStore& store,
+                                 const PrepareTransferRequest& request,
+                                 std::string* error) noexcept
+    {
+        const auto& facts = request.exif_requirements;
+        const auto& spec  = request.target_image_spec;
+        if (facts.profile == MetadataTargetProfile::None)
+            return true;
+        MetadataValidationOptions validation;
+        validation.context.has_dimensions         = true;
+        validation.context.width                  = spec.width;
+        validation.context.height                 = spec.height;
+        validation.context.has_samples_per_pixel  = true;
+        validation.context.samples_per_pixel      = spec.samples_per_pixel;
+        validation.target_profile.profile         = facts.profile;
+        validation.target_profile.exif_version    = facts.version;
+        validation.target_profile.has_color_space = true;
+        validation.target_profile.color_space     = spec.exif_color_space;
+        const auto result = validate_store(store, validation);
+        if (result.ok())
+            return true;
+        *error = "assembled EXIF profile validation failed";
+        for (const auto& issue : result.issues) {
+            if (issue.severity == ValidateIssueSeverity::Error) {
+                *error += " (";
+                *error += metadata_validation_issue_code_name(issue.code);
+                *error += ", tag " + std::to_string(issue.tag) + ")";
+                break;
+            }
+        }
+        return false;
+    }
+
+    static bool append_transfer_target_image_spec(
+        MetaStore* store, const TransferTargetImageSpec& spec,
+        const TransferExifRequirements& facts, bool add_version) noexcept
+    {
+        if (!store
+            || (!transfer_target_image_spec_has_any(spec) && !add_version)) {
             return true;
         }
 
@@ -13274,17 +13464,53 @@ namespace {
         }
 
         uint32_t order = 0U;
-        if (spec.has_dimensions) {
-            if (!append_target_spec_exif_u32(store, block, &order, "ifd0",
-                                             0x0100U, spec.width)
-                || !append_target_spec_exif_u32(store, block, &order, "ifd0",
-                                                0x0101U, spec.height)
-                || !append_target_spec_exif_u32(store, block, &order, "exififd",
-                                                0xA002U, spec.width)
-                || !append_target_spec_exif_u32(store, block, &order, "exififd",
-                                                0xA003U, spec.height)) {
+        const bool jpeg = facts.profile == MetadataTargetProfile::ExifJpeg;
+        const bool tiff = facts.profile != MetadataTargetProfile::None && !jpeg;
+        if (add_version) {
+            const std::string_view version = facts.version == 300U ? "0300"
+                                                                   : "0310";
+            const auto bytes               = std::as_bytes(
+                std::span(version.data(), version.size()));
+            if (!append_target_spec_exif_entry(store, block, &order, "exififd",
+                                               0x9000U,
+                                               make_bytes(store->arena(),
+                                                          bytes)))
                 return false;
-            }
+        }
+        if (jpeg) {
+            constexpr std::array<std::byte, 4> components { std::byte { 1 },
+                                                            std::byte { 2 },
+                                                            std::byte { 3 },
+                                                            std::byte { 0 } };
+            if (!append_target_spec_exif_entry(store, block, &order, "exififd",
+                                               0x9101U,
+                                               make_bytes(store->arena(),
+                                                          components)))
+                return false;
+        }
+        if (facts.ycbcr_positioning
+            && !append_target_spec_exif_u16(store, block, &order, "ifd0",
+                                            0x0213U, facts.ycbcr_positioning))
+            return false;
+        if (facts.profile == MetadataTargetProfile::ExifTiffYCbCr
+            && !append_target_spec_exif_entry(
+                store, block, &order, "ifd0", 0x0212U,
+                make_u16_array(store->arena(), facts.ycbcr_subsampling)))
+            return false;
+        if (spec.has_dimensions) {
+            if (!jpeg
+                && (!append_target_spec_exif_u32(store, block, &order, "ifd0",
+                                                 0x0100U, spec.width)
+                    || !append_target_spec_exif_u32(store, block, &order, "ifd0",
+                                                    0x0101U, spec.height)))
+                return false;
+            if (!tiff
+                && (!append_target_spec_exif_u32(store, block, &order,
+                                                 "exififd", 0xA002U, spec.width)
+                    || !append_target_spec_exif_u32(store, block, &order,
+                                                    "exififd", 0xA003U,
+                                                    spec.height)))
+                return false;
         }
 
         if (spec.has_orientation
@@ -13292,6 +13518,10 @@ namespace {
                                             0x0112U, spec.orientation)) {
             return false;
         }
+        // The JPEG frame owns the sample layout.
+        if (jpeg)
+            return append_target_spec_exif_u16(store, block, &order, "exififd",
+                                               0xA001U, spec.exif_color_space);
         if (spec.has_samples_per_pixel
             && !append_target_spec_exif_u16(store, block, &order, "ifd0",
                                             0x0115U, spec.samples_per_pixel)) {
@@ -15872,6 +16102,15 @@ namespace {
 
 }  // namespace
 
+bool
+detail::decode_prepared_exr_attribute(const PreparedTransferBlock& block,
+                                      ExrPreparedAttributeView* out) noexcept
+{
+    return block.kind == TransferBlockKind::ExrAttribute
+           && parse_exr_attribute_payload_view(block.route, block.payload, out);
+}
+
+
 namespace gps_edit_internal {
 
     static bool tiff_failure(GpsPositionEditResult* result,
@@ -16621,6 +16860,28 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     }
 
     PreparedTransferBundle bundle;
+    detail::TransferProjectionTrace trace;
+    const bool tracking = request.loss_policy != TransferLossPolicy::Ignore;
+    if (request.loss_policy > TransferLossPolicy::Strict
+        || request.max_omission_details > 4096U
+        || request.exr_mode > TransferExrMode::StandardWithText
+        || (request.exr_mode != TransferExrMode::FlatText
+            && request.target_format != TransferTargetFormat::Exr)
+        || (request.exr_mode == TransferExrMode::FlatText
+            && (request.exr_target_part != 0U
+                || request.exr_subject_distance_is_focus
+                || request.exr_focal_length_is_pinhole))
+        || request.xmp_portable_profile > XmpPortableProfile::Standard
+        || (!request.xmp_portable
+            && request.xmp_portable_profile
+                   != XmpPortableProfile::Compatibility)) {
+        r.status    = TransferStatus::InvalidArgument;
+        r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
+        r.errors    = 1U;
+        r.message   = "invalid transfer projection options";
+        *out_bundle = {};
+        return r;
+    }
     bundle.target_format                    = request.target_format;
     bundle.dng_target_mode                  = request.dng_target_mode;
     const TransferProfile requested_profile = request.profile;
@@ -16678,8 +16939,11 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     bundle.remove_existing_icc = request.remove_existing_icc;
 
     std::string target_spec_error;
+    bool add_version = false;
     if (!validate_transfer_target_image_spec(request.target_image_spec,
-                                             &target_spec_error)) {
+                                             &target_spec_error)
+        || !validate_transfer_exif_requirements(store, request, &add_version,
+                                                &target_spec_error)) {
         r.status    = TransferStatus::InvalidArgument;
         r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
         r.errors    = 1U;
@@ -16785,17 +17049,16 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         || filter_counts.raw_color_calibration > 0U
         || filter_counts.camera_raw_settings > 0U
         || filter_counts.normalize_camera_identity || has_target_image_spec
-        || project_exr_capture || request.omit_gps || request.omit_personal) {
+        || add_version || project_exr_capture || request.omit_gps
+        || request.omit_personal) {
         TransferSafetyFilterCounts built_filter_counts;
-        if (!build_target_safe_transfer_store(store, raster_safety,
-                                              source_raw_descriptor,
-                                              raw_inapplicable_entries,
-                                              panasonic_rw2_raw_entries,
-                                              &target_safe_store,
-                                              &built_filter_counts, backing_dng,
-                                              project_exr_capture,
-                                              normalize_projected_identity,
-                                              request)) {
+        trace.copied = true;
+        if (!build_target_safe_transfer_store(
+                store, raster_safety, source_raw_descriptor,
+                raw_inapplicable_entries, panasonic_rw2_raw_entries,
+                &target_safe_store, &built_filter_counts, backing_dng,
+                project_exr_capture, normalize_projected_identity, request,
+                tracking ? &trace.source_ids : nullptr)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -16804,7 +17067,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             return r;
         }
         if (!append_transfer_target_image_spec(&target_safe_store,
-                                               request.target_image_spec)) {
+                                               request.target_image_spec,
+                                               request.exif_requirements,
+                                               add_version)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -16829,6 +17094,13 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         filter_counts      = built_filter_counts;
     }
     const MetaStore& prepared_store = *prepared_store_ptr;
+    if (!check_assembled_exif_profile(prepared_store, request, &r.message)) {
+        r.status    = TransferStatus::InvalidArgument;
+        r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
+        r.errors    = 1U;
+        *out_bundle = {};
+        return r;
+    }
 
     if (filter_counts.image_properties > 0U) {
         append_policy_decision(
@@ -17343,54 +17615,100 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         }
     }
 
+    const auto finish_projection = [&]() noexcept {
+        if (trace.finish(prepared_store, request, &r))
+            return true;
+        *out_bundle = {};
+        return false;
+    };
     if (request.target_format == TransferTargetFormat::Exr) {
-        std::vector<ExrProjectedTextAttribute> attrs;
-        InteropSafetyError safety_error;
-        const InteropSafetyStatus safety
-            = collect_exr_projected_string_attributes_safe(prepared_store,
-                                                           &attrs, 4096U,
-                                                           &safety_error);
-        if (safety != InteropSafetyStatus::Ok) {
+        const bool typed = request.exr_mode != TransferExrMode::FlatText;
+        if (typed || tracking)
+            trace.exr.resize(prepared_store.entries().size());
+        const auto fail = [&](std::string_view message) noexcept {
             r.status    = TransferStatus::Unsupported;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
-            r.message   = safety_error.message.empty()
-                              ? "exr attribute projection failed"
-                              : safety_error.message;
-            *out_bundle = std::move(bundle);
-            return r;
+            r.message   = message;
+            *out_bundle = {};
+            return std::move(r);
+        };
+        ExrAdapterBatch native;
+        if (typed) {
+            const auto result
+                = detail::project_exr_camera_attributes(prepared_store, request,
+                                                        trace.exr, &native);
+            if (result.status != ExrAdapterStatus::Ok)
+                return fail(result.message.empty()
+                                ? "typed EXR attribute projection failed"
+                                : result.message);
         }
-
-        std::vector<std::string> unique_names;
-        unique_names.reserve(attrs.size());
-        for (size_t i = 0; i < attrs.size(); ++i) {
-            const std::string unique_name
-                = make_unique_exr_attribute_name(unique_names, attrs[i].name);
-            if (!exr_projected_attribute_name_is_safe(unique_name)) {
-                r.status = TransferStatus::Unsupported;
-                r.code = PrepareTransferCode::RequestedMetadataNotSerializable;
-                r.errors    = 1U;
-                r.message   = "exr attribute name exceeds the 255-byte limit "
-                              "after duplicate suffixing";
-                *out_bundle = std::move(bundle);
-                return r;
-            }
-            unique_names.push_back(unique_name);
+        std::vector<ExrProjectedTextAttribute> attrs;
+        if (request.exr_mode != TransferExrMode::Standard) {
+            InteropSafetyError safety_error;
+            if (collect_exr_projected_string_attributes_safe(
+                    prepared_store, &attrs, 4096U, &safety_error, trace.exr)
+                != InteropSafetyStatus::Ok)
+                return fail(safety_error.message.empty()
+                                ? "exr attribute projection failed"
+                                : safety_error.message);
         }
-
+        if (typed
+            && (native.attributes.size() > detail::kMaximumExrBatchAttributes
+                || attrs.size() > detail::kMaximumExrBatchAttributes
+                                      - native.attributes.size()))
+            return fail("typed EXR attribute count exceeds 4096");
+        ExrNameMap names;
+        for (const auto& item : native.attributes) {
+            if (item.part_index == request.exr_target_part)
+                names.try_emplace(item.name, 2U);
+        }
         uint32_t order = next_prepared_block_order(bundle, 100U);
-        for (size_t i = 0; i < attrs.size(); ++i) {
+        for (const auto& attr : attrs) {
+            std::string name = make_unique_exr_attribute_name(names, attr.name);
+            if (!exr_projected_attribute_name_is_safe(name))
+                return fail(
+                    "exr attribute name exceeds the 255-byte limit after duplicate suffixing");
+            if (typed) {
+                const auto bytes = std::as_bytes(
+                    std::span(attr.value.data(), attr.value.size()));
+                if (!detail::exr_metadata_payload_allowed(name, "string", bytes,
+                                                          false))
+                    return fail("invalid EXR text fallback attribute");
+                native.attributes.push_back({ request.exr_target_part,
+                                              std::move(name),
+                                              "string",
+                                              { bytes.begin(), bytes.end() },
+                                              false });
+                continue;
+            }
             PreparedTransferBlock block;
             block.kind  = TransferBlockKind::ExrAttribute;
-            block.order = order;
+            block.order = order++;
             block.route = "exr:attribute-string";
-            serialize_exr_string_attribute_payload(unique_names[i],
-                                                   attrs[i].value,
+            serialize_exr_string_attribute_payload(name, attr.value,
                                                    &block.payload);
             bundle.blocks.push_back(std::move(block));
-            order += 1U;
         }
-
+        if (!attrs.empty() && typed) {
+            std::stable_sort(native.attributes.begin(), native.attributes.end(),
+                             [](const auto& a, const auto& b) noexcept {
+                                 return a.part_index < b.part_index;
+                             });
+        }
+        for (const auto& attr : native.attributes) {
+            PreparedTransferBlock block;
+            block.kind  = TransferBlockKind::ExrAttribute;
+            block.order = order++;
+            block.route = "exr:attribute-typed";
+            append_u64le(&block.payload, attr.part_index);
+            append_string_le(&block.payload, attr.type_name);
+            append_string_le(&block.payload, attr.name);
+            append_blob_le(&block.payload, attr.value);
+            bundle.blocks.push_back(std::move(block));
+        }
+        if (!finish_projection())
+            return r;
         *out_bundle = std::move(bundle);
         r.status    = TransferStatus::Ok;
         r.code      = PrepareTransferCode::None;
@@ -17405,6 +17723,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             = request.target_format == TransferTargetFormat::Dng
               && (request.dng_target_mode == DngTargetMode::ExistingTarget
                   || request.dng_target_mode == DngTargetMode::TemplateTarget);
+        if (tracking) {
+            trace.native_exif = true;
+            trace.native.resize(prepared_store.entries().size());
+        }
         ExifPackBuild exif_build = build_exif_tiff_payload(
             prepared_store, effective_makernote,
             transfer_target_is_tiff_family(request.target_format),
@@ -17414,7 +17736,25 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             transfer_safety_mode_is_rendered(raster_safety)
                 ? &request.target_format
                 : nullptr,
-            psd || request.target_format == TransferTargetFormat::Jp2);
+            psd || request.target_format == TransferTargetFormat::Jp2,
+            trace.native);
+        if (request.exif_requirements.version
+            && (!exif_build.produced || exif_build.tiff_payload.empty())) {
+            r.status = exif_build.limit_exceeded ? TransferStatus::LimitExceeded
+                                                 : TransferStatus::Unsupported;
+            r.code   = PrepareTransferCode::ExifPackFailed;
+            r.errors = 1U;
+            r.message   = "required EXIF block could not be serialized";
+            *out_bundle = {};
+            return r;
+        }
+        if (!exif_build.produced && tracking) {
+            for (auto& outcome : trace.native) {
+                if (outcome == detail::ProjectionOutcome::Emitted
+                    || outcome == detail::ProjectionOutcome::Equivalent)
+                    outcome = detail::ProjectionOutcome::Unrepresentable;
+            }
+        }
         if (exif_build.produced && !exif_build.tiff_payload.empty()) {
             const uint32_t block_index = static_cast<uint32_t>(
                 bundle.blocks.size());
@@ -17549,8 +17889,15 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         xmp_req.portable_structures = request.xmp_structures;
 
         std::vector<std::byte> xmp_packet;
-        const XmpDumpResult xr = dump_xmp_sidecar(prepared_store, &xmp_packet,
-                                                  xmp_req);
+        xmp_req.portable_profile = request.xmp_portable_profile;
+        if (tracking && request.xmp_portable)
+            trace.portable.resize(prepared_store.entries().size());
+        const XmpDumpResult xr
+            = trace.portable.empty()
+                  ? dump_xmp_sidecar(prepared_store, &xmp_packet, xmp_req)
+                  : detail::dump_xmp_sidecar_tracked(prepared_store,
+                                                     &xmp_packet, xmp_req,
+                                                     trace.portable);
         if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()) {
             if (xr.text_sanitized) {
                 r.xmp_text_sanitized = true;
@@ -17890,8 +18237,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     if (!portable_image && request.include_iptc_app13 && has_iptc
         && !bundle.remove_existing_iptc) {
         if (request.target_format == TransferTargetFormat::Jpeg) {
-            IptcPackBuild iptc_build = build_jpeg_iptc_app13_payload(
-                prepared_store);
+            IptcPackBuild iptc_build
+                = build_jpeg_iptc_app13_payload(prepared_store,
+                                                tracking ? &trace : nullptr);
             if (iptc_build.produced && !iptc_build.app13_payload.empty()) {
                 PreparedTransferBlock b;
                 b.kind    = TransferBlockKind::IptcIim;
@@ -17922,10 +18270,15 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             uint32_t skipped_iptc = 0U;
             if (has_dirty_iptc_dataset(prepared_store)
                 || !first_photoshop_iptc_payload(prepared_store, &iptc_iim)) {
+                if (tracking) {
+                    trace.native_iptc = true;
+                    trace.native.resize(prepared_store.entries().size());
+                }
                 const IptcIimSerializeResult serialized
                     = detail::build_iptc_iim_payload(prepared_store,
                                                      IptcIimSerializeOptions {},
-                                                     true, &iptc_iim);
+                                                     true, &iptc_iim, nullptr,
+                                                     trace.native);
                 skipped_iptc = serialized.entries_skipped;
                 if (!serialized.ok()) {
                     iptc_iim.clear();
@@ -17970,8 +18323,18 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 xmp_req.portable_structures      = request.xmp_structures;
 
                 std::vector<std::byte> xmp_packet;
-                const XmpDumpResult xr = dump_xmp_sidecar(prepared_store,
-                                                          &xmp_packet, xmp_req);
+                xmp_req.portable_profile = request.xmp_portable_profile;
+                trace.iptc_only          = true;
+                if (tracking)
+                    trace.portable.resize(prepared_store.entries().size());
+                const XmpDumpResult xr
+                    = trace.portable.empty()
+                          ? dump_xmp_sidecar(prepared_store, &xmp_packet,
+                                             xmp_req)
+                          : detail::dump_xmp_sidecar_tracked(prepared_store,
+                                                             &xmp_packet,
+                                                             xmp_req,
+                                                             trace.portable);
                 if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()) {
                     if (xr.text_sanitized) {
                         r.xmp_text_sanitized = true;
@@ -18234,6 +18597,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         }
     }
 
+    if (!finish_projection())
+        return r;
     *out_bundle = std::move(bundle);
 
     if (requested_present_but_unpacked && out_bundle->blocks.empty()
@@ -18282,6 +18647,8 @@ prepare_metadata_for_target(const MetaStore& store,
     PrepareTransferResult result
         = prepare_metadata_for_target_impl(synchronized_store,
                                            effective_request, caps, out_bundle);
+    if (result.errors)
+        return result;
     (void)validate_descriptive_sync_exif_replacement(request.target_format,
                                                      exif_replacement_required,
                                                      out_bundle, &result);
@@ -18573,6 +18940,8 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
     PrepareTransferResult result
         = prepare_metadata_for_target_impl(store, effective_request, caps,
                                            out_bundle);
+    if (result.errors)
+        return result;
     if (!validate_descriptive_sync_exif_replacement(request.target_format,
                                                     exif_replacement_required,
                                                     out_bundle, &result)) {
@@ -24203,7 +24572,7 @@ emit_prepared_bundle_exr(const PreparedTransferBundle& bundle,
             r.skipped += 1U;
             continue;
         }
-        if (!exr_string_attribute_from_route(block.route)) {
+        if (!exr_attribute_from_route(block.route)) {
             r.status = TransferStatus::Unsupported;
             if (r.code == EmitTransferCode::None) {
                 r.code = EmitTransferCode::UnsupportedRoute;
@@ -24217,12 +24586,8 @@ emit_prepared_bundle_exr(const PreparedTransferBundle& bundle,
             continue;
         }
 
-        std::string_view name;
-        std::span<const std::byte> value;
-        if (!parse_exr_string_attribute_payload_view(
-                std::span<const std::byte>(block.payload.data(),
-                                           block.payload.size()),
-                &name, &value)) {
+        ExrPreparedAttributeView attr;
+        if (!detail::decode_prepared_exr_attribute(block, &attr)) {
             r.status = TransferStatus::Malformed;
             if (r.code == EmitTransferCode::None) {
                 r.code = EmitTransferCode::InvalidPayload;
@@ -24236,11 +24601,6 @@ emit_prepared_bundle_exr(const PreparedTransferBundle& bundle,
             continue;
         }
 
-        ExrPreparedAttributeView attr;
-        attr.name               = name;
-        attr.type_name          = "string";
-        attr.value              = value;
-        attr.is_opaque          = false;
         const TransferStatus st = emitter.set_attribute_view(attr);
         if (st != TransferStatus::Ok) {
             r.status = st;
@@ -24298,7 +24658,7 @@ compile_prepared_bundle_exr(const PreparedTransferBundle& bundle,
             r.skipped += 1U;
             continue;
         }
-        if (!exr_string_attribute_from_route(block.route)) {
+        if (!exr_attribute_from_route(block.route)) {
             r.status = TransferStatus::Unsupported;
             if (r.code == EmitTransferCode::None) {
                 r.code = EmitTransferCode::UnsupportedRoute;
@@ -24311,10 +24671,7 @@ compile_prepared_bundle_exr(const PreparedTransferBundle& bundle,
             }
             continue;
         }
-        if (!parse_exr_string_attribute_payload_view(
-                std::span<const std::byte>(block.payload.data(),
-                                           block.payload.size()),
-                nullptr, nullptr)) {
+        if (!detail::decode_prepared_exr_attribute(block, nullptr)) {
             r.status = TransferStatus::Malformed;
             if (r.code == EmitTransferCode::None) {
                 r.code = EmitTransferCode::InvalidPayload;
@@ -24387,12 +24744,8 @@ emit_prepared_bundle_exr_compiled(const PreparedTransferBundle& bundle,
             continue;
         }
 
-        std::string_view name;
-        std::span<const std::byte> value;
-        if (!parse_exr_string_attribute_payload_view(
-                std::span<const std::byte>(block.payload.data(),
-                                           block.payload.size()),
-                &name, &value)) {
+        ExrPreparedAttributeView attr;
+        if (!detail::decode_prepared_exr_attribute(block, &attr)) {
             r.status = TransferStatus::Malformed;
             if (r.code == EmitTransferCode::None) {
                 r.code = EmitTransferCode::InvalidPayload;
@@ -24406,11 +24759,6 @@ emit_prepared_bundle_exr_compiled(const PreparedTransferBundle& bundle,
             continue;
         }
 
-        ExrPreparedAttributeView attr;
-        attr.name               = name;
-        attr.type_name          = "string";
-        attr.value              = value;
-        attr.is_opaque          = false;
         const TransferStatus st = emitter.set_attribute_view(attr);
         if (st != TransferStatus::Ok) {
             r.status = st;
@@ -29986,6 +30334,8 @@ prepare_metadata_for_target_file_impl(
     }
     out.prepare = prepare_metadata_for_target_impl(store, prepare_request, caps,
                                                    &out.bundle);
+    if (out.prepare.errors)
+        return out;
     if (!finish_descriptive_sync_exif(descriptive_destination_authority,
                                       descriptive_exif_replacement_required,
                                       options.prepare, destination_target_bytes,
@@ -32785,6 +33135,8 @@ namespace {
         bool operator()(const EmittedExrAttributeSummary& a,
                         const EmittedExrAttributeSummary& b) const noexcept
         {
+            if (a.part_index != b.part_index)
+                return a.part_index < b.part_index;
             if (a.name != b.name) {
                 return a.name < b.name;
             }
@@ -33128,7 +33480,7 @@ namespace {
         TransferStatus
         set_attribute(const ExrPreparedAttribute& attr) noexcept override
         {
-            add_attribute(attr.name, attr.type_name,
+            add_attribute(attr.part_index, attr.name, attr.type_name,
                           static_cast<uint64_t>(attr.value.size()));
             return TransferStatus::Ok;
         }
@@ -33136,7 +33488,7 @@ namespace {
         TransferStatus set_attribute_view(
             const ExrPreparedAttributeView& attr) noexcept override
         {
-            add_attribute(attr.name, attr.type_name,
+            add_attribute(attr.part_index, attr.name, attr.type_name,
                           static_cast<uint64_t>(attr.value.size()));
             return TransferStatus::Ok;
         }
@@ -33153,11 +33505,11 @@ namespace {
         }
 
     private:
-        void add_attribute(std::string_view name, std::string_view type_name,
-                           uint64_t bytes) noexcept
+        void add_attribute(uint32_t part_index, std::string_view name,
+                           std::string_view type_name, uint64_t bytes) noexcept
         {
             for (size_t i = 0; i < attrs_.size(); ++i) {
-                if (attrs_[i].name != name
+                if (attrs_[i].part_index != part_index || attrs_[i].name != name
                     || attrs_[i].type_name != type_name) {
                     continue;
                 }
@@ -33166,6 +33518,7 @@ namespace {
                 return;
             }
             EmittedExrAttributeSummary one;
+            one.part_index = part_index;
             one.name.assign(name.data(), name.size());
             one.type_name.assign(type_name.data(), type_name.size());
             one.count = 1U;
@@ -33631,22 +33984,19 @@ namespace {
                 if (options.skip_empty_payloads && block.payload.empty()) {
                     continue;
                 }
-                std::string_view name;
-                std::span<const std::byte> value;
-                if (!parse_exr_string_attribute_payload_view(
-                        std::span<const std::byte>(block.payload.data(),
-                                                   block.payload.size()),
-                        &name, &value)) {
+                ExrPreparedAttributeView attr;
+                if (!detail::decode_prepared_exr_attribute(block, &attr)) {
                     continue;
                 }
                 bool merged = false;
                 for (size_t j = 0; j < out->size(); ++j) {
-                    if ((*out)[j].name != name
-                        || (*out)[j].type_name != "string") {
+                    if ((*out)[j].part_index != attr.part_index
+                        || (*out)[j].name != attr.name
+                        || (*out)[j].type_name != attr.type_name) {
                         continue;
                     }
                     (*out)[j].count += 1U;
-                    (*out)[j].bytes += static_cast<uint64_t>(value.size());
+                    (*out)[j].bytes += static_cast<uint64_t>(attr.value.size());
                     merged = true;
                     break;
                 }
@@ -33654,10 +34004,11 @@ namespace {
                     continue;
                 }
                 EmittedExrAttributeSummary one;
-                one.name.assign(name.data(), name.size());
-                one.type_name = "string";
+                one.name       = attr.name;
+                one.part_index = attr.part_index;
+                one.type_name  = attr.type_name;
                 one.count     = 1U;
-                one.bytes     = static_cast<uint64_t>(value.size());
+                one.bytes      = static_cast<uint64_t>(attr.value.size());
                 out->push_back(std::move(one));
             }
         }
@@ -43134,11 +43485,9 @@ namespace {
                 break;
             }
             case TransferAdapterOpKind::ExrAttribute:
-                if (!exr_string_attribute_from_route(payload.route)
-                    || !parse_exr_string_attribute_payload_view(
-                        std::span<const std::byte>(payload.payload.data(),
-                                                   payload.payload.size()),
-                        nullptr, nullptr)) {
+                if (!parse_exr_attribute_payload_view(payload.route,
+                                                      payload.payload,
+                                                      nullptr)) {
                     out.status = TransferStatus::InvalidArgument;
                     out.code   = EmitTransferCode::PlanMismatch;
                     out.errors = 1U;
@@ -46266,13 +46615,8 @@ get_prepared_transfer_adapter_exr_attribute_view(
         return out;
     }
 
-    std::string_view name;
-    std::span<const std::byte> value;
-    if (!exr_string_attribute_from_route(block.route)
-        || !parse_exr_string_attribute_payload_view(
-            std::span<const std::byte>(block.payload.data(),
-                                       block.payload.size()),
-            &name, &value)) {
+    ExrPreparedAttributeView attr;
+    if (!detail::decode_prepared_exr_attribute(block, &attr)) {
         out.status             = TransferStatus::Malformed;
         out.code               = EmitTransferCode::InvalidPayload;
         out.errors             = 1U;
@@ -46281,12 +46625,7 @@ get_prepared_transfer_adapter_exr_attribute_view(
         return out;
     }
 
-    ExrPreparedAttributeView attribute;
-    attribute.name      = name;
-    attribute.type_name = "string";
-    attribute.value     = value;
-    attribute.is_opaque = false;
-    *out_attribute      = attribute;
+    *out_attribute      = attr;
     out.status          = TransferStatus::Ok;
     out.code            = EmitTransferCode::None;
     out.emitted         = 1U;
@@ -46405,11 +46744,7 @@ emit_prepared_transfer_adapter_view(const PreparedTransferBundle& bundle,
         } else if (bundle.target_format == TransferTargetFormat::Exr) {
             if (op.kind != TransferAdapterOpKind::ExrAttribute
                 || op.serialized_size != payload_size
-                || !exr_string_attribute_from_route(block.route)
-                || !parse_exr_string_attribute_payload_view(
-                    std::span<const std::byte>(block.payload.data(),
-                                               block.payload.size()),
-                    nullptr, nullptr)) {
+                || !detail::decode_prepared_exr_attribute(block, nullptr)) {
                 out.status = TransferStatus::InvalidArgument;
                 out.code   = EmitTransferCode::PlanMismatch;
                 out.errors += 1U;
@@ -47105,6 +47440,7 @@ namespace {
         }
 
         if (out.prepared.file_status != TransferFileStatus::Ok
+            || out.prepared.prepare.code == PrepareTransferCode::PropertyLoss
             || (out.prepared.prepare.status != TransferStatus::Ok
                 && !c2pa_stage_requested)) {
             if (c2pa_stage_requested) {
@@ -47952,6 +48288,8 @@ namespace {
             out.prepared.prepare
                 = prepare_metadata_for_target(store, request,
                                               &out.prepared.bundle);
+            if (out.prepared.prepare.errors)
+                return out;
             if (!finish_descriptive_sync_exif(
                     descriptive_destination_authority,
                     descriptive_exif_replacement_required, options.prepare,

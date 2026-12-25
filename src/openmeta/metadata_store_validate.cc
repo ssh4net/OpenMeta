@@ -134,7 +134,7 @@ namespace {
         { SchemaIfd::Ifd0, 0x0132U, kAscii, 20U, 20U, true },
         { SchemaIfd::ExifIfd, 0x829AU, kRational, 1U, 1U, true },
         { SchemaIfd::ExifIfd, 0x829DU, kRational, 1U, 1U, true },
-        { SchemaIfd::ExifIfd, 0x8827U, kShort | kLong, 1U, 0U, true },
+        { SchemaIfd::ExifIfd, 0x8827U, kShort, 1U, 0U, true },
         { SchemaIfd::ExifIfd, 0x9000U, kUndefined, 4U, 4U, true },
         { SchemaIfd::ExifIfd, 0x9003U, kAscii, 20U, 20U, true },
         { SchemaIfd::ExifIfd, 0x9004U, kAscii, 20U, 20U, true },
@@ -977,6 +977,12 @@ namespace {
                       ? MetadataValidationIssueCode::ScalarOutOfRange
                       : MetadataValidationIssueCode::InvalidValueShape;
             append_issue(out, options, ValidateIssueSeverity::Error, code, id,
+                         kInvalidEntryId, entry.key.kind, tag);
+        }
+        if (ifd == "exififd" && tag == 0x829DU && type == 5U && count == 1U
+            && !detail::exif_fnumber_valid(store.arena(), entry.value)) {
+            append_issue(out, options, ValidateIssueSeverity::Error,
+                         MetadataValidationIssueCode::ScalarOutOfRange, id,
                          kInvalidEntryId, entry.key.kind, tag);
         }
         if (ifd == "exififd" && detail::additional_capture_tag(tag)

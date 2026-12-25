@@ -2151,6 +2151,7 @@ namespace {
         case PrepareTransferCode::XmpPackFailed: return "xmp_pack_failed";
         case PrepareTransferCode::IccPackFailed: return "icc_pack_failed";
         case PrepareTransferCode::IptcPackFailed: return "iptc_pack_failed";
+        case PrepareTransferCode::PropertyLoss: return "property_loss";
         case PrepareTransferCode::RequestedMetadataNotSerializable:
             return "requested_metadata_not_serializable";
         }
@@ -11681,7 +11682,8 @@ NB_MODULE(_openmeta, m)
         .value("IccPackFailed", PrepareTransferCode::IccPackFailed)
         .value("IptcPackFailed", PrepareTransferCode::IptcPackFailed)
         .value("RequestedMetadataNotSerializable",
-               PrepareTransferCode::RequestedMetadataNotSerializable);
+               PrepareTransferCode::RequestedMetadataNotSerializable)
+        .value("PropertyLoss", PrepareTransferCode::PropertyLoss);
 
     nb::enum_<EmitTransferCode>(m, "EmitTransferCode")
         .value("None", EmitTransferCode::None)

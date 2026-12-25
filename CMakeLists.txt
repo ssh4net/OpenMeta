@@ -445,6 +445,7 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_reconcile.cc
   src/openmeta/metadata_snapshot_io.cc
   src/openmeta/metadata_store_validate.cc
+  src/openmeta/metadata_projection.cc
   src/openmeta/metadata_transfer.cc
   src/openmeta/psd_edit.cc
   src/openmeta/bmp_edit.cc
@@ -1097,6 +1098,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_scope_propagation_test.cc
     tests/metadata_companion_scope_test.cc
     tests/metadata_transfer_api_test.cc
+    tests/metadata_projection_test.cc
     tests/prepared_transfer_handoff_test.cc
     tests/sony_raw_gap_test.cc
     tests/minolta_a100_gap_test.cc

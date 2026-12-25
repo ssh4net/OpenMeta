@@ -14,6 +14,26 @@
 
 namespace openmeta::detail {
 
+// Unknown apertures are omitted. An explicit FNumber is a positive
+// unsigned rational, including when a caller supplies a one-element array.
+inline bool
+exif_fnumber_valid(const ByteArena& arena, const MetaValue& value) noexcept
+{
+    if (value.elem_type != MetaElementType::URational || value.count != 1U)
+        return false;
+    if (value.kind == MetaValueKind::Scalar)
+        return value.data.ur.numer && value.data.ur.denom;
+    if (value.kind != MetaValueKind::Array)
+        return false;
+    const auto bytes = arena.span(value.data.span);
+    if (bytes.size() != 8U)
+        return false;
+    uint32_t parts[2] {};
+    std::memcpy(parts, bytes.data(), sizeof(parts));
+    return parts[0] != 0 && parts[1] != 0;
+}
+
+
 inline constexpr bool
 capture_enum_tag(uint16_t tag) noexcept
 {

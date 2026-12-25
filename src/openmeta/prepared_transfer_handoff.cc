@@ -24,6 +24,10 @@ namespace {
     };
 
     struct PreparedTransferHandoffInstanceExrView final {
+        uint32_t part_index = 0U;
+        // A zero type_size denotes the implicit legacy string type.
+        uint64_t type_offset  = 0U;
+        uint64_t type_size    = 0U;
         uint64_t name_offset  = 0U;
         uint64_t name_size    = 0U;
         uint64_t value_offset = 0U;
@@ -593,6 +597,7 @@ prepared_transfer_handoff_operation(
         view.exr_type_name = attribute.type_name;
         view.exr_value     = attribute.value;
         view.exr_is_opaque = attribute.is_opaque;
+        view.exr_part_index = attribute.part_index;
     }
 
     *out_operation = view;
@@ -771,12 +776,23 @@ create_prepared_transfer_handoff_instance(
             operation.payload.data(), operation.payload.size(),
             operation.exr_value.data(), operation.exr_value.size(),
             &exr.value_offset);
-        if (!name_valid || !value_valid
-            || operation.exr_type_name != "string") {
+        const bool encoded_type = operation.exr_type_name != "string";
+        const bool type_valid
+            = !encoded_type
+              || pointer_range_contains(operation.payload.data(),
+                                        operation.payload.size(),
+                                        operation.exr_type_name.data(),
+                                        operation.exr_type_name.size(),
+                                        &exr.type_offset);
+        if (!name_valid || !value_valid || !type_valid) {
             delete state;
             return make_handoff_error(TransferStatus::InternalError,
                                       PreparedTransferHandoffCode::InvalidState);
         }
+        exr.part_index = operation.exr_part_index;
+        if (encoded_type)
+            exr.type_size = static_cast<uint64_t>(
+                operation.exr_type_name.size());
         exr.name_size  = static_cast<uint64_t>(operation.exr_name.size());
         exr.value_size = static_cast<uint64_t>(operation.exr_value.size());
         exr.valid      = true;
@@ -989,7 +1005,9 @@ prepared_transfer_handoff_instance_operation(
     if (operation.kind == TransferAdapterOpKind::ExrAttribute) {
         const PreparedTransferHandoffInstanceExrView& exr
             = state->exr_views[operation_index];
-        if (!exr.valid || exr.name_offset > payload.size()
+        if (!exr.valid || exr.type_offset > payload.size()
+            || exr.type_size > payload.size() - exr.type_offset
+            || exr.name_offset > payload.size()
             || exr.name_size > payload.size() - exr.name_offset
             || exr.value_offset > payload.size()
             || exr.value_size > payload.size() - exr.value_offset) {
@@ -1003,7 +1021,14 @@ prepared_transfer_handoff_instance_operation(
             reinterpret_cast<const char*>(
                 payload.data() + static_cast<size_t>(exr.name_offset)),
             static_cast<size_t>(exr.name_size));
-        view.exr_type_name = "string";
+        view.exr_part_index = exr.part_index;
+        view.exr_type_name
+            = exr.type_size == 0U
+                  ? std::string_view("string")
+                  : std::string_view(reinterpret_cast<const char*>(
+                                         payload.data()
+                                         + static_cast<size_t>(exr.type_offset)),
+                                     static_cast<size_t>(exr.type_size));
         view.exr_value     = std::span<const std::byte>(
             payload.data() + static_cast<size_t>(exr.value_offset),
             static_cast<size_t>(exr.value_size));

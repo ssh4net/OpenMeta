@@ -77,8 +77,8 @@ namespace {
         MetaStore store;
         ASSERT_TRUE(create_metadata_store(entries, &store).ok());
         ASSERT_TRUE(validate_store(store).ok());
-        EXPECT_EQ(kMetadataAuthoringContractVersion, 3U);
-        EXPECT_EQ(kMetadataTypedEditingContractVersion, 3U);
+        EXPECT_EQ(kMetadataAuthoringContractVersion, 4U);
+        EXPECT_EQ(kMetadataTypedEditingContractVersion, 4U);
         EXPECT_EQ(kMetadataXmpEditingContractVersion, 2U);
         EXPECT_EQ(kMetadataValidationContractVersion, 2U);
         EXPECT_EQ(kXmpStructureContractVersion, 1U);

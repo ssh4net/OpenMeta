@@ -51,6 +51,14 @@ enum class XmpExistingStandardNamespacePolicy : uint8_t {
     CanonicalizeManaged,
 };
 
+/// Portable property naming profile.
+enum class XmpPortableProfile : uint8_t {
+    /// Preserve the historical OpenMeta portable property names.
+    Compatibility,
+    /// Use standard XMP property names for supported EXIF fields.
+    Standard,
+};
+
 /// XMP dump result status.
 enum class XmpDumpStatus : uint8_t {
     Ok,
@@ -160,6 +168,8 @@ struct XmpPortableOptions final {
     bool exiftool_gpsdatetime_alias = false;
     /// Shared limits for explicit custom structured XMP declarations.
     XmpStructureLimits structures;
+    /// Portable naming profile. Compatibility preserves the historical output.
+    XmpPortableProfile profile = XmpPortableProfile::Compatibility;
 };
 
 /// Sidecar format selection for \ref dump_xmp_sidecar.
@@ -207,6 +217,8 @@ struct XmpSidecarRequest final {
     uint64_t initial_output_bytes = 0;
     /// Shared limits for explicit custom structured XMP declarations.
     XmpStructureLimits portable_structures;
+    /// Portable naming profile used when format is Portable.
+    XmpPortableProfile portable_profile = XmpPortableProfile::Compatibility;
 };
 
 /// Dump result (size stats + how many entries were emitted).

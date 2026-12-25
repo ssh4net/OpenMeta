@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 
 namespace openmeta {
 
@@ -93,6 +94,17 @@ make_exif_tag_key_view(std::string_view ifd, uint16_t tag) noexcept
     key.kind              = MetaKeyKind::ExifTag;
     key.data.exif_tag.ifd = ifd;
     key.data.exif_tag.tag = tag;
+    return key;
+}
+
+
+MetaKeyView
+make_exr_attribute_key_view(uint32_t part_index, std::string_view name) noexcept
+{
+    MetaKeyView key;
+    key.kind = MetaKeyKind::ExrAttribute;
+    std::construct_at(&key.data.exr_attribute,
+                      MetaKeyView::Data::ExrAttribute { part_index, name });
     return key;
 }
 

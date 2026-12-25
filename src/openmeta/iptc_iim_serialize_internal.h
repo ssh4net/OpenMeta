@@ -2,9 +2,12 @@
 
 #pragma once
 
+#include "metadata_projection_internal.h"
+
 #include "openmeta/iptc_iim_serialize.h"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace openmeta::detail {
@@ -27,7 +30,7 @@ IptcIimSerializeResult
 build_iptc_iim_payload(const MetaStore& store,
                        const IptcIimSerializeOptions& options,
                        bool skip_unsupported, std::vector<std::byte>* output,
-                       std::vector<IptcIimPatchCapture>* capture
-                       = nullptr) noexcept;
+                       std::vector<IptcIimPatchCapture>* capture = nullptr,
+                       std::span<ProjectionOutcome> outcomes     = {}) noexcept;
 
 }  // namespace openmeta::detail

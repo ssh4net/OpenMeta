@@ -204,6 +204,11 @@ struct MetaKeyView final {
 /// Creates a borrowed key for an EXIF/TIFF tag within a named IFD token.
 MetaKeyView
 make_exif_tag_key_view(std::string_view ifd, uint16_t tag) noexcept;
+/// Borrows the exact name of an EXR attribute in a particular part.
+MetaKeyView
+make_exr_attribute_key_view(uint32_t part_index,
+                            std::string_view name) noexcept;
+
 /// Creates a borrowed key for one IPTC-IIM record/dataset pair.
 MetaKeyView
 make_iptc_dataset_key_view(uint16_t record, uint16_t dataset) noexcept;

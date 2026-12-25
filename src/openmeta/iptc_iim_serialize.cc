@@ -206,15 +206,18 @@ namespace {
 }  // namespace
 
 IptcIimSerializeResult
-detail::build_iptc_iim_payload(
-    const MetaStore& store, const IptcIimSerializeOptions& options,
-    bool skip_unsupported, std::vector<std::byte>* output,
-    std::vector<IptcIimPatchCapture>* capture) noexcept
+detail::build_iptc_iim_payload(const MetaStore& store,
+                               const IptcIimSerializeOptions& options,
+                               bool skip_unsupported,
+                               std::vector<std::byte>* output,
+                               std::vector<IptcIimPatchCapture>* capture,
+                               std::span<ProjectionOutcome> outcomes) noexcept
 {
     if (!iptc_serialize_options_valid(options)) {
         return iptc_serialize_error(IptcIimSerializeStatus::InvalidOptions);
     }
-    if (!output && capture) {
+    if ((!output && capture)
+        || (!outcomes.empty() && outcomes.size() != store.entries().size())) {
         return iptc_serialize_error(IptcIimSerializeStatus::InvalidOptions);
     }
     uint32_t active_count                = 0U;
@@ -242,6 +245,8 @@ detail::build_iptc_iim_payload(
                     IptcIimSerializeStatus::InvalidMetadata,
                     static_cast<EntryId>(index));
             }
+            if (!outcomes.empty())
+                outcomes[index] = ProjectionOutcome::Unrepresentable;
             skipped_count += 1U;
             continue;
         }
@@ -337,6 +342,10 @@ detail::build_iptc_iim_payload(
     }
 
     output->swap(built);
+    if (!outcomes.empty()) {
+        for (const auto& item : items)
+            outcomes[item.entry_ordinal] = ProjectionOutcome::Emitted;
+    }
     if (capture) {
         capture->swap(captured);
     }

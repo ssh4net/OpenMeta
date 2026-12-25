@@ -3,8 +3,10 @@
 #include "openmeta/exr_adapter.h"
 #include "../src/openmeta/exr_capture_transfer_internal.h"
 
+#include "../src/openmeta/exr_projection_internal.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_value.h"
+#include "openmeta/metadata_authoring.h"
 #include "openmeta/metadata_transfer.h"
 
 #include <gtest/gtest.h>
@@ -58,6 +60,56 @@ namespace {
         v |= (static_cast<uint32_t>(bytes[2]) & 0xFFU) << 16;
         v |= (static_cast<uint32_t>(bytes[3]) & 0xFFU) << 24;
         return v;
+    }
+
+    static void append_test_u64le(std::vector<std::byte>* out, uint64_t value)
+    {
+        for (size_t i = 0U; i < 8U; ++i) {
+            out->push_back(std::byte {
+                static_cast<uint8_t>((value >> (i * 8U)) & 0xFFU) });
+        }
+    }
+
+    static void append_test_blob(std::vector<std::byte>* out,
+                                 std::span<const std::byte> bytes)
+    {
+        append_test_u64le(out, bytes.size());
+        out->insert(out->end(), bytes.begin(), bytes.end());
+    }
+
+    static void append_test_text(std::vector<std::byte>* out,
+                                 std::string_view value)
+    {
+        append_test_blob(out,
+                         std::span<const std::byte>(
+                             reinterpret_cast<const std::byte*>(value.data()),
+                             value.size()));
+    }
+
+    static PreparedTransferBlock
+    make_test_exr_string_block(std::string_view name, std::string_view value)
+    {
+        PreparedTransferBlock block;
+        block.kind  = TransferBlockKind::ExrAttribute;
+        block.route = "exr:attribute-string";
+        append_test_text(&block.payload, name);
+        append_test_text(&block.payload, value);
+        return block;
+    }
+
+    static PreparedTransferBlock
+    make_test_exr_typed_block(uint32_t part_index, std::string_view name,
+                              std::string_view type_name,
+                              std::span<const std::byte> value)
+    {
+        PreparedTransferBlock block;
+        block.kind  = TransferBlockKind::ExrAttribute;
+        block.route = "exr:attribute-typed";
+        append_test_u64le(&block.payload, part_index);
+        append_test_text(&block.payload, type_name);
+        append_test_text(&block.payload, name);
+        append_test_blob(&block.payload, value);
+        return block;
     }
 
     static std::vector<std::byte>
@@ -235,13 +287,16 @@ namespace {
         EXPECT_NE(store->add_entry(entry), kInvalidEntryId);
     }
 
-    static void add_exr_text_attribute(MetaStore* store, BlockId block,
-                                       uint32_t part_index,
-                                       std::string_view name,
-                                       std::string_view value,
-                                       uint32_t order)
+    static EntryId add_exr_text_attribute(MetaStore* store, BlockId block,
+                                          uint32_t part_index,
+                                          std::string_view name,
+                                          std::string_view value,
+                                          uint32_t order)
     {
-        ASSERT_NE(store, nullptr);
+        if (!store) {
+            ADD_FAILURE() << "store is null";
+            return kInvalidEntryId;
+        }
         Entry entry;
         entry.key = make_exr_attribute_key(store->arena(), part_index, name);
         entry.value = make_text(store->arena(), value, TextEncoding::Utf8);
@@ -249,7 +304,85 @@ namespace {
         entry.origin.order_in_block = order;
         entry.origin.wire_type.family = WireFamily::Other;
         entry.origin.wire_type.code = 20U;
-        EXPECT_NE(store->add_entry(entry), kInvalidEntryId);
+        const EntryId id              = store->add_entry(entry);
+        EXPECT_NE(id, kInvalidEntryId);
+        return id;
+    }
+
+    static EntryId add_exif_u16(MetaStore* store, BlockId block,
+                                std::string_view ifd, uint16_t tag,
+                                uint16_t value, uint32_t order)
+    {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store->arena(), ifd, tag);
+        entry.value        = make_u16(value);
+        entry.origin.block = block;
+        entry.origin.order_in_block   = order;
+        entry.origin.wire_type.family = WireFamily::Tiff;
+        entry.origin.wire_type.code   = 3U;
+        entry.origin.wire_count       = 1U;
+        return store->add_entry(entry);
+    }
+
+    static EntryId add_exif_u32(MetaStore* store, BlockId block,
+                                std::string_view ifd, uint16_t tag,
+                                uint32_t value, uint32_t order)
+    {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store->arena(), ifd, tag);
+        entry.value        = make_u32(value);
+        entry.origin.block = block;
+        entry.origin.order_in_block   = order;
+        entry.origin.wire_type.family = WireFamily::Tiff;
+        entry.origin.wire_type.code   = 4U;
+        entry.origin.wire_count       = 1U;
+        return store->add_entry(entry);
+    }
+
+    static EntryId add_exif_urational(MetaStore* store, BlockId block,
+                                      std::string_view ifd, uint16_t tag,
+                                      uint32_t numer, uint32_t denom,
+                                      uint32_t order)
+    {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store->arena(), ifd, tag);
+        entry.value        = make_urational(numer, denom);
+        entry.origin.block = block;
+        entry.origin.order_in_block   = order;
+        entry.origin.wire_type.family = WireFamily::Tiff;
+        entry.origin.wire_type.code   = 5U;
+        entry.origin.wire_count       = 1U;
+        return store->add_entry(entry);
+    }
+
+    static EntryId add_exif_text(MetaStore* store, BlockId block,
+                                 std::string_view ifd, uint16_t tag,
+                                 std::string_view value, uint32_t order)
+    {
+        Entry entry;
+        entry.key   = make_exif_tag_key(store->arena(), ifd, tag);
+        entry.value = make_text(store->arena(), value, TextEncoding::Ascii);
+        entry.origin.block            = block;
+        entry.origin.order_in_block   = order;
+        entry.origin.wire_type.family = WireFamily::Tiff;
+        entry.origin.wire_type.code   = 2U;
+        entry.origin.wire_count = static_cast<uint32_t>(value.size() + 1U);
+        return store->add_entry(entry);
+    }
+
+    static EntryId add_exr_i32_attribute(MetaStore* store, BlockId block,
+                                         uint32_t part_index,
+                                         std::string_view name, int32_t value,
+                                         uint32_t order)
+    {
+        Entry entry;
+        entry.key   = make_exr_attribute_key(store->arena(), part_index, name);
+        entry.value = make_i32(value);
+        entry.origin.block            = block;
+        entry.origin.order_in_block   = order;
+        entry.origin.wire_type.family = WireFamily::Other;
+        entry.origin.wire_type.code   = 11U;
+        return store->add_entry(entry);
     }
 
     static const Entry* find_exif_tag(const MetaStore& store, uint16_t tag)
@@ -1359,6 +1492,573 @@ TEST(ExrAdapter, FileHelperRejectsEmptyPath)
     EXPECT_EQ(result.prepared.prepare.status, TransferStatus::InvalidArgument);
     EXPECT_EQ(result.adapter.status, ExrAdapterStatus::InvalidArgument);
     EXPECT_EQ(result.adapter.errors, 1U);
+}
+
+TEST(ExrAdapter, ProjectsTypedCameraValuesWithPartsPrivacyAndIsoCompanions)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const EntryId native_id = add_exr_i32_attribute(&store, block, 3U,
+                                                    "customCode", 17, 0U);
+    ASSERT_NE(native_id, kInvalidEntryId);
+    Entry bad_native;
+    bad_native.key   = make_exr_attribute_key(store.arena(), 7U, "aperture");
+    bad_native.value = make_text(store.arena(), "invalid", TextEncoding::Ascii);
+    bad_native.origin.wire_type.family = WireFamily::Other;
+    bad_native.origin.wire_type.code   = 20U;
+    const EntryId bad_native_id        = store.add_entry(bad_native);
+    ASSERT_NE(bad_native_id, kInvalidEntryId);
+    const EntryId camera_uuid_id
+        = add_exr_text_attribute(&store, block, 4U, "cameraUuid", "uuid-1", 1U);
+    ASSERT_NE(camera_uuid_id, kInvalidEntryId);
+
+    ASSERT_NE(add_exif_urational(&store, block, "exififd", 0x829AU, 1U, 125U,
+                                 1U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_urational(&store, block, "exififd", 0x829DU, 28U, 10U,
+                                 2U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u16(&store, block, "exififd", 0x8827U, 65535U, 3U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u16(&store, block, "exififd", 0x8830U, 3U, 4U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&store, block, "exififd", 0x8833U, 100000U, 5U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&store, block, "exififd", 0x8834U, 100U, 6U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&store, block, "exififd", 0x8835U, 200U, 7U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_text(&store, block, "exififd", 0x9003U,
+                            "2024:02:29 23:00:00", 8U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_text(&store, block, "exififd", 0x9011U, "+09:00", 9U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_urational(&store, block, "exififd", 0x9206U, 3U, 2U, 10U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_urational(&store, block, "exififd", 0x920AU, 50U, 1U,
+                                 11U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_text(&store, block, "exififd", 0xA433U, "Lens Co", 12U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_text(&store, block, "exififd", 0xA434U, "Lens 50", 13U),
+              kInvalidEntryId);
+    const EntryId owner_id = add_exif_text(&store, block, "exififd", 0xA430U,
+                                           "Private Owner", 14U);
+    ASSERT_NE(owner_id, kInvalidEntryId);
+    ASSERT_NE(add_exif_text(&store, block, "ifd0", 0x010FU, "Maker", 15U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_text(&store, block, "ifd0", 0x0110U, "Model", 16U),
+              kInvalidEntryId);
+    const EntryId camera_serial_id = add_exif_text(&store, block, "exififd",
+                                                   0xA431U, "Body-123", 17U);
+    ASSERT_NE(camera_serial_id, kInvalidEntryId);
+    const EntryId lens_serial_id = add_exif_text(&store, block, "exififd",
+                                                 0xA435U, "Lens-456", 18U);
+    ASSERT_NE(lens_serial_id, kInvalidEntryId);
+
+    PrepareTransferRequest request;
+    request.target_format                 = TransferTargetFormat::Exr;
+    request.exr_mode                      = TransferExrMode::Standard;
+    request.exr_target_part               = 7U;
+    request.exr_subject_distance_is_focus = true;
+    request.omit_personal                 = true;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result
+        = detail::project_exr_camera_attributes(store, request, outcomes,
+                                                &batch);
+
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    EXPECT_EQ(result.exported, 12U);
+    EXPECT_EQ(outcomes[native_id], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[bad_native_id], detail::ProjectionOutcome::Invalid);
+    EXPECT_EQ(outcomes[owner_id], detail::ProjectionOutcome::Filtered);
+    EXPECT_EQ(outcomes[camera_uuid_id], detail::ProjectionOutcome::Filtered);
+    EXPECT_EQ(outcomes[camera_serial_id], detail::ProjectionOutcome::Filtered);
+    EXPECT_EQ(outcomes[lens_serial_id], detail::ProjectionOutcome::Filtered);
+    EXPECT_EQ(batch.attributes.size(), 12U);
+    const ExrAdapterAttribute* custom = find_attr(batch, 3U, "customCode");
+    ASSERT_NE(custom, nullptr);
+    EXPECT_EQ(custom->type_name, "int");
+    const ExrAdapterAttribute* exposure = find_attr(batch, 7U, "expTime");
+    ASSERT_NE(exposure, nullptr);
+    EXPECT_FLOAT_EQ(std::bit_cast<float>(read_u32le(exposure->value)),
+                    1.0F / 125.0F);
+    const ExrAdapterAttribute* aperture = find_attr(batch, 7U, "aperture");
+    ASSERT_NE(aperture, nullptr);
+    EXPECT_FLOAT_EQ(std::bit_cast<float>(read_u32le(aperture->value)), 2.8F);
+    const ExrAdapterAttribute* iso = find_attr(batch, 7U, "isoSpeed");
+    ASSERT_NE(iso, nullptr);
+    EXPECT_FLOAT_EQ(std::bit_cast<float>(read_u32le(iso->value)), 100000.0F);
+    const ExrAdapterAttribute* offset = find_attr(batch, 7U, "utcOffset");
+    ASSERT_NE(offset, nullptr);
+    EXPECT_FLOAT_EQ(std::bit_cast<float>(read_u32le(offset->value)), -32400.0F);
+    EXPECT_NE(find_attr(batch, 7U, "focus"), nullptr);
+    EXPECT_NE(find_attr(batch, 7U, "nominalFocalLength"), nullptr);
+    EXPECT_NE(find_attr(batch, 7U, "lensMake"), nullptr);
+    EXPECT_NE(find_attr(batch, 7U, "lensModel"), nullptr);
+    EXPECT_NE(find_attr(batch, 7U, "cameraMake"), nullptr);
+    EXPECT_NE(find_attr(batch, 7U, "cameraModel"), nullptr);
+    EXPECT_EQ(find_attr(batch, 7U, "cameraSerialNumber"), nullptr);
+    EXPECT_EQ(find_attr(batch, 7U, "lensSerialNumber"), nullptr);
+    EXPECT_EQ(find_attr(batch, 4U, "cameraUuid"), nullptr);
+    EXPECT_EQ(outcomes[3U], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[4U], detail::ProjectionOutcome::Emitted);
+    // The base, type, and exact speed are distinct fields that all contribute
+    // to this normalized ISO value, so each receives Emitted.
+    EXPECT_EQ(outcomes[5U], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[6U], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[7U], detail::ProjectionOutcome::Emitted);
+
+    request.omit_personal = false;
+    std::vector<detail::ProjectionOutcome> unfiltered_outcomes(
+        store.entries().size());
+    ExrAdapterBatch unfiltered_batch;
+    const ExrAdapterResult unfiltered_result
+        = detail::project_exr_camera_attributes(store, request,
+                                                unfiltered_outcomes,
+                                                &unfiltered_batch);
+    ASSERT_EQ(unfiltered_result.status, ExrAdapterStatus::Ok);
+    EXPECT_NE(find_attr(unfiltered_batch, 7U, "cameraSerialNumber"), nullptr);
+    EXPECT_NE(find_attr(unfiltered_batch, 7U, "lensSerialNumber"), nullptr);
+    EXPECT_NE(find_attr(unfiltered_batch, 4U, "cameraUuid"), nullptr);
+}
+
+TEST(ExrCaptureTransfer, MapsFocusNominalFocalAndLensTextAndExtendedIso)
+{
+    MetaStore source;
+    const BlockId block = source.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    add_exr_float_attribute(&source, block, 2U, "focus", 1.5F, 0U);
+    add_exr_float_attribute(&source, block, 2U, "nominalFocalLength", 50.0F,
+                            1U);
+    add_exr_float_attribute(&source, block, 2U, "isoSpeed", 100000.0F, 2U);
+    add_exr_text_attribute(&source, block, 2U, "lensMake", "Lens Co", 3U);
+    add_exr_text_attribute(&source, block, 2U, "lensModel", "Lens 50", 4U);
+    add_exr_text_attribute(&source, block, 2U, "cameraMake", "Maker", 5U);
+    add_exr_text_attribute(&source, block, 2U, "cameraModel", "Model", 6U);
+    add_exr_text_attribute(&source, block, 2U, "cameraSerialNumber", "Body-123",
+                           7U);
+    add_exr_text_attribute(&source, block, 2U, "lensSerialNumber", "Lens-456",
+                           8U);
+    source.finalize();
+
+    MetaStore destination;
+    const ExrCaptureTransferResult result
+        = append_exr_capture_metadata(source, 2U, &destination);
+    ASSERT_TRUE(result.append_ok);
+    EXPECT_EQ(result.entries_added, 11U);
+    const Entry* focus = find_exif_tag(destination, 0x9206U);
+    ASSERT_NE(focus, nullptr);
+    EXPECT_EQ(focus->value.data.ur.numer, 3U);
+    EXPECT_EQ(focus->value.data.ur.denom, 2U);
+    const Entry* focal = find_exif_tag(destination, 0x920AU);
+    ASSERT_NE(focal, nullptr);
+    EXPECT_EQ(focal->value.data.ur.numer, 50U);
+    EXPECT_EQ(focal->value.data.ur.denom, 1U);
+    const Entry* iso = find_exif_tag(destination, 0x8827U);
+    ASSERT_NE(iso, nullptr);
+    EXPECT_EQ(iso->value.data.u64, UINT16_MAX);
+    const Entry* sensitivity_type = find_exif_tag(destination, 0x8830U);
+    ASSERT_NE(sensitivity_type, nullptr);
+    EXPECT_EQ(sensitivity_type->value.data.u64, 3U);
+    const Entry* extended_iso = find_exif_tag(destination, 0x8833U);
+    ASSERT_NE(extended_iso, nullptr);
+    EXPECT_EQ(extended_iso->value.data.u64, 100000U);
+    const Entry* lens_make = find_exif_tag(destination, 0xA433U);
+    ASSERT_NE(lens_make, nullptr);
+    const std::span<const std::byte> lens_make_bytes = destination.arena().span(
+        lens_make->value.data.span);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(
+                                   lens_make_bytes.data()),
+                               lens_make_bytes.size()),
+              "Lens Co");
+    const Entry* lens_model = find_exif_tag(destination, 0xA434U);
+    ASSERT_NE(lens_model, nullptr);
+    const std::span<const std::byte> lens_model_bytes
+        = destination.arena().span(lens_model->value.data.span);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(
+                                   lens_model_bytes.data()),
+                               lens_model_bytes.size()),
+              "Lens 50");
+    const Entry* camera_make = find_exif_tag_in_ifd(destination, "ifd0",
+                                                    0x010FU);
+    ASSERT_NE(camera_make, nullptr);
+    const Entry* camera_model = find_exif_tag_in_ifd(destination, "ifd0",
+                                                     0x0110U);
+    ASSERT_NE(camera_model, nullptr);
+    ASSERT_NE(find_exif_tag(destination, 0xA431U), nullptr);
+    ASSERT_NE(find_exif_tag(destination, 0xA435U), nullptr);
+
+    MetaStore private_destination;
+    const ExrCaptureTransferResult private_result
+        = append_exr_capture_metadata(source, 2U, &private_destination, false,
+                                      true);
+    ASSERT_TRUE(private_result.append_ok);
+    EXPECT_EQ(private_result.entries_added, 9U);
+    EXPECT_EQ(find_exif_tag(private_destination, 0xA431U), nullptr);
+    EXPECT_EQ(find_exif_tag(private_destination, 0xA435U), nullptr);
+
+    MetaStore existing_group;
+    const BlockId existing_block = existing_group.add_block(BlockInfo {});
+    ASSERT_NE(existing_block, kInvalidBlockId);
+    ASSERT_NE(add_exif_u16(&existing_group, existing_block, "exififd", 0x8827U,
+                           UINT16_MAX, 0U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u16(&existing_group, existing_block, "exififd", 0x8830U,
+                           7U, 1U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&existing_group, existing_block, "exififd", 0x8831U,
+                           400U, 2U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&existing_group, existing_block, "exififd", 0x8832U,
+                           500U, 3U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&existing_group, existing_block, "exififd", 0x8833U,
+                           100000U, 4U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&existing_group, existing_block, "exififd", 0x8834U,
+                           1U, 5U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&existing_group, existing_block, "exififd", 0x8835U,
+                           2U, 6U),
+              kInvalidEntryId);
+    const ExrCaptureTransferResult preserved
+        = append_exr_capture_metadata(source, 2U, &existing_group);
+    ASSERT_TRUE(preserved.append_ok);
+    EXPECT_EQ(preserved.preserved_existing, 1U);
+    const Entry* existing_type = find_exif_tag_in_ifd(existing_group, "exififd",
+                                                      0x8830U);
+    ASSERT_NE(existing_type, nullptr);
+    EXPECT_EQ(existing_type->value.data.u64, 7U);
+    const Entry* existing_speed = find_exif_tag_in_ifd(existing_group,
+                                                       "exififd", 0x8833U);
+    ASSERT_NE(existing_speed, nullptr);
+    EXPECT_EQ(existing_speed->value.data.u64, 100000U);
+    size_t sensitivity_type_count = 0U;
+    size_t iso_speed_count        = 0U;
+    for (const Entry& item : existing_group.entries()) {
+        if (item.key.kind != MetaKeyKind::ExifTag) {
+            continue;
+        }
+        const std::span<const std::byte> ifd = existing_group.arena().span(
+            item.key.data.exif_tag.ifd);
+        if (std::string_view(reinterpret_cast<const char*>(ifd.data()),
+                             ifd.size())
+            != "exififd") {
+            continue;
+        }
+        if (item.key.data.exif_tag.tag == 0x8830U) {
+            ++sensitivity_type_count;
+        }
+        if (item.key.data.exif_tag.tag == 0x8833U) {
+            ++iso_speed_count;
+        }
+    }
+    EXPECT_EQ(sensitivity_type_count, 1U);
+    EXPECT_EQ(iso_speed_count, 1U);
+
+    MetaStore threshold_source;
+    const BlockId threshold_block = threshold_source.add_block(BlockInfo {});
+    ASSERT_NE(threshold_block, kInvalidBlockId);
+    add_exr_float_attribute(&threshold_source, threshold_block, 2U, "isoSpeed",
+                            static_cast<float>(UINT16_MAX), 0U);
+    MetaStore threshold_destination;
+    const ExrCaptureTransferResult threshold_result
+        = append_exr_capture_metadata(threshold_source, 2U,
+                                      &threshold_destination);
+    ASSERT_TRUE(threshold_result.append_ok);
+    EXPECT_EQ(threshold_result.entries_added, 3U);
+    ASSERT_NE(find_exif_tag(threshold_destination, 0x8830U), nullptr);
+    ASSERT_NE(find_exif_tag(threshold_destination, 0x8833U), nullptr);
+    EXPECT_EQ(find_exif_tag(threshold_destination, 0x8833U)->value.data.u64,
+              UINT16_MAX);
+
+    MetaStore out_of_range_source;
+    const BlockId out_of_range_block = out_of_range_source.add_block(
+        BlockInfo {});
+    ASSERT_NE(out_of_range_block, kInvalidBlockId);
+    add_exr_float_attribute(&out_of_range_source, out_of_range_block, 2U,
+                            "isoSpeed", 4294967296.0F, 0U);
+    MetaStore out_of_range_destination;
+    const ExrCaptureTransferResult out_of_range_result
+        = append_exr_capture_metadata(out_of_range_source, 2U,
+                                      &out_of_range_destination);
+    ASSERT_TRUE(out_of_range_result.append_ok);
+    EXPECT_EQ(out_of_range_result.skipped_unrepresentable, 1U);
+    EXPECT_EQ(find_exif_tag(out_of_range_destination, 0x8827U), nullptr);
+}
+
+TEST(ExrCaptureTransfer, PreservesOffsetAssociationAcrossNativeDateCollision)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    add_exr_text_attribute(&store, block, 0U, "capDate", "2024:01:01 00:00:00",
+                           0U);
+    ASSERT_NE(add_exif_text(&store, block, "exififd", 0x9003U,
+                            "2025:01:01 00:00:00", 1U),
+              kInvalidEntryId);
+    const EntryId offset_id = add_exif_text(&store, block, "exififd", 0x9011U,
+                                            "+09:00", 2U);
+    ASSERT_NE(offset_id, kInvalidEntryId);
+
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Exr;
+    request.exr_mode      = TransferExrMode::Standard;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result
+        = detail::project_exr_camera_attributes(store, request, outcomes,
+                                                &batch);
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    ASSERT_EQ(batch.attributes.size(), 1U);
+    EXPECT_NE(find_attr(batch, 0U, "capDate"), nullptr);
+    EXPECT_EQ(find_attr(batch, 0U, "utcOffset"), nullptr);
+    EXPECT_EQ(outcomes[offset_id], detail::ProjectionOutcome::Conflict);
+}
+
+TEST(ExrAdapter, RejectsOffsetWhenNativeDateCandidatesConflict)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const EntryId first_native_date_id
+        = add_exr_text_attribute(&store, block, 0U, "capDate",
+                                 "2025:01:01 00:00:00", 0U);
+    const EntryId second_native_date_id
+        = add_exr_text_attribute(&store, block, 0U, "capDate",
+                                 "2024:01:01 00:00:00", 1U);
+    ASSERT_NE(first_native_date_id, kInvalidEntryId);
+    ASSERT_NE(second_native_date_id, kInvalidEntryId);
+    const EntryId date_id   = add_exif_text(&store, block, "exififd", 0x9003U,
+                                            "2025:01:01 00:00:00", 2U);
+    const EntryId offset_id = add_exif_text(&store, block, "exififd", 0x9011U,
+                                            "+09:00", 3U);
+    ASSERT_NE(date_id, kInvalidEntryId);
+    ASSERT_NE(offset_id, kInvalidEntryId);
+
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Exr;
+    request.exr_mode      = TransferExrMode::Standard;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result
+        = detail::project_exr_camera_attributes(store, request, outcomes,
+                                                &batch);
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    EXPECT_NE(find_attr(batch, 0U, "capDate"), nullptr);
+    EXPECT_EQ(find_attr(batch, 0U, "utcOffset"), nullptr);
+    EXPECT_EQ(outcomes[date_id], detail::ProjectionOutcome::Conflict);
+    EXPECT_EQ(outcomes[offset_id], detail::ProjectionOutcome::Conflict);
+}
+
+TEST(ExrAdapter, ProjectsAuthoredExifWithoutWireHintsThroughTypedPreparation)
+{
+    const MetadataAuthoringEntry entry {
+        make_exif_tag_key_view("exififd", 0x829AU),
+        make_value_view_urational(1U, 125U),
+    };
+    MetaStore store;
+    ASSERT_TRUE(create_metadata_store(std::span(&entry, 1U), &store).ok());
+
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Exr;
+    request.exr_mode      = TransferExrMode::Standard;
+    PreparedTransferBundle bundle;
+    const PrepareTransferResult prepared
+        = prepare_metadata_for_target(store, request, &bundle);
+    ASSERT_EQ(prepared.status, TransferStatus::Ok);
+    ASSERT_EQ(bundle.blocks.size(), 1U);
+    EXPECT_EQ(bundle.blocks[0].route, "exr:attribute-typed");
+
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result = build_prepared_exr_attribute_batch(bundle,
+                                                                       &batch);
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    ASSERT_EQ(batch.attributes.size(), 1U);
+    EXPECT_EQ(batch.attributes[0].part_index, 0U);
+    EXPECT_EQ(batch.attributes[0].name, "expTime");
+    EXPECT_EQ(batch.attributes[0].type_name, "float");
+    EXPECT_FLOAT_EQ(std::bit_cast<float>(read_u32le(batch.attributes[0].value)),
+                    1.0F / 125.0F);
+}
+
+TEST(ExrAdapter, KeepsNonIsoSensitivityCompanionsUnclaimed)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    ASSERT_NE(add_exif_u16(&store, block, "exififd", 0x8827U, 400U, 0U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u16(&store, block, "exififd", 0x8830U, 1U, 1U),
+              kInvalidEntryId);
+    const EntryId sos_id = add_exif_u32(&store, block, "exififd", 0x8831U, 400U,
+                                        2U);
+    ASSERT_NE(sos_id, kInvalidEntryId);
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Exr;
+    request.exr_mode      = TransferExrMode::Standard;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result
+        = detail::project_exr_camera_attributes(store, request, outcomes,
+                                                &batch);
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    EXPECT_EQ(find_attr(batch, 0U, "isoSpeed"), nullptr);
+    EXPECT_EQ(outcomes[0U], detail::ProjectionOutcome::Unmapped);
+    EXPECT_EQ(outcomes[1U], detail::ProjectionOutcome::Unmapped);
+    EXPECT_EQ(outcomes[sos_id], detail::ProjectionOutcome::Unmapped);
+}
+
+TEST(ExrAdapter, RejectsConflictingSensitivityCompanionForIsoProjection)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    ASSERT_NE(add_exif_u16(&store, block, "exififd", 0x8827U, 100U, 0U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u16(&store, block, "exififd", 0x8830U, 3U, 1U),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_u32(&store, block, "exififd", 0x8833U, 100U, 2U),
+              kInvalidEntryId);
+    const EntryId sos_id = add_exif_u32(&store, block, "exififd", 0x8831U, 400U,
+                                        3U);
+    ASSERT_NE(sos_id, kInvalidEntryId);
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Exr;
+    request.exr_mode      = TransferExrMode::Standard;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result
+        = detail::project_exr_camera_attributes(store, request, outcomes,
+                                                &batch);
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    EXPECT_EQ(find_attr(batch, 0U, "isoSpeed"), nullptr);
+    EXPECT_EQ(outcomes[sos_id], detail::ProjectionOutcome::Unmapped);
+}
+
+TEST(ExrAdapter, RejectsExifInfinitySentinelAsRendererFocus)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const EntryId focus_id = add_exif_urational(&store, block, "exififd",
+                                                0x9206U, UINT32_MAX, 1U, 0U);
+    ASSERT_NE(focus_id, kInvalidEntryId);
+    PrepareTransferRequest request;
+    request.target_format                 = TransferTargetFormat::Exr;
+    request.exr_mode                      = TransferExrMode::Standard;
+    request.exr_subject_distance_is_focus = true;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result
+        = detail::project_exr_camera_attributes(store, request, outcomes,
+                                                &batch);
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    EXPECT_EQ(find_attr(batch, 0U, "focus"), nullptr);
+    EXPECT_EQ(outcomes[focus_id], detail::ProjectionOutcome::Invalid);
+}
+
+TEST(ExrAdapter, RejectsWrongExplicitExifWireHintsAndCounts)
+{
+    for (uint32_t case_index = 0U; case_index < 2U; ++case_index) {
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        Entry exposure;
+        exposure.key   = make_exif_tag_key(store.arena(), "exififd", 0x829AU);
+        exposure.value = make_urational(1U, 125U);
+        exposure.origin.block            = block;
+        exposure.origin.wire_type.family = WireFamily::Tiff;
+        exposure.origin.wire_type.code   = case_index == 0U ? 4U : 5U;
+        exposure.origin.wire_count       = case_index == 0U ? 1U : 2U;
+        const EntryId exposure_id        = store.add_entry(exposure);
+        ASSERT_NE(exposure_id, kInvalidEntryId);
+
+        PrepareTransferRequest request;
+        request.target_format = TransferTargetFormat::Exr;
+        request.exr_mode      = TransferExrMode::Standard;
+        std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+        ExrAdapterBatch batch;
+        const ExrAdapterResult result
+            = detail::project_exr_camera_attributes(store, request, outcomes,
+                                                    &batch);
+        ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+        EXPECT_EQ(find_attr(batch, 0U, "expTime"), nullptr);
+        EXPECT_EQ(outcomes[exposure_id], detail::ProjectionOutcome::Invalid);
+    }
+}
+
+TEST(ExrAdapter, LeavesLegacyStringBatchUnboundedByTypedLimit)
+{
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Exr;
+    for (size_t i = 0U; i < 4097U; ++i) {
+        bundle.blocks.push_back(make_test_exr_string_block("Custom", "value"));
+    }
+    ExrAdapterBatch batch;
+    const ExrAdapterResult result = build_prepared_exr_attribute_batch(bundle,
+                                                                       &batch);
+    ASSERT_EQ(result.status, ExrAdapterStatus::Ok);
+    EXPECT_EQ(result.exported, 4097U);
+    EXPECT_EQ(batch.attributes.size(), 4097U);
+}
+
+TEST(ExrAdapter, TypedPreparedBatchFailureLeavesOutputUntouched)
+{
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Exr;
+    std::array<std::byte, 4U> float_payload {};
+    const uint32_t aperture_bits = std::bit_cast<uint32_t>(2.8F);
+    float_payload[0] = std::byte { static_cast<uint8_t>(aperture_bits & 0xFFU) };
+    float_payload[1]
+        = std::byte { static_cast<uint8_t>((aperture_bits >> 8U) & 0xFFU) };
+    float_payload[2]
+        = std::byte { static_cast<uint8_t>((aperture_bits >> 16U) & 0xFFU) };
+    float_payload[3]
+        = std::byte { static_cast<uint8_t>((aperture_bits >> 24U) & 0xFFU) };
+    bundle.blocks.push_back(
+        make_test_exr_typed_block(4U, "aperture", "float", float_payload));
+    bundle.blocks.push_back(
+        make_test_exr_typed_block(4U, "channels", "int", float_payload));
+
+    ExrAdapterBatch batch;
+    ExrAdapterAttribute sentinel;
+    sentinel.name      = "sentinel";
+    sentinel.type_name = "string";
+    sentinel.value     = { std::byte { 'x' } };
+    batch.attributes.push_back(sentinel);
+    const ExrAdapterResult result = build_prepared_exr_attribute_batch(bundle,
+                                                                       &batch);
+    EXPECT_EQ(result.status, ExrAdapterStatus::Unsupported);
+    ASSERT_EQ(batch.attributes.size(), 1U);
+    EXPECT_EQ(batch.attributes[0].name, "sentinel");
+}
+
+TEST(ExrAdapter, TypedPreparedBatchEnforcesAttributeLimit)
+{
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Exr;
+    const std::array<std::byte, 1U> value { std::byte { 'x' } };
+    for (size_t i = 0U; i < 4097U; ++i) {
+        bundle.blocks.push_back(
+            make_test_exr_typed_block(0U, "custom", "string", value));
+    }
+
+    ExrAdapterBatch batch;
+    ExrAdapterAttribute sentinel;
+    sentinel.name      = "sentinel";
+    sentinel.type_name = "string";
+    sentinel.value     = { std::byte { 'y' } };
+    batch.attributes.push_back(sentinel);
+    const ExrAdapterResult result = build_prepared_exr_attribute_batch(bundle,
+                                                                       &batch);
+    EXPECT_EQ(result.status, ExrAdapterStatus::Unsupported);
+    EXPECT_EQ(result.message, "prepared exr attribute count exceeds limit");
+    ASSERT_EQ(batch.attributes.size(), 1U);
+    EXPECT_EQ(batch.attributes[0].name, "sentinel");
 }
 
 }  // namespace openmeta

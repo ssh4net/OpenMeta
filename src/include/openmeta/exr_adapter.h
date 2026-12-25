@@ -134,8 +134,9 @@ build_exr_attribute_batch(const MetaStore& store, ExrAdapterBatch* out,
  * \ref TransferTargetFormat::Exr, then materialize a host-facing
  * \ref ExrAdapterBatch without re-projecting from the source \ref MetaStore.
  *
- * Current EXR prepared transfer blocks serialize one logical `string`
- * attribute per block and target part `0`.
+ * Flat text uses one string per block in part zero. Typed transfer keeps
+ * the part, type and encoded metadata value. The output changes only after
+ * the whole bundle passes validation.
  */
 ExrAdapterResult
 build_prepared_exr_attribute_batch(const PreparedTransferBundle& bundle,

@@ -71,6 +71,10 @@ namespace {
             "                         XMP mode for transfer-prepared APP1 XMP\n"
             "  --portable             Alias for --format portable\n"
             "  --lossless             Alias for --format lossless\n"
+            "  --xmp-profile <compatibility|standard>\n"
+            "                         Select portable XMP property names and date handling\n"
+            "  --loss-policy <ignore|report|strict>\n"
+            "  --max-omission-details N  Limit the list of omitted keys (0..4096)\n"
             "  --xmp-include-existing Include existing decoded XMP in generated XMP\n"
             "  --xmp-existing-namespace-policy <known_portable_only|preserve_custom>\n"
             "                         Existing XMP namespace writeback policy\n"
@@ -208,6 +212,15 @@ namespace {
             "  --target-compression N Host-supplied TIFF compression value\n"
             "  --target-exif-color-space N\n"
             "                         Host-supplied EXIF ColorSpace value\n"
+            "  --exif-version <300|310>  Add an explicit ExifVersion\n"
+            "  --exif-profile <jpeg|tiff_rgb_chunky|tiff_rgb_planar|tiff_ycbcr>\n"
+            "                         Assemble and validate from supplied target facts\n"
+            "  --ycbcr-positioning <1|2>  Required for JPEG or YCbCr TIFF profiles\n"
+            "  --ycbcr-subsampling <2,1|2,2>  Required for the YCbCr TIFF profile\n"
+            "  --exr-mode <flat_text|standard|standard_with_text>\n"
+            "  --exr-part N            Select the destination part for camera attributes\n"
+            "  --exr-subject-distance-is-focus   Use subject distance as focus distance\n"
+            "  --exr-focal-length-is-pinhole     Use the pinhole focal length attribute\n"
             "  --target-exr           Target EXR metadata transfer\n"
             "  --target-bmp           Write a sidecar for an existing BMP, or edit V5 ICC with --output\n"
             "  --target-netpbm        Write a sidecar for an existing PBM, PGM, PPM or PAM\n"
@@ -395,6 +408,79 @@ namespace {
         }
         *out = static_cast<uint16_t>(v);
         return true;
+    }
+
+    enum class ProjectionArgument { Unknown, Valid, Invalid };
+
+    static ProjectionArgument
+    parse_projection_argument(std::string_view arg, const char* value,
+                              PrepareTransferRequest* request)
+    {
+        const std::string_view v = value ? value : "";
+        auto& facts              = request->exif_requirements;
+        if (arg == "--xmp-profile") {
+            if (v == "compatibility")
+                request->xmp_portable_profile
+                    = XmpPortableProfile::Compatibility;
+            else if (v == "standard")
+                request->xmp_portable_profile = XmpPortableProfile::Standard;
+            else
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--loss-policy") {
+            if (v == "ignore")
+                request->loss_policy = TransferLossPolicy::Ignore;
+            else if (v == "report")
+                request->loss_policy = TransferLossPolicy::Report;
+            else if (v == "strict")
+                request->loss_policy = TransferLossPolicy::Strict;
+            else
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--max-omission-details") {
+            if (!value || !parse_u32_arg(value, &request->max_omission_details)
+                || request->max_omission_details > 4096U)
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--exr-mode") {
+            if (v == "flat_text")
+                request->exr_mode = TransferExrMode::FlatText;
+            else if (v == "standard")
+                request->exr_mode = TransferExrMode::Standard;
+            else if (v == "standard_with_text")
+                request->exr_mode = TransferExrMode::StandardWithText;
+            else
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--exr-part") {
+            if (!value || !parse_u32_arg(value, &request->exr_target_part))
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--exif-version") {
+            if (!value || !parse_u32_arg(value, &facts.version)
+                || (facts.version != 300U && facts.version != 310U))
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--exif-profile") {
+            if (v == "jpeg")
+                facts.profile = MetadataTargetProfile::ExifJpeg;
+            else if (v == "tiff_rgb_chunky")
+                facts.profile = MetadataTargetProfile::ExifTiffRgbChunky;
+            else if (v == "tiff_rgb_planar")
+                facts.profile = MetadataTargetProfile::ExifTiffRgbPlanar;
+            else if (v == "tiff_ycbcr")
+                facts.profile = MetadataTargetProfile::ExifTiffYCbCr;
+            else
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--ycbcr-positioning") {
+            if (!value || !parse_u16_arg(value, &facts.ycbcr_positioning)
+                || (facts.ycbcr_positioning != 1U
+                    && facts.ycbcr_positioning != 2U))
+                return ProjectionArgument::Invalid;
+        } else if (arg == "--ycbcr-subsampling") {
+            if (v == "2,1")
+                facts.ycbcr_subsampling = { 2U, 1U };
+            else if (v == "2,2")
+                facts.ycbcr_subsampling = { 2U, 2U };
+            else
+                return ProjectionArgument::Invalid;
+        } else
+            return ProjectionArgument::Unknown;
+        return ProjectionArgument::Valid;
     }
 
     static bool parse_u16_list_arg(
@@ -1013,6 +1099,7 @@ namespace {
         case PrepareTransferCode::XmpPackFailed: return "xmp_pack_failed";
         case PrepareTransferCode::IccPackFailed: return "icc_pack_failed";
         case PrepareTransferCode::IptcPackFailed: return "iptc_pack_failed";
+        case PrepareTransferCode::PropertyLoss: return "property_loss";
         case PrepareTransferCode::RequestedMetadataNotSerializable:
             return "requested_metadata_not_serializable";
         }
@@ -2016,6 +2103,24 @@ main(int argc, char** argv)
         }
         if (std::strcmp(arg, "--lossless") == 0) {
             options.prepare.xmp_portable = false;
+            continue;
+        }
+        if (std::strcmp(arg, "--exr-subject-distance-is-focus") == 0) {
+            options.prepare.exr_subject_distance_is_focus = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--exr-focal-length-is-pinhole") == 0) {
+            options.prepare.exr_focal_length_is_pinhole = true;
+            continue;
+        }
+        const auto projection_arg = parse_projection_argument(
+            arg, i + 1 < argc ? argv[i + 1] : nullptr, &options.prepare);
+        if (projection_arg == ProjectionArgument::Invalid) {
+            std::fprintf(stderr, "missing or invalid value for %s\n", arg);
+            return 2;
+        }
+        if (projection_arg == ProjectionArgument::Valid) {
+            ++i;
             continue;
         }
         if (std::strcmp(arg, "--xmp-include-existing") == 0) {
@@ -4467,6 +4572,23 @@ main(int argc, char** argv)
             static_cast<unsigned>(prepared.bundle.blocks.size()),
             prepared.prepare.warnings, prepared.prepare.errors,
             prepared.bundle.remove_existing_iptc ? "yes" : "no");
+        const auto& report = prepared.prepare.property_report;
+        if (report.omitted) {
+            std::printf(
+                "  projection: omitted=%llu affected_entries=%u filtered=%llu retained_elsewhere=%llu truncated=%s\n",
+                static_cast<unsigned long long>(report.omitted),
+                report.affected_entries,
+                static_cast<unsigned long long>(report.filtered),
+                static_cast<unsigned long long>(report.retained_elsewhere),
+                report.truncated ? "yes" : "no");
+            for (const auto& item : report.details)
+                std::printf(
+                    "  omission: route=%s reason=%s entry=%u retained_elsewhere=%s key=%s\n",
+                    transfer_property_route_name(item.route),
+                    transfer_omission_reason_name(item.reason),
+                    item.source_entry, item.retained_elsewhere ? "yes" : "no",
+                    item.key.c_str());
+        }
         if (!prepared.prepare.message.empty()) {
             std::printf("  prepare_message=%s\n",
                         prepared.prepare.message.c_str());
@@ -5738,10 +5860,10 @@ main(int argc, char** argv)
             for (size_t ai = 0; ai < exec.exr_attribute_summary.size(); ++ai) {
                 const EmittedExrAttributeSummary& one
                     = exec.exr_attribute_summary[ai];
-                std::printf("  exr_attribute %s type=%s count=%u bytes=%llu\n",
-                            one.name.c_str(), one.type_name.c_str(),
-                            one.count,
-                            static_cast<unsigned long long>(one.bytes));
+                std::printf(
+                    "  exr_attribute %s type=%s count=%u bytes=%llu part=%u\n",
+                    one.name.c_str(), one.type_name.c_str(), one.count,
+                    static_cast<unsigned long long>(one.bytes), one.part_index);
             }
             continue;
         }

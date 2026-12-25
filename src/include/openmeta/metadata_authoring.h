@@ -21,7 +21,7 @@ OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
 /// Stable generic typed authoring contract version.
-inline constexpr uint32_t kMetadataAuthoringContractVersion = 3U;
+inline constexpr uint32_t kMetadataAuthoringContractVersion = 4U;
 inline constexpr uint32_t kInvalidMetadataAuthoringEntry    = 0xffffffffU;
 
 /// Handling of repeated explicit keys during generic store construction.
@@ -88,8 +88,10 @@ struct MetadataAuthoringResult final {
  * \brief Build a finalized detached store from borrowed typed entries.
  *
  * Authorable key families are EXIF/TIFF tags, XMP properties, IPTC-IIM
- * datasets, and ICC header fields/tags. ICC entry shapes are checked here;
- * complete profile requirements are checked by serialize_icc_profile().
+ * datasets, ICC header fields/tags and per-part EXR metadata attributes.
+ * EXR metadata accepts UTF-8 or ASCII text, I32, F32, F64 and SRational.
+ * The host EXR writer owns structural attributes. ICC entry shapes are
+ * checked here. serialize_icc_profile() checks the complete profile.
  * Unknown/private EXIF tags and custom XMP namespace URIs are
  * accepted without registry changes. All borrowed keys and values are copied.
  * The output store is replaced only after the complete request passes resource,

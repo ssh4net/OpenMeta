@@ -5,11 +5,13 @@
 #include "openmeta/meta_edit.h"
 #include "openmeta/metadata_editing.h"
 
+#include "exr_attribute_rules_internal.h"
 #include "icc_serialize_internal.h"
 #include "metadata_validation_options_internal.h"
 #include "xmp_structure_internal.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <span>
@@ -74,9 +76,100 @@ namespace {
                || detail::xmp_container_view_shape_is_valid(entry);
     }
 
+    // Store the canonical EXR wire code even when the caller supplies no
+    // hint. This lets a native edit take the same reverse path as a decoded
+    // attribute. EXR wire counts are byte lengths, including for scalars.
+    struct ExrWire final {
+        std::string_view type;
+        uint16_t code  = 0U;
+        uint32_t bytes = 0U;
+    };
+
+    static ExrWire exr_wire(const MetaValueView& value) noexcept
+    {
+        if (value.kind == MetaValueKind::Text)
+            return { "string", 20U, value.count };
+        if (value.kind != MetaValueKind::Scalar)
+            return {};
+        switch (value.elem_type) {
+        case MetaElementType::F32: return { "float", 9U, 4U };
+        case MetaElementType::F64: return { "double", 7U, 8U };
+        case MetaElementType::I32: return { "int", 11U, 4U };
+        case MetaElementType::SRational: return { "rational", 19U, 8U };
+        default: return {};
+        }
+    }
+
+    static bool
+    exr_authoring_value_valid(const MetadataAuthoringEntry& item) noexcept
+    {
+        if (item.key.kind != MetaKeyKind::ExrAttribute)
+            return true;
+        const auto& value = item.value;
+        const auto wire   = exr_wire(value);
+        if (!wire.code)
+            return false;
+        if (item.wire_type.family == WireFamily::None) {
+            if (item.wire_type.code || item.wire_count)
+                return false;
+        } else if (item.wire_type.family != WireFamily::Other
+                   || item.wire_type.code != wire.code
+                   || (item.wire_count && item.wire_count != wire.bytes))
+            return false;
+        const auto name = item.key.data.exr_attribute.name;
+        if (value.kind == MetaValueKind::Text) {
+            if (value.text_encoding != TextEncoding::Utf8
+                && value.text_encoding != TextEncoding::Ascii)
+                return false;
+            if (value.text_encoding == TextEncoding::Ascii
+                && std::any_of(value.payload.begin(), value.payload.end(),
+                               [](std::byte b) noexcept {
+                                   return b > std::byte { 0x7F };
+                               }))
+                return false;
+            return detail::exr_metadata_payload_allowed(name, wire.type,
+                                                        value.payload, false);
+        }
+        uint64_t bits = 0U;
+        switch (value.elem_type) {
+        case MetaElementType::F32: bits = value.scalar.f32_bits; break;
+        case MetaElementType::F64: bits = value.scalar.f64_bits; break;
+        case MetaElementType::I32:
+            if (value.scalar.i64 < INT32_MIN || value.scalar.i64 > INT32_MAX)
+                return false;
+            bits = static_cast<uint32_t>(value.scalar.i64);
+            break;
+        case MetaElementType::SRational:
+            if (value.scalar.sr.denom <= 0)
+                return false;
+            bits = static_cast<uint32_t>(value.scalar.sr.numer)
+                   | (static_cast<uint64_t>(value.scalar.sr.denom) << 32U);
+            break;
+        default: return false;
+        }
+        std::array<std::byte, 8> buffer {};
+        for (size_t i = 0U; i < wire.bytes; ++i)
+            buffer[i] = static_cast<std::byte>((bits >> (8U * i)) & 0xffU);
+        return detail::exr_metadata_payload_allowed(
+            name, wire.type, std::span(buffer).first(wire.bytes), false);
+    }
+
+    static MetadataAuthoringEntry
+    canonical_entry(MetadataAuthoringEntry entry) noexcept
+    {
+        if (entry.key.kind == MetaKeyKind::ExrAttribute) {
+            const ExrWire wire = exr_wire(entry.value);
+            entry.wire_type    = { WireFamily::Other, wire.code };
+            entry.wire_count   = wire.bytes;
+        }
+        return entry;
+    }
+
     static uint64_t key_bytes(const MetaKeyView& key) noexcept
     {
         switch (key.kind) {
+        case MetaKeyKind::ExrAttribute:
+            return key.data.exr_attribute.name.size();
         case MetaKeyKind::ExifTag: return key.data.exif_tag.ifd.size();
         case MetaKeyKind::XmpProperty:
             return static_cast<uint64_t>(key.data.xmp_property.schema_ns.size())
@@ -92,6 +185,10 @@ namespace {
                              uint32_t max_key_bytes) noexcept
     {
         switch (key.kind) {
+        case MetaKeyKind::ExrAttribute:
+            return key.data.exr_attribute.name.size() <= max_key_bytes
+                   && detail::exr_metadata_name_allowed(
+                       key.data.exr_attribute.name);
         case MetaKeyKind::ExifTag:
             return !key.data.exif_tag.ifd.empty()
                    && key.data.exif_tag.ifd.size() <= max_key_bytes;
@@ -114,6 +211,10 @@ namespace {
                             ByteArena* arena) noexcept
     {
         switch (source.kind) {
+        case MetaKeyKind::ExrAttribute:
+            return make_exr_attribute_key(*arena,
+                                          source.data.exr_attribute.part_index,
+                                          source.data.exr_attribute.name);
         case MetaKeyKind::ExifTag:
             return make_exif_tag_key(*arena, source.data.exif_tag.ifd,
                                      source.data.exif_tag.tag);
@@ -203,6 +304,7 @@ create_metadata_store(std::span<const MetadataAuthoringEntry> entries,
     for (size_t i = 0U; i < entries.size(); ++i) {
         const MetadataAuthoringEntry& item = entries[i];
         if (item.key.kind != MetaKeyKind::ExifTag
+            && item.key.kind != MetaKeyKind::ExrAttribute
             && item.key.kind != MetaKeyKind::XmpProperty
             && item.key.kind != MetaKeyKind::IptcDataset
             && item.key.kind != MetaKeyKind::IccHeaderField
@@ -217,6 +319,7 @@ create_metadata_store(std::span<const MetadataAuthoringEntry> entries,
         if (!value_view_is_valid(item.value)
             || !xmp_container_view_is_valid(item)
             || item.value.payload.size() > options.max_value_bytes
+            || !exr_authoring_value_valid(item)
             || ((item.key.kind == MetaKeyKind::IccHeaderField
                  || item.key.kind == MetaKeyKind::IccTag)
                 && !detail::icc_authoring_value_valid(item.key, item.value))) {
@@ -245,7 +348,7 @@ create_metadata_store(std::span<const MetadataAuthoringEntry> entries,
     }
 
     for (size_t i = 0U; i < entries.size(); ++i) {
-        const MetadataAuthoringEntry& item = entries[i];
+        const MetadataAuthoringEntry item = canonical_entry(entries[i]);
         Entry entry;
         entry.key = copy_key(item.key, &candidate.arena());
         if (!copy_value(item.value, &candidate.arena(), &entry.value)
@@ -413,6 +516,7 @@ edit_metadata_typed(const MetaStore& base,
             return typed_edit_error(Status::InvalidOperation, i);
         const MetadataAuthoringEntry& entry = operation.entry;
         if (entry.key.kind != MetaKeyKind::ExifTag
+            && entry.key.kind != MetaKeyKind::ExrAttribute
             && entry.key.kind != MetaKeyKind::XmpProperty
             && entry.key.kind != MetaKeyKind::IptcDataset
             && entry.key.kind != MetaKeyKind::IccHeaderField
@@ -425,6 +529,7 @@ edit_metadata_typed(const MetaStore& base,
             if (!value_view_is_valid(entry.value)
                 || !xmp_container_view_is_valid(entry)
                 || entry.value.payload.size() > options.max_value_bytes
+                || !exr_authoring_value_valid(entry)
                 || ((entry.key.kind == MetaKeyKind::IccHeaderField
                      || entry.key.kind == MetaKeyKind::IccTag)
                     && !detail::icc_authoring_value_valid(entry.key,
@@ -563,6 +668,7 @@ edit_metadata_typed(const MetaStore& base,
             }
             continue;
         }
+        const auto authored_entry = canonical_entry(operation.entry);
         const uint64_t bytes = operation.entry.value.payload.size()
                                + (adding ? key_bytes(operation.entry.key) : 0U);
         if (bytes > options.max_arena_bytes - output_bytes)
@@ -580,8 +686,8 @@ edit_metadata_typed(const MetaStore& base,
             entry.value                 = value;
             entry.origin.order_in_block = static_cast<uint32_t>(
                 last_writer.size());
-            entry.origin.wire_type  = operation.entry.wire_type;
-            entry.origin.wire_count = operation.entry.wire_count;
+            entry.origin.wire_type  = authored_entry.wire_type;
+            entry.origin.wire_count = authored_entry.wire_count;
             entry.flags             = EntryFlags::Dirty;
             edit.add_entry(entry);
             state.active.push_back(static_cast<EntryId>(last_writer.size()));
@@ -589,8 +695,8 @@ edit_metadata_typed(const MetaStore& base,
             ++result.entries_added;
         } else {
             const EntryId id = state.active[occurrence];
-            edit.set_value(id, value, operation.entry.wire_type,
-                           operation.entry.wire_count);
+            edit.set_value(id, value, authored_entry.wire_type,
+                           authored_entry.wire_count);
             last_writer[id] = i;
             ++result.entries_updated;
         }

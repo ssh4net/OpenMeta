@@ -193,12 +193,44 @@ native_icc_authoring_contract_matches()
         if (profile[i] != std::byte { 0 })
             return false;
     return openmeta::kIccProfileSerializeContractVersion == 1U
-           && openmeta::kMetadataTypedEditingContractVersion == 3U
+           && openmeta::kMetadataTypedEditingContractVersion == 4U
            && profile[80U] == std::byte { 'T' }
            && profile[81U] == std::byte { 'E' }
            && profile[82U] == std::byte { 'S' }
            && profile[83U] == std::byte { 'T' };
 }
+
+static bool
+projection_contract_matches()
+{
+    using namespace openmeta;
+    const auto key = make_exr_attribute_key_view(2U, "aperture");
+    if (key.kind != MetaKeyKind::ExrAttribute
+        || key.data.exr_attribute.part_index != 2U
+        || key.data.exr_attribute.name != "aperture"
+        || std::string_view(
+               transfer_property_route_name(TransferPropertyRoute::Exr))
+               != "exr"
+        || std::string_view(
+               transfer_omission_reason_name(TransferOmissionReason::Conflict))
+               != "conflict")
+        return false;
+    const std::array entries { MetadataAuthoringEntry {
+        key, make_value_view_f32_bits(0x40800000U) } };
+    MetaStore store;
+    if (!create_metadata_store(entries, &store).ok())
+        return false;
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Exr;
+    request.exr_mode      = TransferExrMode::Standard;
+    request.loss_policy   = TransferLossPolicy::Strict;
+    PreparedTransferBundle bundle;
+    const auto result = prepare_metadata_for_target(store, request, &bundle);
+    return result.status == TransferStatus::Ok
+           && result.property_report.omitted == 0U && bundle.blocks.size() == 1U
+           && bundle.blocks[0].route == "exr:attribute-typed";
+}
+
 
 static bool
 native_iptc_patch_contract_matches()
@@ -1041,7 +1073,7 @@ main()
     const openmeta::ExifTiffSerializeResult serialized
         = openmeta::serialize_exif_tiff(authored, exif);
     const bool authoring_contract_matches
-        = openmeta::kMetadataAuthoringContractVersion == 3U
+        = openmeta::kMetadataAuthoringContractVersion == 4U
           && openmeta::kMetadataValidationContractVersion == 2U
           && openmeta::kExifTiffSerializeContractVersion == 1U && authoring.ok()
           && validation.ok()
@@ -1135,6 +1167,7 @@ main()
                    || !primary_icc_removal_contract_matches()
                    || !native_icc_authoring_contract_matches()
                    || !canonical_patch_contract_matches
+                   || !projection_contract_matches()
                    || !native_iptc_patch_contract_matches()
                    || !tiff_deletion_matches || handoff.valid()
                    || instance.valid()

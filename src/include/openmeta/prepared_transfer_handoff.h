@@ -112,7 +112,7 @@ prepared_transfer_handoff_patch_code_message(
  * \brief One borrowed typed operation from a prepared handoff.
  *
  * `payload` is the prepared carrier payload for all non-EXR operations. For
- * `ExrAttribute`, use `exr_name`, `exr_type_name`, and `exr_value`; `payload`
+ * `ExrAttribute`, use `exr_part_index`, `exr_name`, `exr_type_name`, and `exr_value`; `payload`
  * remains available only for diagnostics. Views borrow either handoff or
  * instance storage. They remain valid until that owner is reset, moved from,
  * destroyed, or prepared again; mutable-instance payload contents may change
@@ -126,6 +126,7 @@ struct PreparedTransferHandoffOperationView final {
     std::string_view exr_type_name;
     std::span<const std::byte> exr_value;
     bool exr_is_opaque = false;
+    uint32_t exr_part_index = 0U;
 };
 
 /// Allocation-free replay callback invoked once per prepared operation.
