@@ -268,13 +268,23 @@ the image data range.
 
 TIFF-family editing supports classic TIFF and BigTIFF.
 
-With `PlanTiffEditOptions::require_updates = false`, an empty semantic update
-produces a byte-identical no-op after bounded TIFF layout and directory
-validation. Vector, stream and package paths retain the original source bytes
-without a new root pointer or metadata tail. The default still requires an
-update. A preservation-only merge flag does not count as an update. Malformed
-inspected directory counts are rejected before multiplication or allocation;
-this is not full-file TIFF or camera RAW conformance validation.
+The default planner accepts a prepared empty source and preserves the
+validated target. A manually constructed bundle without a TIFF update still
+requires `PlanTiffEditOptions::require_updates = false`. A merge flag alone
+does not request a tag change.
+
+Reapplying an identical edit to OpenMeta output preserves the source bytes
+when the selected directories, tag types, counts and payloads already match
+the final merge. The plan keeps its requested tag counts. Apply emits zero
+updates and the package uses one source range. Removing an absent field
+also avoids growth when the final directories match. A real change can
+append new directories and values. This operation does not compact a file
+or guarantee erasure of previous metadata.
+
+The planner validates the bounded layout and inspected directories. Pixel
+decoding and full TIFF or camera RAW conformance checks remain with the host.
+Keep the bundle and input unchanged between planning and application.
+See [the transfer editing guide](sphinx/transfer_editing.rst).
 
 Managed updates include:
 - root IFD metadata tags such as XMP tag 700, IPTC tag 33723, and ICC tag
@@ -320,8 +330,9 @@ mode for a compatible RAW metadata transfer. When the target has CFA or
 LinearRaw storage, the target owns the RAW and preview IFDs, native camera identity and
 MakerNote, and the RAW calibration, profile and digest fields. OpenMeta
 keeps the backing pixel data and directory relationships while applying
-portable metadata. The compatible profile retains the existing explicit
-ICC carrier controls.
+portable metadata. Native lens make and model retain their original values
+or absence. A portable XMP lens value can differ from native EXIF. The
+compatible profile retains the existing explicit ICC carrier controls.
 
 When a host supplies native raster facts, OpenMeta locates a unique primary
 RAW IFD through the main TIFF chain and SubIFDs. The IFD must agree with the

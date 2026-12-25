@@ -167,12 +167,11 @@ to its defined little-endian output.
 
 The builder accepts safe scalar and indexed custom properties now. Emit them
 with `dump_xmp_portable()` using `include_existing_xmp = true` and
-`XmpExistingNamespacePolicy::PreserveCustom`. The namespace URI is
-authoritative; generated prefixes such as `omns1` are deterministic
-presentation names.
-
-Full RDF structures, arbitrary nested arrays, qualifiers, and caller-selected
-prefix spelling are not part of this v1 authoring contract.
+`XmpExistingNamespacePolicy::PreserveCustom`. The namespace URI identifies the property.
+Portable output uses deterministic prefixes such as `omns1` by default.
+Set `XmpPortableOptions::preferred_prefixes` to choose a custom prefix
+for one write. See [the transfer editing guide](sphinx/transfer_editing.rst).
+The builder still limits the supported RDF structures and qualifiers.
 
 ## Image Authority
 

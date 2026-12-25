@@ -219,9 +219,12 @@ In practice:
 - Generated portable XMP also has an explicit conflict policy for existing
   decoded XMP versus generated EXIF/IPTC mappings:
   current behavior, `existing_wins`, or `generated_wins`.
-- Generated portable XMP now also has an explicit existing-namespace policy:
-  keep only OpenMeta's known portable namespaces, or preserve safe custom
-  existing namespaces with deterministic generated prefixes.
+- [Editing existing images](docs/sphinx/transfer_editing.rst) covers empty
+  transfers, byte-identical repeat edits for TIFF and DNG, and authoring
+  lens, distance, source and timestamp fields in C++ and Python.
+- Portable XMP can keep only known namespaces or preserve safe custom
+  namespaces. Custom properties use deterministic generated prefixes by
+  default. Supply a URI-to-prefix map to choose names for one write.
 - Transfer preparation can also fold an existing sibling `.xmp` sidecar from
   the destination path into generated portable XMP when that bounded mode is
   requested, with explicit `sidecar_wins` or `source_wins` precedence against

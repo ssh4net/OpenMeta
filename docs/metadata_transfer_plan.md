@@ -4,6 +4,13 @@ The [still-image transfer pair specification](design/metadata_transfer_pair_spec
 defines source and destination profiles, output metadata checks, and
 implementation coverage estimates.
 
+## Editing existing outputs
+
+[The editing guide](sphinx/transfer_editing.rst) covers empty transfers,
+repeated TIFF and DNG edits, preferred custom XMP prefixes and logical
+lens, subject, source and timestamp fields. The changes use development
+ABI 4 and require a rebuild of C++ callers.
+
 ## Portable BMP and Netpbm transfer (0.8.43)
 
 The existing raster supplies the facts for a BMP, PBM, PGM, PPM or PAM

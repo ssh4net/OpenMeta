@@ -10,6 +10,20 @@ Package selection does not guarantee unchanged experimental APIs or binary
 compatibility. ABI label 4 alone does not establish compatibility with older
 binaries.
 
+## Logical editing and portable XMP
+
+Creation and logical editing advance to contract 3. Existing enum values
+keep their numbers. Add the four new cases to exhaustive switches. Check
+legacy date strings before passing them to a logical operation. Invalid
+calendar dates, offsets or fractions now fail the whole request.
+
+An empty source no longer seeds an embedded portable packet by default.
+Set `emit_empty_xmp` when that packet is intentional. Repeated matching
+TIFF edits can now return zero emitted updates and the original size. The
+new prefix preferences and empty-source flag change public C++ layouts.
+Rebuild clients and Python extensions against matching binaries. See
+[the transfer editing guide](sphinx/transfer_editing.rst).
+
 ## Descriptive transfer sync and HEIF/AVIF ICC removal (0.8.35)
 
 C++ file and snapshot transfer options can request

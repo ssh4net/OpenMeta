@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Preserve existing image bytes for empty transfers. Set `emit_empty_xmp`
+  to request an empty embedded packet. Repeat matching TIFF and DNG edits
+  without appending duplicate metadata.
+- Choose custom namespace prefixes per portable XMP write in C++, Python
+  and `metatransfer`. Reject conflicting or reserved names before output.
+- Add LensMake, LensModel, SubjectDistance and DigitalSourceType to logical
+  creation and editing contract 3. Check logical dates, fractional seconds
+  and UTC offsets before applying a request. Rebuild clients with matching
+  headers and binaries within development ABI 4.
+
 - Prepare typed, per-part EXR camera attributes and author native EXR keys
   in C++ and Python. Keep the host in control of EXR file writing.
 - Add an opt-in standard portable XMP profile for camera properties,

@@ -48,7 +48,13 @@ portable-XMP entries in a finalized ``MetaStore`` without requiring namespace
 paths or entry IDs.
 
 The API is experimental and versioned by
-``kMetadataEditingContractVersion == 2``.
+``kMetadataEditingContractVersion == 3``.
+
+Set and remove now accept ``LensMake``, ``LensModel``, ``SubjectDistance``
+and ``DigitalSourceType``. Lens edits recognize both canonical ``exifEX``
+and historical ``exif`` keys. One existing key keeps its namespace. An
+ambiguous selection fails unless removal explicitly selects all occurrences.
+Logical timestamps use the same validation as creation. See :doc:`transfer_editing`.
 
 In 0.6.0, dirty native tombstones for IFD0 ImageDescription, Artist and Copyright
 can reach TIFF/BigTIFF edit writers through the prepared bundle's explicit
@@ -167,7 +173,7 @@ latitude and longitude updates to encoded images.
 Current scope
 -------------
 
-This contract covers the 32 logical fields documented by Creation. It does
+This contract covers the 36 logical fields documented by Creation. It does
 not yet provide high-level arbitrary wire/custom keys, non-default language
 selection, structural block editing, full cross-family synchronization, or
 direct in-place file patching. Supported edited creation dates can be projected

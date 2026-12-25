@@ -1,6 +1,14 @@
 API Stability
 =============
 
+Logical authoring and transfer edits
+------------------------------------
+
+Logical creation and editing use contract 3. Exact typed keys stay at
+contract 4. The transfer and portable XMP options own new fields. Rebuild
+all clients with matching headers and binaries for development ABI 4.
+See :doc:`transfer_editing` for the validation and writeback changes.
+
 Camera transfer and native EXR keys
 -----------------------------------
 

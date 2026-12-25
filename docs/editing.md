@@ -50,7 +50,13 @@ canonical portable-XMP entries in a finalized `MetaStore` without requiring a
 host to work with namespace paths or entry IDs.
 
 The API is experimental and versioned by
-`kMetadataEditingContractVersion == 2`.
+`kMetadataEditingContractVersion == 3`.
+
+Set and remove now accept `LensMake`, `LensModel`, `SubjectDistance`
+and `DigitalSourceType`. Lens edits recognize both canonical `exifEX`
+and historical `exif` keys. One existing key keeps its namespace. An
+ambiguous selection fails unless removal explicitly selects all occurrences.
+Logical timestamps use the same validation as creation. See [the transfer editing guide](sphinx/transfer_editing.rst).
 
 ## Profile native lifecycle (0.8.12)
 
@@ -198,7 +204,7 @@ unless you supply a zero-based occurrence. See
 
 ## Current Scope
 
-The logical API edits the 32 fields listed in [creation.md](creation.md).
+The logical API edits the 36 fields listed in [creation.md](creation.md).
 The exact-key API covers EXIF, IPTC, XMP, ICC and native EXR metadata.
 Structural block editing, a full EXIF/IPTC/XMP synchronization engine and direct
 in-place file patching remain separate concerns. Supported edited creation dates can

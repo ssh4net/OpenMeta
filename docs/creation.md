@@ -15,7 +15,7 @@ XMP namespace paths. OpenMeta validates the complete request and returns one
 finalized `MetaStore` containing canonical portable-XMP entries.
 
 The API is experimental and versioned by
-`kMetadataCreationContractVersion == 2`.
+`kMetadataCreationContractVersion == 3`.
 
 ## C++ Example
 
@@ -64,14 +64,14 @@ creates an empty finalized store.
 | `RightsUsageTerms` | Text | `xmpRights:UsageTerms[x-default]` | Singleton language alternative |
 | `Credit` | Text | `photoshop:Credit` | Singleton |
 | `Source` | Text | `photoshop:Source` | Singleton |
-| `CreateDate` | Text | `xmp:CreateDate` | Caller supplies the XMP date lexical value |
-| `ModifyDate` | Text | `xmp:ModifyDate` | Caller supplies the XMP date lexical value |
+| `CreateDate` | Text | `xmp:CreateDate` | Validated partial date or full timestamp |
+| `ModifyDate` | Text | `xmp:ModifyDate` | Validated partial date or full timestamp |
 | `Rating` | Signed integer | `xmp:Rating` | `-1..5` |
 | `Label` | Text | `xmp:Label` | Singleton |
 | `CameraMake` | Text | `tiff:Make` | Singleton |
 | `CameraModel` | Text | `tiff:Model` | Singleton |
 | `Software` | Text | `xmp:CreatorTool` | Singleton |
-| `DateTimeOriginal` | Text | `exif:DateTimeOriginal` | Caller supplies the XMP date lexical value |
+| `DateTimeOriginal` | Text | `exif:DateTimeOriginal` | Validated partial date or full timestamp |
 | `Orientation` | Unsigned integer | `tiff:Orientation` | EXIF orientation index `1..8` |
 | `PixelWidth` | Unsigned integer | `exif:ExifImageWidth` | Must be nonzero |
 | `PixelHeight` | Unsigned integer | `exif:ExifImageHeight` | Must be nonzero |
@@ -87,6 +87,13 @@ creates an empty finalized store.
 | `GpsHorizontalError` | Unsigned rational or exact text | `exif:GPSHPositioningError` | Metres |
 | `GpsMapDatum` | Text | `exif:GPSMapDatum` | Printable ASCII |
 | `FocalLengthIn35mmFilm` | Unsigned integer | `exif:FocalLengthIn35mmFilm` | 0 through 65535 mm. Zero means unknown |
+| `LensMake` | Text | `exifEX:LensMake` | Lens manufacturer |
+| `LensModel` | Text | `exifEX:LensModel` | Lens model |
+| `SubjectDistance` | Unsigned rational | `exif:SubjectDistance` | Positive metres. Numerators 0 and UINT32_MAX are reserved |
+| `DigitalSourceType` | Text | `Iptc4xmpExt:DigitalSourceType` | Canonical IPTC Digital Source Type URI |
+
+See [the transfer editing guide](sphinx/transfer_editing.rst) for accepted
+dates, time zones, EXIF translation and custom properties.
 
 Creators and keywords may be repeated and retain request order. Every other
 logical field is a singleton; duplicate singleton fields are rejected rather

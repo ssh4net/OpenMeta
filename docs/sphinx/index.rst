@@ -73,6 +73,7 @@ and must not be used as an asset-authenticity or trust gate.
    development
    interop_api
    transfer_projection
+   transfer_editing
    exr_metadata_contract
    testing
    security

@@ -16,7 +16,7 @@ namespace paths. OpenMeta validates the complete request and returns a
 finalized ``MetaStore`` containing canonical portable-XMP entries.
 
 The API is experimental and versioned by
-``kMetadataCreationContractVersion == 2``.
+``kMetadataCreationContractVersion == 3``.
 
 C++ example
 -----------
@@ -93,7 +93,7 @@ Current mapping
    * - ``CreateDate`` / ``ModifyDate``
      - Text
      - ``xmp:CreateDate`` / ``xmp:ModifyDate``
-     - Caller supplies XMP date syntax
+     - Validated partial date or full timestamp
    * - ``Rating``
      - Signed integer
      - ``xmp:Rating``
@@ -113,7 +113,7 @@ Current mapping
    * - ``DateTimeOriginal``
      - Text
      - ``exif:DateTimeOriginal``
-     - Caller supplies XMP date syntax
+     - Validated partial date or full timestamp
    * - ``Orientation``
      - Unsigned integer
      - ``tiff:Orientation``
@@ -158,6 +158,21 @@ Current mapping
      - Unsigned integer
      - ``exif:FocalLengthIn35mmFilm``
      - Zero means unknown. Portable output retains the older Format alias.
+   * - ``LensMake`` / ``LensModel``
+     - Text
+     - ``exifEX:LensMake`` / ``exifEX:LensModel``
+     - Lens manufacturer and model
+   * - ``SubjectDistance``
+     - Unsigned rational
+     - ``exif:SubjectDistance``
+     - Positive metres. Numerators 0 and UINT32_MAX are reserved
+   * - ``DigitalSourceType``
+     - Text
+     - ``Iptc4xmpExt:DigitalSourceType``
+     - Canonical IPTC Digital Source Type URI
+
+See :doc:`transfer_editing` for dates, time zones, EXIF translation and
+custom properties.
 
 Altitude and direction each create two entries for one logical field. Use
 ``make_metadata_creation_angle`` with signed decimal degrees or

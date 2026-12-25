@@ -93,8 +93,9 @@ singletons, XMP URI/path syntax, resource limits, and optional image/CFA/color
 relationships. Unknown/private EXIF tags remain allowed by default.
 
 Custom XMP currently covers safe scalar and indexed properties. Emit them with
-``dump_xmp_portable()`` and ``PreserveCustom``. Full arbitrary RDF structures
-and caller-selected prefix spelling remain outside v1.
+``dump_xmp_portable()`` and ``PreserveCustom``. The namespace URI identifies
+the property. Portable output accepts per-call prefix preferences for
+custom namespaces. See :doc:`transfer_editing` for limits and examples.
 
 Structural validity does not prove image correctness. The host remains
 authoritative for dimensions, channel layout, CFA, levels, color transforms,
