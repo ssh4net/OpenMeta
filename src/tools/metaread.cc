@@ -46,6 +46,7 @@ namespace {
         case ScanStatus::OutputTruncated: return "output_truncated";
         case ScanStatus::Unsupported: return "unsupported";
         case ScanStatus::Malformed: return "malformed";
+        case ScanStatus::LimitExceeded: return "limit_exceeded";
         }
         return "unknown";
     }

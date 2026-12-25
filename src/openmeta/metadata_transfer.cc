@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "atomic_file_internal.h"
 #include "bmff_fields_decode_internal.h"
 #include "bmff_raster_codec_internal.h"
 #include "bmp_edit_internal.h"
@@ -7,6 +8,7 @@
 #include "crt_file_compat.h"
 #include "exr_capture_transfer_internal.h"
 #include "gps_edit_internal.h"
+#include "jumbf_description_internal.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
@@ -15,6 +17,8 @@
 #include "psd_edit_internal.h"
 
 #include "openmeta/metadata_transfer.h"
+
+#include "decode_budget_internal.h"
 
 #include "openmeta/meta_edit.h"
 
@@ -62,7 +66,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <bit>
 #include <bitset>
 #include <cctype>
@@ -77,19 +80,6 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
-
-#if defined(_WIN32)
-#    define WIN32_LEAN_AND_MEAN
-#    include <io.h>
-#    include <process.h>
-#    include <windows.h>
-#else
-#    include <cerrno>
-#    include <fcntl.h>
-#    include <sys/stat.h>
-#    include <sys/types.h>
-#    include <unistd.h>
-#endif
 
 #include "file_identity_internal.h"
 
@@ -1001,7 +991,8 @@ namespace {
 
     static bool jxl_source_box_matches_rewrite_policy(
         std::span<const std::byte> bytes, const TransferBmffBox& box,
-        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata) noexcept;
+        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata,
+        detail::DecodeBudget& budget) noexcept;
 
     static bool marker_from_jpeg_route(std::string_view route,
                                        uint8_t* out_marker) noexcept
@@ -1483,7 +1474,8 @@ namespace {
                                                     input, blocks);
         }
         if (result.status != ScanStatus::Ok) {
-            scan->status = result.status == ScanStatus::OutputTruncated
+            scan->status = (result.status == ScanStatus::OutputTruncated
+                            || result.status == ScanStatus::LimitExceeded)
                                ? TransferStatus::LimitExceeded
                                : TransferStatus::Malformed;
             scan->message
@@ -3141,216 +3133,6 @@ namespace {
         return true;
     }
 
-    enum class AtomicWriteStatus : uint8_t {
-        Ok,
-        Exists,
-        UnsafeTarget,
-        IoError,
-    };
-
-    static std::string make_atomic_temp_path(const std::string& path,
-                                             uint64_t nonce)
-    {
-        std::string temp = path;
-        temp.append(".openmeta-tmp-");
-#if defined(_WIN32)
-        temp.append(std::to_string(static_cast<unsigned long>(_getpid())));
-#else
-        temp.append(std::to_string(static_cast<unsigned long>(::getpid())));
-#endif
-        temp.push_back('-');
-        temp.append(std::to_string(static_cast<unsigned long long>(nonce)));
-        return temp;
-    }
-
-    static AtomicWriteStatus
-    atomic_write_file_bytes(const std::string& path,
-                            std::span<const std::byte> bytes,
-                            bool overwrite) noexcept
-    {
-        if (path.empty()) {
-            return AtomicWriteStatus::IoError;
-        }
-
-        static std::atomic<uint64_t> next_nonce { 1U };
-        std::string temp_path;
-
-#if defined(_WIN32)
-        HANDLE temp = INVALID_HANDLE_VALUE;
-        for (uint32_t attempt = 0; attempt < 128U; ++attempt) {
-            temp_path = make_atomic_temp_path(
-                path, next_nonce.fetch_add(1U, std::memory_order_relaxed));
-            temp = CreateFileA(temp_path.c_str(), GENERIC_WRITE, 0, nullptr,
-                               CREATE_NEW,
-                               FILE_ATTRIBUTE_TEMPORARY
-                                   | FILE_FLAG_OPEN_REPARSE_POINT,
-                               nullptr);
-            if (temp != INVALID_HANDLE_VALUE) {
-                break;
-            }
-            if (GetLastError() != ERROR_FILE_EXISTS
-                && GetLastError() != ERROR_ALREADY_EXISTS) {
-                return AtomicWriteStatus::IoError;
-            }
-        }
-        if (temp == INVALID_HANDLE_VALUE) {
-            return AtomicWriteStatus::IoError;
-        }
-
-        bool ok       = true;
-        size_t offset = 0;
-        while (offset < bytes.size()) {
-            const size_t remaining = bytes.size() - offset;
-            const DWORD chunk      = static_cast<DWORD>(
-                remaining > static_cast<size_t>(UINT32_MAX) ? UINT32_MAX
-                                                            : remaining);
-            DWORD written = 0;
-            if (!WriteFile(temp, bytes.data() + offset, chunk, &written, nullptr)
-                || written != chunk) {
-                ok = false;
-                break;
-            }
-            offset += written;
-        }
-        if (ok && !FlushFileBuffers(temp)) {
-            ok = false;
-        }
-        CloseHandle(temp);
-        if (!ok) {
-            DeleteFileA(temp_path.c_str());
-            return AtomicWriteStatus::IoError;
-        }
-
-        const DWORD attrs = GetFileAttributesA(path.c_str());
-        if (attrs != INVALID_FILE_ATTRIBUTES) {
-            if (!overwrite) {
-                DeleteFileA(temp_path.c_str());
-                return AtomicWriteStatus::Exists;
-            }
-            if ((attrs
-                 & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
-                != 0U) {
-                DeleteFileA(temp_path.c_str());
-                return AtomicWriteStatus::UnsafeTarget;
-            }
-        }
-
-        const DWORD flags = MOVEFILE_WRITE_THROUGH
-                            | (overwrite ? MOVEFILE_REPLACE_EXISTING : 0U);
-        if (!MoveFileExA(temp_path.c_str(), path.c_str(), flags)) {
-            const DWORD error = GetLastError();
-            DeleteFileA(temp_path.c_str());
-            if (!overwrite
-                && (error == ERROR_FILE_EXISTS
-                    || error == ERROR_ALREADY_EXISTS)) {
-                return AtomicWriteStatus::Exists;
-            }
-            return AtomicWriteStatus::IoError;
-        }
-#else
-        int fd = -1;
-        for (uint32_t attempt = 0; attempt < 128U; ++attempt) {
-            temp_path = make_atomic_temp_path(
-                path, next_nonce.fetch_add(1U, std::memory_order_relaxed));
-            fd = ::open(temp_path.c_str(),
-                        O_WRONLY | O_CREAT | O_EXCL
-#    if defined(O_CLOEXEC)
-                            | O_CLOEXEC
-#    endif
-#    if defined(O_NOFOLLOW)
-                            | O_NOFOLLOW
-#    endif
-                        ,
-                        0666);
-            if (fd >= 0) {
-                break;
-            }
-            if (errno != EEXIST) {
-                return AtomicWriteStatus::IoError;
-            }
-        }
-        if (fd < 0) {
-            return AtomicWriteStatus::IoError;
-        }
-
-        struct stat opened {};
-        bool ok = ::fstat(fd, &opened) == 0 && S_ISREG(opened.st_mode)
-                  && opened.st_nlink == 1;
-        size_t offset = 0;
-        while (ok && offset < bytes.size()) {
-            const size_t remaining = bytes.size() - offset;
-            const size_t chunk     = remaining > static_cast<size_t>(
-                                     std::numeric_limits<ssize_t>::max())
-                                         ? static_cast<size_t>(
-                                           std::numeric_limits<ssize_t>::max())
-                                         : remaining;
-            const ssize_t written  = ::write(fd, bytes.data() + offset, chunk);
-            if (written <= 0) {
-                if (written < 0 && errno == EINTR) {
-                    continue;
-                }
-                ok = false;
-                break;
-            }
-            offset += static_cast<size_t>(written);
-        }
-        if (ok && ::fsync(fd) != 0) {
-            ok = false;
-        }
-
-        struct stat named {};
-        if (ok
-            && (::lstat(temp_path.c_str(), &named) != 0
-                || named.st_dev != opened.st_dev
-                || named.st_ino != opened.st_ino || !S_ISREG(named.st_mode))) {
-            ok = false;
-        }
-        if (!ok) {
-            ::close(fd);
-            ::unlink(temp_path.c_str());
-            return AtomicWriteStatus::IoError;
-        }
-
-        struct stat target {};
-        if (::lstat(path.c_str(), &target) == 0) {
-            if (!overwrite) {
-                ::close(fd);
-                ::unlink(temp_path.c_str());
-                return AtomicWriteStatus::Exists;
-            }
-            if (!S_ISREG(target.st_mode)) {
-                ::close(fd);
-                ::unlink(temp_path.c_str());
-                return AtomicWriteStatus::UnsafeTarget;
-            }
-        } else if (errno != ENOENT) {
-            ::close(fd);
-            ::unlink(temp_path.c_str());
-            return AtomicWriteStatus::IoError;
-        }
-
-        int publish_result = 0;
-        if (overwrite) {
-            publish_result = ::rename(temp_path.c_str(), path.c_str());
-        } else {
-            publish_result = ::link(temp_path.c_str(), path.c_str());
-            if (publish_result == 0) {
-                (void)::unlink(temp_path.c_str());
-            }
-        }
-        const int publish_errno = errno;
-        ::close(fd);
-        if (publish_result != 0) {
-            ::unlink(temp_path.c_str());
-            if (!overwrite && publish_errno == EEXIST) {
-                return AtomicWriteStatus::Exists;
-            }
-            return AtomicWriteStatus::IoError;
-        }
-#endif
-        return AtomicWriteStatus::Ok;
-    }
-
     static bool find_existing_xmp_sidecar_path(const char* base_path,
                                                std::string* out_path) noexcept
     {
@@ -3770,43 +3552,19 @@ namespace {
         std::vector<std::byte> payload(256U * 1024U);
         std::vector<uint32_t> payload_parts(4096U);
         MetaStore xmp_store;
-        SimpleMetaResult read;
-        for (;;) {
-            xmp_store = MetaStore();
-            read      = simple_meta_read(
-                bytes, xmp_store,
-                std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-                std::span<ExifIfdRef>(ifds.data(), ifds.size()),
-                std::span<std::byte>(payload.data(), payload.size()),
-                std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-                read_options);
+        const SimpleMetaResult read
+            = simple_meta_read_growing(bytes, xmp_store, blocks, ifds, payload,
+                                       payload_parts, read_options);
 
-            bool retried = false;
-            if (read.scan.status == ScanStatus::OutputTruncated
-                && read.scan.needed > blocks.size()) {
-                blocks.resize(read.scan.needed);
-                retried = true;
-            }
-            if (read.payload.status == PayloadStatus::OutputTruncated
-                && read.payload.needed > payload.size()) {
-                if (read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
-                    *out_loaded  = false;
-                    *out_status  = TransferStatus::LimitExceeded;
-                    *out_message = "existing destination embedded xmp payload "
-                                   "growth exceeds platform limits";
-                    return;
-                }
-                payload.resize(static_cast<size_t>(read.payload.needed));
-                retried = true;
-            }
-            if (!retried) {
-                break;
-            }
-        }
-
-        if (read.scan.status != ScanStatus::Ok) {
+        if (read.scan.status != ScanStatus::Ok
+            || read.payload.status == PayloadStatus::LimitExceeded
+            || read.exif.status == ExifDecodeStatus::LimitExceeded
+            || read.jumbf.status == JumbfDecodeStatus::LimitExceeded) {
             *out_loaded  = false;
-            *out_status  = TransferStatus::Malformed;
+            *out_status  = (read.scan.status == ScanStatus::Malformed
+                           || read.scan.status == ScanStatus::Unsupported)
+                               ? TransferStatus::Malformed
+                               : TransferStatus::LimitExceeded;
             *out_message = "destination file scan failed for existing "
                            "embedded xmp merge";
             if (!preserve_store_on_failure) {
@@ -5196,8 +4954,10 @@ namespace {
             && r.xmp.status == XmpDecodeStatus::OutputTruncated)
             return true;
         if (r.scan.status == ScanStatus::Malformed
+            || r.scan.status == ScanStatus::LimitExceeded
             || r.payload.status == PayloadStatus::Malformed
             || r.payload.status == PayloadStatus::LimitExceeded
+            || r.exr.status == ExrDecodeStatus::LimitExceeded
             || r.exif.status == ExifDecodeStatus::Malformed
             || r.exif.status == ExifDecodeStatus::LimitExceeded
             || r.xmp.status == XmpDecodeStatus::Malformed
@@ -5590,17 +5350,15 @@ namespace {
                 const size_t payload_off = off + child_header_len;
                 const size_t payload_len = static_cast<size_t>(
                     child_size - child_header_len);
-                size_t label_len = 0U;
-                while (label_len < payload_len
-                       && logical_payload[payload_off + label_len]
-                              != std::byte { 0x00 }) {
-                    label_len += 1U;
-                }
-                const std::string_view label(reinterpret_cast<const char*>(
-                                                 logical_payload.data()
-                                                 + payload_off),
-                                             label_len);
-                if (label != "c2pa") {
+                const auto description = logical_payload.subspan(payload_off,
+                                                                 payload_len);
+                // Older OpenMeta versions wrote only the NUL-terminated
+                // label. Keep that exact carrier content-bound during transfer,
+                // without treating it as a valid description when decoding.
+                const bool legacy
+                    = description.size() == 5U
+                      && std::memcmp(description.data(), "c2pa\0", 5U) == 0;
+                if (!legacy && detail::jumd_label(description) != "c2pa") {
                     return C2paPayloadClass::NotC2pa;
                 }
                 return is_openmeta_draft_c2pa_invalidation_payload(
@@ -5630,31 +5388,6 @@ namespace {
                && block.compression == BlockCompression::Brotli
                && (block.aux_u32 == fourcc('j', 'u', 'm', 'b')
                    || block.aux_u32 == fourcc('c', '2', 'p', 'a'));
-    }
-
-    static bool
-    is_duplicate_jumbf_seed(std::span<const ContainerBlockRef> blocks,
-                            uint32_t seed_index) noexcept
-    {
-        if (seed_index >= blocks.size()) {
-            return true;
-        }
-        const ContainerBlockRef& seed = blocks[seed_index];
-        if (!is_source_jumbf_block(seed) || seed.part_count <= 1U) {
-            return false;
-        }
-        for (uint32_t i = 0U; i < seed_index; ++i) {
-            const ContainerBlockRef& prev = blocks[i];
-            if (!is_source_jumbf_block(prev)) {
-                continue;
-            }
-            if (prev.format == seed.format && prev.kind == seed.kind
-                && prev.id == seed.id && prev.group == seed.group
-                && prev.part_count == seed.part_count) {
-                return true;
-            }
-        }
-        return false;
     }
 
     static void append_cbor_major_u64(std::vector<std::byte>* out,
@@ -5730,6 +5463,22 @@ namespace {
                || payload_contains_ascii(bytes, "openmeta:c2pa_contract");
     }
 
+    static std::vector<std::byte> make_cbor_description(std::string_view label)
+    {
+        // JUMBF CBOR content type UUID, followed by the requestable and
+        // label-present toggle bits. The label starts at payload byte 17.
+        std::vector<std::byte> payload;
+        payload.reserve(18U + label.size());
+        append_u32be(&payload, fourcc('c', 'b', 'o', 'r'));
+        append_u32be(&payload, 0x00110010U);
+        append_u32be(&payload, 0x800000AAU);
+        append_u32be(&payload, 0x00389B71U);
+        payload.push_back(std::byte { 3U });
+        append_ascii_bytes(&payload, label);
+        payload.push_back(std::byte { 0U });
+        return payload;
+    }
+
     static std::vector<std::byte> build_draft_c2pa_invalidation_payload()
     {
         std::vector<std::byte> cbor;
@@ -5746,9 +5495,7 @@ namespace {
         append_cbor_text(&cbor, "openmeta:mode");
         append_cbor_text(&cbor, "unsigned_draft");
 
-        std::vector<std::byte> jumd_payload;
-        append_ascii_bytes(&jumd_payload, "c2pa");
-        jumd_payload.push_back(std::byte { 0x00 });
+        const auto jumd_payload = make_cbor_description("c2pa");
 
         std::vector<std::byte> jumd_box;
         append_bmff_box_bytes(&jumd_box, fourcc('j', 'u', 'm', 'd'),
@@ -6419,9 +6166,7 @@ namespace {
         }
 
         const std::string label = build_projected_jumbf_label(root_prefix);
-        std::vector<std::byte> jumd_payload;
-        append_ascii_bytes(&jumd_payload, label);
-        jumd_payload.push_back(std::byte { 0x00 });
+        const auto jumd_payload = make_cbor_description(label);
 
         std::vector<std::byte> jumd_box;
         append_bmff_box_bytes(&jumd_box, fourcc('j', 'u', 'm', 'd'),
@@ -6711,156 +6456,138 @@ namespace {
         return true;
     }
 
-    static PayloadResult extract_source_jumbf_logical_payload(
-        std::span<const std::byte> file_bytes,
-        std::span<const ContainerBlockRef> blocks, uint32_t seed_index,
-        std::span<std::byte> out_payload, std::span<uint32_t> scratch_indices,
-        const PayloadOptions& options) noexcept
-    {
-        PayloadResult res;
-        if (seed_index >= blocks.size()) {
-            res.status = PayloadStatus::Malformed;
-            return res;
-        }
+    struct SourceJumbfCarrier final {
+        // Direct views borrow the mapped source for this prepare call only.
+        // Only multipart or compressed carriers need owned storage.
+        std::span<const std::byte> data;
+        std::span<const std::byte> outer;
+        std::vector<std::byte> assembled;
+        C2paPayloadClass classification = C2paPayloadClass::NotC2pa;
 
-        const ContainerBlockRef& block = blocks[seed_index];
-        const bool direct_jxl_box      = block.format == ContainerFormat::Jxl
-                                    && block.kind == ContainerBlockKind::Jumbf
-                                    && block.compression
-                                           == BlockCompression::None
-                                    && block.outer_size != 0U;
-        if (!direct_jxl_box) {
-            return extract_payload(file_bytes, blocks, seed_index, out_payload,
-                                   scratch_indices, options);
+        std::span<const std::byte> logical(bool include_outer) const noexcept
+        {
+            if (include_outer && !outer.empty())
+                return outer;
+            return assembled.empty() ? data
+                                     : std::span<const std::byte>(assembled);
         }
-        if (block.outer_offset > file_bytes.size()
-            || block.outer_size > file_bytes.size() - block.outer_offset) {
-            res.status = PayloadStatus::Malformed;
-            return res;
-        }
-        if (options.limits.max_output_bytes != 0U
-            && block.outer_size > options.limits.max_output_bytes) {
-            res.status = PayloadStatus::LimitExceeded;
-            res.needed = block.outer_size;
-            return res;
-        }
-        res.needed = block.outer_size;
-        if (block.outer_size > out_payload.size()) {
-            res.status = PayloadStatus::OutputTruncated;
-            return res;
-        }
+    };
 
-        const std::span<const std::byte> src
-            = file_bytes.subspan(static_cast<size_t>(block.outer_offset),
-                                 static_cast<size_t>(block.outer_size));
-        std::memcpy(out_payload.data(), src.data(), src.size());
-        res.written = static_cast<uint64_t>(src.size());
-        return res;
-    }
+    struct SourceJumbfCarriers final {
+        std::vector<SourceJumbfCarrier> items;
+        uint32_t c2pa_count             = 0U;
+        uint32_t skipped                = 0U;
+        C2paPayloadClass classification = C2paPayloadClass::NotC2pa;
+    };
 
-    static uint32_t
-    count_source_c2pa_payload_blocks(std::span<const std::byte> file_bytes,
+    // Reuse the read's remaining allowances for carrier extraction. Classify
+    // once and let all target writers consume the same checked payloads.
+    static bool collect_source_jumbf(std::span<const std::byte> file_bytes,
                                      std::span<const ContainerBlockRef> blocks,
-                                     const PayloadOptions& options) noexcept
+                                     const PayloadOptions& options,
+                                     std::vector<std::byte>& payload,
+                                     std::span<uint32_t> scratch,
+                                     SimpleMetaResult& read,
+                                     SourceJumbfCarriers& carriers) noexcept
     {
-        std::vector<std::byte> payload(1024U * 1024U);
-        std::vector<uint32_t> scratch(16384U);
-        uint32_t count = 0U;
-
+        detail::DecodeBudget budget(options.limits);
+        if (!budget.charge(read.decode_work_bytes)
+            || read.decompressed_bytes > budget.inflate_left)
+            return false;
+        budget.inflate_left -= read.decompressed_bytes;
+        budget.inflated_bytes       = read.decompressed_bytes;
+        const uint64_t output_limit = options.limits.max_output_bytes != 0U
+                                          ? options.limits.max_output_bytes
+                                          : PayloadLimits {}.max_output_bytes;
         for (uint32_t i = 0U; i < blocks.size(); ++i) {
-            const ContainerBlockRef& block = blocks[i];
+            const auto& block = blocks[i];
             if (!is_source_jumbf_block(block)
-                || is_duplicate_jumbf_seed(blocks, i)) {
+                || (block.part_count > 1U && block.part_index != 0U))
                 continue;
-            }
-
-            PayloadResult extracted;
-            for (;;) {
-                extracted = extract_source_jumbf_logical_payload(
-                    file_bytes, blocks, i,
-                    std::span<std::byte>(payload.data(), payload.size()),
-                    std::span<uint32_t>(scratch.data(), scratch.size()),
-                    options);
-                if (extracted.status == PayloadStatus::OutputTruncated
-                    && extracted.needed > payload.size()
-                    && extracted.needed <= static_cast<uint64_t>(SIZE_MAX)) {
-                    payload.resize(static_cast<size_t>(extracted.needed));
+            SourceJumbfCarrier item;
+            if (block.part_count <= 1U
+                && block.compression == BlockCompression::None
+                && block.chunking != BlockChunking::GifSubBlocks) {
+                if (block.data_offset > file_bytes.size()
+                    || block.data_size
+                           > file_bytes.size() - block.data_offset) {
+                    ++carriers.skipped;
                     continue;
                 }
-                break;
-            }
-
-            if (extracted.status != PayloadStatus::Ok
-                || extracted.written == 0U) {
-                continue;
-            }
-
-            const C2paPayloadClass payload_class = classify_c2pa_jumbf_payload(
-                std::span<const std::byte>(
-                    payload.data(), static_cast<size_t>(extracted.written)));
-            if (payload_class != C2paPayloadClass::NotC2pa) {
-                count += 1U;
-            }
-        }
-        return count;
-    }
-
-    static C2paPayloadClass
-    classify_source_c2pa_payloads(std::span<const std::byte> file_bytes,
-                                  std::span<const ContainerBlockRef> blocks,
-                                  const PayloadOptions& options) noexcept
-    {
-        std::vector<std::byte> payload(1024U * 1024U);
-        std::vector<uint32_t> scratch(16384U);
-        bool saw_draft = false;
-
-        for (uint32_t i = 0U; i < blocks.size(); ++i) {
-            const ContainerBlockRef& block = blocks[i];
-            if (!is_source_jumbf_block(block)
-                || is_duplicate_jumbf_seed(blocks, i)) {
-                continue;
-            }
-
-            PayloadResult extracted;
-            for (;;) {
-                extracted = extract_source_jumbf_logical_payload(
-                    file_bytes, blocks, i,
-                    std::span<std::byte>(payload.data(), payload.size()),
-                    std::span<uint32_t>(scratch.data(), scratch.size()),
-                    options);
-                if (extracted.status == PayloadStatus::OutputTruncated
-                    && extracted.needed > payload.size()
-                    && extracted.needed <= static_cast<uint64_t>(SIZE_MAX)) {
-                    payload.resize(static_cast<size_t>(extracted.needed));
+                item.data
+                    = file_bytes.subspan(static_cast<size_t>(block.data_offset),
+                                         static_cast<size_t>(block.data_size));
+                if (block.format == ContainerFormat::Jxl
+                    && block.outer_size != 0U) {
+                    if (block.outer_offset > file_bytes.size()
+                        || block.outer_size
+                               > file_bytes.size() - block.outer_offset) {
+                        ++carriers.skipped;
+                        continue;
+                    }
+                    item.outer = file_bytes.subspan(
+                        static_cast<size_t>(block.outer_offset),
+                        static_cast<size_t>(block.outer_size));
+                }
+                if (item.logical(true).size() > output_limit
+                    || !budget.charge(item.logical(true).size()))
+                    return false;
+            } else {
+                if (!options.decompress
+                    && block.compression != BlockCompression::None) {
+                    ++carriers.skipped;
                     continue;
                 }
-                break;
+                PayloadResult extracted;
+                for (unsigned pass = 0U; pass < 2U; ++pass) {
+                    PayloadOptions limits = options;
+                    if (!budget.prepare(block, blocks.size(), &limits))
+                        return false;
+                    extracted = extract_payload(file_bytes, blocks, i, payload,
+                                                scratch, limits);
+                    const bool ok = budget.finish(block, limits, extracted);
+                    read.decode_work_bytes  = budget.work_bytes;
+                    read.decompressed_bytes = budget.inflated_bytes;
+                    if (!ok)
+                        return false;
+                    if (extracted.status != PayloadStatus::OutputTruncated)
+                        break;
+                    if (pass || extracted.needed <= payload.size()
+                        || extracted.needed > payload.max_size()
+                        || extracted.needed > output_limit
+                        || extracted.needed > budget.work_left)
+                        return false;
+                    payload.resize(static_cast<size_t>(extracted.needed));
+                }
+                if (extracted.status != PayloadStatus::Ok) {
+                    ++carriers.skipped;
+                    continue;
+                }
+                if (!budget.charge(extracted.written))
+                    return false;
+                const auto part = std::span<const std::byte>(payload).first(
+                    static_cast<size_t>(extracted.written));
+                item.assembled.assign(part.begin(), part.end());
             }
-
-            if (extracted.status != PayloadStatus::Ok
-                || extracted.written == 0U) {
+            read.decode_work_bytes = budget.work_bytes;
+            if (item.logical(true).empty())
                 continue;
+            item.classification = classify_c2pa_jumbf_payload(
+                item.logical(true));
+            if (item.classification != C2paPayloadClass::NotC2pa) {
+                ++carriers.c2pa_count;
+                if (carriers.classification != C2paPayloadClass::ContentBound) {
+                    carriers.classification = item.classification;
+                }
             }
-
-            const C2paPayloadClass payload_class = classify_c2pa_jumbf_payload(
-                std::span<const std::byte>(
-                    payload.data(), static_cast<size_t>(extracted.written)));
-            if (payload_class == C2paPayloadClass::ContentBound) {
-                return payload_class;
-            }
-            if (payload_class == C2paPayloadClass::DraftUnsignedInvalidation) {
-                saw_draft = true;
-            }
+            carriers.items.push_back(std::move(item));
         }
-
-        return saw_draft ? C2paPayloadClass::DraftUnsignedInvalidation
-                         : C2paPayloadClass::NotC2pa;
+        return true;
     }
 
-    static SourceJumbfAppendResult append_source_jumbf_blocks_for_jpeg(
-        std::span<const std::byte> file_bytes,
-        std::span<const ContainerBlockRef> blocks,
-        const PayloadOptions& options, PreparedTransferBundle* bundle) noexcept
+    static SourceJumbfAppendResult
+    append_source_jumbf_blocks_for_jpeg(const SourceJumbfCarriers& carriers,
+                                        PreparedTransferBundle* bundle) noexcept
     {
         SourceJumbfAppendResult out;
         if (!bundle) {
@@ -6891,49 +6618,16 @@ namespace {
             }
         }
 
-        std::vector<std::byte> payload(1024U * 1024U);
-        std::vector<uint32_t> scratch(16384U);
-
-        for (uint32_t i = 0U; i < blocks.size(); ++i) {
-            const ContainerBlockRef& block = blocks[i];
-            if (!is_source_jumbf_block(block)
-                || is_duplicate_jumbf_seed(blocks, i)) {
+        if (carriers.skipped != 0U) {
+            out.errors = carriers.skipped;
+            append_message(&out.message,
+                           "failed to extract source jumbf payload");
+        }
+        for (const auto& carrier : carriers.items) {
+            const auto logical = carrier.logical(true);
+            if (logical.empty())
                 continue;
-            }
-
-            PayloadResult extracted;
-            std::span<const std::byte> logical;
-            for (;;) {
-                extracted = extract_source_jumbf_logical_payload(
-                    file_bytes, blocks, i,
-                    std::span<std::byte>(payload.data(), payload.size()),
-                    std::span<uint32_t>(scratch.data(), scratch.size()),
-                    options);
-                if (extracted.status == PayloadStatus::OutputTruncated
-                    && extracted.needed > payload.size()
-                    && extracted.needed <= static_cast<uint64_t>(SIZE_MAX)) {
-                    payload.resize(static_cast<size_t>(extracted.needed));
-                    continue;
-                }
-                break;
-            }
-
-            if (extracted.status != PayloadStatus::Ok) {
-                out.errors += 1U;
-                append_message(&out.message,
-                               "failed to extract source jumbf payload");
-                continue;
-            }
-
-            logical = std::span<const std::byte>(payload.data(),
-                                                 static_cast<size_t>(
-                                                     extracted.written));
-            if (logical.empty()) {
-                continue;
-            }
-
-            const C2paPayloadClass payload_class = classify_c2pa_jumbf_payload(
-                logical);
+            const auto payload_class = carrier.classification;
             if (payload_class == C2paPayloadClass::DraftUnsignedInvalidation) {
                 if (!keep_c2pa) {
                     continue;
@@ -6971,10 +6665,9 @@ namespace {
         return out;
     }
 
-    static SourceJumbfAppendResult append_source_jumbf_blocks_for_jxl(
-        std::span<const std::byte> file_bytes,
-        std::span<const ContainerBlockRef> blocks,
-        const PayloadOptions& options, PreparedTransferBundle* bundle) noexcept
+    static SourceJumbfAppendResult
+    append_source_jumbf_blocks_for_jxl(const SourceJumbfCarriers& carriers,
+                                       PreparedTransferBundle* bundle) noexcept
     {
         SourceJumbfAppendResult out;
         if (!bundle) {
@@ -6999,49 +6692,16 @@ namespace {
         }
 
         uint32_t order = next_prepared_block_order(*bundle, 140U);
-        std::vector<std::byte> payload(1024U * 1024U);
-        std::vector<uint32_t> scratch(16384U);
-
-        for (uint32_t i = 0U; i < blocks.size(); ++i) {
-            const ContainerBlockRef& block = blocks[i];
-            if (!is_source_jumbf_block(block)
-                || is_duplicate_jumbf_seed(blocks, i)) {
+        if (carriers.skipped != 0U) {
+            out.errors = carriers.skipped;
+            append_message(&out.message,
+                           "failed to extract source jumbf payload");
+        }
+        for (const auto& carrier : carriers.items) {
+            const auto logical = carrier.logical(false);
+            if (logical.empty())
                 continue;
-            }
-
-            PayloadResult extracted;
-            std::span<const std::byte> logical;
-            for (;;) {
-                extracted = extract_payload(
-                    file_bytes, blocks, i,
-                    std::span<std::byte>(payload.data(), payload.size()),
-                    std::span<uint32_t>(scratch.data(), scratch.size()),
-                    options);
-                if (extracted.status == PayloadStatus::OutputTruncated
-                    && extracted.needed > payload.size()
-                    && extracted.needed <= static_cast<uint64_t>(SIZE_MAX)) {
-                    payload.resize(static_cast<size_t>(extracted.needed));
-                    continue;
-                }
-                break;
-            }
-
-            if (extracted.status != PayloadStatus::Ok) {
-                out.errors += 1U;
-                append_message(&out.message,
-                               "failed to extract source jumbf payload");
-                continue;
-            }
-
-            logical = std::span<const std::byte>(payload.data(),
-                                                 static_cast<size_t>(
-                                                     extracted.written));
-            if (logical.empty()) {
-                continue;
-            }
-
-            const C2paPayloadClass payload_class = classify_c2pa_jumbf_payload(
-                logical);
+            const auto payload_class = carrier.classification;
             if (payload_class == C2paPayloadClass::DraftUnsignedInvalidation) {
                 if (!keep_c2pa) {
                     continue;
@@ -7075,10 +6735,9 @@ namespace {
         return out;
     }
 
-    static SourceJumbfAppendResult append_source_jumbf_blocks_for_bmff(
-        std::span<const std::byte> file_bytes,
-        std::span<const ContainerBlockRef> blocks,
-        const PayloadOptions& options, PreparedTransferBundle* bundle) noexcept
+    static SourceJumbfAppendResult
+    append_source_jumbf_blocks_for_bmff(const SourceJumbfCarriers& carriers,
+                                        PreparedTransferBundle* bundle) noexcept
     {
         SourceJumbfAppendResult out;
         if (!bundle) {
@@ -7103,49 +6762,16 @@ namespace {
         }
 
         uint32_t order = next_prepared_block_order(*bundle, 140U);
-        std::vector<std::byte> payload(1024U * 1024U);
-        std::vector<uint32_t> scratch(16384U);
-
-        for (uint32_t i = 0U; i < blocks.size(); ++i) {
-            const ContainerBlockRef& block = blocks[i];
-            if (!is_source_jumbf_block(block)
-                || is_duplicate_jumbf_seed(blocks, i)) {
+        if (carriers.skipped != 0U) {
+            out.errors = carriers.skipped;
+            append_message(&out.message,
+                           "failed to extract source jumbf payload");
+        }
+        for (const auto& carrier : carriers.items) {
+            const auto logical = carrier.logical(false);
+            if (logical.empty())
                 continue;
-            }
-
-            PayloadResult extracted;
-            std::span<const std::byte> logical;
-            for (;;) {
-                extracted = extract_payload(
-                    file_bytes, blocks, i,
-                    std::span<std::byte>(payload.data(), payload.size()),
-                    std::span<uint32_t>(scratch.data(), scratch.size()),
-                    options);
-                if (extracted.status == PayloadStatus::OutputTruncated
-                    && extracted.needed > payload.size()
-                    && extracted.needed <= static_cast<uint64_t>(SIZE_MAX)) {
-                    payload.resize(static_cast<size_t>(extracted.needed));
-                    continue;
-                }
-                break;
-            }
-
-            if (extracted.status != PayloadStatus::Ok) {
-                out.errors += 1U;
-                append_message(&out.message,
-                               "failed to extract source jumbf payload");
-                continue;
-            }
-
-            logical = std::span<const std::byte>(payload.data(),
-                                                 static_cast<size_t>(
-                                                     extracted.written));
-            if (logical.empty()) {
-                continue;
-            }
-
-            const C2paPayloadClass payload_class = classify_c2pa_jumbf_payload(
-                logical);
+            const auto payload_class = carrier.classification;
             if (payload_class == C2paPayloadClass::DraftUnsignedInvalidation) {
                 if (!keep_c2pa) {
                     continue;
@@ -7181,10 +6807,9 @@ namespace {
         return out;
     }
 
-    static SourceJumbfAppendResult append_source_c2pa_blocks_for_webp(
-        std::span<const std::byte> file_bytes,
-        std::span<const ContainerBlockRef> blocks,
-        const PayloadOptions& options, PreparedTransferBundle* bundle) noexcept
+    static SourceJumbfAppendResult
+    append_source_c2pa_blocks_for_webp(const SourceJumbfCarriers& carriers,
+                                       PreparedTransferBundle* bundle) noexcept
     {
         SourceJumbfAppendResult out;
         if (!bundle) {
@@ -7204,47 +6829,17 @@ namespace {
         }
 
         uint32_t order = next_prepared_block_order(*bundle, 150U);
-        std::vector<std::byte> payload(1024U * 1024U);
-        std::vector<uint32_t> scratch(16384U);
-
-        for (uint32_t i = 0U; i < blocks.size(); ++i) {
-            const ContainerBlockRef& block = blocks[i];
-            if (!is_source_jumbf_block(block)
-                || is_duplicate_jumbf_seed(blocks, i)) {
+        if (carriers.skipped != 0U) {
+            out.errors = carriers.skipped;
+            append_message(&out.message,
+                           "failed to extract source jumbf payload");
+        }
+        for (const auto& carrier : carriers.items) {
+            const auto logical = carrier.logical(true);
+            if (logical.empty())
                 continue;
-            }
-
-            PayloadResult extracted;
-            for (;;) {
-                extracted = extract_source_jumbf_logical_payload(
-                    file_bytes, blocks, i,
-                    std::span<std::byte>(payload.data(), payload.size()),
-                    std::span<uint32_t>(scratch.data(), scratch.size()),
-                    options);
-                if (extracted.status == PayloadStatus::OutputTruncated
-                    && extracted.needed > payload.size()
-                    && extracted.needed <= static_cast<uint64_t>(SIZE_MAX)) {
-                    payload.resize(static_cast<size_t>(extracted.needed));
-                    continue;
-                }
-                break;
-            }
-
-            if (extracted.status != PayloadStatus::Ok) {
-                out.errors += 1U;
-                append_message(&out.message,
-                               "failed to extract source c2pa payload");
-                continue;
-            }
-
-            const std::span<const std::byte> logical(payload.data(),
-                                                     static_cast<size_t>(
-                                                         extracted.written));
-            if (logical.empty()) {
-                continue;
-            }
-            if (classify_c2pa_jumbf_payload(logical)
-                != C2paPayloadClass::DraftUnsignedInvalidation) {
+            const auto payload_class = carrier.classification;
+            if (payload_class != C2paPayloadClass::DraftUnsignedInvalidation) {
                 continue;
             }
 
@@ -9520,6 +9115,48 @@ namespace {
         // New transferred entries own payload bytes and leave this zero.
         uint64_t retained_value_offset = 0U;
         std::vector<std::byte> payload;
+        // Only retained target entries in one rewrite can borrow the input.
+        // Donor values and values that must be transformed are owned.
+        std::span<const std::byte> borrowed;
+
+        std::span<const std::byte> value() const noexcept
+        {
+            return borrowed.empty() ? std::span<const std::byte>(payload)
+                                    : borrowed;
+        }
+    };
+
+    struct TiffReadBudget final {
+        static constexpr uint64_t kPerIfd  = 4096U;
+        static constexpr uint64_t kEntries = 65536U;
+        static constexpr uint64_t kPayload = 64ULL * 1024ULL * 1024ULL;
+        static constexpr uint32_t kSubIfds = 64U;
+
+        uint64_t entries = kEntries;
+        uint64_t payload = kPayload;
+        bool borrow      = false;
+
+        bool take_entries(uint64_t count, std::string* err) noexcept
+        {
+            if (count > kPerIfd || count > entries) {
+                if (err)
+                    *err = "too many tiff directory entries for editing";
+                return false;
+            }
+            entries -= count;
+            return true;
+        }
+
+        bool take_payload(uint64_t size, std::string* err) noexcept
+        {
+            if (size > payload) {
+                if (err)
+                    *err = "tiff output exceeds IFD payload budget";
+                return false;
+            }
+            payload -= size;
+            return true;
+        }
     };
 
     struct ParsedTiffIfd final {
@@ -9543,6 +9180,7 @@ namespace {
         TiffLayout layout     = TiffLayout {};
         uint64_t new_ifd0_off = 0U;
         std::vector<std::byte> tail_bytes;
+        std::vector<TiffPayloadRange> orphaned_values;
     };
 
     static uint16_t read_u16_tiff(std::span<const std::byte> b, size_t off,
@@ -10392,25 +10030,28 @@ namespace {
         return value == 32803U || value == 34892U;
     }
 
-    static bool dng_append_ifd_offset(uint64_t offset,
-                                      std::span<uint64_t> offsets,
-                                      size_t* count) noexcept
-    {
-        if (offset == 0U) {
+    struct DngIfdQueue final {
+        std::array<uint64_t, TiffReadBudget::kSubIfds> offsets {};
+        std::array<uint64_t, TiffReadBudget::kSubIfds> seen {};
+        size_t count = 0U;
+
+        bool append(uint64_t offset) noexcept
+        {
+            if (offset == 0U)
+                return true;
+            auto end        = seen.begin() + static_cast<std::ptrdiff_t>(count);
+            const auto slot = std::lower_bound(seen.begin(), end, offset);
+            if (slot != end && *slot == offset)
+                return true;
+            if (count == offsets.size())
+                return false;
+            std::move_backward(slot, end, end + 1);
+            *slot            = offset;
+            offsets[count++] = offset;
             return true;
         }
-        for (size_t i = 0U; i < *count; ++i) {
-            if (offsets[i] == offset) {
-                return true;
-            }
-        }
-        if (*count == offsets.size()) {
-            return false;
-        }
-        offsets[*count] = offset;
-        ++*count;
-        return true;
-    }
+    };
+
 
     static TransferStatus select_dng_raw_ifds(std::span<const std::byte> input,
                                               TiffEndian endian,
@@ -10418,17 +10059,26 @@ namespace {
                                               uint64_t ifd0, DngRawIfds* out,
                                               std::string* message) noexcept
     {
-        std::array<uint64_t, 64> offsets { ifd0 };
-        size_t offset_count = 1U;
-        for (size_t i = 0U; i < offset_count; ++i) {
+        DngIfdQueue queue;
+        if (ifd0 == 0U || !queue.append(ifd0)) {
+            if (message)
+                *message = "invalid DNG root directory";
+            return TransferStatus::Malformed;
+        }
+        TiffReadBudget budget;
+        for (size_t i = 0U; i < queue.count; ++i) {
             uint64_t entries = 0U, count = 0U;
             const TransferStatus status
-                = encoded_tiff_ifd_table(input, endian, layout, offsets[i],
-                                         &entries, &count, message);
+                = encoded_tiff_ifd_table(input, endian, layout,
+                                         queue.offsets[i], &entries, &count,
+                                         message);
             if (status != TransferStatus::Ok) {
                 return status;
             }
 
+            if (!budget.take_entries(count, message))
+                return TransferStatus::LimitExceeded;
+            bool saw_subifds = false;
             if (i == 0U) {
                 bool dng_version = false;
                 for (uint64_t entry = 0U; entry < count; ++entry) {
@@ -10481,6 +10131,12 @@ namespace {
                     saw_subfile_type = true;
                     subfile_type     = read_u32_tiff(input, slot, endian);
                 } else if (tag == 0x014AU) {  // SubIFDs
+                    if (saw_subifds) {
+                        if (message)
+                            *message = "duplicate DNG SubIFDs entry";
+                        return TransferStatus::Malformed;
+                    }
+                    saw_subifds         = true;
                     const uint16_t type = read_u16_tiff(input, pos + 2U,
                                                         endian);
                     const uint64_t n
@@ -10489,8 +10145,13 @@ namespace {
                               : read_u32_tiff(input, pos + 4U, endian);
                     const size_t width = type == 18U && layout.bigtiff ? 8U
                                                                        : 4U;
-                    if ((width == 4U && type != 4U && type != 13U)
-                        || n > offsets.size()) {
+                    if (n > queue.offsets.size()) {
+                        if (message)
+                            *message
+                                = "too many tiff SubIFD offsets for DNG RAW selection";
+                        return TransferStatus::LimitExceeded;
+                    }
+                    if (width == 4U && type != 4U && type != 13U) {
                         if (message) {
                             *message = "unsupported DNG SubIFD table";
                         }
@@ -10514,8 +10175,7 @@ namespace {
                         const uint64_t child
                             = width == 4U ? read_u32_tiff(input, field, endian)
                                           : read_u64_tiff(input, field, endian);
-                        if (!dng_append_ifd_offset(child, offsets,
-                                                   &offset_count)) {
+                        if (!queue.append(child)) {
                             if (message) {
                                 *message
                                     = "too many tiff directories for DNG RAW selection";
@@ -10529,7 +10189,7 @@ namespace {
                 out->has_raw_storage = true;
                 if (subfile_type == 0U) {
                     if (out->count == 0U) {
-                        out->first = offsets[i];
+                        out->first = queue.offsets[i];
                     }
                     ++out->count;
                 }
@@ -10540,7 +10200,7 @@ namespace {
             const uint64_t next
                 = layout.bigtiff ? read_u64_tiff(input, next_field, endian)
                                  : read_u32_tiff(input, next_field, endian);
-            if (!dng_append_ifd_offset(next, offsets, &offset_count)) {
+            if (!queue.append(next)) {
                 if (message) {
                     *message = "too many tiff directories for DNG RAW selection";
                 }
@@ -11835,10 +11495,13 @@ namespace {
         return true;
     }
 
-    static bool parse_tiff_offset_array_entry(
-        std::span<const std::byte> input, uint16_t type, uint64_t count,
-        uint64_t value_or_off, TiffEndian endian, const TiffLayout& layout,
-        std::vector<uint64_t>* out, std::string* err) noexcept
+    static bool parse_tiff_offset_array_entry(std::span<const std::byte> input,
+                                              uint16_t type, uint64_t count,
+                                              uint64_t value_or_off,
+                                              size_t slot, TiffEndian endian,
+                                              const TiffLayout& layout,
+                                              std::vector<uint64_t>* out,
+                                              std::string* err) noexcept
     {
         if (!out) {
             return false;
@@ -11866,49 +11529,39 @@ namespace {
             }
             return false;
         }
-        if (count > static_cast<uint64_t>(SIZE_MAX / elem_bytes)) {
-            if (err) {
-                *err = "tiff offset array too large";
-            }
+        if (count > TiffReadBudget::kSubIfds) {
+            if (err)
+                *err = "too many tiff SubIFD offsets";
             return false;
         }
-
-        out->reserve(static_cast<size_t>(count));
-        if (count == 1U) {
-            out->push_back(value_or_off);
-            return true;
-        }
-
-        const uint64_t payload_bytes = count
-                                       * static_cast<uint64_t>(elem_bytes);
-        if (value_or_off > static_cast<uint64_t>(input.size())
-            || payload_bytes
-                   > static_cast<uint64_t>(input.size()) - value_or_off) {
-            if (err) {
+        const uint64_t payload_bytes = count * elem_bytes;
+        // Two LONGs fit inline in BigTIFF, including big-endian files.
+        const uint64_t address = payload_bytes <= layout.inline_value_bytes
+                                     ? static_cast<uint64_t>(slot)
+                                     : value_or_off;
+        if (address > input.size() || payload_bytes > input.size() - address) {
+            if (err)
                 *err = "tiff offset array payload out of range";
-            }
             return false;
         }
-
-        const size_t payload_off = static_cast<size_t>(value_or_off);
-        for (size_t i = 0; i < static_cast<size_t>(count); ++i) {
-            const size_t off = payload_off + i * elem_bytes;
-            if (elem_bytes == 4U) {
-                out->push_back(
-                    static_cast<uint64_t>(read_u32_tiff(input, off, endian)));
-            } else {
-                out->push_back(read_u64_tiff(input, off, endian));
+        out->reserve(static_cast<size_t>(count));
+        for (size_t i = 0U; i < static_cast<size_t>(count); ++i) {
+            const size_t off = static_cast<size_t>(address) + i * elem_bytes;
+            const uint64_t child = elem_bytes == 4U
+                                       ? read_u32_tiff(input, off, endian)
+                                       : read_u64_tiff(input, off, endian);
+            if (std::find(out->begin(), out->end(), child) == out->end()) {
+                out->push_back(child);
             }
         }
         return true;
     }
 
-    static bool parse_target_tiff_ifd(
-        std::span<const std::byte> input, uint64_t ifd_off_u64,
-        TiffEndian endian, const TiffLayout& layout, ParsedTiffIfd* out,
-        std::string* err, bool preserve_external_values = false,
-        uint64_t max_entries    = UINT64_MAX,
-        uint64_t payload_budget = UINT64_MAX) noexcept
+    static bool parse_target_tiff_ifd(std::span<const std::byte> input,
+                                      uint64_t ifd_off_u64, TiffEndian endian,
+                                      const TiffLayout& layout,
+                                      ParsedTiffIfd* out, std::string* err,
+                                      TiffReadBudget& budget) noexcept
     {
         if (!out) {
             return false;
@@ -11937,13 +11590,6 @@ namespace {
             count_u64 = read_u64_tiff(input, static_cast<size_t>(ifd_off_u64),
                                       endian);
         }
-        if (count_u64 > static_cast<uint64_t>(SIZE_MAX)
-            || count_u64 > max_entries) {
-            if (err) {
-                *err = "too many target TIFF IFD entries";
-            }
-            return false;
-        }
 
         const uint64_t entries_off_u64 = ifd_off_u64 + layout.ifd_count_size;
         if (entries_off_u64 > static_cast<uint64_t>(input.size())
@@ -11963,6 +11609,8 @@ namespace {
             }
             return false;
         }
+        if (!budget.take_entries(count_u64, err))
+            return false;
         const uint64_t entries_end_u64 = entries_off_u64
                                          + count_u64 * layout.ifd_entry_size;
         const uint64_t next_field_end_u64 = entries_end_u64
@@ -12000,13 +11648,9 @@ namespace {
                 return false;
             }
 
-            if (payload_n > payload_budget) {
-                if (err) {
-                    *err = "tiff output exceeds IFD payload budget";
-                }
+            if (!budget.take_payload(payload_n, err))
                 return false;
-            }
-            payload_budget -= payload_n;
+
             ParsedTiffIfdEntry e;
             e.tag   = tag;
             e.type  = type;
@@ -12032,24 +11676,23 @@ namespace {
                     }
                     return false;
                 }
-                if (tag == 0x927CU || preserve_external_values) {
-                    if (value_off_u64 < (layout.bigtiff ? 16U : 8U)) {
-                        if (err) {
-                            *err
-                                = tag == 0x927CU
-                                      ? "target MakerNote payload overlaps TIFF header"
-                                      : "retained TIFF payload overlaps TIFF header";
-                        }
-                        return false;
+                if (value_off_u64 < layout.header_size) {
+                    if (err) {
+                        *err
+                            = tag == 0x927CU
+                                  ? "target MakerNote payload overlaps TIFF header"
+                                  : "retained TIFF payload overlaps TIFF header";
                     }
-                    e.retained_value_offset = value_off_u64;
+                    return false;
                 }
-                e.payload.resize(payload_n, std::byte { 0x00 });
-                if (payload_n > 0U) {
-                    std::memcpy(e.payload.data(),
-                                input.data()
-                                    + static_cast<size_t>(value_off_u64),
-                                payload_n);
+                e.retained_value_offset = value_off_u64;
+                const auto bytes
+                    = input.subspan(static_cast<size_t>(value_off_u64),
+                                    payload_n);
+                if (budget.borrow) {
+                    e.borrowed = bytes;
+                } else {
+                    e.payload.assign(bytes.begin(), bytes.end());
                 }
             }
             out->entries.push_back(std::move(e));
@@ -14754,43 +14397,304 @@ namespace {
         return false;
     }
 
-    static bool collect_reachable_tiff_xmp_payload_ranges(
-        std::span<const std::byte> input,
-        std::vector<TiffPayloadRange>* out_ranges) noexcept
-    {
-        if (!out_ranges) {
+    // A TIFF edit appends new directories to an immutable prefix. Walk the
+    // proposed tree first, protecting all reachable prefix ranges, then find
+    // values displaced from the original tree. Package and memory writers
+    // consume the same disjoint zero-fill ranges.
+    struct TiffValueCleanup final {
+        using Bytes     = std::span<const std::byte>;
+        using InlineKey = std::array<uint64_t, 2>;
+
+        struct Numbers final {
+            Bytes data;
+            uint32_t width = 0U;
+
+            size_t size() const noexcept
+            {
+                return width ? data.size() / width : 0U;
+            }
+
+            uint64_t get(size_t i, TiffEndian byte_order) const noexcept
+            {
+                const size_t p = i * width;
+                if (width == 2U)
+                    return read_u16_tiff(data, p, byte_order);
+                if (width == 4U)
+                    return read_u32_tiff(data, p, byte_order);
+                return read_u64_tiff(data, p, byte_order);
+            }
+        };
+
+        struct Media final {
+            Numbers offsets;
+            Numbers lengths;
+        };
+
+        Bytes prefix;
+        Bytes tail;
+        TiffEndian endian;
+        const TiffLayout& layout;
+        std::string* error;
+        std::vector<TiffPayloadRange> retained;
+        std::vector<TiffPayloadRange> candidates;
+        std::vector<InlineKey> inline_values;
+        uint32_t media_left = 1U << 19;
+
+        bool fail(const char* why) const noexcept
+        {
+            if (error)
+                *error = why;
             return false;
         }
-        out_ranges->clear();
 
-        std::array<ContainerBlockRef, 64> blocks {};
-        const ScanResult scan
-            = scan_tiff(input, std::span<ContainerBlockRef>(blocks.data(),
-                                                            blocks.size()));
-        if (scan.status != ScanStatus::Ok) {
-            return false;
+        bool slice(uint64_t offset, size_t size, Bytes* out) const noexcept
+        {
+            Bytes source = prefix;
+            if (offset >= prefix.size()) {
+                source = tail;
+                offset -= prefix.size();
+            }
+            if (offset > source.size() || size > source.size() - offset)
+                return false;
+            *out = source.subspan(static_cast<size_t>(offset), size);
+            return true;
         }
 
-        const uint32_t written = (scan.written < blocks.size())
-                                     ? scan.written
-                                     : static_cast<uint32_t>(blocks.size());
-        for (uint32_t i = 0; i < written; ++i) {
-            const ContainerBlockRef& block = blocks[i];
-            if (block.kind != ContainerBlockKind::Xmp) {
-                continue;
-            }
-            if (block.data_offset > static_cast<uint64_t>(input.size())
-                || block.data_size > (static_cast<uint64_t>(input.size())
-                                      - block.data_offset)) {
-                continue;
-            }
-            TiffPayloadRange range;
-            range.offset = static_cast<size_t>(block.data_offset);
-            range.size   = static_cast<size_t>(block.data_size);
-            out_ranges->push_back(range);
+        uint64_t word(Bytes bytes, size_t p) const noexcept
+        {
+            return layout.bigtiff ? read_u64_tiff(bytes, p, endian)
+                                  : read_u32_tiff(bytes, p, endian);
         }
-        return true;
-    }
+
+        bool protect_media(const Media& media) noexcept
+        {
+            if (media.offsets.size() > media_left) {
+                return fail("too many tiff image ranges for editing");
+            }
+            media_left -= static_cast<uint32_t>(media.offsets.size());
+            for (size_t i = 0U; i < media.offsets.size(); ++i) {
+                const uint64_t off = media.offsets.get(i, endian);
+                if (off == 0U || off >= prefix.size())
+                    continue;
+                // Incomplete storage descriptions cannot establish a shorter
+                // length. Conservatively protect the remaining source bytes.
+                const uint64_t available = prefix.size() - off;
+                const uint64_t n         = i < media.lengths.size()
+                                               ? std::min(available,
+                                                          media.lengths.get(i, endian))
+                                               : available;
+                if (n != 0U)
+                    retained.push_back(
+                        { static_cast<size_t>(off), static_cast<size_t>(n) });
+            }
+            return true;
+        }
+
+        bool walk(uint64_t root, bool live) noexcept
+        {
+            TiffReadBudget budget;
+            std::array<uint64_t, 256> queue { root };
+            size_t queued       = 1U;
+            uint64_t links_left = TiffReadBudget::kEntries;
+            for (size_t k = 0; k < queued; ++k) {
+                const uint64_t dir = queue[k];
+                if (dir < layout.header_size
+                    || (!live && dir >= prefix.size())) {
+                    return fail("invalid TIFF directory for value cleanup");
+                }
+                Bytes table;
+                if (!slice(dir, static_cast<size_t>(layout.ifd_count_size),
+                           &table)) {
+                    return fail("TIFF directory count out of range");
+                }
+                const uint64_t count = layout.bigtiff
+                                           ? read_u64_tiff(table, 0U, endian)
+                                           : read_u16_tiff(table, 0U, endian);
+                if (!budget.take_entries(count, error))
+                    return false;
+                const size_t table_size = static_cast<size_t>(
+                    layout.ifd_count_size + count * layout.ifd_entry_size
+                    + layout.ifd_next_offset_size);
+                if (!slice(dir, table_size, &table)) {
+                    return fail("TIFF directory out of range during cleanup");
+                }
+                if (live && dir < prefix.size())
+                    retained.push_back(
+                        { static_cast<size_t>(dir), table_size });
+                std::array<Media, 3> media {};
+                bool subifds = false;
+                size_t p     = static_cast<size_t>(layout.ifd_count_size);
+                for (uint64_t i = 0U; i < count;
+                     ++i, p += static_cast<size_t>(layout.ifd_entry_size)) {
+                    const uint16_t tag  = read_u16_tiff(table, p, endian);
+                    const uint16_t type = read_u16_tiff(table, p + 2U, endian);
+                    const uint64_t n    = word(table, p + 4U);
+                    size_t size         = 0U;
+                    if (!tiff_type_byte_len(type, n, &size)) {
+                        return fail(
+                            "unsupported TIFF value type during cleanup");
+                    }
+                    if (!budget.take_payload(size, error))
+                        return false;
+                    if (size == 0U)
+                        continue;
+                    const size_t slot   = p + (layout.bigtiff ? 12U : 8U);
+                    const bool in_place = size <= layout.inline_value_bytes;
+                    const uint64_t at   = in_place ? dir + slot
+                                                   : word(table, slot);
+                    Bytes value;
+                    if ((!live && at >= prefix.size())
+                        || !slice(at, size, &value)) {
+                        return fail("TIFF value out of range during cleanup");
+                    }
+                    if (live && !in_place && at < prefix.size()) {
+                        retained.push_back({ static_cast<size_t>(at), size });
+                    }
+                    const bool link = tag == 0x014AU || tag == 0x8769U
+                                      || tag == 0x8825U || tag == 0xA005U;
+                    // Opaque auxiliary offsets can reference private structures
+                    // with no TIFF directory header or declared length.
+                    const bool opaque = !link
+                                        && (type == 13U || type == 18U
+                                            || tag == 0x0190U
+                                            || tag == 0xC6F5U);
+                    const bool image = tag == 0x0111U || tag == 0x0117U
+                                       || tag == 0x0144U || tag == 0x0145U
+                                       || tag == 0x0201U || tag == 0x0202U;
+                    if (link || image || opaque) {
+                        if (type != 3U && type != 4U && type != 13U
+                            && type != 16U && type != 18U) {
+                            return fail(
+                                "unsupported TIFF offset type during cleanup");
+                        }
+                        const Numbers numbers { value, tiff_type_size(type) };
+                        if (opaque) {
+                            if (live && !protect_media({ numbers, {} }))
+                                return false;
+                        } else if (image) {
+                            const size_t index = tag <= 0x0117U   ? 0U
+                                                 : tag <= 0x0145U ? 1U
+                                                                  : 2U;
+                            const bool offsets = tag == 0x0111U
+                                                 || tag == 0x0144U
+                                                 || tag == 0x0201U;
+                            Numbers& field = offsets ? media[index].offsets
+                                                     : media[index].lengths;
+                            if (field.width != 0U)
+                                return fail("duplicate TIFF image range table");
+                            field = numbers;
+                        } else {
+                            if (tag == 0x014AU && subifds)
+                                return fail("duplicate TIFF SubIFDs entry");
+                            subifds |= tag == 0x014AU;
+                            if (n > TiffReadBudget::kSubIfds || n > links_left)
+                                return fail(
+                                    "too many tiff directory links for editing");
+                            links_left -= n;
+                            for (size_t child = 0U; child < numbers.size();
+                                 ++child) {
+                                if (!push(queue, &queued,
+                                          numbers.get(child, endian)))
+                                    return false;
+                            }
+                        }
+                        continue;
+                    }
+                    if (in_place) {
+                        uint64_t raw = 0U;
+                        std::memcpy(&raw, value.data(), size);
+                        const InlineKey key { (uint64_t { tag } << 32U)
+                                                  | (uint64_t { type } << 16U)
+                                                  | size,
+                                              raw };
+                        if (live)
+                            inline_values.push_back(key);
+                        else if (std::binary_search(inline_values.begin(),
+                                                    inline_values.end(), key))
+                            continue;
+                    }
+                    if (!live)
+                        candidates.push_back({ static_cast<size_t>(at), size });
+                }
+                for (const Media& ranges : media) {
+                    if (!protect_media(ranges))
+                        return false;
+                }
+                if (!push(queue, &queued, word(table, p)))
+                    return false;
+            }
+            return true;
+        }
+
+        bool push(std::span<uint64_t> queue, size_t* count,
+                  uint64_t offset) const noexcept
+        {
+            if (offset == 0U)
+                return true;
+            const auto used = queue.first(*count);
+            if (std::find(used.begin(), used.end(), offset) != used.end())
+                return true;
+            if (*count == queue.size())
+                return fail("too many tiff directories for editing");
+            queue[(*count)++] = offset;
+            return true;
+        }
+
+        static void coalesce(std::vector<TiffPayloadRange>& ranges) noexcept
+        {
+            std::sort(ranges.begin(), ranges.end(), TiffPayloadRangeLess {});
+            size_t n = 0U;
+            for (const TiffPayloadRange range : ranges) {
+                if (n
+                    && range.offset
+                           <= ranges[n - 1U].offset + ranges[n - 1U].size) {
+                    auto& last = ranges[n - 1U];
+                    last.size  = std::max(last.size, range.offset + range.size
+                                                         - last.offset);
+                } else {
+                    ranges[n++] = range;
+                }
+            }
+            ranges.resize(n);
+        }
+
+        bool collect(uint64_t old_root, uint64_t new_root,
+                     std::vector<TiffPayloadRange>* out) noexcept
+        {
+            retained.push_back({ 0U, static_cast<size_t>(layout.header_size) });
+            if (!walk(new_root, true))
+                return false;
+            std::sort(inline_values.begin(), inline_values.end());
+            if (!walk(old_root, false))
+                return false;
+            coalesce(retained);
+            coalesce(candidates);
+            size_t i = 0U;
+            for (const auto& old : candidates) {
+                const size_t end = old.offset + old.size;
+                size_t pos       = old.offset;
+                while (i < retained.size() && pos < end) {
+                    const auto& keep   = retained[i];
+                    const size_t until = keep.offset + keep.size;
+                    if (until <= pos) {
+                        ++i;
+                        continue;
+                    }
+                    if (keep.offset >= end)
+                        break;
+                    if (keep.offset > pos)
+                        out->push_back({ pos, keep.offset - pos });
+                    pos = until;
+                }
+                if (pos < end)
+                    out->push_back({ pos, end - pos });
+                if (out->size() > TiffReadBudget::kEntries)
+                    return fail("too many tiff replacement ranges for editing");
+            }
+            return true;
+        }
+    };
+
 
     static void scrub_tiff_payload_ranges(
         std::vector<std::byte>* bytes,
@@ -14896,6 +14800,18 @@ namespace {
         return true;
     }
 
+    static bool tiff_tail_fits(uint64_t current, uint64_t extra, uint64_t limit,
+                               std::string* err) noexcept
+    {
+        if (current > limit || extra > limit - current) {
+            if (err)
+                *err = "tiff output exceeds edit tail budget";
+            return false;
+        }
+        return true;
+    }
+
+
     static bool align_tiff_tail(std::vector<std::byte>* tail,
                                 uint64_t base_offset, const TiffLayout& layout,
                                 std::string* err) noexcept
@@ -14934,9 +14850,9 @@ namespace {
 
     static bool
     append_serialized_ifd(std::vector<std::byte>* out, uint64_t base_offset,
-                          const ParsedTiffIfd& ifd, TiffEndian endian,
-                          const TiffLayout& layout, uint64_t* out_ifd_offset,
-                          std::string* err) noexcept
+                          uint64_t max_tail, const ParsedTiffIfd& ifd,
+                          TiffEndian endian, const TiffLayout& layout,
+                          uint64_t* out_ifd_offset, std::string* err) noexcept
     {
         if (!out || !out_ifd_offset || !ifd.present) {
             return false;
@@ -14977,16 +14893,16 @@ namespace {
 
         for (size_t i = 0; i < ifd.entries.size(); ++i) {
             const ParsedTiffIfdEntry& e = ifd.entries[i];
-            if (e.payload.size() <= layout.inline_value_bytes) {
+            if (e.value().size() <= layout.inline_value_bytes) {
                 placements[i].inline_value = true;
-                for (size_t bi = 0; bi < e.payload.size(); ++bi) {
-                    placements[i].inline_bytes[bi] = e.payload[bi];
+                for (size_t bi = 0; bi < e.value().size(); ++bi) {
+                    placements[i].inline_bytes[bi] = e.value()[bi];
                 }
                 continue;
             }
             if (e.retained_value_offset != 0U) {
                 if (e.retained_value_offset > base_offset
-                    || static_cast<uint64_t>(e.payload.size())
+                    || static_cast<uint64_t>(e.value().size())
                            > base_offset - e.retained_value_offset) {
                     if (err) {
                         *err = "retained TIFF payload exceeds source prefix";
@@ -15001,7 +14917,7 @@ namespace {
                 cursor += layout.alignment - (cursor & mask);
             }
             placements[i].value_offset = cursor;
-            cursor += static_cast<uint64_t>(e.payload.size());
+            cursor += static_cast<uint64_t>(e.value().size());
         }
 
         if (!layout.bigtiff && cursor > static_cast<uint64_t>(0xFFFFFFFFU)) {
@@ -15022,6 +14938,8 @@ namespace {
             }
             return false;
         }
+        if (!tiff_tail_fits(0U, cursor - base_offset, max_tail, err))
+            return false;
         out->resize(static_cast<size_t>(cursor - base_offset),
                     std::byte { 0x00 });
 
@@ -15066,18 +14984,18 @@ namespace {
         for (size_t i = 0; i < ifd.entries.size(); ++i) {
             const ParsedTiffIfdEntry& e = ifd.entries[i];
             if (placements[i].inline_value || e.retained_value_offset != 0U
-                || e.payload.empty()) {
+                || e.value().empty()) {
                 continue;
             }
             const size_t off = static_cast<size_t>(placements[i].value_offset
                                                    - base_offset);
-            if (off + e.payload.size() > out->size()) {
+            if (off + e.value().size() > out->size()) {
                 if (err) {
                     *err = "serialized EXIF sub-IFD payload out of range";
                 }
                 return false;
             }
-            std::memcpy(out->data() + off, e.payload.data(), e.payload.size());
+            std::memcpy(out->data() + off, e.value().data(), e.value().size());
         }
 
         return true;
@@ -15171,7 +15089,7 @@ namespace {
                 }
                 const ParsedTiffIfdEntry& e = expected.entries[i];
                 if (!header(pos, e.tag, e.type, e.count)
-                    || !value(field, e.type, e.count, e.payload,
+                    || !value(field, e.type, e.count, e.value(),
                               e.retained_value_offset))
                     return false;
             }
@@ -15249,7 +15167,25 @@ namespace {
         if (!out) {
             return false;
         }
+        // Bound regenerated directory overhead independently of donor data:
+        // a small thumbnail can legitimately receive a much larger packet.
+        constexpr uint64_t hard_tail_limit = 128ULL * 1024ULL * 1024ULL;
+        uint64_t max_tail                  = std::min<uint64_t>(
+            hard_tail_limit,
+            65536ULL
+                + 4ULL * std::min<uint64_t>(input.size(), hard_tail_limit));
+        max_tail = std::min<uint64_t>(
+            hard_tail_limit, max_tail
+                                 + std::min<uint64_t>(exif_app1_payload.size(),
+                                                      hard_tail_limit));
+        for (const auto& update : updates) {
+            max_tail = std::min<uint64_t>(
+                hard_tail_limit, max_tail
+                                     + std::min<uint64_t>(update.payload.size(),
+                                                          hard_tail_limit));
+        }
         out->tail_bytes.clear();
+        out->orphaned_values.clear();
         out->new_ifd0_off = 0U;
         out->layout       = TiffLayout {};
 
@@ -15283,12 +15219,9 @@ namespace {
             count_u64 = read_u64_tiff(input, static_cast<size_t>(ifd0_off_u64),
                                       endian);
         }
-        if (count_u64 > static_cast<uint64_t>(SIZE_MAX)) {
-            if (err) {
-                *err = "too many tiff ifd0 entries";
-            }
-            return false;
-        }
+        TiffReadBudget budget;
+        budget.borrow = true;
+
         const uint64_t entries_off_u64 = ifd0_off_u64 + layout.ifd_count_size;
         if (entries_off_u64 > static_cast<uint64_t>(input.size())
             || layout.ifd_next_offset_size
@@ -15307,6 +15240,8 @@ namespace {
             }
             return false;
         }
+        if (!budget.take_entries(count_u64, err))
+            return false;
         const size_t count                = static_cast<size_t>(count_u64);
         const uint64_t table_bytes        = count_u64 * layout.ifd_entry_size;
         const uint64_t entries_end_u64    = entries_off_u64 + table_bytes;
@@ -15457,6 +15392,7 @@ namespace {
         uint64_t existing_exif_ifd_off = 0U;
         uint64_t existing_gps_ifd_off  = 0U;
         std::vector<uint64_t> existing_subifd_offsets;
+        bool saw_existing_subifds          = false;
         bool saw_existing_exif_ifd_pointer = false;
         bool saw_existing_gps_ifd_pointer  = false;
 
@@ -15479,6 +15415,10 @@ namespace {
                 count_value  = read_u64_tiff(input, p + 4U, endian);
                 value_or_off = read_u64_tiff(input, p + 12U, endian);
             }
+            size_t root_payload = 0U;
+            if (tiff_type_byte_len(type, count_value, &root_payload)
+                && !budget.take_payload(root_payload, err))
+                return false;
             if (inspect_existing_exif_ifd && tag == 0x8769U) {
                 if (saw_existing_exif_ifd_pointer
                     || !read_target_tiff_ifd_pointer(input, p, type,
@@ -15509,12 +15449,19 @@ namespace {
                     existing_gps_ifd_off = value_or_off;
                 }
             }
-            if (inspect_existing_subifds && tag == 0x014AU
-                && !parse_tiff_offset_array_entry(input, type, count_value,
-                                                  value_or_off, endian, layout,
-                                                  &existing_subifd_offsets,
-                                                  err)) {
-                return false;
+            if (inspect_existing_subifds && tag == 0x014AU) {
+                if (saw_existing_subifds) {
+                    if (err)
+                        *err = "duplicate TIFF SubIFDs entry";
+                    return false;
+                }
+                saw_existing_subifds = true;
+                if (!parse_tiff_offset_array_entry(
+                        input, type, count_value, value_or_off,
+                        p + (layout.bigtiff ? 12U : 8U), endian, layout,
+                        &existing_subifd_offsets, err)) {
+                    return false;
+                }
             }
             if (has_update_for_tag(merged_updates, tag)
                 || (need_exif_ptr && tag == 0x8769U)
@@ -15534,7 +15481,8 @@ namespace {
             if (existing_exif_ifd_off != 0U) {
                 ParsedTiffIfd existing_exif_ifd;
                 if (!parse_target_tiff_ifd(input, existing_exif_ifd_off, endian,
-                                           layout, &existing_exif_ifd, err)) {
+                                           layout, &existing_exif_ifd, err,
+                                           budget)) {
                     return false;
                 }
 
@@ -15548,7 +15496,7 @@ namespace {
                         && existing_interop_ifd_off != 0U) {
                         if (!parse_target_tiff_ifd(
                                 input, existing_interop_ifd_off, endian, layout,
-                                &existing_interop_ifd, err)) {
+                                &existing_interop_ifd, err, budget)) {
                             return false;
                         }
                         have_existing_interop_ifd = true;
@@ -15585,7 +15533,7 @@ namespace {
                 ParsedTiffIfd existing_gps_ifd;
                 if (!parse_target_tiff_ifd(input, existing_gps_ifd_off, endian,
                                            layout, &existing_gps_ifd, err,
-                                           true)) {
+                                           budget)) {
                     return false;
                 }
                 if (remove_ifd_entry_tag(&existing_gps_ifd, 700U)) {
@@ -15624,7 +15572,7 @@ namespace {
             if (existing_gps_ifd_off != 0U
                 && !parse_target_tiff_ifd(input, existing_gps_ifd_off, endian,
                                           layout, &existing_gps_ifd, err,
-                                          true)) {
+                                          budget)) {
                 return false;
             }
             parsed_exif.gps_ifd         = std::move(existing_gps_ifd);
@@ -15839,7 +15787,7 @@ namespace {
                 ParsedTiffIfd existing_page_ifd;
                 if (!parse_target_tiff_ifd(input, existing_page_offsets[i],
                                            endian, layout, &existing_page_ifd,
-                                           err)) {
+                                           err, budget)) {
                     return false;
                 }
                 preserve_target_local_tiff_storage_entries(
@@ -15860,8 +15808,8 @@ namespace {
                      i < existing_page_offsets.size(); ++i) {
                     ParsedTiffIfd page_ifd;
                     if (!parse_target_tiff_ifd(input, existing_page_offsets[i],
-                                               endian, layout, &page_ifd,
-                                               err)) {
+                                               endian, layout, &page_ifd, err,
+                                               budget)) {
                         return false;
                     }
                     if (strip_existing_xmp) {
@@ -15877,7 +15825,8 @@ namespace {
             for (size_t i = 0; i < existing_page_offsets.size(); ++i) {
                 ParsedTiffIfd page_ifd;
                 if (!parse_target_tiff_ifd(input, existing_page_offsets[i],
-                                           endian, layout, &page_ifd, err)) {
+                                           endian, layout, &page_ifd, err,
+                                           budget)) {
                     return false;
                 }
                 if (remove_ifd_entry_tag(&page_ifd, 700U)) {
@@ -15908,7 +15857,7 @@ namespace {
                 ParsedTiffIfd existing_subifd;
                 if (!parse_target_tiff_ifd(input, existing_subifd_offsets[i],
                                            endian, layout, &existing_subifd,
-                                           err)) {
+                                           err, budget)) {
                     return false;
                 }
                 preserve_target_local_tiff_storage_entries(
@@ -15933,7 +15882,8 @@ namespace {
                     ParsedTiffIfd subifd;
                     if (!parse_target_tiff_ifd(input,
                                                existing_subifd_offsets[i],
-                                               endian, layout, &subifd, err)) {
+                                               endian, layout, &subifd, err,
+                                               budget)) {
                         return false;
                     }
                     if (strip_existing_xmp) {
@@ -15952,7 +15902,8 @@ namespace {
                 }
                 ParsedTiffIfd subifd;
                 if (!parse_target_tiff_ifd(input, existing_subifd_offsets[i],
-                                           endian, layout, &subifd, err)) {
+                                           endian, layout, &subifd, err,
+                                           budget)) {
                     return false;
                 }
                 if (remove_ifd_entry_tag(&subifd, 700U)) {
@@ -15985,7 +15936,8 @@ namespace {
             && (parsed_exif.exif_ifd.present || preserve_missing_exif_entries)) {
             ParsedTiffIfd existing_exif_ifd;
             if (!parse_target_tiff_ifd(input, existing_exif_ifd_off, endian,
-                                       layout, &existing_exif_ifd, err)) {
+                                       layout, &existing_exif_ifd, err,
+                                       budget)) {
                 return false;
             }
             if (strip_existing_xmp) {
@@ -16079,13 +16031,16 @@ namespace {
                 return false;
             }
             e.value_or_off = value_off_u64;
+            if (!tiff_tail_fits(tail.size(), e.rewrite_payload.size(), max_tail,
+                                err))
+                return false;
             tail.insert(tail.end(), e.rewrite_payload.begin(),
                         e.rewrite_payload.end());
         }
 
         uint64_t interop_ifd_off = 0U;
         if (parsed_exif.interop_ifd.present
-            && !append_serialized_ifd(&tail, base_offset,
+            && !append_serialized_ifd(&tail, base_offset, max_tail,
                                       parsed_exif.interop_ifd, endian, layout,
                                       &interop_ifd_off, err)) {
             return false;
@@ -16100,16 +16055,17 @@ namespace {
                     return false;
                 }
             }
-            if (!append_serialized_ifd(&tail, base_offset, exif_ifd, endian,
-                                       layout, &exif_ifd_off, err)) {
+            if (!append_serialized_ifd(&tail, base_offset, max_tail, exif_ifd,
+                                       endian, layout, &exif_ifd_off, err)) {
                 return false;
             }
         }
 
         uint64_t gps_ifd_off = 0U;
         if (parsed_exif.gps_ifd.present
-            && !append_serialized_ifd(&tail, base_offset, parsed_exif.gps_ifd,
-                                      endian, layout, &gps_ifd_off, err)) {
+            && !append_serialized_ifd(&tail, base_offset, max_tail,
+                                      parsed_exif.gps_ifd, endian, layout,
+                                      &gps_ifd_off, err)) {
             return false;
         }
 
@@ -16125,15 +16081,15 @@ namespace {
                     && i < existing_subifd_tail_next_offsets.size()) {
                     subifd.next_ifd_off = existing_subifd_tail_next_offsets[i];
                 }
-                if (!append_serialized_ifd(&tail, base_offset, subifd, endian,
-                                           layout, &subifd_off, err)) {
+                if (!append_serialized_ifd(&tail, base_offset, max_tail, subifd,
+                                           endian, layout, &subifd_off, err)) {
                     return false;
                 }
                 subifd_offsets.push_back(subifd_off);
             }
             for (size_t i = 0; i < preserved_existing_subifds.size(); ++i) {
                 uint64_t subifd_off = 0U;
-                if (!append_serialized_ifd(&tail, base_offset,
+                if (!append_serialized_ifd(&tail, base_offset, max_tail,
                                            preserved_existing_subifds[i],
                                            endian, layout, &subifd_off, err)) {
                     return false;
@@ -16160,8 +16116,9 @@ namespace {
                 ParsedTiffIfd page_ifd = page_chain[i - 1U];
                 page_ifd.next_ifd_off  = next_page_off;
                 uint64_t page_ifd_off  = 0U;
-                if (!append_serialized_ifd(&tail, base_offset, page_ifd, endian,
-                                           layout, &page_ifd_off, err)) {
+                if (!append_serialized_ifd(&tail, base_offset, max_tail,
+                                           page_ifd, endian, layout,
+                                           &page_ifd_off, err)) {
                     return false;
                 }
                 next_page_off = page_ifd_off;
@@ -16220,6 +16177,8 @@ namespace {
                     layout.bigtiff ? 8U : 4U);
                 const size_t payload_bytes = subifd_offsets.size() * elem_bytes;
                 const size_t write_off     = tail.size();
+                if (!tiff_tail_fits(tail.size(), payload_bytes, max_tail, err))
+                    return false;
                 tail.resize(tail.size() + payload_bytes, std::byte { 0x00 });
                 for (size_t j = 0; j < subifd_offsets.size(); ++j) {
                     if (!write_tiff_offset_field(&tail,
@@ -16261,6 +16220,8 @@ namespace {
                   * layout.ifd_entry_size
             + layout.ifd_next_offset_size);
         const size_t local_ifd_off = tail.size();
+        if (!tiff_tail_fits(tail.size(), ifd_bytes, max_tail, err))
+            return false;
         tail.resize(tail.size() + ifd_bytes, std::byte { 0x00 });
         size_t w = local_ifd_off;
         if (!layout.bigtiff) {
@@ -16303,14 +16264,18 @@ namespace {
             return false;
         }
         out->endian = endian;
-        return true;
+        TiffValueCleanup cleanup {
+            input, tail, endian, layout, err, {}, {}, {}
+        };
+        return cleanup.collect(ifd0_off_u64, out->new_ifd0_off,
+                               &out->orphaned_values);
     }
 
-    static bool apply_tiff_rewrite_tail(
-        std::span<const std::byte> input, const TiffRewriteTail& rewrite,
-        const std::vector<TiffTagUpdate>& updates, std::vector<std::byte>* out,
-        std::string* err, bool scrub_old_xmp = true,
-        uint64_t max_size = UINT64_MAX) noexcept
+    static bool apply_tiff_rewrite_tail(std::span<const std::byte> input,
+                                        const TiffRewriteTail& rewrite,
+                                        std::vector<std::byte>* out,
+                                        std::string* err,
+                                        uint64_t max_size = UINT64_MAX) noexcept
     {
         if (input.size() > max_size
             || rewrite.tail_bytes.size() > max_size - input.size()
@@ -16322,17 +16287,11 @@ namespace {
             return false;
         }
         // The input may be a view of the output vector. Finish all reads
-        // before replacing its storage, including the XMP range traversal.
+        // before replacing its storage. The range list is already checked.
         std::vector<std::byte> staged;
         staged.reserve(input.size() + rewrite.tail_bytes.size());
         staged.insert(staged.end(), input.begin(), input.end());
-        if (!rewrite.tail_bytes.empty() && scrub_old_xmp
-            && has_update_for_tag(updates, 700U)) {
-            std::vector<TiffPayloadRange> ranges;
-            if (collect_reachable_tiff_xmp_payload_ranges(input, &ranges)) {
-                scrub_tiff_payload_ranges(&staged, ranges);
-            }
-        }
+        scrub_tiff_payload_ranges(&staged, rewrite.orphaned_values);
         if (!rewrite.layout.bigtiff) {
             write_u32_tiff(&staged, 4U,
                            static_cast<uint32_t>(rewrite.new_ifd0_off),
@@ -16353,7 +16312,7 @@ namespace {
         const std::vector<uint16_t>& exif_removals, bool merge_existing_exif,
         const std::vector<uint16_t>& gps_removals, bool merge_existing_gps,
         std::vector<std::byte>* out, std::string* err,
-        bool scrub_old_xmp = true, uint64_t max_size = UINT64_MAX) noexcept
+        uint64_t max_size = UINT64_MAX) noexcept
     {
         if (!out) {
             return false;
@@ -16367,8 +16326,7 @@ namespace {
             return false;
         }
 
-        return apply_tiff_rewrite_tail(input, rewrite, updates, out, err,
-                                       scrub_old_xmp, max_size);
+        return apply_tiff_rewrite_tail(input, rewrite, out, err, max_size);
     }
 
     static TransferStatus
@@ -16474,11 +16432,11 @@ namespace gps_edit_internal {
             return fail(result, GpsEditStatus::Unsupported,
                         "embedded EXIF requires classic TIFF");
         }
+        TiffReadBudget edit_budget { kMaxEditEntries, kMaxEditPayload, false };
         ParsedTiffIfd root;
         if (root_offset < layout.header_size
             || !parse_target_tiff_ifd(tiff, root_offset, target->endian, layout,
-                                      &root, &error, true, kMaxEditEntries,
-                                      kMaxEditPayload)) {
+                                      &root, &error, edit_budget)) {
             return tiff_failure(result,
                                 error.empty() ? "invalid TIFF root" : error);
         }
@@ -16537,8 +16495,7 @@ namespace gps_edit_internal {
                             "aliased EXIF and GPS directory");
             }
             if (!parse_target_tiff_ifd(tiff, exif_offset, target->endian,
-                                       layout, &exif, &error, true,
-                                       kMaxEditEntries, kMaxEditPayload)) {
+                                       layout, &exif, &error, edit_budget)) {
                 return tiff_failure(result, error);
             }
             if (has_ifd_entry_tag(exif, 700U)
@@ -16553,8 +16510,7 @@ namespace gps_edit_internal {
             return true;
         }
         if (!parse_target_tiff_ifd(tiff, gps_offset, target->endian, layout,
-                                   &target->gps, &error, true, kMaxEditEntries,
-                                   kMaxEditPayload)) {
+                                   &target->gps, &error, edit_budget)) {
             return tiff_failure(result, error);
         }
         if (target->gps.next_ifd_off != 0U) {
@@ -16694,11 +16650,10 @@ namespace gps_edit_internal {
         } else if (format == ContainerFormat::Png) {
             limit = std::min(limit, kMaxEditPayload);
         }
-        // Leave unreachable bytes intact. Old ranges can alias other fields.
         if (!rewrite_tiff_ifd0_tags(tiff, TransferTargetFormat::Tiff, updates,
                                     donor, {}, false, values.removals,
                                     native_change, &replacement->tiff, &error,
-                                    false, limit)) {
+                                    limit)) {
             return tiff_failure(result, error);
         }
         return true;
@@ -16772,15 +16727,16 @@ edit_gps_position_file(const char* input_path, const char* output_path,
             && std::strcmp(input_path, output_path) == 0)) {
         return result;
     }
-    switch (atomic_write_file_bytes(output_path, staged, overwrite_output)) {
-    case AtomicWriteStatus::Ok: return result;
-    case AtomicWriteStatus::Exists:
+    switch (detail::atomic_write_file_bytes(output_path, staged,
+                                            overwrite_output)) {
+    case detail::AtomicWriteStatus::Ok: return result;
+    case detail::AtomicWriteStatus::Exists:
         result.status = GpsEditStatus::OutputExists;
         break;
-    case AtomicWriteStatus::UnsafeTarget:
+    case detail::AtomicWriteStatus::UnsafeTarget:
         result.status = GpsEditStatus::UnsafeTarget;
         break;
-    case AtomicWriteStatus::IoError:
+    case detail::AtomicWriteStatus::IoError:
         result.status = GpsEditStatus::WriteFailed;
         break;
     }
@@ -21146,41 +21102,13 @@ namespace {
         std::vector<std::byte> payload(1024U * 1024U);
         std::vector<uint32_t> payload_parts(16384U);
 
-        for (;;) {
-            out.snapshot.store = MetaStore();
-            out.read           = simple_meta_read(
-                bytes, out.snapshot.store,
-                std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-                std::span<ExifIfdRef>(ifds.data(), ifds.size()),
-                std::span<std::byte>(payload.data(), payload.size()),
-                std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-                decode_options);
-
-            bool retried = false;
-            if (out.read.scan.status == ScanStatus::OutputTruncated
-                && out.read.scan.needed > blocks.size()) {
-                blocks.resize(out.read.scan.needed);
-                retried = true;
-            }
-            if (out.read.exif.status == ExifDecodeStatus::OutputTruncated
-                && out.read.exif.ifds_needed > ifds.size()) {
-                ifds.resize(out.read.exif.ifds_needed);
-                retried = true;
-            }
-            if (out.read.payload.status == PayloadStatus::OutputTruncated
-                && out.read.payload.needed > payload.size()) {
-                if (out.read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
-                    out.payload_buffer_platform_limit = true;
-                    return out;
-                }
-                payload.resize(static_cast<size_t>(out.read.payload.needed));
-                retried = true;
-            }
-            if (!retried) {
-                break;
-            }
+        out.read = simple_meta_read_growing(bytes, out.snapshot.store, blocks,
+                                            ifds, payload, payload_parts,
+                                            decode_options);
+        if (out.read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
+            out.payload_buffer_platform_limit = true;
+            return out;
         }
-
         if (has_read_failure(out.read, options.preserve_custom_xmp_structures)) {
             out.decode_failed = true;
             return out;
@@ -21326,6 +21254,7 @@ namespace {
         out->ifds_written += in.ifds_written;
         out->ifds_needed += in.ifds_needed;
         out->entries_decoded += in.entries_decoded;
+        out->decode_work_bytes += in.decode_work_bytes;
         if (out->limit_reason == ExifLimitReason::None
             && in.limit_reason != ExifLimitReason::None) {
             out->limit_reason     = in.limit_reason;
@@ -21348,6 +21277,7 @@ namespace {
             out->status = in.status;
         }
         out->entries_decoded += in.entries_decoded;
+        out->decode_work_bytes += in.decode_work_bytes;
     }
 
 
@@ -21364,6 +21294,8 @@ namespace {
         }
         out->boxes_decoded += in.boxes_decoded;
         out->cbor_items += in.cbor_items;
+        out->semantic_work_used += in.semantic_work_used;
+        out->cbor_key_path_bytes_used += in.cbor_key_path_bytes_used;
         out->entries_decoded += in.entries_decoded;
         if (in.verify_status != C2paVerifyStatus::NotRequested) {
             out->verify_status           = in.verify_status;
@@ -21718,7 +21650,14 @@ namespace {
             mpf.tokens.gps_ifd_token     = "mpf_gpsifd";
             mpf.tokens.interop_ifd_token = "mpf_interopifd";
             std::array<ExifIfdRef, 64> mpf_ifds {};
-            (void)decode_exif_tiff(payload, *store, mpf_ifds, mpf);
+            const ExifDecodeResult one = decode_exif_tiff(payload, *store,
+                                                          mpf_ifds, mpf);
+            read->exif.decode_work_bytes += one.decode_work_bytes;
+            if (one.status == ExifDecodeStatus::LimitExceeded) {
+                read->exif.status = one.status;
+                result->status    = TransferStatus::LimitExceeded;
+                return false;
+            }
             return true;
         }
         if (block.kind == ContainerBlockKind::Xmp
@@ -21736,23 +21675,41 @@ namespace {
             return true;
         }
         if (block.kind == ContainerBlockKind::Jumbf) {
-            merge_jumbf_decode_result(&read->jumbf,
-                                      decode_jumbf_payload(payload, *store,
-                                                           EntryFlags::None,
-                                                           options.jumbf));
+            const auto one = detail::decode_jumbf_with_remaining(
+                payload, *store, options.jumbf, read->jumbf.semantic_work_used,
+                read->jumbf.cbor_key_path_bytes_used);
+            merge_jumbf_decode_result(&read->jumbf, one);
             return true;
         }
         if (block.kind == ContainerBlockKind::Icc) {
-            (void)decode_icc_profile(payload, *store, options.icc);
+            if (decode_icc_profile(payload, *store, options.icc).status
+                == IccDecodeStatus::LimitExceeded) {
+                read->payload.status = PayloadStatus::LimitExceeded;
+                result->status       = TransferStatus::LimitExceeded;
+                return false;
+            }
             return true;
         }
         if (block.kind == ContainerBlockKind::IptcIim) {
-            (void)decode_iptc_iim(payload, *store, EntryFlags::None,
-                                  options.iptc);
+            if (decode_iptc_iim(payload, *store, EntryFlags::None, options.iptc)
+                    .status
+                == IptcIimDecodeStatus::LimitExceeded) {
+                read->payload.status = PayloadStatus::LimitExceeded;
+                result->status       = TransferStatus::LimitExceeded;
+                return false;
+            }
             return true;
         }
         if (block.kind == ContainerBlockKind::PhotoshopIrB) {
-            (void)decode_photoshop_irb(payload, *store, options.photoshop_irb);
+            const auto irb = detail::decode_irb_with_remaining(
+                payload, *store, options.photoshop_irb,
+                options.xmp.limits.max_total_decode_work_bytes);
+            read->xmp.decode_work_bytes += irb.xmp_decode_work_bytes;
+            if (irb.status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+                read->payload.status = PayloadStatus::LimitExceeded;
+                result->status       = TransferStatus::LimitExceeded;
+                return false;
+            }
             return true;
         }
         if (block.kind == ContainerBlockKind::Comment) {
@@ -21790,47 +21747,14 @@ namespace {
             return decode_snapshot_png_text(block, outer_prefix, payload,
                                             store);
         }
-        if (block.kind == ContainerBlockKind::CompressedMetadata) {
-            if (block.aux_u32 == fourcc('E', 'x', 'i', 'f')) {
-                if (payload.size() < 4U) {
-                    return false;
-                }
-                const uint32_t offset
-                    = (static_cast<uint32_t>(static_cast<uint8_t>(payload[0]))
-                       << 24U)
-                      | (static_cast<uint32_t>(static_cast<uint8_t>(payload[1]))
-                         << 16U)
-                      | (static_cast<uint32_t>(static_cast<uint8_t>(payload[2]))
-                         << 8U)
-                      | static_cast<uint32_t>(static_cast<uint8_t>(payload[3]));
-                if (offset >= payload.size()) {
-                    return false;
-                }
-                ContainerBlockRef exif_block = block;
-                exif_block.kind              = ContainerBlockKind::Exif;
-                return decode_snapshot_payload_block(exif_block,
-                                                     payload.subspan(offset),
-                                                     {}, store, ifds,
-                                                     io_ifd_write_pos, options,
-                                                     read, result);
-            }
-            if (block.aux_u32 == fourcc('x', 'm', 'l', ' ')) {
-                ContainerBlockRef xmp_block = block;
-                xmp_block.kind              = ContainerBlockKind::Xmp;
-                return decode_snapshot_payload_block(xmp_block, payload, {},
-                                                     store, ifds,
-                                                     io_ifd_write_pos, options,
-                                                     read, result);
-            }
-            if (block.aux_u32 == fourcc('j', 'u', 'm', 'b')
-                || block.aux_u32 == fourcc('c', '2', 'p', 'a')) {
-                ContainerBlockRef jumbf_block = block;
-                jumbf_block.kind              = ContainerBlockKind::Jumbf;
-                return decode_snapshot_payload_block(jumbf_block, payload, {},
-                                                     store, ifds,
-                                                     io_ifd_write_pos, options,
-                                                     read, result);
-            }
+        if (block.kind == ContainerBlockKind::CompressedMetadata
+            && detail::consumed_brob(block.aux_u32)) {
+            ContainerBlockRef decoded       = block;
+            std::span<const std::byte> data = payload;
+            return detail::unpack_brob(&decoded, &data)
+                   && decode_snapshot_payload_block(decoded, data, {}, store,
+                                                    ifds, io_ifd_write_pos,
+                                                    options, read, result);
         }
         add_snapshot_residual(result, SnapshotResidualReason::Unclassified);
         return true;
@@ -21996,6 +21920,16 @@ namespace {
     }
 
 
+    static bool fail_snapshot_budget(
+        ReadTransferSourceSnapshotRandomAccessResult* out) noexcept
+    {
+        out->status              = TransferStatus::LimitExceeded;
+        out->read.payload.status = PayloadStatus::LimitExceeded;
+        out->code = ReadTransferSourceSnapshotRandomAccessCode::DecodeFailed;
+        return false;
+    }
+
+
     static bool decode_snapshot_random_access_blocks(
         const RandomAccessSourceRange& source,
         std::span<const ContainerBlockRef> blocks,
@@ -22019,6 +21953,15 @@ namespace {
                 ++cr3_cmt1_blocks;
             }
         }
+        detail::DecodeBudget budget(decode_options.payload.limits);
+        detail::RepeatedItems repeated;
+        out->read.decode_passes = 1U;
+        if (!repeated.index(blocks, scratch.payload_indices)
+            || !budget.charge(blocks.size() * sizeof(ContainerBlockRef))
+            || !budget.charge(out->read.exif.decode_work_bytes)) {
+            return fail_snapshot_budget(out);
+        }
+        out->read.decode_work_bytes    = budget.work_bytes;
         uint32_t ifd_write_pos         = 0U;
         PayloadOptions payload_options = decode_options.payload;
         PayloadRandomAccessScratch payload_scratch;
@@ -22033,6 +21976,10 @@ namespace {
                     = ReadTransferSourceSnapshotRandomAccessCode::DecodeFailed;
                 return false;
             }
+            payload_options = decode_options.payload;
+            if (!budget.prepare(blocks[i], blocks.size(), &payload_options)) {
+                return fail_snapshot_budget(out);
+            }
             const PayloadRandomAccessResult payload
                 = extract_payload_random_access(
                     source, blocks, i, scratch.payload, scratch.payload_indices,
@@ -22040,6 +21987,12 @@ namespace {
                     remaining_random_access_limits(read_limits, out->input));
             merge_random_access_state(&out->input, payload.input);
             out->read.payload = payload.payload;
+            if (payload.compressed_scratch_needed == 0U) {
+                (void)budget.finish(blocks[i], payload_options,
+                                    payload.payload);
+            }
+            out->read.decode_work_bytes  = budget.work_bytes;
+            out->read.decompressed_bytes = budget.inflated_bytes;
             out->payload_scratch_needed
                 = payload.payload.status == PayloadStatus::OutputTruncated
                           && payload.compressed_scratch_needed == 0U
@@ -22065,6 +22018,9 @@ namespace {
                                       DecodeFailed;
                 return false;
             }
+            if (budget.stopped || budget.work_left == 0U) {
+                return fail_snapshot_budget(out);
+            }
             *bytes = scratch.payload.first(
                 static_cast<size_t>(payload.payload.written));
             return true;
@@ -22072,17 +22028,37 @@ namespace {
         detail::JpegXmpLink link;
         for (uint32_t i = 0U; i < blocks.size(); ++i) {
             const ContainerBlockRef& block = blocks[i];
+            if (repeated.contains(i))
+                continue;
+            if (block.kind == ContainerBlockKind::CompressedMetadata
+                && (!decode_options.payload.decompress
+                    || !detail::consumed_brob(block.aux_u32))) {
+                add_snapshot_residual(out,
+                                      SnapshotResidualReason::Unclassified);
+                continue;
+            }
             if (block.part_count > 1U && block.part_index != 0U) {
                 continue;
             }
+            const uint64_t before_exif = out->read.exif.decode_work_bytes;
+            const uint64_t before_xmp  = out->read.xmp.decode_work_bytes;
             if (block.format == ContainerFormat::Raf
                 && block.kind == ContainerBlockKind::Exif && block.id == 0U) {
+                if (budget.work_left == 0U)
+                    return fail_snapshot_budget(out);
+                SimpleMetaDecodeOptions local = decode_options;
+                local.exif.limits.max_total_decode_work_bytes = budget.allowance(
+                    decode_options.exif.limits.max_total_decode_work_bytes);
                 if (!decode_snapshot_source_tiff_block(source, block, scratch,
-                                                       decode_options,
-                                                       read_limits,
+                                                       local, read_limits,
                                                        &ifd_write_pos, out)) {
                     return false;
                 }
+                if (!budget.charge(out->read.exif.decode_work_bytes
+                                   - before_exif)) {
+                    return fail_snapshot_budget(out);
+                }
+                out->read.decode_work_bytes = budget.work_bytes;
                 continue;
             }
             // Extension segments may precede the main packet. Only fetch a
@@ -22092,6 +22068,21 @@ namespace {
             std::span<const std::byte> bytes;
             if (!read_payload(i, &bytes))
                 return false;
+            if (block.kind != ContainerBlockKind::Exif
+                && block.kind != ContainerBlockKind::Xmp
+                && block.kind != ContainerBlockKind::Mpf
+                && !budget.charge(bytes.size())) {
+                return fail_snapshot_budget(out);
+            }
+            if (budget.work_left == 0U)
+                return fail_snapshot_budget(out);
+            SimpleMetaDecodeOptions block_options = decode_options;
+            block_options.exif.limits.max_total_decode_work_bytes
+                = budget.allowance(
+                    decode_options.exif.limits.max_total_decode_work_bytes);
+            block_options.xmp.limits.max_total_decode_work_bytes
+                = budget.allowance(
+                    decode_options.xmp.limits.max_total_decode_work_bytes);
             if (block.format == ContainerFormat::Jpeg
                 && block.kind == ContainerBlockKind::Xmp) {
                 detail::JpegXmpLink current;
@@ -22099,9 +22090,14 @@ namespace {
                     = detail::decode_jpeg_xmp_main_packet(bytes,
                                                           out->snapshot.store,
                                                           EntryFlags::None,
-                                                          decode_options.xmp,
+                                                          block_options.xmp,
                                                           &current);
                 merge_xmp_decode_result(&out->read.xmp, decoded);
+                if (!budget.charge(decoded.decode_work_bytes)
+                    || decoded.status == XmpDecodeStatus::LimitExceeded) {
+                    return fail_snapshot_budget(out);
+                }
+                out->read.decode_work_bytes = budget.work_bytes;
                 if (current.present) {
                     if (link.present)
                         link.duplicate = true;
@@ -22172,7 +22168,6 @@ namespace {
                 }
             }
 
-            SimpleMetaDecodeOptions block_options = decode_options;
             if ((block.format == ContainerFormat::Raf
                  || block.format == ContainerFormat::X3f)
                 && block.id != 0U) {
@@ -22202,6 +22197,15 @@ namespace {
                     = ReadTransferSourceSnapshotRandomAccessCode::DecodeFailed;
                 return false;
             }
+            if (!budget.charge(out->read.exif.decode_work_bytes - before_exif)
+                || !budget.charge(out->read.xmp.decode_work_bytes - before_xmp)
+                || out->read.exif.status == ExifDecodeStatus::LimitExceeded
+                || out->read.xmp.status == XmpDecodeStatus::LimitExceeded
+                || out->read.jumbf.status == JumbfDecodeStatus::LimitExceeded
+                || out->snapshot.store.resource_limit_exceeded()) {
+                return fail_snapshot_budget(out);
+            }
+            out->read.decode_work_bytes = budget.work_bytes;
             if (block.format == ContainerFormat::Cr3
                 && block.kind == ContainerBlockKind::Exif
                 && block.id == fourcc('C', 'M', 'T', '1')) {
@@ -22274,13 +22278,22 @@ namespace {
                 std::span<const std::byte> bytes;
                 if (!read_payload(i, &bytes))
                     return false;
+                XmpDecodeOptions extension_xmp = decode_options.xmp;
+                extension_xmp.limits.max_total_decode_work_bytes
+                    = budget.allowance(
+                        decode_options.xmp.limits.max_total_decode_work_bytes);
                 if (!detail::jpeg_extended_xmp_guid_matches(bytes, link.guid))
                     return link_failure(XmpDecodeStatus::Malformed);
                 const XmpDecodeResult decoded
                     = detail::decode_jpeg_xmp_extension_packet(
                         bytes, out->snapshot.store, EntryFlags::None,
-                        decode_options.xmp);
+                        extension_xmp);
                 merge_xmp_decode_result(&out->read.xmp, decoded);
+                if (!budget.charge(decoded.decode_work_bytes)
+                    || decoded.status == XmpDecodeStatus::LimitExceeded) {
+                    return fail_snapshot_budget(out);
+                }
+                out->read.decode_work_bytes = budget.work_bytes;
                 if (decoded.status != XmpDecodeStatus::Ok)
                     return link_failure(decoded.status);
                 found = true;
@@ -22506,6 +22519,15 @@ namespace {
                         = ReadTransferSourceSnapshotRandomAccessCode::ScanFailed;
                     return out;
                 }
+                if (scan.scan.status == ScanStatus::LimitExceeded
+                    || scan.scan.needed > detail::block_limit(
+                           decode_options.payload.limits)) {
+                    out.status           = TransferStatus::LimitExceeded;
+                    out.read.scan.status = ScanStatus::LimitExceeded;
+                    out.code
+                        = ReadTransferSourceSnapshotRandomAccessCode::ScanFailed;
+                    return out;
+                }
                 if (scan.scan.status == ScanStatus::OutputTruncated) {
                     out.status = TransferStatus::LimitExceeded;
                     out.code   = ReadTransferSourceSnapshotRandomAccessCode::
@@ -22574,6 +22596,15 @@ namespace {
                     ReadTransferSourceSnapshotRandomAccessCode::ScanFailed);
                 return out;
             }
+            if (scan.scan.status == ScanStatus::LimitExceeded
+                || scan.scan.needed
+                       > detail::block_limit(decode_options.payload.limits)) {
+                out.status           = TransferStatus::LimitExceeded;
+                out.read.scan.status = ScanStatus::LimitExceeded;
+                out.code
+                    = ReadTransferSourceSnapshotRandomAccessCode::ScanFailed;
+                return out;
+            }
             if (scan.scan.status == ScanStatus::OutputTruncated) {
                 out.status = TransferStatus::LimitExceeded;
                 out.code
@@ -22629,7 +22660,8 @@ namespace {
     static TransferStatus
     map_snapshot_decode_failure_status(const SimpleMetaResult& r) noexcept
     {
-        if (r.payload.status == PayloadStatus::LimitExceeded
+        if (r.scan.status == ScanStatus::LimitExceeded
+            || r.payload.status == PayloadStatus::LimitExceeded
             || r.exr.status == ExrDecodeStatus::LimitExceeded
             || r.exif.status == ExifDecodeStatus::LimitExceeded
             || r.xmp.status == XmpDecodeStatus::LimitExceeded
@@ -26277,7 +26309,7 @@ apply_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
     if (out.status != TransferStatus::Ok)
         return out;
     std::string err;
-    const bool rewritten = apply_tiff_rewrite_tail(input_tiff, rewrite, updates,
+    const bool rewritten = apply_tiff_rewrite_tail(input_tiff, rewrite,
                                                    out_tiff, &err);
     if (!rewritten) {
         out.status  = tiff_edit_status_from_error(err);
@@ -26885,23 +26917,12 @@ build_prepared_bundle_tiff_package(
                                       + static_cast<std::ptrdiff_t>(
                                           rewrite.layout.inline_value_bytes));
     replacements.push_back(std::move(ifd0_replacement));
-
-    if (has_update_for_tag(updates, 700U)) {
-        std::vector<TiffPayloadRange> ranges;
-        if (collect_reachable_tiff_xmp_payload_ranges(input_tiff, &ranges)) {
-            std::sort(ranges.begin(), ranges.end(), TiffPayloadRangeLess {});
-            replacements.reserve(replacements.size() + ranges.size());
-            for (size_t i = 0; i < ranges.size(); ++i) {
-                const TiffPayloadRange& range = ranges[i];
-                if (range.size == 0U) {
-                    continue;
-                }
-                TiffPackageReplacement zero_replacement;
-                zero_replacement.offset = static_cast<uint64_t>(range.offset);
-                zero_replacement.bytes.assign(range.size, std::byte { 0x00 });
-                replacements.push_back(std::move(zero_replacement));
-            }
-        }
+    replacements.reserve(replacements.size() + rewrite.orphaned_values.size());
+    for (const TiffPayloadRange& range : rewrite.orphaned_values) {
+        TiffPackageReplacement zero_replacement;
+        zero_replacement.offset = static_cast<uint64_t>(range.offset);
+        zero_replacement.bytes.assign(range.size, std::byte { 0x00 });
+        replacements.push_back(std::move(zero_replacement));
     }
 
     if (!append_tiff_source_with_replacements(
@@ -29632,6 +29653,10 @@ namespace {
         ScanResult scan
             = scan_auto(bytes, std::span<ContainerBlockRef>(blocks.data(),
                                                             blocks.size()));
+        if (scan.needed > normalized.payload_limits.max_container_blocks) {
+            return descriptive_sync_target_failure(
+                MetadataReconcileStatus::SourceLimitExceeded);
+        }
         if (scan.status == ScanStatus::OutputTruncated
             && scan.needed > blocks.size()) {
             if (scan.needed > normalized.payload_limits.max_parts) {
@@ -30021,9 +30046,10 @@ remap_jpeg_exif_time_patches(std::span<const std::byte> tiff,
         || layout.bigtiff) {
         return false;
     }
+    TiffReadBudget patch_budget;
     ParsedTiffIfd root;
     if (!parse_target_tiff_ifd(tiff, root_offset, endian, layout, &root,
-                               nullptr, true)) {
+                               nullptr, patch_budget)) {
         return false;
     }
 
@@ -30059,7 +30085,7 @@ remap_jpeg_exif_time_patches(std::span<const std::byte> tiff,
         ParsedTiffIfd directory;
         if (!payload_to_tiff_offset(pointer, endian, layout, &offset)
             || !parse_target_tiff_ifd(tiff, offset, endian, layout, &directory,
-                                      nullptr, true)) {
+                                      nullptr, patch_budget)) {
             return false;
         }
         collect(directory, offset, family);
@@ -30160,9 +30186,10 @@ prepare_descriptive_sync_jpeg_exif_overlay(
     }
     std::vector<TiffTagUpdate> removals;
     if (remove_description || remove_copyright) {
+        TiffReadBudget removal_budget;
         ParsedTiffIfd ifd0;
         if (!parse_target_tiff_ifd(tiff, ifd0_offset, endian, layout, &ifd0,
-                                   &error, true)) {
+                                   &error, removal_budget)) {
             return reject(TransferStatus::Malformed, error);
         }
         if (remove_description && has_ifd_entry_tag(ifd0, 0x010EU)) {
@@ -30620,7 +30647,7 @@ prepare_metadata_for_target_file_impl(
             }
         };
 
-    for (;;) {
+    {
         store = MetaStore();
         if (options.preserve_custom_xmp_structures) {
             store.constrain_resources(decode_options.max_total_entries,
@@ -30632,13 +30659,9 @@ prepare_metadata_for_target_file_impl(
         const size_t source_collection_begin = store.entries().size();
         if (options.preserve_custom_xmp_structures) {
             MetaStore source_provider;
-            out.read = simple_meta_read(
-                mapped.bytes(), source_provider,
-                std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-                std::span<ExifIfdRef>(ifds.data(), ifds.size()),
-                std::span<std::byte>(payload.data(), payload.size()),
-                std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-                decode_options);
+            out.read = simple_meta_read_growing(mapped.bytes(), source_provider,
+                                                blocks, ifds, payload,
+                                                payload_parts, decode_options);
             if (source_provider.resource_limit_exceeded()
                 && !has_read_failure(out.read, true)) {
                 out.read.xmp.status = XmpDecodeStatus::LimitExceeded;
@@ -30656,13 +30679,9 @@ prepare_metadata_for_target_file_impl(
                 }
             }
         } else {
-            out.read = simple_meta_read(
-                mapped.bytes(), store,
-                std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-                std::span<ExifIfdRef>(ifds.data(), ifds.size()),
-                std::span<std::byte>(payload.data(), payload.size()),
-                std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-                decode_options);
+            out.read = simple_meta_read_growing(mapped.bytes(), store, blocks,
+                                                ifds, payload, payload_parts,
+                                                decode_options);
         }
         collection_scopes_valid
             = record_dc_collection_scope(source_collection_begin,
@@ -30670,45 +30689,21 @@ prepare_metadata_for_target_file_impl(
                                          &collection_scopes,
                                          &collection_scope_count)
               && collection_scopes_valid;
-
-        bool retried = false;
-        if (out.read.scan.status == ScanStatus::OutputTruncated
-            && out.read.scan.needed > blocks.size()) {
-            blocks.resize(out.read.scan.needed);
-            retried = true;
-        }
-        if (out.read.exif.status == ExifDecodeStatus::OutputTruncated
-            && out.read.exif.ifds_needed > ifds.size()) {
-            ifds.resize(out.read.exif.ifds_needed);
-            retried = true;
-        }
-        if (out.read.payload.status == PayloadStatus::OutputTruncated
-            && out.read.payload.needed > payload.size()) {
-            if (out.read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
-                out.file_status = TransferFileStatus::ReadFailed;
-                out.code = PrepareTransferFileCode::PayloadBufferPlatformLimit;
-                out.prepare.status = TransferStatus::LimitExceeded;
-                out.prepare.errors = 1U;
-                out.prepare.message
-                    = "payload buffer growth exceeds platform limits";
-                return out;
-            }
-            payload.resize(static_cast<size_t>(out.read.payload.needed));
-            retried = true;
-        }
-        if (!retried) {
-            break;
-        }
     }
-
+    if (out.read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
+        out.file_status = TransferFileStatus::ReadFailed;
+        out.code        = PrepareTransferFileCode::PayloadBufferPlatformLimit;
+        out.prepare.status  = TransferStatus::LimitExceeded;
+        out.prepare.errors  = 1U;
+        out.prepare.message = "payload buffer growth exceeds platform limits";
+        return out;
+    }
     apply_existing_xmp_merge_stage(true, true);
 
     if (has_read_failure(out.read, options.preserve_custom_xmp_structures)) {
         out.file_status    = TransferFileStatus::ReadFailed;
         out.code           = PrepareTransferFileCode::DecodeFailed;
-        out.prepare.status = options.preserve_custom_xmp_structures
-                                 ? map_snapshot_decode_failure_status(out.read)
-                                 : TransferStatus::Malformed;
+        out.prepare.status = map_snapshot_decode_failure_status(out.read);
         out.prepare.errors = 1U;
         out.prepare.message
             = "read/decode phase failed before transfer preparation";
@@ -30797,6 +30792,7 @@ prepare_metadata_for_target_file_impl(
     out.entry_count = static_cast<uint32_t>(store.entries().size());
     out.file_status = TransferFileStatus::Ok;
     out.code        = PrepareTransferFileCode::None;
+    SourceJumbfCarriers source_jumbf;
     TransferPrepareCapabilities caps;
     if (options.prepare.target_format == TransferTargetFormat::Jpeg
         || options.prepare.target_format == TransferTargetFormat::Jxl
@@ -30823,9 +30819,19 @@ prepare_metadata_for_target_file_impl(
         }
         if (caps.jpeg_jumbf_passthrough || caps.jxl_jumbf_passthrough
             || caps.bmff_jumbf_passthrough || caps.webp_c2pa_passthrough) {
-            caps.source_c2pa_payload_class
-                = classify_source_c2pa_payloads(mapped.bytes(), scanned_blocks,
-                                                decode_options.payload);
+            if (!collect_source_jumbf(mapped.bytes(), scanned_blocks,
+                                      decode_options.payload, payload,
+                                      payload_parts, out.read, source_jumbf)) {
+                out.read.payload.status = PayloadStatus::LimitExceeded;
+                out.file_status         = TransferFileStatus::ReadFailed;
+                out.code                = PrepareTransferFileCode::DecodeFailed;
+                out.prepare.status      = TransferStatus::LimitExceeded;
+                out.prepare.errors      = 1U;
+                out.prepare.message
+                    = "source JUMBF extraction exceeds read limits";
+                return out;
+            }
+            caps.source_c2pa_payload_class = source_jumbf.classification;
             if (caps.webp_c2pa_passthrough
                 && caps.source_c2pa_payload_class
                        == C2paPayloadClass::NotC2pa) {
@@ -30880,21 +30886,13 @@ prepare_metadata_for_target_file_impl(
         }
     } else if (options.prepare.target_format == TransferTargetFormat::Jxl) {
         out.bundle.c2pa_rewrite.existing_carrier_segments
-            = count_source_c2pa_payload_blocks(
-                mapped.bytes(),
-                std::span<const ContainerBlockRef>(
-                    blocks.data(), static_cast<size_t>(out.read.scan.written)),
-                decode_options.payload);
+            = source_jumbf.c2pa_count;
     }
 
     if (caps.jpeg_jumbf_passthrough
         && out.prepare.status != TransferStatus::Malformed) {
         const SourceJumbfAppendResult append_jumbf
-            = append_source_jumbf_blocks_for_jpeg(
-                mapped.bytes(),
-                std::span<const ContainerBlockRef>(
-                    blocks.data(), static_cast<size_t>(out.read.scan.written)),
-                decode_options.payload, &out.bundle);
+            = append_source_jumbf_blocks_for_jpeg(source_jumbf, &out.bundle);
         if (append_jumbf.errors > 0U) {
             out.prepare.warnings += append_jumbf.errors;
             append_message(&out.prepare.message, append_jumbf.message);
@@ -30950,11 +30948,7 @@ prepare_metadata_for_target_file_impl(
     } else if (caps.jxl_jumbf_passthrough
                && out.prepare.status != TransferStatus::Malformed) {
         const SourceJumbfAppendResult append_jumbf
-            = append_source_jumbf_blocks_for_jxl(
-                mapped.bytes(),
-                std::span<const ContainerBlockRef>(
-                    blocks.data(), static_cast<size_t>(out.read.scan.written)),
-                decode_options.payload, &out.bundle);
+            = append_source_jumbf_blocks_for_jxl(source_jumbf, &out.bundle);
         if (append_jumbf.errors > 0U) {
             out.prepare.warnings += append_jumbf.errors;
             append_message(&out.prepare.message, append_jumbf.message);
@@ -31010,11 +31004,7 @@ prepare_metadata_for_target_file_impl(
     } else if (caps.bmff_jumbf_passthrough
                && out.prepare.status != TransferStatus::Malformed) {
         const SourceJumbfAppendResult append_jumbf
-            = append_source_jumbf_blocks_for_bmff(
-                mapped.bytes(),
-                std::span<const ContainerBlockRef>(
-                    blocks.data(), static_cast<size_t>(out.read.scan.written)),
-                decode_options.payload, &out.bundle);
+            = append_source_jumbf_blocks_for_bmff(source_jumbf, &out.bundle);
         if (append_jumbf.errors > 0U) {
             out.prepare.warnings += append_jumbf.errors;
             append_message(&out.prepare.message, append_jumbf.message);
@@ -31070,11 +31060,7 @@ prepare_metadata_for_target_file_impl(
     } else if (caps.webp_c2pa_passthrough
                && out.prepare.status != TransferStatus::Malformed) {
         const SourceJumbfAppendResult append_jumbf
-            = append_source_c2pa_blocks_for_webp(
-                mapped.bytes(),
-                std::span<const ContainerBlockRef>(
-                    blocks.data(), static_cast<size_t>(out.read.scan.written)),
-                decode_options.payload, &out.bundle);
+            = append_source_c2pa_blocks_for_webp(source_jumbf, &out.bundle);
         if (append_jumbf.errors > 0U) {
             out.prepare.warnings += append_jumbf.errors;
             append_message(&out.prepare.message, append_jumbf.message);
@@ -34973,17 +34959,9 @@ namespace {
         uint32_t property_subtype = 0U;
     };
 
-    struct ExistingBmffManagedItemInfo final {
-        uint32_t item_id = 0U;
-        bool mime_xmp    = false;
-    };
-
-    struct ExistingBmffManagedItemExtent final {
-        uint32_t item_id = 0U;
-        uint64_t offset  = 0U;
-        uint64_t length  = 0U;
-        bool file_offset = false;
-    };
+    static constexpr uint32_t kMaxBmffEditItems      = 65536U;
+    static constexpr uint32_t kMaxBmffEditExtents    = 262144U;
+    static constexpr uint32_t kMaxBmffEditReferences = 1U << 20U;
 
     struct BmffForeignIinfEntry final {
         uint32_t item_id   = 0U;
@@ -35007,13 +34985,14 @@ namespace {
         std::vector<BmffForeignIlocExtent> extents;
     };
 
+    using BmffIlocIndex = std::map<uint32_t, const BmffForeignIlocRecord*>;
+
     struct BmffForeignIlocRefs final {
-        uint32_t from_item_id = 0U;
         std::vector<uint32_t> to_item_ids;
     };
 
     struct BmffForeignIlocRefTable final {
-        std::vector<BmffForeignIlocRefs> entries;
+        std::map<uint32_t, BmffForeignIlocRefs> entries;
         bool parsed = false;
     };
 
@@ -35732,336 +35711,6 @@ namespace {
         return false;
     }
 
-    static bool bmff_infe_v2_or_v3_mime_xmp(std::span<const std::byte> bytes,
-                                            const TransferBmffBox& infe,
-                                            uint32_t* out_item_id,
-                                            bool* out_mime_xmp) noexcept
-    {
-        if (!out_item_id || !out_mime_xmp
-            || infe.type != fourcc('i', 'n', 'f', 'e')
-            || infe.offset + infe.header_size + 4U > bytes.size()
-            || infe.size < infe.header_size + 4U) {
-            return false;
-        }
-
-        *out_item_id  = 0U;
-        *out_mime_xmp = false;
-
-        const uint8_t version = std::to_integer<uint8_t>(
-            bytes[infe.offset + infe.header_size]);
-        if (version != 2U && version != 3U) {
-            return true;
-        }
-
-        const size_t payload_begin = static_cast<size_t>(
-            infe.offset + infe.header_size + 4U);
-        const size_t payload_end = static_cast<size_t>(infe.offset + infe.size);
-        const size_t item_id_width = version == 3U ? 4U : 2U;
-        const size_t item_type_off = payload_begin + item_id_width + 2U;
-        if (item_type_off + 4U > payload_end) {
-            return false;
-        }
-
-        uint64_t item_id64 = 0U;
-        if (!read_bmff_u_nbe(bytes, payload_begin, item_id_width, &item_id64)
-            || item_id64 > std::numeric_limits<uint32_t>::max()) {
-            return false;
-        }
-
-        uint32_t item_type = 0U;
-        if (!read_u32be(bytes, item_type_off, &item_type)) {
-            return false;
-        }
-        size_t cursor = item_type_off + 4U;
-
-        std::string_view ignored_name;
-        size_t next = cursor;
-        if (!read_bmff_cstring_view(bytes, cursor, payload_end, &next,
-                                    &ignored_name)) {
-            return false;
-        }
-        cursor = next;
-
-        *out_item_id = static_cast<uint32_t>(item_id64);
-        if (item_type != fourcc('m', 'i', 'm', 'e')) {
-            return true;
-        }
-
-        std::string_view content_type;
-        if (!read_bmff_cstring_view(bytes, cursor, payload_end, &next,
-                                    &content_type)) {
-            return false;
-        }
-        *out_mime_xmp = content_type == "application/rdf+xml";
-        return true;
-    }
-
-    static void collect_existing_bmff_xmp_payloads_from_meta(
-        std::span<const std::byte> bytes, const TransferBmffBox& meta,
-        bool require_openmeta_marker,
-        std::vector<std::vector<std::byte>>* out_payloads) noexcept
-    {
-        if (!out_payloads || meta.type != fourcc('m', 'e', 't', 'a')
-            || (require_openmeta_marker
-                && !bmff_meta_has_openmeta_transfer_marker(bytes, meta))
-            || meta.offset + meta.header_size + 4U > bytes.size()
-            || meta.size < meta.header_size + 4U) {
-            return;
-        }
-
-        const uint64_t payload_begin = meta.offset + meta.header_size + 4U;
-        const uint64_t payload_end   = meta.offset + meta.size;
-        std::vector<ExistingBmffManagedItemInfo> items;
-        std::vector<ExistingBmffManagedItemExtent> extents;
-        std::span<const std::byte> idat_payload;
-
-        uint64_t off = payload_begin;
-        while (off + 8U <= payload_end) {
-            TransferBmffBox child;
-            if (!parse_transfer_bmff_box(bytes, off, payload_end, &child)) {
-                return;
-            }
-
-            if (child.type == fourcc('i', 'i', 'n', 'f')
-                && child.offset + child.header_size + 4U <= bytes.size()) {
-                uint64_t infe_off          = 0U;
-                uint64_t child_payload_end = 0U;
-                uint64_t entry_count       = 0U;
-                if (!bmff_iinf_entry_region(bytes, child, &infe_off,
-                                            &child_payload_end, &entry_count)) {
-                    return;
-                }
-                for (uint64_t entry_index = 0U;
-                     entry_index < entry_count
-                     && infe_off + 8U <= child_payload_end;
-                     ++entry_index) {
-                    TransferBmffBox infe;
-                    if (!parse_transfer_bmff_box(bytes, infe_off,
-                                                 child_payload_end, &infe)) {
-                        return;
-                    }
-                    ExistingBmffManagedItemInfo one;
-                    if (!bmff_infe_v2_or_v3_mime_xmp(bytes, infe, &one.item_id,
-                                                     &one.mime_xmp)) {
-                        return;
-                    }
-                    if (one.mime_xmp) {
-                        items.push_back(one);
-                    }
-                    if (infe.size == 0U) {
-                        break;
-                    }
-                    infe_off += infe.size;
-                }
-            } else if (child.type == fourcc('i', 'd', 'a', 't')) {
-                const size_t data_off = static_cast<size_t>(
-                    child.offset + child.header_size);
-                const size_t data_len = static_cast<size_t>(
-                    child.size - child.header_size);
-                if (data_off + data_len > bytes.size()) {
-                    return;
-                }
-                idat_payload = bytes.subspan(data_off, data_len);
-            } else if (child.type == fourcc('i', 'l', 'o', 'c')
-                       && child.offset + child.header_size + 8U
-                              <= bytes.size()) {
-                const uint8_t version = std::to_integer<uint8_t>(
-                    bytes[child.offset + child.header_size]);
-                if (version == 1U || version == 2U) {
-                    const size_t iloc_payload_begin = static_cast<size_t>(
-                        child.offset + child.header_size + 4U);
-                    const size_t iloc_payload_end = static_cast<size_t>(
-                        child.offset + child.size);
-                    if (iloc_payload_begin + 4U > iloc_payload_end) {
-                        return;
-                    }
-                    const uint8_t sizes0 = std::to_integer<uint8_t>(
-                        bytes[iloc_payload_begin + 0U]);
-                    const uint8_t sizes1 = std::to_integer<uint8_t>(
-                        bytes[iloc_payload_begin + 1U]);
-                    const size_t offset_size = static_cast<size_t>(
-                        (sizes0 >> 4U) & 0x0FU);
-                    const size_t length_size      = static_cast<size_t>(sizes0
-                                                                        & 0x0FU);
-                    const size_t base_offset_size = static_cast<size_t>(
-                        (sizes1 >> 4U) & 0x0FU);
-                    const size_t index_size    = static_cast<size_t>(sizes1
-                                                                     & 0x0FU);
-                    uint64_t item_count        = 0U;
-                    size_t cursor              = iloc_payload_begin + 2U;
-                    const size_t item_id_width = version == 2U ? 4U : 2U;
-                    if (version == 2U) {
-                        uint32_t count32 = 0U;
-                        if (iloc_payload_begin + 6U > iloc_payload_end
-                            || !read_u32be(bytes, cursor, &count32)) {
-                            return;
-                        }
-                        item_count = count32;
-                        cursor += 4U;
-                    } else {
-                        if (iloc_payload_begin + 4U > iloc_payload_end) {
-                            return;
-                        }
-                        item_count = read_u16be(bytes, cursor);
-                        cursor += 2U;
-                    }
-                    for (uint64_t i = 0; i < item_count; ++i) {
-                        const size_t needed = item_id_width + 2U + 2U
-                                              + base_offset_size + 2U;
-                        if (cursor + needed > iloc_payload_end) {
-                            return;
-                        }
-                        uint64_t item_id64 = 0U;
-                        if (!read_bmff_u_nbe(bytes, cursor, item_id_width,
-                                             &item_id64)
-                            || item_id64
-                                   > std::numeric_limits<uint32_t>::max()) {
-                            return;
-                        }
-                        const uint32_t item_id = static_cast<uint32_t>(
-                            item_id64);
-                        cursor += item_id_width;
-                        const uint16_t construction_method = read_u16be(bytes,
-                                                                        cursor);
-                        cursor += 2U;
-                        const uint16_t data_reference_index
-                            = read_u16be(bytes, cursor);
-                        cursor += 2U;
-                        uint64_t base_offset = 0U;
-                        if (!read_bmff_u_nbe(bytes, cursor, base_offset_size,
-                                             &base_offset)) {
-                            return;
-                        }
-                        cursor += base_offset_size;
-                        const uint16_t extent_count = read_u16be(bytes, cursor);
-                        cursor += 2U;
-
-                        for (uint16_t extent_index = 0;
-                             extent_index < extent_count; ++extent_index) {
-                            if (cursor + index_size + offset_size + length_size
-                                > iloc_payload_end) {
-                                return;
-                            }
-                            uint64_t ignored = 0U;
-                            if (index_size != 0U
-                                && !read_bmff_u_nbe(bytes, cursor, index_size,
-                                                    &ignored)) {
-                                return;
-                            }
-                            cursor += index_size;
-                            uint64_t extent_offset = 0U;
-                            uint64_t extent_length = 0U;
-                            if (!read_bmff_u_nbe(bytes, cursor, offset_size,
-                                                 &extent_offset)
-                                || !read_bmff_u_nbe(bytes, cursor + offset_size,
-                                                    length_size,
-                                                    &extent_length)) {
-                                return;
-                            }
-                            cursor += offset_size + length_size;
-                            if (data_reference_index != 0U
-                                || extent_index != 0U) {
-                                continue;
-                            }
-
-                            if (construction_method == 1U
-                                && base_offset == 0U) {
-                                ExistingBmffManagedItemExtent one;
-                                one.item_id     = item_id;
-                                one.offset      = extent_offset;
-                                one.length      = extent_length;
-                                one.file_offset = false;
-                                extents.push_back(one);
-                            } else if (construction_method == 0U) {
-                                if (base_offset
-                                    > std::numeric_limits<uint64_t>::max()
-                                          - extent_offset) {
-                                    return;
-                                }
-                                ExistingBmffManagedItemExtent one;
-                                one.item_id     = item_id;
-                                one.offset      = base_offset + extent_offset;
-                                one.length      = extent_length;
-                                one.file_offset = true;
-                                extents.push_back(one);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (child.size == 0U) {
-                break;
-            }
-            off += child.size;
-        }
-
-        for (size_t i = 0; i < items.size(); ++i) {
-            if (!items[i].mime_xmp) {
-                continue;
-            }
-            for (size_t j = 0; j < extents.size(); ++j) {
-                if (extents[j].item_id != items[i].item_id) {
-                    continue;
-                }
-                if (extents[j].offset > std::numeric_limits<uint64_t>::max()
-                                            - extents[j].length) {
-                    continue;
-                }
-                const uint64_t item_payload_end = extents[j].offset
-                                                  + extents[j].length;
-                std::span<const std::byte> existing_payload;
-                if (extents[j].file_offset) {
-                    if (item_payload_end > bytes.size()) {
-                        continue;
-                    }
-                    existing_payload
-                        = bytes.subspan(static_cast<size_t>(extents[j].offset),
-                                        static_cast<size_t>(extents[j].length));
-                } else {
-                    if (idat_payload.empty()
-                        || item_payload_end > idat_payload.size()) {
-                        continue;
-                    }
-                    existing_payload = idat_payload.subspan(
-                        static_cast<size_t>(extents[j].offset),
-                        static_cast<size_t>(extents[j].length));
-                }
-                std::vector<std::byte> payload;
-                payload.assign(existing_payload.begin(),
-                               existing_payload.end());
-                out_payloads->push_back(std::move(payload));
-                break;
-            }
-        }
-    }
-
-    static void collect_existing_openmeta_bmff_xmp_payloads(
-        std::span<const std::byte> bytes,
-        std::vector<std::vector<std::byte>>* out_payloads) noexcept
-    {
-        if (!out_payloads) {
-            return;
-        }
-        out_payloads->clear();
-        uint64_t offset = 0U;
-        while (offset + 8U <= bytes.size()) {
-            TransferBmffBox box;
-            if (!parse_transfer_bmff_box(bytes, offset, bytes.size(), &box)) {
-                return;
-            }
-            if (box.type == fourcc('m', 'e', 't', 'a')
-                && bmff_meta_has_openmeta_transfer_marker(bytes, box)) {
-                collect_existing_bmff_xmp_payloads_from_meta(bytes, box, true,
-                                                             out_payloads);
-            }
-            if (box.size == 0U) {
-                break;
-            }
-            offset += box.size;
-        }
-    }
-
     static bool
     is_supported_jxl_container(std::span<const std::byte> bytes) noexcept
     {
@@ -36180,9 +35829,9 @@ namespace {
         return policy;
     }
 
-    static JxlRewriteFamily
-    classify_source_jxl_rewrite_family(std::span<const std::byte> bytes,
-                                       const TransferBmffBox& box) noexcept
+    static JxlRewriteFamily classify_source_jxl_rewrite_family(
+        std::span<const std::byte> bytes, const TransferBmffBox& box,
+        bool distinguish_c2pa, detail::DecodeBudget& budget) noexcept
     {
         if (box.type == fourcc('E', 'x', 'i', 'f')) {
             return JxlRewriteFamily::Exif;
@@ -36194,6 +35843,9 @@ namespace {
             return JxlRewriteFamily::C2pa;
         }
         if (box.type == fourcc('j', 'u', 'm', 'b')) {
+            // Identical retain/remove decisions need no manifest classification.
+            if (!distinguish_c2pa)
+                return JxlRewriteFamily::Jumbf;
             if (box.offset + box.size > bytes.size()) {
                 return JxlRewriteFamily::Unknown;
             }
@@ -36223,6 +35875,9 @@ namespace {
             return JxlRewriteFamily::C2pa;
         }
         if (real_type == fourcc('j', 'u', 'm', 'b')) {
+            // Identical retain/remove decisions need no manifest classification.
+            if (!distinguish_c2pa)
+                return JxlRewriteFamily::Jumbf;
             ContainerBlockRef block;
             block.format       = ContainerFormat::Jxl;
             block.kind         = ContainerBlockKind::CompressedMetadata;
@@ -36242,11 +35897,15 @@ namespace {
             std::vector<std::byte> payload(4096U);
             const std::span<const ContainerBlockRef> block_span(blocks.data(),
                                                                 blocks.size());
+            if (!budget.prepare(block, 1U, &options))
+                return JxlRewriteFamily::Unknown;
             PayloadResult extracted
                 = extract_payload(bytes, block_span, 0U,
                                   std::span<std::byte>(payload.data(),
                                                        payload.size()),
                                   std::span<uint32_t> {}, options);
+            if (!budget.finish(block, options, extracted))
+                return JxlRewriteFamily::Unknown;
             if (extracted.status == PayloadStatus::OutputTruncated) {
                 if (extracted.needed > static_cast<uint64_t>(
                         std::numeric_limits<size_t>::max())
@@ -36254,11 +35913,19 @@ namespace {
                            > static_cast<uint64_t>(0xFFFFFFFFU - 8U)) {
                     return JxlRewriteFamily::Unknown;
                 }
+                if (!budget.prepare(block, 1U, &options)
+                    || extracted.needed > budget.inflate_left
+                    || extracted.needed > budget.work_left) {
+                    budget.stopped = true;
+                    return JxlRewriteFamily::Unknown;
+                }
                 payload.resize(static_cast<size_t>(extracted.needed));
                 extracted = extract_payload(bytes, block_span, 0U,
                                             std::span<std::byte>(payload.data(),
                                                                  payload.size()),
                                             std::span<uint32_t> {}, options);
+                if (!budget.finish(block, options, extracted))
+                    return JxlRewriteFamily::Unknown;
             }
             if (extracted.status != PayloadStatus::Ok
                 || extracted.written > static_cast<uint64_t>(
@@ -36284,9 +35951,12 @@ namespace {
 
     static bool jxl_source_box_matches_rewrite_policy(
         std::span<const std::byte> bytes, const TransferBmffBox& box,
-        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata) noexcept
+        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata,
+        detail::DecodeBudget& budget) noexcept
     {
-        switch (classify_source_jxl_rewrite_family(bytes, box)) {
+        switch (classify_source_jxl_rewrite_family(bytes, box,
+                                                   policy.c2pa != policy.jumbf,
+                                                   budget)) {
         case JxlRewriteFamily::Exif:
             *changed_jpeg_metadata |= policy.exif;
             return policy.exif;
@@ -36412,24 +36082,8 @@ namespace {
     bmff_removed_item_id(const std::vector<uint32_t>& removed_item_ids,
                          uint32_t item_id) noexcept
     {
-        for (size_t i = 0; i < removed_item_ids.size(); ++i) {
-            if (removed_item_ids[i] == item_id) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static bool
-    bmff_append_removed_item_id(std::vector<uint32_t>* removed_item_ids,
-                                uint32_t item_id) noexcept
-    {
-        if (!removed_item_ids || item_id == 0U
-            || bmff_removed_item_id(*removed_item_ids, item_id)) {
-            return true;
-        }
-        removed_item_ids->push_back(item_id);
-        return true;
+        return std::binary_search(removed_item_ids.begin(),
+                                  removed_item_ids.end(), item_id);
     }
 
     static bool bmff_item_matches_rewrite_policy(
@@ -36500,15 +36154,24 @@ namespace {
         return bmff_managed_replacement_item_id(replacements, item_id);
     }
 
-    static bool bmff_u32_vector_contains(const std::vector<uint32_t>& values,
-                                         uint32_t value) noexcept
+    // Preserve first-occurrence order. Item IDs are nonzero, so zero can
+    // mark duplicates in place while a sorted index identifies their positions.
+    static void bmff_unique_ids_in_order(std::vector<uint32_t>& ids) noexcept
     {
-        for (size_t i = 0; i < values.size(); ++i) {
-            if (values[i] == value) {
-                return true;
+        if (ids.size() < 2U)
+            return;
+        std::vector<std::pair<uint32_t, uint32_t>> order;
+        order.reserve(ids.size());
+        for (size_t i = 0U; i < ids.size(); ++i) {
+            order.emplace_back(ids[i], static_cast<uint32_t>(i));
+        }
+        std::sort(order.begin(), order.end());
+        for (size_t i = 1U; i < order.size(); ++i) {
+            if (order[i].first == order[i - 1U].first) {
+                ids[order[i].second] = 0U;
             }
         }
-        return false;
+        ids.erase(std::remove(ids.begin(), ids.end(), 0U), ids.end());
     }
 
     static void bmff_build_managed_item_replacements(
@@ -36715,7 +36378,8 @@ namespace {
     static bool bmff_collect_foreign_meta_context(
         std::span<const std::byte> bytes, const TransferBmffBox& meta,
         BmffForeignMetaContext* ctx, EmitTransferResult* out,
-        uint32_t max_children = UINT32_MAX) noexcept
+        uint32_t max_children = kMaxContainerBlocks,
+        bool marker           = false) noexcept
     {
         if (!ctx || meta.type != fourcc('m', 'e', 't', 'a')
             || meta.offset + meta.header_size + 4U > bytes.size()
@@ -36824,6 +36488,20 @@ namespace {
             off += child.size;
         }
 
+        if (off != payload_end) {
+            return fail_bmff_foreign_meta_merge(out, TransferStatus::Malformed,
+                                                EmitTransferCode::InvalidPayload,
+                                                "truncated meta child box");
+        }
+        if (ctx->iref.size > 8U * 1024U * 1024U
+            || ctx->grpl.size > 8U * 1024U * 1024U) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::LimitExceeded,
+                EmitTransferCode::InvalidPayload,
+                "BMFF reference or group table exceeds edit limit");
+        }
+        if (marker)
+            return true;
         if (!ctx->has_iinf || !ctx->has_iloc || !ctx->has_pitm) {
             return fail_bmff_foreign_meta_merge(
                 out, TransferStatus::Unsupported,
@@ -36863,7 +36541,7 @@ namespace {
         }
         ctx->iinf_version = std::to_integer<uint8_t>(
             bytes[ctx->iinf.offset + ctx->iinf.header_size]);
-        if (entry_count > (1ULL << 20U)) {
+        if (entry_count > kMaxBmffEditItems) {
             return fail_bmff_foreign_meta_merge(
                 out, TransferStatus::LimitExceeded,
                 EmitTransferCode::InvalidPayload,
@@ -36997,12 +36675,13 @@ namespace {
         }
         ctx->iloc_record_off = cursor;
 
-        if (item_count > (1ULL << 20U)) {
+        if (item_count > kMaxBmffEditItems) {
             return fail_bmff_foreign_meta_merge(out,
                                                 TransferStatus::LimitExceeded,
                                                 EmitTransferCode::InvalidPayload,
                                                 "iloc item count is too large");
         }
+        uint32_t extents_left = kMaxBmffEditExtents;
         for (uint64_t i = 0U; i < item_count; ++i) {
             const size_t construction_size = ctx->iloc_version == 0U ? 0U : 2U;
             const size_t needed = item_id_width + construction_size + 2U
@@ -37042,6 +36721,21 @@ namespace {
             cursor += base_offset_size;
             const uint16_t extent_count = read_u16be(bytes, cursor);
             cursor += 2U;
+            if (extent_count > extents_left) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "iloc extent count exceeds edit limit");
+            }
+            extents_left -= extent_count;
+            const size_t extent_width = index_size + offset_size + length_size;
+            if (extent_count > (payload_end - cursor) / extent_width) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "iloc extent is truncated");
+            }
+            record.extents.reserve(extent_count);
             for (uint16_t extent = 0U; extent < extent_count; ++extent) {
                 if (cursor + index_size + offset_size + length_size
                     > payload_end) {
@@ -37074,7 +36768,7 @@ namespace {
                 }
                 record.extents.push_back(one);
             }
-            records->push_back(record);
+            records->push_back(std::move(record));
             if (item_id64 > ctx->max_item_id) {
                 ctx->max_item_id = item_id64;
             }
@@ -37083,6 +36777,154 @@ namespace {
             return fail_bmff_foreign_meta_merge(out, TransferStatus::Malformed,
                                                 EmitTransferCode::InvalidPayload,
                                                 "iloc contains trailing bytes");
+        }
+        return true;
+    }
+
+    struct PreservedBmffXmp final {
+        // Policy applies to all marked meta boxes in one target. Copied data
+        // must also fit the local idat (even when extents alias).
+        static constexpr size_t kMaxItems = 4096U;
+        uint64_t remaining_bytes          = 64U * 1024U * 1024U;
+        size_t remaining_items            = kMaxItems;
+        std::vector<std::vector<std::byte>> payloads;
+    };
+
+    static bool collect_existing_bmff_xmp_payloads_from_meta(
+        std::span<const std::byte> bytes, const TransferBmffBox& meta,
+        PreservedBmffXmp* preserved, EmitTransferResult* out) noexcept
+    {
+        BmffForeignMetaContext ctx;
+        if (!bmff_collect_foreign_meta_context(bytes, meta, &ctx, out,
+                                               kMaxContainerBlocks, true)) {
+            return false;
+        }
+        // Property-only marker boxes legitimately have no item tables.
+        if (!ctx.has_iinf && !ctx.has_iloc)
+            return true;
+        if (!ctx.has_iinf || !ctx.has_iloc || !ctx.has_idat) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Malformed,
+                EmitTransferCode::InvalidPayload,
+                "marked meta requires iinf, iloc and idat together");
+        }
+        std::vector<BmffForeignIinfEntry> entries;
+        std::vector<BmffForeignIlocRecord> records;
+        if (!bmff_collect_foreign_iinf_entries(bytes, &ctx, &entries, out)
+            || !bmff_collect_foreign_iloc_records(bytes, &ctx, &records, out)) {
+            return false;
+        }
+        BmffIlocIndex locations;
+        for (const auto& record : records) {
+            if (!record.item_id
+                || !locations.emplace(record.item_id, &record).second) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "marked meta has an invalid or duplicate iloc item ID");
+            }
+        }
+        const uint64_t begin = ctx.idat.offset + ctx.idat.header_size;
+        const uint64_t end   = ctx.idat.offset + ctx.idat.size;
+        uint64_t available = std::min(preserved->remaining_bytes, end - begin);
+        for (const auto& entry : entries) {
+            if (!entry.mime_xmp
+                && entry.item_type != fourcc('x', 'm', 'l', ' ')) {
+                continue;
+            }
+            const auto found = locations.find(entry.item_id);
+            if (found == locations.end()) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "marked XMP item has no unique location");
+            }
+            const auto& record = *found->second;
+            locations.erase(found);
+            if (record.extents.empty() || record.construction_method > 1U
+                || record.data_reference_index != 0U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "marked XMP requires local, nonempty idat extents");
+            }
+            if (preserved->remaining_items == 0U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "too many preserved XMP items");
+            }
+            const uint64_t origin = record.construction_method == 0U ? 0U
+                                                                     : begin;
+            if (record.base_offset > end - origin) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "marked XMP base offset is outside idat");
+            }
+            const uint64_t base = origin + record.base_offset;
+            size_t size         = 0U;
+            for (const auto& extent : record.extents) {
+                if (extent.length == 0U || extent.offset > end - base
+                    || base + extent.offset < begin
+                    || extent.length > end - base - extent.offset) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "marked XMP extent is empty or outside idat");
+                }
+                if (extent.length > available) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "preserved XMP exceeds idat or aggregate byte budget");
+                }
+                available -= extent.length;
+                size += static_cast<size_t>(extent.length);
+            }
+            --preserved->remaining_items;
+            preserved->remaining_bytes -= size;
+            auto& payload = preserved->payloads.emplace_back();
+            payload.reserve(size);
+            for (const auto& extent : record.extents) {
+                const auto part
+                    = bytes.subspan(static_cast<size_t>(base + extent.offset),
+                                    static_cast<size_t>(extent.length));
+                payload.insert(payload.end(), part.begin(), part.end());
+            }
+        }
+        return true;
+    }
+
+    static bool collect_existing_openmeta_bmff_xmp_payloads(
+        std::span<const std::byte> bytes, PreservedBmffXmp* preserved,
+        EmitTransferResult* out) noexcept
+    {
+        uint64_t offset     = 0U;
+        uint32_t boxes_left = kMaxContainerBlocks;
+        while (offset < bytes.size()) {
+            if (boxes_left-- == 0U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "too many BMFF boxes while preserving XMP");
+            }
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(bytes, offset, bytes.size(), &box)
+                || box.size == 0U) {
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "invalid BMFF box while preserving XMP");
+            }
+            if (box.type == fourcc('m', 'e', 't', 'a')
+                && bmff_meta_has_openmeta_transfer_marker(bytes, box)
+                && !collect_existing_bmff_xmp_payloads_from_meta(bytes, box,
+                                                                 preserved,
+                                                                 out)) {
+                return false;
+            }
+            offset += box.size;
         }
         return true;
     }
@@ -37106,21 +36948,15 @@ namespace {
         return true;
     }
 
-    static const BmffForeignIlocRecord* bmff_find_foreign_iloc_record_counted(
-        const std::vector<BmffForeignIlocRecord>& records, uint32_t item_id,
-        uint64_t* out_visited) noexcept
+    static const BmffForeignIlocRecord*
+    bmff_find_foreign_iloc_record_counted(const BmffIlocIndex& records,
+                                          uint32_t item_id,
+                                          uint64_t* out_visited) noexcept
     {
-        if (!out_visited) {
-            return nullptr;
-        }
-        *out_visited = 0U;
-        for (size_t i = 0U; i < records.size(); ++i) {
-            *out_visited += 1U;
-            if (records[i].item_id == item_id) {
-                return &records[i];
-            }
-        }
-        return nullptr;
+        *out_visited = 2U
+                       * static_cast<uint64_t>(std::bit_width(records.size()));
+        const auto it = records.find(item_id);
+        return it == records.end() ? nullptr : it->second;
     }
 
     static const BmffForeignIlocRefs*
@@ -37128,20 +36964,10 @@ namespace {
                                         uint32_t from_item_id,
                                         uint64_t* out_visited) noexcept
     {
-        if (!out_visited) {
-            return nullptr;
-        }
-        *out_visited = 0U;
-        if (!table.parsed) {
-            return nullptr;
-        }
-        for (size_t i = 0U; i < table.entries.size(); ++i) {
-            *out_visited += 1U;
-            if (table.entries[i].from_item_id == from_item_id) {
-                return &table.entries[i];
-            }
-        }
-        return nullptr;
+        *out_visited
+            = 2U * static_cast<uint64_t>(std::bit_width(table.entries.size()));
+        const auto it = table.entries.find(from_item_id);
+        return it == table.entries.end() ? nullptr : &it->second;
     }
 
     static bool
@@ -37149,17 +36975,9 @@ namespace {
                                  uint32_t item_id,
                                  uint64_t* out_visited) noexcept
     {
-        if (!out_visited) {
-            return false;
-        }
-        *out_visited = 0U;
-        for (size_t i = 0U; i < removed_item_ids.size(); ++i) {
-            *out_visited += 1U;
-            if (removed_item_ids[i] == item_id) {
-                return true;
-            }
-        }
-        return false;
+        *out_visited = static_cast<uint64_t>(
+            std::bit_width(removed_item_ids.size()));
+        return bmff_removed_item_id(removed_item_ids, item_id);
     }
 
     static bool
@@ -37231,24 +37049,6 @@ namespace {
         return range_begin + extent_length <= target_size;
     }
 
-    static BmffForeignIlocRefs*
-    bmff_find_or_add_foreign_iloc_refs(BmffForeignIlocRefTable* table,
-                                       uint32_t from_item_id) noexcept
-    {
-        if (!table) {
-            return nullptr;
-        }
-        for (size_t i = 0; i < table->entries.size(); ++i) {
-            if (table->entries[i].from_item_id == from_item_id) {
-                return &table->entries[i];
-            }
-        }
-        BmffForeignIlocRefs entry;
-        entry.from_item_id = from_item_id;
-        table->entries.push_back(entry);
-        return &table->entries.back();
-    }
-
     static bool bmff_parse_foreign_iref_iloc_table(
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
         BmffForeignIlocRefTable* table, EmitTransferResult* out) noexcept
@@ -37280,6 +37080,7 @@ namespace {
 
         const size_t input_id_width = version == 0U ? 2U : 4U;
         uint64_t child_off          = payload_begin + 4U;
+        uint32_t references_left    = kMaxBmffEditReferences;
         while (child_off + 8U <= payload_end) {
             TransferBmffBox child;
             if (!parse_transfer_bmff_box(bytes, child_off, payload_end,
@@ -37318,14 +37119,16 @@ namespace {
                     const uint16_t ref_count = read_u16be(bytes, cursor);
                     cursor += 2U;
 
-                    BmffForeignIlocRefs* refs
-                        = bmff_find_or_add_foreign_iloc_refs(table, from_id);
-                    if (!refs) {
+                    if (ref_count > references_left
+                        || (table->entries.size() >= kMaxBmffEditItems
+                            && !table->entries.contains(from_id))) {
                         return fail_bmff_foreign_meta_merge(
                             out, TransferStatus::LimitExceeded,
                             EmitTransferCode::InvalidPayload,
                             "iref iloc reference table is too large");
                     }
+                    references_left -= ref_count;
+                    auto& refs = table->entries[from_id];
                     for (uint16_t i = 0U; i < ref_count; ++i) {
                         uint64_t to_id64 = 0U;
                         if (cursor + input_id_width > child_end
@@ -37338,7 +37141,7 @@ namespace {
                                 "iref iloc references are malformed");
                         }
                         cursor += input_id_width;
-                        refs->to_item_ids.push_back(
+                        refs.to_item_ids.push_back(
                             static_cast<uint32_t>(to_id64));
                     }
                 }
@@ -37355,7 +37158,7 @@ namespace {
 
     static bool bmff_validate_foreign_iloc_nested_method2_target(
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
-        const std::vector<BmffForeignIlocRecord>& records,
+        const BmffIlocIndex& records,
         const std::vector<uint32_t>& removed_item_ids,
         const BmffForeignIlocRefTable& ref_table,
         const BmffForeignIlocRecord& source_record,
@@ -37389,16 +37192,12 @@ namespace {
                                                             out)) {
                 return false;
             }
-            bool target_removed = false;
-            for (size_t j = 0U; j < removed_item_ids.size(); ++j) {
-                if (!bmff_charge_nested_method2_validation_work(work_remaining,
-                                                                1U, out)) {
-                    return false;
-                }
-                if (removed_item_ids[j] == nested_refs->to_item_ids[i]) {
-                    target_removed = true;
-                    break;
-                }
+            uint64_t visits           = 0U;
+            const bool target_removed = bmff_removed_item_id_counted(
+                removed_item_ids, nested_refs->to_item_ids[i], &visits);
+            if (!bmff_charge_nested_method2_validation_work(work_remaining,
+                                                            visits, out)) {
+                return false;
             }
             if (target_removed) {
                 return fail_bmff_foreign_meta_merge(
@@ -37517,7 +37316,7 @@ namespace {
 
     static bool bmff_validate_foreign_iloc_method2_refs(
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
-        const std::vector<BmffForeignIlocRecord>& records,
+        const BmffIlocIndex& records,
         const std::vector<uint32_t>& removed_item_ids,
         const BmffForeignIlocRefTable& ref_table,
         const BmffForeignIlocRecord& record, uint64_t* work_remaining,
@@ -37875,6 +37674,15 @@ namespace {
                                                     out)) {
                 return false;
             }
+            BmffIlocIndex index;
+            for (const auto& record : records) {
+                if (!index.emplace(record.item_id, &record).second) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "ambiguous iloc item reference");
+                }
+            }
             uint64_t nested_work_remaining
                 = kBmffNestedMethod2ValidationWorkBudget;
             for (size_t i = 0; i < records.size(); ++i) {
@@ -37888,8 +37696,8 @@ namespace {
                     continue;
                 }
                 if (!bmff_validate_foreign_iloc_method2_refs(
-                        bytes, ctx, records, removed_item_ids, ref_table,
-                        record, &nested_work_remaining, out)) {
+                        bytes, ctx, index, removed_item_ids, ref_table, record,
+                        &nested_work_remaining, out)) {
                     return false;
                 }
             }
@@ -38197,13 +38005,10 @@ namespace {
                 }
                 file_offset = records[i].base_offset
                               + records[i].extents[j].offset;
-                uint64_t adjusted_file_offset = 0U;
-                if (!bmff_adjust_foreign_file_offset(file_offset,
-                                                     shifted_range_begin,
-                                                     file_offset_delta,
-                                                     &adjusted_file_offset)
-                    || !bmff_u_nbe_fits(output_offset_size,
-                                        adjusted_file_offset)) {
+                // The sizing pass does not yet know the final delta. Decide
+                // compaction from the original offsets only. The checked emit
+                // below rejects any rebased value that no longer fits.
+                if (!bmff_u_nbe_fits(output_offset_size, file_offset)) {
                     can_compact_base_offsets = false;
                     break;
                 }
@@ -38438,7 +38243,7 @@ namespace {
 
     static bool bmff_collect_metadata_cdsc_scope(
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
-        std::unordered_map<uint32_t, uint8_t>* metadata_scope,
+        std::map<uint32_t, uint8_t>* metadata_scope,
         EmitTransferResult* out) noexcept
     {
         if (!ctx.has_iref || metadata_scope->empty()) {
@@ -38519,7 +38324,7 @@ namespace {
         const std::vector<uint32_t>& removed_item_ids,
         const std::vector<BmffForeignManagedItemReplacement>& replacements,
         const std::vector<BmffRewriteItemSource>& items,
-        const std::unordered_map<uint32_t, uint8_t>& metadata_scope,
+        const std::map<uint32_t, uint8_t>& metadata_scope,
         std::vector<std::byte>* out_box, EmitTransferResult* out) noexcept
     {
         if (!out_box) {
@@ -38634,15 +38439,15 @@ namespace {
                                 EmitTransferCode::InvalidArgument,
                                 "dimg target would be removed");
                         }
-                        if (to_id != 0U
-                            && (child.type == fourcc('i', 'l', 'o', 'c')
-                                || child.type == fourcc('d', 'i', 'm', 'g')
-                                || !bmff_u32_vector_contains(kept_to_ids,
-                                                             to_id))) {
+                        if (to_id != 0U)
                             kept_to_ids.push_back(to_id);
-                        }
                     }
 
+                    // References in iloc and dimg are positional. Keep repeats.
+                    if (child.type != fourcc('i', 'l', 'o', 'c')
+                        && child.type != fourcc('d', 'i', 'm', 'g')) {
+                        bmff_unique_ids_in_order(kept_to_ids);
+                    }
                     if (from_id == 0U || kept_to_ids.empty()
                         || kept_to_ids.size() > 0xFFFFU) {
                         continue;
@@ -38664,9 +38469,7 @@ namespace {
                                 "iref to_item_id does not fit version");
                         }
                         if (child.type == fourcc('c', 'd', 's', 'c')
-                            && kept_to_ids[i] == ctx.primary_item_id
-                            && !bmff_u32_vector_contains(primary_cdsc_item_ids,
-                                                         from_id)) {
+                            && kept_to_ids[i] == ctx.primary_item_id) {
                             primary_cdsc_item_ids.push_back(from_id);
                         }
                     }
@@ -38701,9 +38504,11 @@ namespace {
             append_bmff_fullbox_fields(&payload, version, 0U);
         }
 
+        std::sort(primary_cdsc_item_ids.begin(), primary_cdsc_item_ids.end());
         for (size_t i = 0; i < items.size(); ++i) {
-            if (bmff_u32_vector_contains(primary_cdsc_item_ids,
-                                         items[i].item_id)) {
+            if (std::binary_search(primary_cdsc_item_ids.begin(),
+                                   primary_cdsc_item_ids.end(),
+                                   items[i].item_id)) {
                 continue;
             }
             std::vector<std::byte> cdsc_payload;
@@ -38825,13 +38630,11 @@ namespace {
                 }
                 entity_id = bmff_remap_managed_item_id(removed_item_ids,
                                                        replacements, entity_id);
-                if (entity_id != 0U
-                    && !bmff_u32_vector_contains(kept_entity_ids, entity_id)) {
+                if (entity_id != 0U)
                     kept_entity_ids.push_back(entity_id);
-                }
                 entity_off += 4U;
             }
-
+            bmff_unique_ids_in_order(kept_entity_ids);
             if (!kept_entity_ids.empty()) {
                 std::vector<std::byte> child_payload;
                 child_payload.insert(child_payload.end(),
@@ -40407,7 +40210,7 @@ namespace {
             policy.xmp = true;
         }
 
-        std::unordered_map<uint32_t, uint8_t> metadata_scope;
+        std::map<uint32_t, uint8_t> metadata_scope;
         const bool scope_to_primary
             = bundle.target_format == TransferTargetFormat::Heif
               || bundle.target_format == TransferTargetFormat::Avif;
@@ -40433,10 +40236,15 @@ namespace {
             if (bmff_item_matches_rewrite_policy(entry, policy)
                 && (scope == metadata_scope.end()
                     || (scope->second & kCdscOther) == 0U)) {
-                bmff_append_removed_item_id(&removed_item_ids, entry.item_id);
+                if (entry.item_id != 0U)
+                    removed_item_ids.push_back(entry.item_id);
             }
         }
 
+        std::sort(removed_item_ids.begin(), removed_item_ids.end());
+        removed_item_ids.erase(std::unique(removed_item_ids.begin(),
+                                           removed_item_ids.end()),
+                               removed_item_ids.end());
         std::vector<BmffForeignManagedItemReplacement> replacements;
         bmff_build_managed_item_replacements(entries, removed_item_ids, items,
                                              &replacements);
@@ -40541,6 +40349,39 @@ namespace {
                 "meta fullbox header is truncated");
         }
 
+        // Choose the extent width before either pass, leaving room for all
+        // newly generated boxes. An iloc has at most 18 header bytes, 18
+        // fixed bytes per item and 24 bytes per extent (all fields wide).
+        uint64_t growth = 18U + static_cast<uint64_t>(items.size()) * 42U
+                          + iinf_box.size() + idat_box.size() + iref_box.size()
+                          + grpl_box.size() + iprp_box.size();
+        uint64_t high_offset = items.empty() ? 0U : bytes.size();
+        for (const auto& record : records) {
+            if (bmff_removed_item_id(removed_item_ids, record.item_id))
+                continue;
+            growth += 18U + 24U * static_cast<uint64_t>(record.extents.size());
+            if (record.construction_method != 0U)
+                continue;
+            for (const auto& extent : record.extents) {
+                if (extent.offset > UINT64_MAX - record.base_offset) {
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "existing iloc extent file offset overflowed");
+                }
+                const uint64_t absolute = record.base_offset + extent.offset;
+                if (absolute >= payload_end)
+                    high_offset = std::max(high_offset, absolute);
+            }
+        }
+        if (high_offset != 0U) {
+            const uint64_t upper = high_offset
+                                   + std::min(growth, UINT64_MAX - high_offset);
+            if (!bmff_u_nbe_fits(output_offset_size, upper)) {
+                output_offset_size = upper > UINT32_MAX ? 8U : 4U;
+            }
+        }
+
         std::vector<std::byte> iloc_box;
         if (!build_bmff_foreign_merge_iloc_box(
                 bytes, ctx, records, removed_item_ids, bundle, items,
@@ -40549,6 +40390,7 @@ namespace {
             return false;
         }
 
+        const size_t measured_iloc_size           = iloc_box.size();
         uint64_t merged_payload_size              = 4U;
         uint64_t running_payload_off              = 4U;
         uint64_t idat_payload_off_in_meta_payload = 0U;
@@ -40658,6 +40500,12 @@ namespace {
             return false;
         }
 
+        if (iloc_box.size() != measured_iloc_size) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::InternalError,
+                EmitTransferCode::InvalidPayload,
+                "merged iloc size changed after rebasing");
+        }
         std::vector<std::byte> payload;
         payload.insert(payload.end(),
                        bytes.begin()
@@ -40727,6 +40575,12 @@ namespace {
             payload.insert(payload.end(), iprp_box.begin(), iprp_box.end());
         }
 
+        if (payload.size() != merged_payload_size) {
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::InternalError,
+                EmitTransferCode::InvalidPayload,
+                "merged meta size differs from its measured layout");
+        }
         out_meta->clear();
         if (!append_bmff_box_bytes_checked(
                 out_meta, fourcc('m', 'e', 't', 'a'),
@@ -41790,16 +41644,19 @@ namespace {
                 }
             }
             if (!has_prepared_xmp) {
-                std::vector<std::vector<std::byte>> preserved_xmp_payloads;
-                collect_existing_openmeta_bmff_xmp_payloads(
-                    input_bmff, &preserved_xmp_payloads);
-                for (size_t i = 0; i < preserved_xmp_payloads.size(); ++i) {
+                PreservedBmffXmp preserved;
+                if (!collect_existing_openmeta_bmff_xmp_payloads(input_bmff,
+                                                                 &preserved,
+                                                                 &out)) {
+                    return out;
+                }
+                for (auto& payload : preserved.payloads) {
                     PreparedTransferBlock block;
                     block.kind  = TransferBlockKind::Xmp;
                     block.order = static_cast<uint32_t>(
                         meta_bundle.blocks.size());
                     block.route   = "bmff:item-xmp";
-                    block.payload = std::move(preserved_xmp_payloads[i]);
+                    block.payload = std::move(payload);
                     meta_bundle.blocks.push_back(std::move(block));
                 }
             }
@@ -46596,6 +46453,8 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
     uint32_t removed_boxes = 0U;
     uint64_t offset        = 0U;
     bool changed_jpeg_metadata = false;
+    detail::DecodeBudget budget(PayloadLimits {});
+    uint32_t box_count          = 0U;
     size_t reconstruction_chunk = SIZE_MAX;
     while (offset < input_jxl.size()) {
         TransferBmffBox box;
@@ -46608,8 +46467,19 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
             return out;
         }
 
-        if (jxl_source_box_matches_rewrite_policy(input_jxl, box, policy,
-                                                   &changed_jpeg_metadata)) {
+        const bool remove
+            = ++box_count <= kMaxContainerBlocks
+              && jxl_source_box_matches_rewrite_policy(input_jxl, box, policy,
+                                                       &changed_jpeg_metadata,
+                                                       budget);
+        if (box_count > kMaxContainerBlocks || budget.stopped) {
+            out.status  = TransferStatus::LimitExceeded;
+            out.code    = EmitTransferCode::InvalidPayload;
+            out.errors  = 1U;
+            out.message = "JPEG XL box or decompression budget exceeded";
+            return out;
+        }
+        if (remove) {
             removed_boxes += 1U;
         } else {
             if (box.type == fourcc('j', 'b', 'r', 'd')) {
@@ -49220,18 +49090,18 @@ persist_prepared_transfer_file_result(
         const std::span<const std::byte> output_bytes(
             prepared.execute.edited_output.data(),
             prepared.execute.edited_output.size());
-        const AtomicWriteStatus write_status
-            = atomic_write_file_bytes(options.output_path, output_bytes,
-                                      options.overwrite_output);
-        if (write_status != AtomicWriteStatus::Ok) {
+        const detail::AtomicWriteStatus write_status
+            = detail::atomic_write_file_bytes(options.output_path, output_bytes,
+                                              options.overwrite_output);
+        if (write_status != detail::AtomicWriteStatus::Ok) {
             out.status         = TransferStatus::Unsupported;
             out.output_status  = TransferStatus::Unsupported;
-            out.output_message = write_status == AtomicWriteStatus::Exists
-                                     ? "output path exists"
-                                 : write_status
-                                         == AtomicWriteStatus::UnsafeTarget
-                                     ? "output path is not a regular file"
-                                     : "failed to write output bytes";
+            out.output_message
+                = write_status == detail::AtomicWriteStatus::Exists
+                      ? "output path exists"
+                  : write_status == detail::AtomicWriteStatus::UnsafeTarget
+                      ? "output path is not a regular file"
+                      : "failed to write output bytes";
             out.message        = out.output_message;
             return out;
         }
@@ -49262,15 +49132,16 @@ persist_prepared_transfer_file_result(
             const std::span<const std::byte> sidecar_bytes(
                 prepared.xmp_sidecar_output.data(),
                 prepared.xmp_sidecar_output.size());
-            const AtomicWriteStatus write_status
-                = atomic_write_file_bytes(out.xmp_sidecar_path, sidecar_bytes,
-                                          options.overwrite_xmp_sidecar);
-            if (write_status != AtomicWriteStatus::Ok) {
+            const detail::AtomicWriteStatus write_status
+                = detail::atomic_write_file_bytes(out.xmp_sidecar_path,
+                                                  sidecar_bytes,
+                                                  options.overwrite_xmp_sidecar);
+            if (write_status != detail::AtomicWriteStatus::Ok) {
                 out.xmp_sidecar_status = TransferStatus::Unsupported;
                 out.xmp_sidecar_message
-                    = write_status == AtomicWriteStatus::Exists
+                    = write_status == detail::AtomicWriteStatus::Exists
                           ? "xmp sidecar path exists"
-                      : write_status == AtomicWriteStatus::UnsafeTarget
+                      : write_status == detail::AtomicWriteStatus::UnsafeTarget
                           ? "xmp sidecar path is not a regular file"
                           : "failed to write xmp sidecar bytes";
             } else {
@@ -49300,13 +49171,7 @@ persist_prepared_transfer_file_result(
             out.xmp_sidecar_cleanup_status = TransferStatus::Ok;
             out.xmp_sidecar_cleanup_message
                 = "no existing destination xmp sidecar detected";
-        } else if (
-#if defined(_WIN32)
-            DeleteFileA(out.xmp_sidecar_cleanup_path.c_str()) == 0
-#else
-            ::unlink(out.xmp_sidecar_cleanup_path.c_str()) != 0
-#endif
-        ) {
+        } else if (!detail::remove_file(out.xmp_sidecar_cleanup_path)) {
             out.xmp_sidecar_cleanup_status = TransferStatus::Unsupported;
             out.xmp_sidecar_cleanup_message
                 = "failed to remove destination xmp sidecar";

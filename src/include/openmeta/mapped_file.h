@@ -31,6 +31,11 @@ enum class MappedFileStatus : uint8_t {
  * This is a utility used by tools/bindings to avoid copying multi-GB files
  * into memory while still exposing a `std::span<const std::byte>` view that
  * OpenMeta's decoders can operate on.
+ *
+ * The caller must keep the backing file stable while any view is in use.
+ * A private mapping is not a snapshot. Truncation can invalidate mapped
+ * pages. Copy incoming data into owned storage if writers can modify it.
+ * On Windows pass UTF-8 paths. Non-UTF-8 names use the native code page.
  */
 class MappedFile final {
 public:
@@ -48,6 +53,11 @@ public:
     /// (0 = unlimited). Type checks apply to the opened descriptor/handle.
     MappedFileStatus open(const char* path,
                           uint64_t max_file_bytes = 0) noexcept;
+
+    /// As open(), reporting the size found on the same handle even for
+    /// TooLarge. Sets observed_bytes to zero if no size was available.
+    MappedFileStatus open_with_size(const char* path, uint64_t max_file_bytes,
+                                    uint64_t& observed_bytes) noexcept;
 
     /// Unmaps/closes the file (idempotent).
     void close() noexcept;

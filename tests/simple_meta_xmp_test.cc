@@ -117,6 +117,66 @@ namespace {
 
 }  // namespace
 
+TEST(SimpleMetaRead, SharesWorkWithPhotoshopXmpPackets)
+{
+    std::string packet
+        = "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<r:Description xmlns:p='http://ns.adobe.com/xap/1.0/' "
+          "p:Rating='4'/></r:RDF>";
+    // Include ordinary packet padding so the first packet has enough
+    // remaining work for the parser as well as the copied values.
+    packet.resize(32U * 1024U, ' ');
+    std::vector<std::byte> app13;
+    append_bytes("Photoshop 3.0", &app13);
+    app13.push_back(std::byte { 0 });
+    append_bytes("8BIM", &app13);
+    append_u16be(0x0424U, &app13);
+    append_u16be(0U, &app13);
+    append_u16be(0U, &app13);
+    append_u16be(static_cast<uint16_t>(packet.size()), &app13);
+    append_bytes(packet, &app13);
+    if (packet.size() % 2U != 0U)
+        app13.push_back(std::byte { 0 });
+
+    std::vector<std::byte> jpeg { std::byte { 0xFF }, std::byte { 0xD8 } };
+    append_jpeg_segment(0xEDU, app13, &jpeg);
+    append_jpeg_segment(0xEDU, app13, &jpeg);
+    jpeg.push_back(std::byte { 0xFF });
+    jpeg.push_back(std::byte { 0xD9 });
+
+    std::array<ContainerBlockRef, 4> blocks {};
+    std::array<ExifIfdRef, 2> ifds {};
+    std::vector<std::byte> payload(app13.size());
+    std::array<uint32_t, 4> indices {};
+    MetaStore full_store;
+    SimpleMetaDecodeOptions options;
+    const auto complete = simple_meta_read(jpeg, full_store, blocks, ifds,
+                                           payload, indices, options);
+    ASSERT_EQ(complete.scan.written, 2U);
+    ASSERT_EQ(complete.payload.status, PayloadStatus::Ok);
+    ASSERT_GE(complete.xmp.decode_work_bytes, 2U * packet.size());
+    ASSERT_GE(complete.decode_work_bytes,
+              2U * (app13.size() - 14U) + complete.xmp.decode_work_bytes);
+
+    // Leave room for both raw resources and only one nested XMP packet.
+    options.payload.limits.max_total_decode_work_bytes
+        = complete.decode_work_bytes - complete.xmp.decode_work_bytes / 2U + 1U;
+    MetaStore limited_store;
+    const auto limited = simple_meta_read(jpeg, limited_store, blocks, ifds,
+                                          payload, indices, options);
+    EXPECT_EQ(limited.payload.status, PayloadStatus::LimitExceeded);
+    EXPECT_LE(limited.decode_work_bytes,
+              options.payload.limits.max_total_decode_work_bytes);
+    EXPECT_LT(limited_store.entries().size(), full_store.entries().size());
+    size_t decoded = 0U;
+    for (const auto& entry : limited_store.entries()) {
+        if (entry.key.kind == MetaKeyKind::XmpProperty)
+            ++decoded;
+    }
+    EXPECT_EQ(decoded, 1U);
+}
+
+
 TEST(SimpleMetaRead, DecodesStandaloneXmpPacket)
 {
     const std::string xmp

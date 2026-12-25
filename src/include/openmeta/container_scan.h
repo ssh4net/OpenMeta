@@ -26,7 +26,13 @@ enum class ScanStatus : uint8_t {
     Unsupported,
     /// The container structure is malformed or inconsistent.
     Malformed,
+    /// The scan hit its descriptor or structural ceiling. Do not retry.
+    LimitExceeded,
 };
+
+/// Absolute per-scan descriptor ceiling. On overflow needed saturates at
+/// kMaxContainerBlocks + 1 and the scan reports LimitExceeded.
+inline constexpr uint32_t kMaxContainerBlocks = 65536U;
 
 /// Supported high-level container formats for block scanning.
 enum class ContainerFormat : uint8_t {

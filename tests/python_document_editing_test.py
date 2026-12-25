@@ -3,6 +3,7 @@
 """Check in-memory document snapshots and typed metadata editing bindings."""
 
 import struct
+import zlib
 import tempfile
 from pathlib import Path
 
@@ -219,7 +220,32 @@ def _assert_payload_owned(document, expected_payload):
     raise AssertionError("document could not extract its snapshotted TIFF payload")
 
 
+def _test_metadata_names():
+    def chunk(kind, data):
+        checksum = zlib.crc32(kind + data)
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", checksum)
+
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0))
+    png += chunk(b"tEXt", b"Caf\xe9\x00sample")
+    png += chunk(b"IDAT", zlib.compress(b"\x00\x80"))
+    png += chunk(b"IEND", b"")
+    document = openmeta.read_bytes(png)
+    keywords = [entry for entry in document if entry.png_text_keyword is not None]
+    assert [entry.png_text_keyword for entry in keywords] == ["Café"]
+    assert keywords[0].name == "Café"
+
+    exr = struct.pack("<II", 20000630, 2)
+    exr += b"owner\xff\x00string\x00" + struct.pack("<I", 4) + b"OM-A\x00"
+    document = openmeta.read_bytes(exr)
+    names = [entry for entry in document if entry.exr_name is not None]
+    assert len(names) == 1
+    assert names[0].exr_name.encode("utf-8", "surrogateescape") == b"owner\xff"
+    assert names[0].name == names[0].exr_name
+
+
 def main():
+    _test_metadata_names()
     assert "sidecars" in openmeta.read.__doc__
     assert "snapshot" in openmeta.read_bytes.__doc__
     assert "portable XMP" in openmeta.create_metadata.__doc__
@@ -235,6 +261,31 @@ def main():
     assert from_bytes.scan_status == openmeta.ScanStatus.Ok
     assert from_bytes.scan_written == from_view.scan_written
     assert from_bytes.entry_count == from_view.entry_count
+    assert from_bytes.decode_passes == 1
+    assert from_bytes.decode_work_bytes > 0
+    assert from_bytes.decompressed_bytes == 0
+    assert from_bytes.jumbf_semantic_work_used == 0
+    assert from_bytes.jumbf_cbor_key_path_bytes_used == 0
+    constrained = openmeta.ResourcePolicy()
+    constrained.max_total_decode_work_bytes = 1
+    for limits in (
+        constrained.icc_limits,
+        constrained.iptc_limits,
+        constrained.photoshop_irb_limits,
+        constrained.exr_limits,
+    ):
+        assert limits.max_total_entries == 200000
+        assert limits.max_arena_bytes == 64 * 1024 * 1024
+        limits.max_total_entries = 12
+        limits.max_arena_bytes = 1024
+    assert constrained.photoshop_irb_limits.max_total_entries == 12
+    assert constrained.icc_limits.max_arena_bytes == 1024
+    assert constrained.jumbf_limits.max_cbor_key_path_bytes == 16 * 1024
+    assert constrained.jumbf_limits.max_total_cbor_key_path_bytes == 16 * 1024 * 1024
+    limited = openmeta.read_bytes(tiff, policy=constrained)
+    assert limited.payload_status == openmeta.PayloadStatus.LimitExceeded
+    assert limited.decode_work_bytes <= 1
+    assert limited.entry_count == 0
 
     empty = openmeta.read_bytes(b"")
     assert empty.file_size == 0
@@ -251,6 +302,36 @@ def main():
         assert from_bytes.exif_entries_decoded == from_path.exif_entries_decoded
         assert from_bytes[0].ifd == from_path[0].ifd
         assert from_bytes[0].tag == from_path[0].tag
+
+        sidecar = path.with_suffix(".xmp")
+        packet = (
+            b"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+            b"<r:Description xmlns:p='http://ns.adobe.com/xap/1.0/' "
+            b"p:Rating='4'/></r:RDF>"
+        )
+        sidecar.write_bytes(packet)
+        tiny_packet = openmeta.ResourcePolicy()
+        tiny_packet.xmp_limits.max_input_bytes = len(packet) - 1
+        _expect_too_large(
+            lambda: openmeta.read(str(path), include_xmp_sidecar=True, policy=tiny_packet)
+        )
+        tiny_packet.xmp_limits.max_input_bytes = len(packet)
+        with_sidecar = openmeta.read(
+            str(path), include_xmp_sidecar=True, policy=tiny_packet
+        )
+        if openmeta.build_info()["has_expat"]:
+            assert with_sidecar.xmp_status == openmeta.XmpDecodeStatus.Ok
+            assert with_sidecar.entry_count == from_path.entry_count + 1
+            assert with_sidecar.decode_work_bytes > from_path.decode_work_bytes
+            tiny_packet.max_total_decode_work_bytes = from_path.decode_work_bytes + 1
+            limited_sidecar = openmeta.read(
+                str(path), include_xmp_sidecar=True, policy=tiny_packet
+            )
+            assert limited_sidecar.xmp_status == openmeta.XmpDecodeStatus.LimitExceeded
+            assert limited_sidecar.entry_count == from_path.entry_count
+            assert limited_sidecar.decode_work_bytes <= tiny_packet.max_total_decode_work_bytes
+            del limited_sidecar
+        del with_sidecar
 
         empty_path = Path(temp_dir) / "empty.tif"
         empty_path.write_bytes(b"")

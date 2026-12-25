@@ -236,13 +236,22 @@ namespace {
         return make_jumbf_payload_with_cbor(cbor_payload);
     }
 
+    static std::vector<std::byte> make_jumd_payload(std::string_view label,
+                                                    uint8_t toggles = 0x03U)
+    {
+        std::vector<std::byte> payload(16U, std::byte { 0x00 });
+        payload[0U] = std::byte { 0xAA };
+        payload.push_back(std::byte { toggles });
+        append_bytes(&payload, label);
+        payload.push_back(std::byte { 0x00 });
+        return payload;
+    }
+
 
     static std::vector<std::byte>
     make_jumbf_payload_with_cbor(std::span<const std::byte> cbor_payload)
     {
-        std::vector<std::byte> jumd_payload;
-        append_bytes(&jumd_payload, "c2pa");
-        jumd_payload.push_back(std::byte { 0x00 });
+        const std::vector<std::byte> jumd_payload = make_jumd_payload("c2pa");
         std::vector<std::byte> jumd_box;
         append_bmff_box(&jumd_box, fourcc('j', 'u', 'm', 'd'), jumd_payload);
 
@@ -306,11 +315,11 @@ namespace {
 
     static std::vector<std::byte>
     make_jumb_box_with_label(std::string_view label,
-                             std::span<const std::byte> payload_boxes)
+                             std::span<const std::byte> payload_boxes,
+                             uint8_t toggles = 0x03U)
     {
-        std::vector<std::byte> jumd_payload;
-        append_bytes(&jumd_payload, label);
-        jumd_payload.push_back(std::byte { 0x00 });
+        const std::vector<std::byte> jumd_payload = make_jumd_payload(label,
+                                                                      toggles);
         std::vector<std::byte> jumd_box;
         append_bmff_box(&jumd_box, fourcc('j', 'u', 'm', 'd'), jumd_payload);
 
@@ -896,6 +905,7 @@ TEST(JumbfDecode, DecodesStructureAndCborMap)
     EXPECT_EQ(result.status, JumbfDecodeStatus::Ok);
     EXPECT_GE(result.boxes_decoded, 3U);
     EXPECT_GT(result.entries_decoded, 0U);
+    EXPECT_GT(result.cbor_key_path_bytes_used, 0U);
 
     store.finalize();
 
@@ -919,6 +929,117 @@ TEST(JumbfDecode, DecodesStructureAndCborMap)
     ASSERT_EQ(cbor_entry.value.kind, MetaValueKind::Scalar);
     EXPECT_EQ(cbor_entry.value.elem_type, MetaElementType::U64);
     EXPECT_EQ(cbor_entry.value.data.u64, 1U);
+}
+
+TEST(JumbfDecode, JumdLabelUsesToggleAtOffsetSixteen)
+{
+    const std::vector<std::byte> no_children;
+    const std::vector<std::byte> labeled_payload
+        = make_jumb_box_with_label("c2pa", no_children, 0x03U);
+    MetaStore labeled_store;
+    const JumbfDecodeResult labeled_result
+        = decode_jumbf_payload(labeled_payload, labeled_store);
+    ASSERT_EQ(labeled_result.status, JumbfDecodeStatus::Ok);
+    labeled_store.finalize();
+    EXPECT_EQ(read_jumbf_field_text(labeled_store, "box.0.jumb_label"), "c2pa");
+    EXPECT_EQ(read_jumbf_field_u64(labeled_store, "c2pa.detected"), 1U);
+
+    const std::vector<std::byte> unlabeled_payload
+        = make_jumb_box_with_label("acme", no_children, 0x01U);
+    MetaStore unlabeled_store;
+    const JumbfDecodeResult unlabeled_result
+        = decode_jumbf_payload(unlabeled_payload, unlabeled_store);
+    ASSERT_EQ(unlabeled_result.status, JumbfDecodeStatus::Ok);
+    unlabeled_store.finalize();
+    EXPECT_TRUE(
+        read_jumbf_field_text(unlabeled_store, "box.0.jumb_label").empty());
+    MetaKeyView detected_key;
+    detected_key.kind                   = MetaKeyKind::JumbfField;
+    detected_key.data.jumbf_field.field = "c2pa.detected";
+    EXPECT_TRUE(unlabeled_store.find_all(detected_key).empty());
+}
+
+TEST(JumbfDecode, OrdinaryPayloadReportsConsumedSemanticBudget)
+{
+    const std::vector<std::byte> payload = make_sample_jumbf_payload();
+    JumbfDecodeOptions options;
+    options.limits.max_semantic_work = 128U;
+
+    MetaStore store;
+    const JumbfDecodeResult result
+        = decode_jumbf_payload(payload, store, EntryFlags::None, options);
+    EXPECT_EQ(result.status, JumbfDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.semantic_work_used, options.limits.max_semantic_work);
+    EXPECT_GT(result.boxes_decoded, 0U);
+    EXPECT_GT(result.cbor_items, 0U);
+}
+
+TEST(JumbfDecode, SemanticBudgetDoesNotChargeExistingStoreEntries)
+{
+    const std::vector<std::byte> payload = make_sample_jumbf_payload();
+    MetaStore store;
+    const JumbfDecodeResult seeded = decode_jumbf_payload(payload, store);
+    ASSERT_EQ(seeded.status, JumbfDecodeStatus::Ok);
+
+    JumbfDecodeOptions options;
+    options.limits.max_semantic_work = 1024U;
+    const JumbfDecodeResult result
+        = decode_jumbf_payload(payload, store, EntryFlags::None, options);
+    EXPECT_EQ(result.status, JumbfDecodeStatus::Ok);
+    EXPECT_GT(result.semantic_work_used, 0U);
+    EXPECT_LE(result.semantic_work_used, options.limits.max_semantic_work);
+}
+
+TEST(JumbfDecode, ExpandedCborKeyPathLimitsAlsoBoundMeasure)
+{
+    const std::vector<std::byte> cbor_payload = {
+        std::byte { 0xA1 }, std::byte { 0x68 }, std::byte { 'a' },
+        std::byte { 'b' },  std::byte { 'c' },  std::byte { 'd' },
+        std::byte { 'e' },  std::byte { 'f' },  std::byte { 'g' },
+        std::byte { 'h' },  std::byte { 0x01 },
+    };
+    const std::vector<std::byte> payload = make_jumbf_payload_with_cbor(
+        cbor_payload);
+
+    JumbfDecodeOptions path_options;
+    path_options.limits.max_cbor_key_path_bytes = 20U;
+    MetaStore path_store;
+    const JumbfDecodeResult path_result
+        = decode_jumbf_payload(payload, path_store, EntryFlags::None,
+                               path_options);
+    EXPECT_EQ(path_result.status, JumbfDecodeStatus::LimitExceeded);
+    const JumbfDecodeResult path_estimate = measure_jumbf_payload(payload,
+                                                                  path_options);
+    EXPECT_EQ(path_estimate.status, JumbfDecodeStatus::LimitExceeded);
+
+    JumbfDecodeOptions total_options;
+    total_options.limits.max_cbor_key_path_bytes       = 64U;
+    total_options.limits.max_total_cbor_key_path_bytes = 20U;
+    MetaStore total_store;
+    const JumbfDecodeResult total_result
+        = decode_jumbf_payload(payload, total_store, EntryFlags::None,
+                               total_options);
+    EXPECT_EQ(total_result.status, JumbfDecodeStatus::LimitExceeded);
+
+    JumbfDecodeOptions zero_options;
+    zero_options.limits.max_cbor_key_path_bytes       = 0U;
+    zero_options.limits.max_total_cbor_key_path_bytes = 0U;
+    MetaStore zero_store;
+    const JumbfDecodeResult zero_result
+        = decode_jumbf_payload(make_sample_jumbf_payload(), zero_store,
+                               EntryFlags::None, zero_options);
+    EXPECT_EQ(zero_result.status, JumbfDecodeStatus::Ok);
+}
+
+TEST(JumbfDecode, EntryAppendRefusalStopsWithLimitExceeded)
+{
+    const std::vector<std::byte> payload = make_sample_jumbf_payload();
+    MetaStore constrained_store;
+    constrained_store.constrain_resources(8U, 1U);
+    const JumbfDecodeResult result = decode_jumbf_payload(payload,
+                                                          constrained_store);
+    EXPECT_EQ(result.status, JumbfDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.entries_decoded, 0U);
 }
 
 TEST(JumbfDecode, SemanticWorkBudgetBoundsHighCardinalityReferences)
@@ -5408,6 +5529,28 @@ TEST(JumbfDecode, C2paVerifyScaffoldNotRequestedByDefault)
               "not_requested");
 }
 
+TEST(JumbfDecode, C2paVerifyNotRequestedStillReportsSignaturePresence)
+{
+    std::vector<std::byte> cbor_payload;
+    append_cbor_map(&cbor_payload, 1U);
+    append_cbor_text(&cbor_payload, "signatures");
+    append_cbor_array(&cbor_payload, 1U);
+    append_cbor_map(&cbor_payload, 1U);
+    append_cbor_text(&cbor_payload, "alg");
+    append_cbor_text(&cbor_payload, "es256");
+    const std::vector<std::byte> payload = make_jumbf_payload_with_cbor(
+        cbor_payload);
+
+    MetaStore store;
+    const JumbfDecodeResult result = decode_jumbf_payload(payload, store);
+    ASSERT_EQ(result.status, JumbfDecodeStatus::Ok);
+    EXPECT_EQ(result.verify_status, C2paVerifyStatus::NotRequested);
+
+    store.finalize();
+    EXPECT_EQ(read_jumbf_field_u64(store, "c2pa.verify.signatures_present"),
+              1U);
+}
+
 TEST(JumbfDecode,
      EmitsDraftC2paExplicitReferenceScopedPrefixDoesNotCrossMatchIndex10)
 {
@@ -6028,6 +6171,36 @@ TEST(JumbfDecode, C2paVerifyScaffoldInvalidSignatureShape)
     EXPECT_EQ(result.verify_status, C2paVerifyStatus::DisabledByBuild);
 #endif
 }
+
+#if OPENMETA_ENABLE_C2PA_VERIFY && OPENMETA_C2PA_VERIFY_OPENSSL_AVAILABLE
+TEST(JumbfDecode, C2paVerifyRejectsTruncatedDerIntegerLength)
+{
+    const std::array<std::byte, 3U> message
+        = { std::byte { 'a' }, std::byte { 'b' }, std::byte { 'c' } };
+    const std::array<std::byte, 8U> truncated_der = {
+        std::byte { 0x30 }, std::byte { 0x06 }, std::byte { 0x02 },
+        std::byte { 0x82 }, std::byte { 0x00 }, std::byte { 0xFF },
+        std::byte { 0x02 }, std::byte { 0x00 },
+    };
+    const std::vector<std::byte> public_key_der = bytes_from_hex(
+        "3059301306072a8648ce3d020106082a8648ce3d030107034200041d1e9d8e69b7"
+        "e1b046b5f6ce6df9b09334c28019a60bbefb21e9fa73507f472549a83a6ea8486a15"
+        "4ffd9f4d628f5059c9a61a5fb419743968400a4fda9d76db");
+    ASSERT_FALSE(public_key_der.empty());
+    const std::vector<std::byte> payload
+        = make_c2pa_verify_sample_payload("es256", message, truncated_der,
+                                          public_key_der);
+
+    MetaStore store;
+    JumbfDecodeOptions options;
+    options.verify_c2pa    = true;
+    options.verify_backend = C2paVerifyBackend::OpenSsl;
+    const JumbfDecodeResult result
+        = decode_jumbf_payload(payload, store, EntryFlags::None, options);
+    EXPECT_EQ(result.status, JumbfDecodeStatus::Ok);
+    EXPECT_EQ(result.verify_status, C2paVerifyStatus::InvalidSignature);
+}
+#endif
 
 TEST(JumbfDecode, C2paVerifyScaffoldReportsSignatureOnlyEs256)
 {

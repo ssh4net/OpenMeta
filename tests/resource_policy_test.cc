@@ -47,6 +47,38 @@ namespace {
         EXPECT_FALSE(arena.limit_exceeded());
     }
 
+    TEST(ResourcePolicy, SharesFiniteBudgetsAcrossReaderAndDecoderOptions)
+    {
+        OpenMetaResourcePolicy policy;
+        policy.payload_limits.max_decompressed_bytes       = 0U;
+        policy.payload_limits.max_decompression_ratio      = 0U;
+        policy.payload_limits.max_total_decompressed_bytes = 0U;
+        policy.payload_limits.max_total_decode_work_bytes  = 0U;
+        policy.payload_limits.max_container_blocks         = 0U;
+        policy.exif_limits.max_total_decode_work_bytes     = 0U;
+        policy.xmp_limits.max_total_decode_work_bytes      = 0U;
+        normalize_resource_policy(&policy);
+        const PayloadLimits defaults;
+        EXPECT_EQ(policy.payload_limits.max_container_blocks,
+                  kMaxContainerBlocks);
+        EXPECT_EQ(policy.payload_limits.max_decompressed_bytes,
+                  defaults.max_decompressed_bytes);
+        EXPECT_EQ(policy.payload_limits.max_decompression_ratio,
+                  defaults.max_decompression_ratio);
+        EXPECT_EQ(policy.payload_limits.max_total_decompressed_bytes,
+                  defaults.max_total_decompressed_bytes);
+        EXPECT_EQ(policy.payload_limits.max_total_decode_work_bytes,
+                  defaults.max_total_decode_work_bytes);
+        policy.max_decompression_ratio                = 16U;
+        policy.max_total_decode_work_bytes            = 4096U;
+        policy.xmp_limits.max_total_decode_work_bytes = 2048U;
+        normalize_resource_policy(&policy);
+        EXPECT_EQ(policy.payload_limits.max_decompression_ratio, 16U);
+        EXPECT_EQ(policy.payload_limits.max_total_decode_work_bytes, 4096U);
+        EXPECT_EQ(policy.exif_limits.max_total_decode_work_bytes, 4096U);
+        EXPECT_EQ(policy.xmp_limits.max_total_decode_work_bytes, 2048U);
+    }
+
     TEST(ResourcePolicy, RecommendedPolicyHasBoundedTraversalDefaults)
     {
         const OpenMetaResourcePolicy policy = recommended_resource_policy();
@@ -85,7 +117,16 @@ namespace {
         policy.exif_limits.max_ifds                  = 0U;
         policy.exif_limits.max_entries_per_ifd       = 0U;
         policy.exif_limits.max_total_entries         = 0U;
+        policy.xmp_limits.max_input_bytes                 = 4096U;
         policy.xmp_limits.max_depth                  = 0U;
+        policy.icc_limits.max_total_entries               = 12U;
+        policy.icc_limits.max_arena_bytes                 = 0U;
+        policy.exr_limits.max_total_entries               = 0U;
+        policy.exr_limits.max_arena_bytes                 = 4096U;
+        policy.iptc_limits.max_total_entries              = 0U;
+        policy.iptc_limits.max_arena_bytes                = 1234U;
+        policy.photoshop_irb_limits.max_total_entries     = 19U;
+        policy.photoshop_irb_limits.max_arena_bytes       = 0U;
         policy.xmp_limits.max_properties             = 0U;
         policy.exr_limits.max_parts                  = 0U;
         policy.exr_limits.max_attributes_per_part    = 0U;
@@ -96,6 +137,8 @@ namespace {
         policy.jumbf_limits.max_semantic_work        = 0U;
         policy.jumbf_limits.max_cbor_depth           = 0U;
         policy.jumbf_limits.max_cbor_items           = 0U;
+        policy.jumbf_limits.max_cbor_key_path_bytes       = 0U;
+        policy.jumbf_limits.max_total_cbor_key_path_bytes = 0U;
         policy.iptc_limits.max_datasets              = 0U;
         policy.photoshop_irb_limits.max_resources    = 0U;
         policy.preview_scan_limits.max_ifds          = 0U;
@@ -128,9 +171,26 @@ namespace {
                   JumbfDecodeLimits::kDefaultMaxSemanticWork);
         EXPECT_EQ(jumbf.limits.max_cbor_depth, 64U);
         EXPECT_EQ(jumbf.limits.max_cbor_items, 200000U);
+        EXPECT_EQ(jumbf.limits.max_cbor_key_path_bytes, 16U * 1024U);
+        EXPECT_EQ(jumbf.limits.max_total_cbor_key_path_bytes,
+                  16U * 1024U * 1024U);
         EXPECT_EQ(iptc.limits.max_datasets, 200000U);
         EXPECT_EQ(irb.limits.max_resources, (1U << 16));
         EXPECT_EQ(irb.iptc.limits.max_datasets, 200000U);
+        EXPECT_EQ(icc.limits.max_total_entries, 12U);
+        EXPECT_EQ(icc.limits.max_arena_bytes,
+                  IccDecodeLimits {}.max_arena_bytes);
+        EXPECT_EQ(exr.limits.max_total_entries,
+                  ExrDecodeLimits {}.max_total_entries);
+        EXPECT_EQ(exr.limits.max_arena_bytes, 4096U);
+        EXPECT_EQ(iptc.limits.max_total_entries,
+                  IptcIimDecodeLimits {}.max_total_entries);
+        EXPECT_EQ(irb.limits.max_total_entries, 19U);
+        EXPECT_EQ(irb.limits.max_arena_bytes,
+                  PhotoshopIrbDecodeLimits {}.max_arena_bytes);
+        EXPECT_EQ(irb.iptc.limits.max_arena_bytes, 1234U);
+        EXPECT_EQ(irb.icc.limits.max_total_entries, 12U);
+        EXPECT_EQ(irb.xmp.limits.max_input_bytes, 4096U);
 
         PreviewScanOptions scan;
         PreviewExtractOptions extract;

@@ -6,6 +6,7 @@
 #include "jp2_metadata_internal.h"
 #include "photoshop_irb_internal.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 
@@ -60,6 +61,8 @@ namespace {
         ContainerBlockRef* out = nullptr;
         uint32_t cap           = 0;
         ScanResult result;
+        std::array<uint64_t, 4> icc_seen {};
+        uint8_t icc_total = 0;
     };
 
     static constexpr uint8_t u8(std::byte b) noexcept
@@ -158,9 +161,23 @@ namespace {
     }
 
 
+    static bool scan_stopped(const BlockSink& sink) noexcept
+    {
+        return sink.result.status != ScanStatus::Ok
+               && sink.result.status != ScanStatus::OutputTruncated;
+    }
+
     static void sink_emit(BlockSink* sink,
                           const ContainerBlockRef& block) noexcept
     {
+        if (scan_stopped(*sink)) {
+            return;
+        }
+        if (sink->result.needed >= kMaxContainerBlocks) {
+            sink->result.status = ScanStatus::LimitExceeded;
+            sink->result.needed = kMaxContainerBlocks + 1U;
+            return;
+        }
         sink->result.needed += 1;
         if (!sink->out || sink->cap == 0U) {
             return;
@@ -634,8 +651,8 @@ namespace {
         }
         *valid_directory = true;
         if (entries > 128U) {
-            sink->result.status = ScanStatus::OutputTruncated;
-            entries             = 128U;
+            sink->result.status = ScanStatus::LimitExceeded;
+            return false;
         }
 
         bool any = false;
@@ -693,13 +710,114 @@ namespace {
                 any = true;
             }
             if (local_res.status == ScanStatus::OutputTruncated
-                && sink->result.status == ScanStatus::Ok) {
-                sink->result.status = ScanStatus::OutputTruncated;
+                || local_res.status == ScanStatus::LimitExceeded) {
+                sink->result.status = ScanStatus::LimitExceeded;
+                return any;
+            }
+            if (local_res.status == ScanStatus::Malformed) {
+                sink->result.status = ScanStatus::Malformed;
+                return any;
             }
         }
 
         return any;
     }
+
+    static bool accept_jpeg_icc_part(BlockSink* sink, uint8_t sequence,
+                                     uint8_t total) noexcept
+    {
+        const uint64_t mask = uint64_t { 1 } << (sequence % 64U);
+        uint64_t& seen      = sink->icc_seen[sequence / 64U];
+        if (sequence == 0U || sequence > total
+            || (sink->icc_total != 0U && total != sink->icc_total)
+            || (seen & mask) != 0U) {
+            sink->result.status = ScanStatus::Malformed;
+            return false;
+        }
+        seen |= mask;
+        sink->icc_total = total;
+        return true;
+    }
+
+
+    static bool jpeg_app11(const ContainerBlockRef& block) noexcept
+    {
+        return block.format == ContainerFormat::Jpeg
+               && block.kind == ContainerBlockKind::Jumbf
+               && block.id == 0xFFEBU;
+    }
+
+
+    static bool jpeg_file_order(const ContainerBlockRef& a,
+                                const ContainerBlockRef& b) noexcept
+    {
+        return a.outer_offset < b.outer_offset;
+    }
+
+
+    static bool jpeg_stream_order(const ContainerBlockRef& a,
+                                  const ContainerBlockRef& b) noexcept
+    {
+        const bool left  = jpeg_app11(a);
+        const bool right = jpeg_app11(b);
+        if (left != right) {
+            return left;
+        }
+        if (left && a.group != b.group) {
+            return a.group < b.group;
+        }
+        if (left && a.part_index != b.part_index) {
+            return a.part_index < b.part_index;
+        }
+        return jpeg_file_order(a, b);
+    }
+
+
+    static void normalize_jpeg_jumbf(BlockSink* sink) noexcept
+    {
+        if (scan_stopped(*sink) || sink->result.written == 0U) {
+            return;
+        }
+        const std::span<ContainerBlockRef> blocks(sink->out,
+                                                  sink->result.written);
+        if (std::none_of(blocks.begin(), blocks.end(), jpeg_app11)) {
+            return;
+        }
+        // Sort the caller's scratch in place. Each segment has its own marker
+        // offset, so file order can be recovered without a second allocation.
+        std::sort(blocks.begin(), blocks.end(), jpeg_stream_order);
+        uint32_t first = 0U;
+        while (first < blocks.size() && jpeg_app11(blocks[first])) {
+            const uint32_t base = blocks[first].part_index;
+            bool contiguous     = base <= 1U;
+            uint32_t last       = first + 1U;
+            while (last < blocks.size() && jpeg_app11(blocks[last])
+                   && blocks[last].group == blocks[first].group) {
+                if (contiguous
+                    && blocks[last].part_index != base + (last - first)) {
+                    contiguous = false;
+                }
+                ++last;
+            }
+            // Ambiguous sequences retain a complete header on every segment.
+            for (uint32_t i = first; i < last; ++i) {
+                ContainerBlockRef& block = blocks[i];
+                block.part_index         = contiguous ? (i - first) : 0U;
+                block.part_count         = contiguous ? (last - first) : 1U;
+                if (block.part_index == 0U) {
+                    const uint64_t start  = block.outer_offset + 12U;
+                    const uint64_t header = block.data_offset - start;
+                    if (header == 8U || header == 16U) {
+                        block.data_offset = start;
+                        block.data_size += header;
+                    }
+                }
+            }
+            first = last;
+        }
+        std::sort(blocks.begin(), blocks.end(), jpeg_file_order);
+    }
+
 
 }  // namespace
 
@@ -724,6 +842,9 @@ scan_jpeg_impl(std::span<const std::byte> bytes,
     bool in_scan    = false;
     uint64_t offset = 2;
     while (offset + 2 <= bytes.size()) {
+        if (scan_stopped(sink)) {
+            return sink.result;
+        }
         if (in_scan) {
             // Find the next marker, skipping byte stuffing and restart codes.
             const auto* next = static_cast<const std::byte*>(
@@ -923,6 +1044,9 @@ scan_jpeg_impl(std::span<const std::byte> bytes,
                 if (seg_payload_size >= 14) {
                     const uint8_t seq = u8(bytes[seg_payload_off + 12]);
                     const uint8_t tot = u8(bytes[seg_payload_off + 13]);
+                    if (!accept_jpeg_icc_part(&sink, seq, tot)) {
+                        return sink.result;
+                    }
                     ContainerBlockRef block;
                     block.format       = ContainerFormat::Jpeg;
                     block.kind         = ContainerBlockKind::Icc;
@@ -932,9 +1056,7 @@ scan_jpeg_impl(std::span<const std::byte> bytes,
                     block.data_offset  = seg_payload_off + 14;
                     block.data_size    = seg_payload_size - 14;
                     block.id           = marker;
-                    block.part_index   = (seq > 0)
-                                             ? static_cast<uint32_t>(seq - 1U)
-                                             : 0U;
+                    block.part_index   = static_cast<uint32_t>(seq - 1U);
                     block.part_count   = tot;
                     sink_emit(&sink, block);
                 }
@@ -1057,185 +1179,7 @@ scan_jpeg_impl(std::span<const std::byte> bytes,
         return sink.result;
     }
 
-    // Normalize APP11 JUMBF stream parts:
-    // - decide whether sequence starts at 0 or 1 (best-effort)
-    // - assign part_count and 0-based part_index
-    // - include the BMFF header bytes only once (in the first segment)
-    const uint32_t written = sink.result.written;
-    for (uint32_t i = 0; i < written; ++i) {
-        ContainerBlockRef& seed = sink.out[i];
-        if (seed.format != ContainerFormat::Jpeg
-            || seed.kind != ContainerBlockKind::Jumbf || seed.id != 0xFFEBU) {
-            continue;
-        }
-        if (seed.part_count != 0U) {
-            continue;
-        }
-
-        // Avoid re-processing the same group.
-        bool seen_group = false;
-        for (uint32_t k = 0; k < i; ++k) {
-            const ContainerBlockRef& prev = sink.out[k];
-            if (prev.format == ContainerFormat::Jpeg
-                && prev.kind == ContainerBlockKind::Jumbf && prev.id == 0xFFEBU
-                && prev.group == seed.group) {
-                seen_group = true;
-                break;
-            }
-        }
-        if (seen_group) {
-            continue;
-        }
-
-        // Count parts and note if any seq==0.
-        uint32_t count = 0;
-        bool has_seq0  = false;
-        for (uint32_t j = 0; j < written; ++j) {
-            const ContainerBlockRef& b = sink.out[j];
-            if (b.format == ContainerFormat::Jpeg
-                && b.kind == ContainerBlockKind::Jumbf && b.id == 0xFFEBU
-                && b.group == seed.group) {
-                count += 1U;
-                if (b.part_index == 0U) {
-                    has_seq0 = true;
-                }
-            }
-        }
-        if (count == 0U) {
-            continue;
-        }
-
-        auto validate_base = [&](uint32_t base) noexcept -> bool {
-            if (base > 1U) {
-                return false;
-            }
-            uint32_t min_idx = 0xFFFFFFFFU;
-            uint32_t max_idx = 0U;
-            for (uint32_t j = 0; j < written; ++j) {
-                const ContainerBlockRef& b = sink.out[j];
-                if (b.format != ContainerFormat::Jpeg
-                    || b.kind != ContainerBlockKind::Jumbf || b.id != 0xFFEBU
-                    || b.group != seed.group) {
-                    continue;
-                }
-                if (b.part_index < base) {
-                    return false;
-                }
-                const uint32_t idx = b.part_index - base;
-                min_idx            = (idx < min_idx) ? idx : min_idx;
-                max_idx            = (idx > max_idx) ? idx : max_idx;
-            }
-            if (min_idx != 0U || max_idx + 1U != count) {
-                return false;
-            }
-            // Uniqueness check (O(n^2), small `count` expected).
-            for (uint32_t a = 0; a < written; ++a) {
-                const ContainerBlockRef& ba = sink.out[a];
-                if (ba.format != ContainerFormat::Jpeg
-                    || ba.kind != ContainerBlockKind::Jumbf || ba.id != 0xFFEBU
-                    || ba.group != seed.group) {
-                    continue;
-                }
-                const uint32_t ia = ba.part_index - base;
-                for (uint32_t b = a + 1U; b < written; ++b) {
-                    const ContainerBlockRef& bb = sink.out[b];
-                    if (bb.format != ContainerFormat::Jpeg
-                        || bb.kind != ContainerBlockKind::Jumbf
-                        || bb.id != 0xFFEBU || bb.group != seed.group) {
-                        continue;
-                    }
-                    const uint32_t ib = bb.part_index - base;
-                    if (ia == ib) {
-                        return false;
-                    }
-                }
-            }
-            return true;
-        };
-
-        auto fallback_group_to_independent_parts = [&]() noexcept {
-            // Ambiguous/non-contiguous groups can happen when multiple APP11
-            // streams share the same header signature. Keep each segment
-            // as an independent part so downstream decode still sees a full
-            // BMFF header per block.
-            for (uint32_t j = 0; j < written; ++j) {
-                ContainerBlockRef& b = sink.out[j];
-                if (b.format != ContainerFormat::Jpeg
-                    || b.kind != ContainerBlockKind::Jumbf || b.id != 0xFFEBU
-                    || b.group != seed.group) {
-                    continue;
-                }
-                b.part_index = 0U;
-                b.part_count = 1U;
-
-                const uint64_t header_start = b.outer_offset + 12U;
-                if (b.data_offset <= header_start) {
-                    continue;
-                }
-                const uint64_t hdr_len = b.data_offset - header_start;
-                if ((hdr_len != 8U && hdr_len != 16U)
-                    || b.data_offset < hdr_len) {
-                    continue;
-                }
-                b.data_offset -= hdr_len;
-                b.data_size += hdr_len;
-            }
-        };
-
-        // Prefer base=0 if present, otherwise base=1. If that fails, try the
-        // other base as a fallback.
-        uint32_t base = has_seq0 ? 0U : 1U;
-        if (!validate_base(base)) {
-            const uint32_t alt = (base == 0U) ? 1U : 0U;
-            if (validate_base(alt)) {
-                base = alt;
-            } else {
-                fallback_group_to_independent_parts();
-                continue;
-            }
-        }
-
-        // Patch indices and part_count.
-        for (uint32_t j = 0; j < written; ++j) {
-            ContainerBlockRef& b = sink.out[j];
-            if (b.format != ContainerFormat::Jpeg
-                || b.kind != ContainerBlockKind::Jumbf || b.id != 0xFFEBU
-                || b.group != seed.group) {
-                continue;
-            }
-            b.part_index = b.part_index - base;
-            b.part_count = count;
-        }
-
-        // Include the BMFF header bytes (size/type[/extsize]) only once, in the
-        // first part. The header begins at outer_offset+12 (marker+len+JP..+seq).
-        for (uint32_t j = 0; j < written; ++j) {
-            ContainerBlockRef& b = sink.out[j];
-            if (b.format != ContainerFormat::Jpeg
-                || b.kind != ContainerBlockKind::Jumbf || b.id != 0xFFEBU
-                || b.group != seed.group) {
-                continue;
-            }
-            if (b.part_index != 0U) {
-                continue;
-            }
-            const uint64_t header_start = b.outer_offset + 12U;
-            if (b.data_offset <= header_start) {
-                break;
-            }
-            const uint64_t hdr_len = b.data_offset - header_start;
-            if (hdr_len != 8U && hdr_len != 16U) {
-                break;
-            }
-            if (b.data_offset < hdr_len) {
-                break;
-            }
-            b.data_offset -= hdr_len;
-            b.data_size += hdr_len;
-            break;
-        }
-    }
-
+    normalize_jpeg_jumbf(&sink);
     return sink.result;
 }
 
@@ -1390,6 +1334,9 @@ namespace {
                 && seg_payload_size >= 14U && prefix.size() >= 14U) {
                 const uint8_t seq = u8(prefix[12U]);
                 const uint8_t tot = u8(prefix[13U]);
+                if (!accept_jpeg_icc_part(sink, seq, tot)) {
+                    return;
+                }
                 ContainerBlockRef block;
                 block.format       = ContainerFormat::Jpeg;
                 block.kind         = ContainerBlockKind::Icc;
@@ -1399,8 +1346,7 @@ namespace {
                 block.data_offset  = seg_payload_off + 14U;
                 block.data_size    = seg_payload_size - 14U;
                 block.id           = marker;
-                block.part_index = (seq > 0U) ? static_cast<uint32_t>(seq - 1U)
-                                              : 0U;
+                block.part_index   = static_cast<uint32_t>(seq - 1U);
                 block.part_count = tot;
                 sink_emit(sink, block);
             } else if (match(prefix, 0U, "MPF\0", 4U)) {
@@ -1502,155 +1448,6 @@ namespace {
             block.data_size    = seg_payload_size;
             block.id           = marker;
             sink_emit(sink, block);
-        }
-    }
-
-
-    static void normalize_positional_jpeg_jumbf(BlockSink* sink) noexcept
-    {
-        const uint32_t written = sink->result.written;
-        for (uint32_t i = 0U; i < written; ++i) {
-            ContainerBlockRef& seed = sink->out[i];
-            if (seed.format != ContainerFormat::Jpeg
-                || seed.kind != ContainerBlockKind::Jumbf || seed.id != 0xFFEBU
-                || seed.part_count != 0U) {
-                continue;
-            }
-
-            bool seen_group = false;
-            for (uint32_t k = 0U; k < i; ++k) {
-                const ContainerBlockRef& previous = sink->out[k];
-                if (previous.format == ContainerFormat::Jpeg
-                    && previous.kind == ContainerBlockKind::Jumbf
-                    && previous.id == 0xFFEBU && previous.group == seed.group) {
-                    seen_group = true;
-                    break;
-                }
-            }
-            if (seen_group) {
-                continue;
-            }
-
-            uint32_t count = 0U;
-            bool has_zero  = false;
-            for (uint32_t j = 0U; j < written; ++j) {
-                const ContainerBlockRef& block = sink->out[j];
-                if (block.format == ContainerFormat::Jpeg
-                    && block.kind == ContainerBlockKind::Jumbf
-                    && block.id == 0xFFEBU && block.group == seed.group) {
-                    count += 1U;
-                    has_zero = has_zero || block.part_index == 0U;
-                }
-            }
-            if (count == 0U) {
-                continue;
-            }
-
-            auto valid_base = [&](uint32_t base) noexcept {
-                uint32_t minimum = UINT32_MAX;
-                uint32_t maximum = 0U;
-                for (uint32_t j = 0U; j < written; ++j) {
-                    const ContainerBlockRef& block = sink->out[j];
-                    if (block.format != ContainerFormat::Jpeg
-                        || block.kind != ContainerBlockKind::Jumbf
-                        || block.id != 0xFFEBU || block.group != seed.group) {
-                        continue;
-                    }
-                    if (block.part_index < base) {
-                        return false;
-                    }
-                    const uint32_t index = block.part_index - base;
-                    minimum              = (index < minimum) ? index : minimum;
-                    maximum              = (index > maximum) ? index : maximum;
-                }
-                if (minimum != 0U || maximum + 1U != count) {
-                    return false;
-                }
-                for (uint32_t a = 0U; a < written; ++a) {
-                    const ContainerBlockRef& first = sink->out[a];
-                    if (first.format != ContainerFormat::Jpeg
-                        || first.kind != ContainerBlockKind::Jumbf
-                        || first.id != 0xFFEBU || first.group != seed.group) {
-                        continue;
-                    }
-                    for (uint32_t b = a + 1U; b < written; ++b) {
-                        const ContainerBlockRef& second = sink->out[b];
-                        if (second.format == ContainerFormat::Jpeg
-                            && second.kind == ContainerBlockKind::Jumbf
-                            && second.id == 0xFFEBU
-                            && second.group == seed.group
-                            && first.part_index == second.part_index) {
-                            return false;
-                        }
-                    }
-                }
-                return true;
-            };
-
-            auto make_independent = [&]() noexcept {
-                for (uint32_t j = 0U; j < written; ++j) {
-                    ContainerBlockRef& block = sink->out[j];
-                    if (block.format != ContainerFormat::Jpeg
-                        || block.kind != ContainerBlockKind::Jumbf
-                        || block.id != 0xFFEBU || block.group != seed.group) {
-                        continue;
-                    }
-                    block.part_index            = 0U;
-                    block.part_count            = 1U;
-                    const uint64_t header_start = block.outer_offset + 12U;
-                    if (block.data_offset <= header_start) {
-                        continue;
-                    }
-                    const uint64_t header_size = block.data_offset
-                                                 - header_start;
-                    if ((header_size == 8U || header_size == 16U)
-                        && block.data_offset >= header_size) {
-                        block.data_offset -= header_size;
-                        block.data_size += header_size;
-                    }
-                }
-            };
-
-            uint32_t base = has_zero ? 0U : 1U;
-            if (!valid_base(base)) {
-                const uint32_t alternative = (base == 0U) ? 1U : 0U;
-                if (valid_base(alternative)) {
-                    base = alternative;
-                } else {
-                    make_independent();
-                    continue;
-                }
-            }
-
-            for (uint32_t j = 0U; j < written; ++j) {
-                ContainerBlockRef& block = sink->out[j];
-                if (block.format == ContainerFormat::Jpeg
-                    && block.kind == ContainerBlockKind::Jumbf
-                    && block.id == 0xFFEBU && block.group == seed.group) {
-                    block.part_index -= base;
-                    block.part_count = count;
-                }
-            }
-            for (uint32_t j = 0U; j < written; ++j) {
-                ContainerBlockRef& block = sink->out[j];
-                if (block.format != ContainerFormat::Jpeg
-                    || block.kind != ContainerBlockKind::Jumbf
-                    || block.id != 0xFFEBU || block.group != seed.group
-                    || block.part_index != 0U) {
-                    continue;
-                }
-                const uint64_t header_start = block.outer_offset + 12U;
-                if (block.data_offset > header_start) {
-                    const uint64_t header_size = block.data_offset
-                                                 - header_start;
-                    if ((header_size == 8U || header_size == 16U)
-                        && block.data_offset >= header_size) {
-                        block.data_offset -= header_size;
-                        block.data_size += header_size;
-                    }
-                }
-                break;
-            }
         }
     }
 
@@ -1761,10 +1558,13 @@ namespace {
             classify_positional_jpeg_segment(marker, prefix, payload_offset,
                                              payload_size, marker_offset,
                                              total_size, &sink);
+            if (scan_stopped(sink)) {
+                return sink.result;
+            }
             offset = payload_offset + payload_size;
         }
 
-        normalize_positional_jpeg_jumbf(&sink);
+        normalize_jpeg_jumbf(&sink);
         return sink.result;
     }
 
@@ -1935,8 +1735,10 @@ namespace {
         if (nested.scan.status == ScanStatus::Malformed) {
             sink->result.status = ScanStatus::Malformed;
         } else if (nested.scan.status == ScanStatus::OutputTruncated
-                   && sink->result.status == ScanStatus::Ok) {
-            sink->result.status = ScanStatus::OutputTruncated;
+                   || nested.scan.status == ScanStatus::LimitExceeded) {
+            // The nested scanner exhausted fixed internal scratch. Enlarging
+            // the caller's descriptor array cannot resolve this.
+            sink->result.status = ScanStatus::LimitExceeded;
         }
     }
 
@@ -2186,8 +1988,9 @@ scan_x3f_random_access(const RandomAccessSourceRange& x3f,
         return result;
     }
     if (section_count > 128U) {
-        sink.result.status = ScanStatus::OutputTruncated;
-        section_count      = 128U;
+        sink.result.status = ScanStatus::LimitExceeded;
+        result.scan        = sink.result;
+        return result;
     }
     const uint64_t directory_size
         = 12ULL + static_cast<uint64_t>(section_count) * 12ULL;
@@ -2261,6 +2064,9 @@ scan_x3f_random_access(const RandomAccessSourceRange& x3f,
                                                             result.input));
         merge_nested_scan(nested, ContainerFormat::X3f, jpeg_offset, local,
                           &sink, &result.input);
+        if (scan_stopped(sink)) {
+            break;
+        }
     }
     result.scan = sink.result;
     return result;
@@ -2279,9 +2085,9 @@ measure_scan_x3f_random_access(const RandomAccessSourceRange& x3f,
 namespace {
 
     template<class Bytes>
-    static bool
-    looks_like_bmff_box_header_fragment(const Bytes& bytes,
-                                        const ContainerBlockRef& b) noexcept
+    static bool jumbf_fragment_size(const Bytes& bytes,
+                                    const ContainerBlockRef& b,
+                                    uint64_t* declared) noexcept
     {
         if (b.data_size < 8U
             || !checked_range(b.data_offset, 8U, bytes.size())) {
@@ -2296,6 +2102,7 @@ namespace {
         if (type == 0U) {
             return false;
         }
+        *declared = size32;
         if (size32 == 0U) {
             return true;
         }
@@ -2308,6 +2115,7 @@ namespace {
             if (!read_u64be(bytes, b.data_offset + 8U, &size64)) {
                 return false;
             }
+            *declared = size64;
             return size64 >= 16U;
         }
         return size32 >= 8U;
@@ -2346,11 +2154,17 @@ namespace {
             }
 
             const ContainerBlockRef& head = sink->out[i];
-            if (!looks_like_bmff_box_header_fragment(bytes, head)) {
+            uint64_t declared             = 0U;
+            if (!jumbf_fragment_size(bytes, head, &declared)) {
                 i += 1U;
                 continue;
             }
 
+            // Continuation bytes may themselves look like the start of a
+            // box. Follow a declared length before considering a new header.
+            uint64_t remaining    = declared > head.data_size
+                                        ? declared - head.data_size
+                                        : 0U;
             uint32_t run_count    = 1U;
             uint32_t next_header  = written;
             uint32_t probe_search = i + 1U;
@@ -2360,10 +2174,15 @@ namespace {
                 if (j >= written) {
                     break;
                 }
-                if (looks_like_bmff_box_header_fragment(bytes, sink->out[j])) {
+                const auto& part   = sink->out[j];
+                uint64_t next_size = 0U;
+                if ((declared != 0U && remaining == 0U)
+                    || (declared == 0U
+                        && jumbf_fragment_size(bytes, part, &next_size))) {
                     next_header = j;
                     break;
                 }
+                remaining -= std::min(remaining, part.data_size);
                 run_count += 1U;
                 probe_search = j + 1U;
             }
@@ -2399,6 +2218,29 @@ namespace {
             }
         }
     }
+
+    // PNG keywords consist of 1..79 printable Latin-1 bytes. Spaces
+    // separate words. Validate once before exposing a text descriptor to
+    // either the contiguous decoder or the callback-backed snapshot reader.
+    template<class Bytes>
+    static bool png_keyword_end(const Bytes& bytes, uint64_t begin,
+                                uint64_t end, uint64_t* terminator) noexcept
+    {
+        bool space = true;
+        for (uint64_t p = begin; p < end && p - begin <= 79U; ++p) {
+            const uint8_t c = u8(bytes[p]);
+            if (c == 0U) {
+                *terminator = p;
+                return !space;
+            }
+            if (c < 32U || (c >= 127U && c < 161U) || (space && c == 32U)) {
+                return false;
+            }
+            space = c == 32U;
+        }
+        return false;
+    }
+
 
     template<class Bytes>
     static ScanResult scan_png_reader(const Bytes& bytes,
@@ -2440,6 +2282,14 @@ namespace {
                 return sink.result;
             }
 
+            uint64_t keyword_end = 0U;
+            if ((type == fourcc('t', 'E', 'X', 't')
+                 || type == fourcc('z', 'T', 'X', 't')
+                 || type == fourcc('i', 'T', 'X', 't'))
+                && !png_keyword_end(bytes, data_off, crc_off, &keyword_end)) {
+                sink.result.status = ScanStatus::Malformed;
+                return sink.result;
+            }
             if (editing) {
                 const bool header = type == fourcc('I', 'H', 'D', 'R');
                 if (header != (offset == kPngSignatureSize)
@@ -2496,12 +2346,7 @@ namespace {
                 }
             } else if (type == fourcc('i', 'T', 'X', 't')) {
                 // keyword\0 + comp_flag + comp_method + lang\0 + trans\0 + text
-                uint64_t p         = data_off;
                 const uint64_t end = data_off + data_size;
-                while (p < end && u8(bytes[p]) != 0) {
-                    p += 1;
-                }
-                const uint64_t keyword_end = p;
                 const bool is_xmp          = keyword_end - data_off == 17U
                                     && match(bytes, data_off,
                                              "XML:com.adobe.xmp", 17U);
@@ -2570,11 +2415,8 @@ namespace {
                 }
             } else if (type == fourcc('z', 'T', 'X', 't')) {
                 // keyword\0 + comp_method + compressed_text
-                uint64_t p         = data_off;
+                const uint64_t p   = keyword_end;
                 const uint64_t end = data_off + data_size;
-                while (p < end && u8(bytes[p]) != 0) {
-                    p += 1;
-                }
                 if (p + 2 <= end) {
                     ContainerBlockRef block;
                     block.format       = ContainerFormat::Png;
@@ -2600,6 +2442,8 @@ namespace {
             }
 
         next_chunk:
+            if (scan_stopped(sink))
+                return sink.result;
             offset += chunk_size;
             if (type == fourcc('I', 'E', 'N', 'D')) {
                 break;
@@ -4136,21 +3980,20 @@ namespace {
         bool parsed    = false;
     };
 
+    // Extents are contiguous in logical space. The previous end supplies
+    // both the next start and (by subtraction) the physical extent length.
     struct BmffIlocExtentMap final {
-        uint64_t logical_begin = 0;
-        uint64_t logical_end   = 0;
-        uint64_t file_off      = 0;
-        uint64_t file_len      = 0;
+        uint64_t logical_end;
+        uint64_t file_off;
     };
 
     struct BmffIlocItemLayout final {
-        uint32_t item_id             = 0;
-        uint32_t construction_method = 0;
-        bool external_data_ref       = false;
-        bool valid                   = false;
-        uint16_t extent_count        = 0;
-        uint64_t total_len           = 0;
-        std::array<BmffIlocExtentMap, 64> extents {};
+        uint32_t item_id      = 0;
+        bool valid            = false;
+        uint16_t extent_count = 0;
+        uint64_t total_len    = 0;
+        // Only the validated prefix below extent_count is ever read.
+        std::array<BmffIlocExtentMap, 64> extents;
     };
 
     static bool u32_list_contains(std::span<const uint32_t> ids, uint32_t id,
@@ -4355,7 +4198,6 @@ namespace {
         if (take >= layouts.size()) {
             return nullptr;
         }
-        layouts[take]         = BmffIlocItemLayout {};
         layouts[take].item_id = item_id;
         *io_count += 1;
         return &layouts[take];
@@ -4400,46 +4242,37 @@ namespace {
         }
         const uint64_t logical_end = logical_off + len;
 
-        uint32_t start_idx = 0;
-        bool found         = false;
-        for (uint32_t i = 0; i < layout->extent_count; ++i) {
-            const BmffIlocExtentMap& ex = layout->extents[i];
-            if (logical_off >= ex.logical_begin
-                && logical_off < ex.logical_end) {
-                start_idx = i;
-                found     = true;
-                break;
-            }
-        }
-        if (!found) {
+        if (logical_end > layout->total_len)
             return false;
+        uint32_t first = 0U;
+        uint32_t last  = layout->extent_count;
+        while (first < last) {
+            const uint32_t mid = first + (last - first) / 2U;
+            if (layout->extents[mid].logical_end <= logical_off) {
+                first = mid + 1U;
+            } else {
+                last = mid;
+            }
         }
-
         uint64_t cur  = logical_off;
-        uint32_t take = 0;
-        for (uint32_t i = start_idx;
-             i < layout->extent_count && cur < logical_end; ++i) {
+        uint32_t take = 0U;
+        for (uint32_t i = first; i < layout->extent_count && cur < logical_end;
+             ++i) {
             const BmffIlocExtentMap& ex = layout->extents[i];
-            if (cur < ex.logical_begin) {
+            const uint64_t begin        = i == 0U
+                                              ? 0U
+                                              : layout->extents[i - 1U].logical_end;
+            if (cur < begin)
                 return false;
-            }
-
-            const uint64_t end = (logical_end < ex.logical_end)
-                                     ? logical_end
-                                     : ex.logical_end;
-            if (end <= cur) {
+            const uint64_t end = std::min(logical_end, ex.logical_end);
+            if (end <= cur)
                 continue;
-            }
             const uint64_t part_len = end - cur;
-
-            const uint64_t delta = cur - ex.logical_begin;
+            const uint64_t delta    = cur - begin;
             if (delta > UINT64_MAX - ex.file_off) {
                 return false;
             }
             const uint64_t file_off = ex.file_off + delta;
-            if (delta > ex.file_len || part_len > ex.file_len - delta) {
-                return false;
-            }
 
             if (take >= out_parts.size()) {
                 return false;
@@ -4554,7 +4387,7 @@ namespace {
 
         const uint64_t item_records_off = p;
 
-        std::array<BmffIlocItemLayout, 64> layouts {};
+        std::array<BmffIlocItemLayout, 64> layouts;
         uint32_t layout_count = 0;
         if (referenced_count > 0) {
             uint64_t q = item_records_off;
@@ -4616,15 +4449,14 @@ namespace {
                 const uint64_t extent_rec = extent_hdr
                                             + static_cast<uint64_t>(off_size)
                                             + static_cast<uint64_t>(len_size);
-                if (extent_rec != 0U
-                    && extent_count > (UINT64_MAX / extent_rec)) {
+                if (q > payload_end
+                    || (extent_rec == 0U
+                            ? extent_count > 1U
+                            : extent_count > (payload_end - q) / extent_rec)) {
                     return false;
                 }
                 const uint64_t extents_bytes
                     = extent_rec * static_cast<uint64_t>(extent_count);
-                if (q + extents_bytes > payload_end) {
-                    return false;
-                }
 
                 const bool want_layout = u32_list_contains(referenced_ids,
                                                            item_id,
@@ -4641,11 +4473,8 @@ namespace {
                     continue;
                 }
 
-                *layout                     = BmffIlocItemLayout {};
-                layout->item_id             = item_id;
-                layout->construction_method = construction_method;
-                layout->external_data_ref   = has_external_data_ref;
-                layout->valid               = false;
+                layout->valid        = false;
+                layout->extent_count = 0U;
 
                 if (has_external_data_ref) {
                     q += extents_bytes;
@@ -4672,11 +4501,10 @@ namespace {
                 }
 
                 uint64_t logical_off = 0;
-                const uint16_t take_ext
-                    = (extent_count < layout->extents.size())
-                          ? extent_count
-                          : static_cast<uint16_t>(layout->extents.size());
-                layout->extent_count = 0;
+                if (extent_count > layout->extents.size()) {
+                    q += extents_bytes;
+                    continue;
+                }
 
                 bool ok = true;
                 for (uint16_t e = 0; e < extent_count; ++e) {
@@ -4729,28 +4557,13 @@ namespace {
                         }
                     }
 
-                    if (e < take_ext) {
-                        BmffIlocExtentMap ex;
-                        ex.logical_begin = logical_off;
-                        if (extent_len > UINT64_MAX - logical_off) {
-                            ok = false;
-                        } else {
-                            ex.logical_end = logical_off + extent_len;
-                        }
-                        ex.file_off          = file_off;
-                        ex.file_len          = extent_len;
-                        layout->extents[e]   = ex;
-                        layout->extent_count = static_cast<uint16_t>(
-                            layout->extent_count + 1);
-                    } else {
+                    if (extent_len > UINT64_MAX - logical_off) {
                         ok = false;
+                        continue;
                     }
-
-                    if (extent_len <= UINT64_MAX - logical_off) {
-                        logical_off += extent_len;
-                    } else {
-                        ok = false;
-                    }
+                    logical_off += extent_len;
+                    layout->extents[e] = { logical_off, file_off };
+                    ++layout->extent_count;
                 }
 
                 layout->total_len = logical_off;
@@ -4819,14 +4632,14 @@ namespace {
             const uint64_t extent_rec = extent_hdr
                                         + static_cast<uint64_t>(off_size)
                                         + static_cast<uint64_t>(len_size);
-            if (extent_rec != 0U && extent_count > (UINT64_MAX / extent_rec)) {
+            if (p > payload_end
+                || (extent_rec == 0U
+                        ? extent_count > 1U
+                        : extent_count > (payload_end - p) / extent_rec)) {
                 return false;
             }
             const uint64_t extents_bytes
                 = extent_rec * static_cast<uint64_t>(extent_count);
-            if (p + extents_bytes > payload_end) {
-                return false;
-            }
 
             if (item == nullptr) {
                 p += extents_bytes;
@@ -4965,6 +4778,9 @@ namespace {
                     }
 
                     sink_emit(sink, block);
+                    if (scan_stopped(*sink)) {
+                        return true;
+                    }
                 }
                 continue;
             }
@@ -5068,6 +4884,9 @@ namespace {
                 }
 
                 sink_emit(sink, block);
+                if (scan_stopped(*sink)) {
+                    return true;
+                }
             }
         }
 
@@ -5079,7 +4898,7 @@ namespace {
                                        ContainerFormat format,
                                        BlockSink* sink) noexcept
     {
-        if (sink->result.status != ScanStatus::Ok) {
+        if (scan_stopped(*sink)) {
             return;
         }
 
@@ -5143,7 +4962,7 @@ namespace {
                                        ContainerFormat format,
                                        BlockSink* sink) noexcept
     {
-        if (sink->result.status != ScanStatus::Ok) {
+        if (scan_stopped(*sink)) {
             return;
         }
 
@@ -5171,7 +4990,7 @@ namespace {
 
             if (child.type == fourcc('i', 'p', 'c', 'o')) {
                 bmff_scan_ipco_for_icc(bytes, child, format, sink);
-                if (sink->result.status != ScanStatus::Ok) {
+                if (scan_stopped(*sink)) {
                     return;
                 }
             }
@@ -5655,7 +5474,7 @@ namespace {
                                    BlockSink* sink,
                                    BmffScanBudget* budget) noexcept
     {
-        if (!sink || !budget || sink->result.status != ScanStatus::Ok) {
+        if (!sink || !budget || scan_stopped(*sink)) {
             return;
         }
 
@@ -5790,7 +5609,7 @@ namespace {
                                    BlockSink* sink,
                                    BmffScanBudget* budget) noexcept
     {
-        if (!budget || sink->result.status != ScanStatus::Ok) {
+        if (!budget || scan_stopped(*sink)) {
             return;
         }
         if (depth > 8) {
@@ -5814,19 +5633,19 @@ namespace {
 
             if (box.type == fourcc('m', 'e', 't', 'a')) {
                 bmff_scan_meta_box(bytes, box, format, sink);
-                if (sink->result.status != ScanStatus::Ok) {
+                if (scan_stopped(*sink)) {
                     return;
                 }
             } else if (format == ContainerFormat::Cr3
                        && parent_type == fourcc('s', 't', 'b', 'l')
                        && box.type == fourcc('s', 't', 's', 'd')) {
                 bmff_scan_cr3_stsd(bytes, box, sink, budget);
-                if (sink->result.status != ScanStatus::Ok) {
+                if (scan_stopped(*sink)) {
                     return;
                 }
             } else if (format == ContainerFormat::Jp2
                        && bmff_emit_jp2_direct_metadata_box(bytes, box, sink)) {
-                if (sink->result.status != ScanStatus::Ok) {
+                if (scan_stopped(*sink)) {
                     return;
                 }
             } else if (box.type == fourcc('u', 'u', 'i', 'd') && box.has_uuid) {
@@ -5855,7 +5674,7 @@ namespace {
                 } else if (format == ContainerFormat::Cr3
                            && box.uuid == kCr3CanonUuid) {
                     bmff_scan_cr3_canon_uuid(bytes, box, sink);
-                    if (sink->result.status != ScanStatus::Ok) {
+                    if (scan_stopped(*sink)) {
                         return;
                     }
                 }
@@ -5865,7 +5684,7 @@ namespace {
                 if (child_off < child_end) {
                     bmff_scan_for_meta(bytes, child_off, child_end, depth + 1,
                                        box.type, format, sink, budget);
-                    if (sink->result.status != ScanStatus::Ok) {
+                    if (scan_stopped(*sink)) {
                         return;
                     }
                 }
@@ -6559,6 +6378,12 @@ scan_mrw(std::span<const std::byte> bytes,
                                             : ScanStatus::Malformed;
                 return result;
             }
+            if (tiff_result.status == ScanStatus::LimitExceeded
+                || tiff_result.needed > kMaxContainerBlocks - result.needed) {
+                result.status = ScanStatus::LimitExceeded;
+                result.needed = kMaxContainerBlocks + 1U;
+                return result;
+            }
             result.written += tiff_result.written;
             result.needed += tiff_result.needed;
             if (tiff_failed) {
@@ -6836,8 +6661,9 @@ scan_auto(std::span<const std::byte> bytes,
                 any = true;
             }
             if (jpeg_res.status == ScanStatus::OutputTruncated
-                && sink.result.status == ScanStatus::Ok) {
-                sink.result.status = ScanStatus::OutputTruncated;
+                || jpeg_res.status == ScanStatus::LimitExceeded) {
+                sink.result.status = ScanStatus::LimitExceeded;
+                return sink.result;
             }
         }
 
@@ -6870,8 +6696,9 @@ scan_auto(std::span<const std::byte> bytes,
                 any = true;
             }
             if (tiff_res.status == ScanStatus::OutputTruncated
-                && sink.result.status == ScanStatus::Ok) {
-                sink.result.status = ScanStatus::OutputTruncated;
+                || tiff_res.status == ScanStatus::LimitExceeded) {
+                sink.result.status = ScanStatus::LimitExceeded;
+                return sink.result;
             } else if (tiff_res.status == ScanStatus::Malformed) {
                 sink.result.status = ScanStatus::Malformed;
             }
@@ -6947,7 +6774,7 @@ scan_auto(std::span<const std::byte> bytes,
         if (scan_x3f_jpeg_sections(bytes, &sink, &valid_directory)) {
             return sink.result;
         }
-        if (sink.result.status == ScanStatus::Malformed) {
+        if (scan_stopped(sink)) {
             return sink.result;
         }
 

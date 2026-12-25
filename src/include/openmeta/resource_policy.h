@@ -19,14 +19,14 @@
 
 /**
  * \file resource_policy.h
- * \brief Draft resource-budget policy for OpenMeta read/dump workflows.
+ * \brief Resource-budget policy for OpenMeta read/dump workflows.
  */
 
 OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
 /**
- * \brief Draft, storage-agnostic resource limits for untrusted metadata input.
+ * \brief Storage-agnostic resource limits for untrusted metadata input.
  *
  * This policy intentionally favors parser/output budgets over hard file-size
  * caps, so large legitimate assets (for example RAW/EXR) can still be
@@ -67,8 +67,10 @@ struct OpenMetaResourcePolicy final {
     /// XMP sidecar dump budgets.
     XmpDumpLimits xmp_dump_limits;
 
-    /// Draft future budget hooks (not enforced yet).
+    /// Reserved for a host deadline. Decoding uses deterministic work limits.
     uint32_t max_decode_millis           = 0;
+    /// Nonzero values override the corresponding payload limits. Each
+    /// decoder may impose a smaller local work ceiling.
     uint32_t max_decompression_ratio     = 0;
     uint64_t max_total_decode_work_bytes = 0;
 };
@@ -87,10 +89,41 @@ normalize_resource_policy(OpenMetaResourcePolicy* policy) noexcept
         return;
     }
 
+    PayloadLimits& payload = policy->payload_limits;
+    const PayloadLimits defaults;
+    if (policy->max_decompression_ratio != 0U) {
+        payload.max_decompression_ratio = policy->max_decompression_ratio;
+    } else if (payload.max_decompression_ratio == 0U) {
+        payload.max_decompression_ratio = defaults.max_decompression_ratio;
+    }
+    if (policy->max_total_decode_work_bytes != 0U) {
+        payload.max_total_decode_work_bytes
+            = policy->max_total_decode_work_bytes;
+    } else if (payload.max_total_decode_work_bytes == 0U) {
+        payload.max_total_decode_work_bytes
+            = defaults.max_total_decode_work_bytes;
+    }
+    if (payload.max_decompressed_bytes == 0U) {
+        payload.max_decompressed_bytes = defaults.max_decompressed_bytes;
+    }
+    if (payload.max_total_decompressed_bytes == 0U) {
+        payload.max_total_decompressed_bytes
+            = defaults.max_total_decompressed_bytes;
+    }
+    if (payload.max_container_blocks == 0U
+        || payload.max_container_blocks > kMaxContainerBlocks) {
+        payload.max_container_blocks = kMaxContainerBlocks;
+    }
     if (policy->payload_limits.max_parts == 0U) {
         policy->payload_limits.max_parts = 1U << 14;
     }
 
+    if (policy->exif_limits.max_total_decode_work_bytes == 0U
+        || policy->exif_limits.max_total_decode_work_bytes
+               > payload.max_total_decode_work_bytes) {
+        policy->exif_limits.max_total_decode_work_bytes
+            = payload.max_total_decode_work_bytes;
+    }
     if (policy->exif_limits.max_ifds == 0U) {
         policy->exif_limits.max_ifds = 128U;
     }
@@ -101,11 +134,51 @@ normalize_resource_policy(OpenMetaResourcePolicy* policy) noexcept
         policy->exif_limits.max_total_entries = 200000U;
     }
 
+    if (policy->xmp_limits.max_total_decode_work_bytes == 0U
+        || policy->xmp_limits.max_total_decode_work_bytes
+               > payload.max_total_decode_work_bytes) {
+        policy->xmp_limits.max_total_decode_work_bytes
+            = payload.max_total_decode_work_bytes;
+    }
     if (policy->xmp_limits.max_depth == 0U) {
         policy->xmp_limits.max_depth = 128U;
     }
     if (policy->xmp_limits.max_properties == 0U) {
         policy->xmp_limits.max_properties = 200000U;
+    }
+
+    if (policy->exr_limits.max_total_entries == 0U) {
+        policy->exr_limits.max_total_entries
+            = ExrDecodeLimits {}.max_total_entries;
+    }
+    if (policy->exr_limits.max_arena_bytes == 0U) {
+        policy->exr_limits.max_arena_bytes = ExrDecodeLimits {}.max_arena_bytes;
+    }
+
+    if (policy->icc_limits.max_total_entries == 0U) {
+        policy->icc_limits.max_total_entries
+            = IccDecodeLimits {}.max_total_entries;
+    }
+    if (policy->icc_limits.max_arena_bytes == 0U) {
+        policy->icc_limits.max_arena_bytes = IccDecodeLimits {}.max_arena_bytes;
+    }
+
+    if (policy->iptc_limits.max_total_entries == 0U) {
+        policy->iptc_limits.max_total_entries
+            = IptcIimDecodeLimits {}.max_total_entries;
+    }
+    if (policy->iptc_limits.max_arena_bytes == 0U) {
+        policy->iptc_limits.max_arena_bytes
+            = IptcIimDecodeLimits {}.max_arena_bytes;
+    }
+
+    if (policy->photoshop_irb_limits.max_total_entries == 0U) {
+        policy->photoshop_irb_limits.max_total_entries
+            = PhotoshopIrbDecodeLimits {}.max_total_entries;
+    }
+    if (policy->photoshop_irb_limits.max_arena_bytes == 0U) {
+        policy->photoshop_irb_limits.max_arena_bytes
+            = PhotoshopIrbDecodeLimits {}.max_arena_bytes;
     }
 
     if (policy->exr_limits.max_parts == 0U) {
@@ -136,6 +209,14 @@ normalize_resource_policy(OpenMetaResourcePolicy* policy) noexcept
     }
     if (policy->jumbf_limits.max_cbor_items == 0U) {
         policy->jumbf_limits.max_cbor_items = 200000U;
+    }
+    if (policy->jumbf_limits.max_cbor_key_path_bytes == 0U) {
+        policy->jumbf_limits.max_cbor_key_path_bytes
+            = JumbfDecodeLimits {}.max_cbor_key_path_bytes;
+    }
+    if (policy->jumbf_limits.max_total_cbor_key_path_bytes == 0U) {
+        policy->jumbf_limits.max_total_cbor_key_path_bytes
+            = JumbfDecodeLimits {}.max_total_cbor_key_path_bytes;
     }
 
     if (policy->iptc_limits.max_datasets == 0U) {
@@ -203,6 +284,8 @@ apply_resource_policy(const OpenMetaResourcePolicy& policy,
     if (irb) {
         irb->limits      = normalized.photoshop_irb_limits;
         irb->iptc.limits = normalized.iptc_limits;
+        irb->icc.limits  = normalized.icc_limits;
+        irb->xmp.limits  = normalized.xmp_limits;
     }
 }
 

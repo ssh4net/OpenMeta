@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "jumbf_test_fixture.h"
 #include "openmeta/meta_edit.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/metadata_transfer.h"
@@ -180,9 +181,7 @@ make_c2pa_logical_payload(std::span<const std::byte> cbor)
     const std::array<char, 4U> jumd_type = { 'j', 'u', 'm', 'd' };
     const std::array<char, 4U> cbor_type = { 'c', 'b', 'o', 'r' };
     const std::array<char, 4U> jumb_type = { 'j', 'u', 'm', 'b' };
-    std::vector<std::byte> jumd_payload;
-    append_bytes(&jumd_payload, "c2pa");
-    jumd_payload.push_back(std::byte { 0U });
+    const auto jumd_payload = openmeta::jumbf_test::cbor_description("c2pa");
     std::vector<std::byte> children;
     append_box(&children, jumd_type, jumd_payload);
     append_box(&children, cbor_type, cbor);

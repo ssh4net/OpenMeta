@@ -585,14 +585,23 @@ namespace {
         return false;
     }
 
+    struct PreviewWork final {
+        uint32_t entries_left;
+        uint32_t links_left;
+    };
+
     static bool push_ifd_offset(std::span<uint64_t> queue, uint32_t* count,
-                                uint64_t off) noexcept
+                                PreviewWork* work, uint64_t off) noexcept
     {
-        if (!count || *count >= queue.size()) {
+        if (work->links_left == 0U) {
             return false;
         }
+        --work->links_left;
         if (off == 0U || contains_ifd_offset(queue, *count, off)) {
             return true;
+        }
+        if (*count >= queue.size()) {
+            return false;
         }
         queue[*count] = off;
         *count += 1U;
@@ -627,8 +636,8 @@ namespace {
     static PreviewScanStatus collect_tiff_preview_candidates(
         std::span<const std::byte> file_bytes, const ContainerBlockRef& block,
         uint32_t block_index, std::span<PreviewCandidate> out,
-        uint32_t* written, uint32_t* needed,
-        const PreviewScanOptions& options) noexcept
+        uint32_t* written, uint32_t* needed, const PreviewScanOptions& options,
+        PreviewWork* work) noexcept
     {
         if (block.data_offset > file_bytes.size()
             || block.data_size > file_bytes.size() - block.data_offset) {
@@ -654,11 +663,10 @@ namespace {
         std::span<uint64_t> ifds(ifd_queue.data(), ifd_cap);
         uint32_t ifd_count = 0;
         uint32_t ifd_index = 0;
-        if (!push_ifd_offset(ifds, &ifd_count, ifd0)) {
+        if (!push_ifd_offset(ifds, &ifd_count, work, ifd0)) {
             return PreviewScanStatus::LimitExceeded;
         }
 
-        uint32_t total_entries = 0;
         bool truncated         = false;
         while (ifd_index < ifd_count) {
             const uint64_t ifd_off = ifds[ifd_index++];
@@ -676,12 +684,11 @@ namespace {
                 return PreviewScanStatus::Malformed;
             }
 
-            if (total_entries + static_cast<uint32_t>(entry_count)
-                > options.limits.max_total_entries) {
+            if (entry_count > work->entries_left) {
                 return PreviewScanStatus::LimitExceeded;
             }
-            total_entries += static_cast<uint32_t>(entry_count);
-
+            work->entries_left -= entry_count;
+            bool saw_subifds  = false;
             bool have_jif_off = false;
             bool have_jif_len = false;
             uint32_t jif_off  = 0;
@@ -753,11 +760,18 @@ namespace {
                 if (e.tag == 0x8769U || e.tag == 0x8825U || e.tag == 0xA005U) {
                     uint32_t child = 0;
                     if (entry_scalar_u32(cfg, e, &child) && child != 0U) {
-                        if (!push_ifd_offset(ifds, &ifd_count, child)) {
+                        if (!push_ifd_offset(ifds, &ifd_count, work, child)) {
                             return PreviewScanStatus::LimitExceeded;
                         }
                     }
                 } else if (e.tag == 0x014AU) {
+                    if (saw_subifds) {
+                        return PreviewScanStatus::Malformed;
+                    }
+                    saw_subifds = true;
+                    if (e.count > 32U || e.count > work->links_left) {
+                        return PreviewScanStatus::LimitExceeded;
+                    }
                     const uint64_t elem_size = tiff_type_size(e.type);
                     if (elem_size != 4U || e.count == 0U) {
                         continue;
@@ -766,9 +780,8 @@ namespace {
                                                   * elem_size;
                     if (bytes_needed <= 4U) {
                         uint32_t one = e.value_or_off;
-                        if (one != 0U
-                            && !push_ifd_offset(ifds, &ifd_count,
-                                                static_cast<uint64_t>(one))) {
+                        if (!push_ifd_offset(ifds, &ifd_count, work,
+                                             static_cast<uint64_t>(one))) {
                             return PreviewScanStatus::LimitExceeded;
                         }
                     } else {
@@ -785,10 +798,8 @@ namespace {
                             if (!read_tiff_u32(cfg, tiff, v_off, &one)) {
                                 return PreviewScanStatus::Malformed;
                             }
-                            if (one != 0U
-                                && !push_ifd_offset(ifds, &ifd_count,
-                                                    static_cast<uint64_t>(
-                                                        one))) {
+                            if (!push_ifd_offset(ifds, &ifd_count, work,
+                                                 static_cast<uint64_t>(one))) {
                                 return PreviewScanStatus::LimitExceeded;
                             }
                         }
@@ -837,7 +848,7 @@ namespace {
                 return PreviewScanStatus::Malformed;
             }
             if (next_ifd != 0U
-                && !push_ifd_offset(ifds, &ifd_count,
+                && !push_ifd_offset(ifds, &ifd_count, work,
                                     static_cast<uint64_t>(next_ifd))) {
                 return PreviewScanStatus::LimitExceeded;
             }
@@ -862,6 +873,8 @@ find_preview_candidates(std::span<const std::byte> file_bytes,
 
     bool supported = false;
     bool truncated = false;
+    PreviewWork work { options.limits.max_total_entries,
+                       options.limits.max_total_entries };
     for (uint32_t i = 0; i < blocks.size(); ++i) {
         const ContainerBlockRef& block = blocks[i];
         if (block.kind != ContainerBlockKind::Exif) {
@@ -875,7 +888,7 @@ find_preview_candidates(std::span<const std::byte> file_bytes,
         const PreviewScanStatus one
             = collect_tiff_preview_candidates(file_bytes, block, i, out,
                                               &result.written, &result.needed,
-                                              options);
+                                              options, &work);
         if (one == PreviewScanStatus::OutputTruncated) {
             truncated = true;
             continue;
@@ -924,6 +937,10 @@ scan_preview_candidates(std::span<const std::byte> file_bytes,
     result.needed  = 0U;
     if (scan.status == ScanStatus::Unsupported) {
         result.status = PreviewScanStatus::Unsupported;
+        return result;
+    }
+    if (scan.status == ScanStatus::LimitExceeded) {
+        result.status = PreviewScanStatus::LimitExceeded;
         return result;
     }
     if (scan.status == ScanStatus::Malformed) {

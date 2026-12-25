@@ -334,6 +334,40 @@ TEST(PreviewExtract, FindsCr3PrvwJpegCandidate)
 }
 
 
+TEST(PreviewExtract, CountsDuplicateSubIfdLinksAcrossBlocks)
+{
+    std::vector<std::byte> bytes;
+    append_bytes(&bytes, "II");
+    append_u16le(&bytes, 42U);
+    append_u32le(&bytes, 8U);
+    append_u16le(&bytes, 1U);
+    append_u16le(&bytes, 0x014AU);
+    append_u16le(&bytes, 4U);
+    append_u32le(&bytes, 2U);
+    append_u32le(&bytes, 26U);
+    append_u32le(&bytes, 0U);
+    append_u32le(&bytes, 34U);
+    append_u32le(&bytes, 34U);
+    append_u16le(&bytes, 0U);
+    append_u32le(&bytes, 0U);
+
+    std::array<ContainerBlockRef, 2> blocks {};
+    for (auto& block : blocks) {
+        block.format    = ContainerFormat::Tiff;
+        block.kind      = ContainerBlockKind::Exif;
+        block.data_size = bytes.size();
+    }
+    PreviewScanOptions options;
+    options.include_cr3_prvw_jpeg    = false;
+    options.limits.max_total_entries = 6U;
+    EXPECT_EQ(find_preview_candidates(bytes, blocks, {}, options).status,
+              PreviewScanStatus::Ok);
+    options.limits.max_total_entries = 5U;
+    EXPECT_EQ(find_preview_candidates(bytes, blocks, {}, options).status,
+              PreviewScanStatus::LimitExceeded);
+}
+
+
 TEST(PreviewExtract, RejectsCr3BoxWithWrappingSize64)
 {
     const std::vector<std::byte> bytes = make_cr3_with_wrapping_size64_box();

@@ -3710,6 +3710,9 @@ write_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
  *
  * This computes the expected output size and validates that TIFF-applicable
  * prepared blocks can be materialized on the target stream.
+ * Rewrites clear superseded TIFF values when no retained bytes overlap
+ * them. Aliased or unrecognized data may retain copies. This API cannot
+ * guarantee removal of all earlier metadata from a published image.
  */
 TiffEditPlan
 plan_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,

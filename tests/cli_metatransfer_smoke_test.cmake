@@ -202,7 +202,7 @@ endif()
 
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; xml=b\"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:CreatorTool>Target Embedded Existing</xmp:CreatorTool></rdf:Description></rdf:RDF></x:xmpmeta>\"; xoff=38; ifd=bytearray(); ifd+=(1).to_bytes(2,'little'); ifd+=(700).to_bytes(2,'little'); ifd+=(1).to_bytes(2,'little'); ifd+=len(xml).to_bytes(4,'little'); ifd+=xoff.to_bytes(4,'little'); ifd+=(0).to_bytes(4,'little'); b=bytearray(); b+=b'II'; b+=(42).to_bytes(2,'little'); b+=(8).to_bytes(4,'little'); b+=ifd; b+=xml; Path(r'''${_target_tif_xmp}''').write_bytes(bytes(b))"
+    "from pathlib import Path; xml=b\"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:CreatorTool>Target Embedded Existing</xmp:CreatorTool></rdf:Description></rdf:RDF></x:xmpmeta>\"; xoff=8+2+12+4; ifd=bytearray(); ifd+=(1).to_bytes(2,'little'); ifd+=(700).to_bytes(2,'little'); ifd+=(1).to_bytes(2,'little'); ifd+=len(xml).to_bytes(4,'little'); ifd+=xoff.to_bytes(4,'little'); ifd+=(0).to_bytes(4,'little'); b=bytearray(); b+=b'II'; b+=(42).to_bytes(2,'little'); b+=(8).to_bytes(4,'little'); b+=ifd; assert len(b)==xoff; b+=xml; Path(r'''${_target_tif_xmp}''').write_bytes(bytes(b))"
   RESULT_VARIABLE _rv_write_target_tif_xmp
   OUTPUT_VARIABLE _out_write_target_tif_xmp
   ERROR_VARIABLE _err_write_target_tif_xmp
@@ -252,7 +252,7 @@ endif()
 
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; cbor=bytes([0xA1,0x61,0x61,0x01]); jumd=b'acme\\x00'; box=lambda t,p: (8+len(p)).to_bytes(4,'big')+t+p; payload=box(b'jumd', jumd)+box(b'cbor', cbor); Path(r'''${_jumbf_box}''').write_bytes(box(b'jumb', payload))"
+    "from pathlib import Path; cbor=bytes([0xA1,0x61,0x61,0x01]); jumd=bytes.fromhex('63626f7200110010800000aa00389b7103')+b'acme\\x00'; box=lambda t,p: (8+len(p)).to_bytes(4,'big')+t+p; payload=box(b'jumd', jumd)+box(b'cbor', cbor); Path(r'''${_jumbf_box}''').write_bytes(box(b'jumb', payload))"
   RESULT_VARIABLE _rv_write_jumbf
   OUTPUT_VARIABLE _out_write_jumbf
   ERROR_VARIABLE _err_write_jumbf
@@ -264,7 +264,7 @@ endif()
 
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; cbor=bytes([0xA1,0x61,0x61,0x01]); jumd=b'c2pa\\x00'; box=lambda t,p: (8+len(p)).to_bytes(4,'big')+t+p; jumb=box(b'jumb', box(b'jumd', jumd)+box(b'cbor', cbor)); seg=b'JP\\x00\\x00'+(1).to_bytes(4,'big')+jumb; jpg=b'\\xFF\\xD8\\xFF\\xEB'+(len(seg)+2).to_bytes(2,'big')+seg+b'\\xFF\\xD9'; Path(r'''${_c2pa_jpg}''').write_bytes(jpg)"
+    "from pathlib import Path; cbor=bytes([0xA1,0x61,0x61,0x01]); jumd=bytes.fromhex('63626f7200110010800000aa00389b7103')+b'c2pa\\x00'; box=lambda t,p: (8+len(p)).to_bytes(4,'big')+t+p; jumb=box(b'jumb', box(b'jumd', jumd)+box(b'cbor', cbor)); seg=b'JP\\x00\\x00'+(1).to_bytes(4,'big')+jumb; jpg=b'\\xFF\\xD8\\xFF\\xEB'+(len(seg)+2).to_bytes(2,'big')+seg+b'\\xFF\\xD9'; Path(r'''${_c2pa_jpg}''').write_bytes(jpg)"
   RESULT_VARIABLE _rv_write_c2pa
   OUTPUT_VARIABLE _out_write_c2pa
   ERROR_VARIABLE _err_write_c2pa
@@ -276,7 +276,7 @@ endif()
 
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; u32=lambda v:(v).to_bytes(4,'big'); box=lambda t,p:u32(8+len(p))+t+p; cbor=bytes([0xA1,0x61,0x61,0x01]); jumd=b'c2pa\\x00'; logical=box(b'jumb', box(b'jumd', jumd)+box(b'cbor', cbor)); Path(r'''${_c2pa_jxl}''').write_bytes(u32(12)+b'JXL '+u32(0x0D0A870A)+box(b'jxlc', bytes([0x11,0x22,0x33,0x44]))+box(b'jumb', logical[8:]))"
+    "from pathlib import Path; u32=lambda v:(v).to_bytes(4,'big'); box=lambda t,p:u32(8+len(p))+t+p; cbor=bytes([0xA1,0x61,0x61,0x01]); jumd=bytes.fromhex('63626f7200110010800000aa00389b7103')+b'c2pa\\x00'; logical=box(b'jumb', box(b'jumd', jumd)+box(b'cbor', cbor)); Path(r'''${_c2pa_jxl}''').write_bytes(u32(12)+b'JXL '+u32(0x0D0A870A)+box(b'jxlc', bytes([0x11,0x22,0x33,0x44]))+box(b'jumb', logical[8:]))"
   RESULT_VARIABLE _rv_write_c2pa_jxl
   OUTPUT_VARIABLE _out_write_c2pa_jxl
   ERROR_VARIABLE _err_write_c2pa_jxl
@@ -288,7 +288,7 @@ endif()
 
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; jumd=b'c2pa\\x00'; box=lambda t,p: (8+len(p)).to_bytes(4,'big')+t+p; cbor=bytearray(); cbor+=bytes([0xA1,0x68])+b'manifest'; cbor+=bytes([0x81,0xA2,0x6F])+b'claim_generator'; cbor+=bytes([0x64])+b'test'; cbor+=bytes([0x66])+b'claims'; cbor+=bytes([0x81,0xA2,0x6A])+b'assertions'; cbor+=bytes([0x81,0xA1,0x65])+b'label'; cbor+=bytes([0x6E])+b'c2pa.hash.data'; cbor+=bytes([0x6A])+b'signatures'; cbor+=bytes([0x81,0xA2,0x63])+b'alg'; cbor+=bytes([0x65])+b'ES256'; cbor+=bytes([0x69])+b'signature'; cbor+=bytes([0x44,0x01,0x02,0x03,0x04]); Path(r'''${_signed_c2pa_box}''').write_bytes(box(b'jumb', box(b'jumd', jumd)+box(b'cbor', bytes(cbor)))); Path(r'''${_signed_c2pa_manifest}''').write_bytes(bytes(cbor)); Path(r'''${_signed_c2pa_chain}''').write_bytes(bytes([0x30,0x82,0x01,0x00]))"
+    "from pathlib import Path; jumd=bytes.fromhex('63626f7200110010800000aa00389b7103')+b'c2pa\\x00'; box=lambda t,p: (8+len(p)).to_bytes(4,'big')+t+p; cbor=bytearray(); cbor+=bytes([0xA1,0x68])+b'manifest'; cbor+=bytes([0x81,0xA2,0x6F])+b'claim_generator'; cbor+=bytes([0x64])+b'test'; cbor+=bytes([0x66])+b'claims'; cbor+=bytes([0x81,0xA2,0x6A])+b'assertions'; cbor+=bytes([0x81,0xA1,0x65])+b'label'; cbor+=bytes([0x6E])+b'c2pa.hash.data'; cbor+=bytes([0x6A])+b'signatures'; cbor+=bytes([0x81,0xA2,0x63])+b'alg'; cbor+=bytes([0x65])+b'ES256'; cbor+=bytes([0x69])+b'signature'; cbor+=bytes([0x44,0x01,0x02,0x03,0x04]); Path(r'''${_signed_c2pa_box}''').write_bytes(box(b'jumb', box(b'jumd', jumd)+box(b'cbor', bytes(cbor)))); Path(r'''${_signed_c2pa_manifest}''').write_bytes(bytes(cbor)); Path(r'''${_signed_c2pa_chain}''').write_bytes(bytes([0x30,0x82,0x01,0x00]))"
   RESULT_VARIABLE _rv_write_signed_c2pa
   OUTPUT_VARIABLE _out_write_signed_c2pa
   ERROR_VARIABLE _err_write_signed_c2pa
@@ -451,7 +451,7 @@ icc_payload = b"ICC_PROFILE\x00\x01\x01" + bytes(profile)
 def box(t, payload):
     return (8 + len(payload)).to_bytes(4, "big") + t + payload
 
-jumb = box(b"jumb", box(b"jumd", b"acme\x00") + box(b"cbor", b"\xA1\x61a\x01"))
+jumb = box(b"jumb", box(b"jumd", bytes.fromhex('63626f7200110010800000aa00389b7103')+b"acme\x00") + box(b"cbor", b"\xA1\x61a\x01"))
 jumbf_payload = b"JP\x00\x00" + (1).to_bytes(4, "big") + jumb
 
 def segment(marker, payload):
@@ -2014,7 +2014,7 @@ if(NOT _out_sidecar_strip_tif MATCHES "xmp_sidecar_output=.*sidecar_only_strip_t
 endif()
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; import sys; b=Path(r'''${_sidecar_only_strip_tif}''').read_bytes(); ok=(len(b)>=8 and b[0:2]==b'II' and int.from_bytes(b[2:4],'little')==42); off=int.from_bytes(b[4:8],'little') if ok else 0; ok=ok and (off+2<=len(b)); n=int.from_bytes(b[off:off+2],'little') if ok else 0; p=off+2; ok=ok and (p+n*12+4<=len(b)); tags=[int.from_bytes(b[p+i*12:p+i*12+2],'little') for i in range(n)] if ok else []; sys.exit(0 if (ok and 700 not in tags and 0x0132 in tags) else 1)"
+    "from pathlib import Path; import sys; b=Path(r'''${_sidecar_only_strip_tif}''').read_bytes(); ok=(len(b)>=8 and b[0:2]==b'II' and int.from_bytes(b[2:4],'little')==42); off=int.from_bytes(b[4:8],'little') if ok else 0; ok=ok and (off+2<=len(b)); n=int.from_bytes(b[off:off+2],'little') if ok else 0; p=off+2; ok=ok and (p+n*12+4<=len(b)); tags=[int.from_bytes(b[p+i*12:p+i*12+2],'little') for i in range(n)] if ok else []; sys.exit(0 if (ok and 700 not in tags and 0x0132 in tags and b'Target Embedded Existing' not in b) else 1)"
   RESULT_VARIABLE _rv_sidecar_strip_tif_check
   OUTPUT_VARIABLE _out_sidecar_strip_tif_check
   ERROR_VARIABLE _err_sidecar_strip_tif_check

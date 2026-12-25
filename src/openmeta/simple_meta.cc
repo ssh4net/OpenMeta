@@ -4,10 +4,12 @@
 
 #include "bmff_fields_decode_internal.h"
 #include "crw_ciff_decode_internal.h"
+#include "decode_budget_internal.h"
 #include "exif_tiff_decode_internal.h"
 #include "mrw_decode_internal.h"
 #include "raf_decode_internal.h"
 #include "x3f_decode_internal.h"
+#include "xmp_probe_internal.h"
 
 #include "jpeg_xmp_read_internal.h"
 
@@ -21,10 +23,6 @@
 #include <cmath>
 #include <cstring>
 #include <string_view>
-
-#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
-#    include <expat.h>
-#endif
 
 namespace openmeta {
 namespace {
@@ -1064,6 +1062,8 @@ namespace {
         merge_jumbf_status(&out->status, in.status);
         out->boxes_decoded += in.boxes_decoded;
         out->cbor_items += in.cbor_items;
+        out->semantic_work_used += in.semantic_work_used;
+        out->cbor_key_path_bytes_used += in.cbor_key_path_bytes_used;
         out->entries_decoded += in.entries_decoded;
 
         const uint8_t old_priority = c2pa_verify_status_priority(
@@ -1122,67 +1122,6 @@ namespace {
                                           static_cast<size_t>(
                                               payload_res.written));
         return payload_res;
-    }
-
-
-#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
-    struct XmpRootProbe final {
-        XML_Parser parser = nullptr;
-        bool rdf          = false;
-    };
-
-    static void XMLCALL probe_xmp_root(void* user, const XML_Char* name,
-                                       const XML_Char**)
-    {
-        XmpRootProbe* probe = static_cast<XmpRootProbe*>(user);
-        probe->rdf          = std::string_view(name)
-                     == "http://www.w3.org/1999/02/22-rdf-syntax-ns#|RDF";
-        XML_StopParser(probe->parser, XML_FALSE);
-    }
-
-    static void XMLCALL reject_probe_doctype(void* user, const XML_Char*,
-                                             const XML_Char*, const XML_Char*,
-                                             int)
-    {
-        XML_StopParser(static_cast<XmpRootProbe*>(user)->parser, XML_FALSE);
-    }
-#endif
-
-    static bool looks_like_xmp_packet(std::span<const std::byte> bytes) noexcept
-    {
-        if (bytes.empty()) {
-            return false;
-        }
-        const size_t n = (bytes.size() < 8192U) ? bytes.size() : 8192U;
-        const std::string_view head(reinterpret_cast<const char*>(bytes.data()),
-                                    n);
-        if (head.find("<x:xmpmeta") != std::string_view::npos
-            || head.find("<xmp:xmpmeta") != std::string_view::npos
-            || head.find("<rdf:RDF") != std::string_view::npos
-            || head.find("xmlns:rdf=") != std::string_view::npos) {
-            return true;
-        }
-#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
-        // Only probe possible standalone RDF. A URI inside a comment, a
-        // payload or an unrelated root must not turn the file into XMP.
-        if (head.find("RDF") != std::string_view::npos
-            && head.find("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
-                   != std::string_view::npos) {
-            XmpRootProbe probe;
-            probe.parser = XML_ParserCreateNS(nullptr, '|');
-            if (!probe.parser) {
-                return false;
-            }
-            XML_SetUserData(probe.parser, &probe);
-            XML_SetStartElementHandler(probe.parser, &probe_xmp_root);
-            XML_SetStartDoctypeDeclHandler(probe.parser, &reject_probe_doctype);
-            (void)XML_Parse(probe.parser, head.data(), static_cast<int>(n),
-                            XML_FALSE);
-            XML_ParserFree(probe.parser);
-            return probe.rdf;
-        }
-#endif
-        return false;
     }
 
 
@@ -1294,10 +1233,47 @@ namespace {
     }
 
 
-    static void decode_exif_carried_metadata(
-        MetaStore& store, size_t entry_start, size_t entry_end,
-        std::span<std::byte> payload,
-        const SimpleMetaDecodeOptions& options) noexcept
+    static void record_exif_work(detail::DecodeBudget& budget,
+                                 ExifDecodeResult& total,
+                                 const ExifDecodeResult& one) noexcept
+    {
+        if (budget.charge(one.decode_work_bytes)) {
+            total.decode_work_bytes += one.decode_work_bytes;
+        }
+        if (one.status == ExifDecodeStatus::LimitExceeded) {
+            total.limit_reason     = one.limit_reason;
+            total.limit_ifd_offset = one.limit_ifd_offset;
+            total.limit_tag        = one.limit_tag;
+        }
+    }
+
+    static void record_xmp_work(detail::DecodeBudget& budget,
+                                XmpDecodeResult& total,
+                                const XmpDecodeResult& one) noexcept
+    {
+        if (budget.charge(one.decode_work_bytes)) {
+            total.decode_work_bytes += one.decode_work_bytes;
+        }
+    }
+
+    static bool read_stopped(const detail::DecodeBudget& budget,
+                             const MetaStore& store,
+                             const ExifDecodeResult& exif,
+                             const XmpDecodeResult& xmp,
+                             const JumbfDecodeResult& jumbf) noexcept
+    {
+        return budget.stopped || store.resource_limit_exceeded()
+               || exif.status == ExifDecodeStatus::LimitExceeded
+               || xmp.status == XmpDecodeStatus::LimitExceeded
+               || jumbf.status == JumbfDecodeStatus::LimitExceeded;
+    }
+
+
+    static void
+    decode_exif_carried_metadata(MetaStore& store, size_t entry_start,
+                                 size_t entry_end, std::span<std::byte> payload,
+                                 const SimpleMetaDecodeOptions& options,
+                                 detail::DecodeBudget& budget) noexcept
     {
         std::array<ByteSpan, 8> icc_payloads {};
         std::array<ByteSpan, 8> iptc_payloads {};
@@ -1330,7 +1306,13 @@ namespace {
                                                &bytes)) {
                 continue;
             }
-            (void)decode_icc_profile(bytes, store, options.icc);
+            if (!budget.charge(bytes.size()))
+                return;
+            if (decode_icc_profile(bytes, store, options.icc).status
+                == IccDecodeStatus::LimitExceeded) {
+                budget.stopped = true;
+                return;
+            }
         }
 
         for (uint32_t i = 0; i < iptc_count; ++i) {
@@ -1339,15 +1321,22 @@ namespace {
                                                &bytes)) {
                 continue;
             }
-            (void)decode_iptc_iim(bytes, store, EntryFlags::None, options.iptc);
+            if (!budget.charge(bytes.size()))
+                return;
+            if (decode_iptc_iim(bytes, store, EntryFlags::None, options.iptc)
+                    .status
+                == IptcIimDecodeStatus::LimitExceeded) {
+                budget.stopped = true;
+                return;
+            }
         }
     }
 
 
-    static bool decode_embedded_xmp_packet(std::span<const std::byte> bytes,
-                                           MetaStore& store,
-                                           const XmpDecodeOptions& options,
-                                           XmpDecodeResult* xmp) noexcept
+    static bool decode_embedded_xmp_packet(
+        std::span<const std::byte> bytes, MetaStore& store,
+        const XmpDecodeOptions& options, XmpDecodeResult* xmp,
+        detail::DecodeBudget& budget) noexcept
     {
         if (!xmp) {
             return false;
@@ -1357,6 +1346,10 @@ namespace {
         const uint64_t max_search = (bytes.size() < (32ULL * 1024ULL * 1024ULL))
                                         ? bytes.size()
                                         : (32ULL * 1024ULL * 1024ULL);
+        if (!budget.charge(max_search)) {
+            xmp->status = XmpDecodeStatus::LimitExceeded;
+            return true;
+        }
         const uint64_t sig_off
             = find_bytes(bytes, 0U, max_search, kXmpSig,
                          static_cast<uint32_t>(sizeof(kXmpSig) - 1U));
@@ -1377,12 +1370,21 @@ namespace {
             = bytes.subspan(static_cast<size_t>(data_off),
                             static_cast<size_t>(packet_end - data_off));
 
-        const XmpDecodeResult one
-            = decode_xmp_packet(packet, store, EntryFlags::None, options);
+        XmpDecodeOptions local                   = options;
+        local.limits.max_total_decode_work_bytes = budget.allowance(
+            options.limits.max_total_decode_work_bytes);
+        if (local.limits.max_total_decode_work_bytes == 0U) {
+            xmp->status = XmpDecodeStatus::LimitExceeded;
+            return true;
+        }
+        const XmpDecodeResult one = decode_xmp_packet(packet, store,
+                                                      EntryFlags::None, local);
+        record_xmp_work(budget, *xmp, one);
         merge_xmp_status(&xmp->status, one.status,
                          options.preserve_custom_structures);
         xmp->entries_decoded += one.entries_decoded;
-        return one.entries_decoded > 0U;
+        return one.entries_decoded > 0U
+               || one.status == XmpDecodeStatus::LimitExceeded;
     }
 
 }  // namespace
@@ -1408,14 +1410,30 @@ bmff_internal::decode_cr3_metadata_block(
     }
 }
 
-SimpleMetaResult
-simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
-                 std::span<ContainerBlockRef> out_blocks,
-                 std::span<ExifIfdRef> out_ifds, std::span<std::byte> payload,
-                 std::span<uint32_t> payload_scratch_indices,
-                 const SimpleMetaDecodeOptions& options) noexcept
+static SimpleMetaResult
+decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
+                        std::span<ContainerBlockRef> out_blocks,
+                        std::span<ExifIfdRef> out_ifds,
+                        std::span<std::byte> payload,
+                        std::span<uint32_t> payload_scratch_indices,
+                        const SimpleMetaDecodeOptions& configured,
+                        const ScanResult& scan,
+                        detail::DecodeBudget& budget) noexcept
 {
+    SimpleMetaDecodeOptions options = configured;
     SimpleMetaResult result;
+    result.scan = scan;
+    if (scan.status == ScanStatus::LimitExceeded
+        || scan.needed > detail::block_limit(options.payload.limits)) {
+        result.scan.status    = ScanStatus::LimitExceeded;
+        result.payload.status = PayloadStatus::LimitExceeded;
+        return result;
+    }
+    if (!budget.charge(static_cast<uint64_t>(scan.written)
+                       * sizeof(ContainerBlockRef))) {
+        result.payload.status = PayloadStatus::LimitExceeded;
+        return result;
+    }
     store.constrain_resources(options.max_total_entries,
                               options.max_arena_bytes);
     if (store.resource_limit_exceeded()) {
@@ -1428,7 +1446,6 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
         result.xmp.status        = XmpDecodeStatus::LimitExceeded;
         return result;
     }
-    result.scan            = scan_auto(file_bytes, out_blocks);
     result.payload.status  = PayloadStatus::Ok;
     result.payload.written = 0;
     result.payload.needed  = 0;
@@ -1451,6 +1468,8 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
     jumbf.boxes_decoded   = 0;
     jumbf.cbor_items      = 0;
     jumbf.entries_decoded = 0;
+    jumbf.semantic_work_used       = budget.semantic_work_used;
+    jumbf.cbor_key_path_bytes_used = budget.cbor_key_path_bytes_used;
 
     ExrDecodeResult exr;
     exr.status          = ExrDecodeStatus::Unsupported;
@@ -1461,6 +1480,8 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
     uint32_t casio_qvci_index = 0;
     bool any_exif             = false;
     bool any_xmp              = false;
+    options.exif.limits.max_total_decode_work_bytes = budget.allowance(
+        configured.exif.limits.max_total_decode_work_bytes);
     if (raf_internal::looks_like_raf(file_bytes)) {
         const ExifDecodeResult raf
             = raf_internal::decode_raf_native(file_bytes, store,
@@ -1468,17 +1489,20 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
         if (raf.status != ExifDecodeStatus::Unsupported
             || raf.entries_decoded > 0U) {
             any_exif = true;
+            record_exif_work(budget, exif, raf);
             merge_exif_status(&exif.status, raf.status);
             exif.entries_decoded += raf.entries_decoded;
         }
     }
-    if (x3f_internal::looks_like_x3f(file_bytes)) {
+    if (!read_stopped(budget, store, exif, xmp, jumbf)
+        && x3f_internal::looks_like_x3f(file_bytes)) {
         const ExifDecodeResult x3f
             = x3f_internal::decode_x3f_native(file_bytes, store,
                                               options.exif.limits);
         if (x3f.status != ExifDecodeStatus::Unsupported
             || x3f.entries_decoded > 0U) {
             any_exif = true;
+            record_exif_work(budget, exif, x3f);
             merge_exif_status(&exif.status, x3f.status);
             exif.entries_decoded += x3f.entries_decoded;
         }
@@ -1491,6 +1515,11 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
     const std::span<const ContainerBlockRef> blocks_view(out_blocks.data(),
                                                          static_cast<size_t>(
                                                              blocks_written));
+    detail::RepeatedItems repeated;
+    if (!repeated.index(blocks_view, payload_scratch_indices)) {
+        result.payload.status = PayloadStatus::LimitExceeded;
+        return result;
+    }
     detail::JpegXmpLink jpeg_xmp_link;
     exif_internal::CanonAfInfo2ModelClass cr3_model
         = exif_internal::CanonAfInfo2ModelClass::Unknown;
@@ -1504,7 +1533,21 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
         }
     }
     for (uint32_t i = 0; i < blocks_written; ++i) {
-        const ContainerBlockRef& block = out_blocks[i];
+        if (read_stopped(budget, store, exif, xmp, jumbf))
+            break;
+        if (repeated.contains(i))
+            continue;
+        ContainerBlockRef block = out_blocks[i];
+        if (block.kind == ContainerBlockKind::CompressedMetadata
+            && (!options.payload.decompress
+                || !detail::consumed_brob(block.aux_u32))) {
+            continue;
+        }
+        if (block.kind == ContainerBlockKind::Unknown
+            || (block.kind == ContainerBlockKind::MakerNote
+                && !options.exif.decode_makernote)) {
+            continue;
+        }
         if (block.format == ContainerFormat::Jpeg
             && block.kind == ContainerBlockKind::XmpExtended) {
             any_xmp = true;
@@ -1514,12 +1557,16 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
             continue;
         }
 
+        PayloadOptions extraction = options.payload;
+        if (!budget.prepare(block, blocks_view.size(), &extraction))
+            break;
         std::span<const std::byte> block_bytes;
         const PayloadResult payload_one
             = get_block_bytes(file_bytes, blocks_view, i, payload,
-                              payload_scratch_indices, options.payload,
+                              payload_scratch_indices, extraction,
                               &block_bytes);
         merge_payload_result(&result.payload, payload_one);
+        (void)budget.finish(block, extraction, payload_one);
         if (payload_one.status != PayloadStatus::Ok) {
             if (block.kind == ContainerBlockKind::Exif
                 || (block.kind == ContainerBlockKind::CompressedMetadata
@@ -1597,6 +1644,30 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
             continue;
         }
 
+        if (block.kind == ContainerBlockKind::CompressedMetadata
+            && !detail::unpack_brob(&block, &block_bytes)) {
+            if (block.kind == ContainerBlockKind::Exif) {
+                any_exif = true;
+                merge_exif_status(&exif.status, ExifDecodeStatus::Malformed);
+            }
+            continue;
+        }
+        // TIFF-like ranges may span the entire image. Those decoders
+        // charge the actual metadata they traverse instead of image pixels.
+        if (block.kind != ContainerBlockKind::Exif
+            && block.kind != ContainerBlockKind::Ciff
+            && block.kind != ContainerBlockKind::Xmp
+            && block.kind != ContainerBlockKind::Mpf
+            && !budget.charge(block_bytes.size()))
+            break;
+        if (budget.stopped || budget.work_left == 0U) {
+            budget.stopped = true;
+            break;
+        }
+        options.exif.limits.max_total_decode_work_bytes = budget.allowance(
+            configured.exif.limits.max_total_decode_work_bytes);
+        options.xmp.limits.max_total_decode_work_bytes = budget.allowance(
+            configured.xmp.limits.max_total_decode_work_bytes);
         if (block.kind == ContainerBlockKind::Exif) {
             // CR3: some Canon metadata is stored in a dedicated TIFF stream
             // (`CMT3`) rather than in the standard MakerNote tag (0x927C).
@@ -1619,6 +1690,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                                                            remaining,
                                                            options.exif,
                                                            nullptr, cr3_model);
+                record_exif_work(budget, exif, one);
                 merge_exif_status(&exif.status, one.status);
                 exif.entries_decoded += one.entries_decoded;
                 exif.ifds_needed += one.ifds_needed;
@@ -1649,6 +1721,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                                                         entry_end - entry_start))
                           : exif_internal::CanonAfInfo2ModelClass::Unknown;
             }
+            record_exif_work(budget, exif, one);
             merge_exif_status(&exif.status, one.status);
             exif.ifds_needed += one.ifds_needed;
             exif.entries_decoded += one.entries_decoded;
@@ -1663,15 +1736,21 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
             ifd_write_pos += advanced;
             exif.ifds_written = ifd_write_pos;
 
-            decode_exif_carried_metadata(store, entry_start, entry_end, payload,
-                                         options);
-
-            if (options.exif.decode_embedded_containers) {
-                if (decode_embedded_xmp_packet(block_bytes, store, options.xmp,
-                                               &xmp)) {
-                    any_xmp = true;
-                }
+            if (read_stopped(budget, store, exif, xmp, jumbf))
+                break;
+            // Reassembled EXIF can alias payload. Finish reading that view
+            // before copying carried ICC, IPTC or preview data into scratch.
+            if (options.exif.decode_embedded_containers
+                && decode_embedded_xmp_packet(block_bytes, store, options.xmp,
+                                              &xmp, budget)) {
+                any_xmp = true;
             }
+            if (read_stopped(budget, store, exif, xmp, jumbf))
+                break;
+            decode_exif_carried_metadata(store, entry_start, entry_end, payload,
+                                         options, budget);
+            if (read_stopped(budget, store, exif, xmp, jumbf))
+                break;
 
             // Some TIFF-based RAW formats store an embedded JPEG preview as a
             // byte blob within a TIFF tag (for example, Panasonic RW2
@@ -1711,6 +1790,8 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
 
                 // Phase 2: copy + decode each embedded JPEG.
                 for (uint32_t ci = 0; ci < cand_count; ++ci) {
+                    if (read_stopped(budget, store, exif, xmp, jumbf))
+                        break;
                     const std::span<const std::byte> blob = store.arena().span(
                         candidates[ci]);
                     if (blob.size() < 2 || u8(blob[0]) != 0xFFU
@@ -1720,9 +1801,13 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                     if (blob.size() > payload.size()) {
                         merge_exif_status(&exif.status,
                                           ExifDecodeStatus::OutputTruncated);
+                        merge_payload_result(&result.payload,
+                                             { PayloadStatus::OutputTruncated,
+                                               0U, blob.size() });
                         continue;
                     }
-
+                    if (!budget.charge(blob.size()))
+                        break;
                     std::memcpy(payload.data(), blob.data(), blob.size());
                     const std::span<const std::byte> jpeg_bytes(payload.data(),
                                                                 blob.size());
@@ -1730,21 +1815,36 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                     std::array<ContainerBlockRef, 64> embed_blocks {};
                     const ScanResult scan_embed = scan_jpeg(jpeg_bytes,
                                                             embed_blocks);
+                    if (scan_embed.status == ScanStatus::LimitExceeded
+                        || scan_embed.status == ScanStatus::OutputTruncated) {
+                        merge_exif_status(&exif.status,
+                                          ExifDecodeStatus::LimitExceeded);
+                        break;
+                    }
                     if (scan_embed.status == ScanStatus::Malformed) {
                         merge_exif_status(&exif.status,
                                           ExifDecodeStatus::Malformed);
                         continue;
                     }
-                    if (scan_embed.status == ScanStatus::OutputTruncated) {
-                        merge_exif_status(&exif.status,
-                                          ExifDecodeStatus::OutputTruncated);
-                    }
-
                     const uint32_t embed_written
                         = (scan_embed.written < embed_blocks.size())
                               ? scan_embed.written
                               : static_cast<uint32_t>(embed_blocks.size());
                     for (uint32_t bi = 0; bi < embed_written; ++bi) {
+                        if (read_stopped(budget, store, exif, xmp, jumbf))
+                            break;
+                        if (budget.work_left == 0U) {
+                            budget.stopped = true;
+                            break;
+                        }
+                        options.exif.limits.max_total_decode_work_bytes
+                            = budget.allowance(
+                                configured.exif.limits
+                                    .max_total_decode_work_bytes);
+                        options.xmp.limits.max_total_decode_work_bytes
+                            = budget.allowance(
+                                configured.xmp.limits
+                                    .max_total_decode_work_bytes);
                         const ContainerBlockRef& b = embed_blocks[bi];
                         if (b.part_count > 1U && b.part_index != 0U) {
                             continue;
@@ -1776,6 +1876,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                             const ExifDecodeResult inner_res
                                 = decode_exif_tiff(inner, store, embed_ifds,
                                                    embed_opts);
+                            record_exif_work(budget, exif, inner_res);
                             merge_exif_status(&exif.status, inner_res.status);
                             exif.ifds_needed += inner_res.ifds_needed;
                             exif.entries_decoded += inner_res.entries_decoded;
@@ -1797,6 +1898,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                                 inner, store, EntryFlags::None, options.xmp);
                             merge_xmp_status(&xmp.status, xr.status,
                                              options.xmp.preserve_custom_structures);
+                            record_xmp_work(budget, xmp, xr);
                             xmp.entries_decoded += xr.entries_decoded;
                         }
                     }
@@ -1812,10 +1914,16 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
             mpf_options.tokens.exif_ifd_token    = "mpf_exififd";
             mpf_options.tokens.gps_ifd_token     = "mpf_gpsifd";
             mpf_options.tokens.interop_ifd_token = "mpf_interopifd";
-            (void)decode_exif_tiff(block_bytes, store,
+            const ExifDecodeResult mpf
+                = decode_exif_tiff(block_bytes, store,
                                    std::span<ExifIfdRef>(mpf_ifds.data(),
                                                          mpf_ifds.size()),
                                    mpf_options);
+            record_exif_work(budget, exif, mpf);
+            if (mpf.status == ExifDecodeStatus::LimitExceeded) {
+                any_exif = true;
+                merge_exif_status(&exif.status, mpf.status);
+            }
         } else if (block.kind == ContainerBlockKind::Ciff) {
             any_exif = true;
 
@@ -1828,9 +1936,11 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
             if (ciff_internal::decode_crw_ciff(block_bytes, store,
                                                options.exif.limits, &one,
                                                options.exif.decode_makernote)) {
+                record_exif_work(budget, exif, one);
                 merge_exif_status(&exif.status, one.status);
                 exif.entries_decoded += one.entries_decoded;
             } else {
+                record_exif_work(budget, exif, one);
                 merge_exif_status(&exif.status, one.status);
             }
         } else if (block.kind == ContainerBlockKind::Xmp
@@ -1842,6 +1952,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                     block_bytes, store, EntryFlags::None, options.xmp);
                 merge_xmp_status(&xmp.status, one.status,
                                  options.xmp.preserve_custom_structures);
+                record_xmp_work(budget, xmp, one);
                 xmp.entries_decoded += one.entries_decoded;
                 continue;
             }
@@ -1852,6 +1963,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                 &current_link);
             merge_xmp_status(&xmp.status, main.status,
                              options.xmp.preserve_custom_structures);
+            record_xmp_work(budget, xmp, main);
             xmp.entries_decoded += main.entries_decoded;
             if (current_link.present) {
                 if (jpeg_xmp_link.present) {
@@ -1873,18 +1985,36 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
         } else if (block.kind == ContainerBlockKind::Comment) {
             (void)decode_comment_block(block_bytes, block, store);
         } else if (block.kind == ContainerBlockKind::Jumbf) {
-            const JumbfDecodeResult one
-                = decode_jumbf_payload(block_bytes, store, EntryFlags::None,
-                                       options.jumbf);
+            const auto one = detail::decode_jumbf_with_remaining(
+                block_bytes, store, options.jumbf, budget.semantic_work_used,
+                budget.cbor_key_path_bytes_used);
             merge_jumbf_result(&jumbf, one);
+            budget.semantic_work_used       = jumbf.semantic_work_used;
+            budget.cbor_key_path_bytes_used = jumbf.cbor_key_path_bytes_used;
         } else if (block.kind == ContainerBlockKind::Icc) {
-            (void)decode_icc_profile(block_bytes, store, options.icc);
+            if (decode_icc_profile(block_bytes, store, options.icc).status
+                == IccDecodeStatus::LimitExceeded) {
+                budget.stopped = true;
+                break;
+            }
         } else if (block.kind == ContainerBlockKind::PhotoshopIrB) {
-            (void)decode_photoshop_irb(block_bytes, store,
-                                       options.photoshop_irb);
+            const auto one = detail::decode_irb_with_remaining(
+                block_bytes, store, options.photoshop_irb,
+                options.xmp.limits.max_total_decode_work_bytes);
+            xmp.decode_work_bytes += one.xmp_decode_work_bytes;
+            if (!budget.charge(one.xmp_decode_work_bytes)
+                || one.status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+                budget.stopped = true;
+                break;
+            }
         } else if (block.kind == ContainerBlockKind::IptcIim) {
-            (void)decode_iptc_iim(block_bytes, store, EntryFlags::None,
-                                  options.iptc);
+            if (decode_iptc_iim(block_bytes, store, EntryFlags::None,
+                                options.iptc)
+                    .status
+                == IptcIimDecodeStatus::LimitExceeded) {
+                budget.stopped = true;
+                break;
+            }
         } else if (block.kind == ContainerBlockKind::MakerNote) {
             if (!options.exif.decode_makernote) {
                 continue;
@@ -1915,6 +2045,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                 if (parse_dji_thermal_params(block_bytes, store,
                                              options.exif.limits, &one)) {
                     any_exif = true;
+                    record_exif_work(budget, exif, one);
                     merge_exif_status(&exif.status, one.status);
                     exif.entries_decoded += one.entries_decoded;
                 }
@@ -1944,6 +2075,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                                                        store,
                                                        options.exif.limits,
                                                        &one);
+                record_exif_work(budget, exif, one);
                 merge_exif_status(&exif.status, one.status);
                 exif.entries_decoded += one.entries_decoded;
             }
@@ -1961,77 +2093,16 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
 
                 if (exif_internal::decode_flir_fff(block_bytes, store,
                                                    options.exif.limits, &one)) {
+                    record_exif_work(budget, exif, one);
                     merge_exif_status(&exif.status, one.status);
                     exif.entries_decoded += one.entries_decoded;
                 }
             }
-        } else if (block.kind == ContainerBlockKind::CompressedMetadata
-                   && block.compression == BlockCompression::Brotli) {
-            // JPEG XL "brob" box containing Brotli-compressed metadata payload.
-            if (!options.payload.decompress) {
-                continue;
-            }
-
-            if (block.aux_u32 == fourcc('E', 'x', 'i', 'f')) {
-                // Exif box payload begins with a big-endian u32 TIFF offset.
-                if (block_bytes.size() < 4) {
-                    merge_exif_status(&exif.status,
-                                      ExifDecodeStatus::Malformed);
-                    continue;
-                }
-                uint32_t off = 0;
-                if (!read_u32be(block_bytes, 0, &off)
-                    || static_cast<uint64_t>(off) >= block_bytes.size()) {
-                    merge_exif_status(&exif.status,
-                                      ExifDecodeStatus::Malformed);
-                    continue;
-                }
-                const std::span<const std::byte> tiff = block_bytes.subspan(
-                    static_cast<size_t>(off),
-                    static_cast<size_t>(block_bytes.size()
-                                        - static_cast<size_t>(off)));
-
-                any_exif = true;
-
-                std::span<ExifIfdRef> ifd_slice;
-                if (ifd_write_pos < out_ifds.size()) {
-                    ifd_slice = out_ifds.subspan(ifd_write_pos);
-                }
-
-                const ExifDecodeResult one
-                    = decode_exif_tiff(tiff, store, ifd_slice, options.exif);
-                merge_exif_status(&exif.status, one.status);
-                exif.ifds_needed += one.ifds_needed;
-                exif.entries_decoded += one.entries_decoded;
-
-                const uint32_t room     = (ifd_write_pos < out_ifds.size())
-                                              ? static_cast<uint32_t>(
-                                                out_ifds.size() - ifd_write_pos)
-                                              : 0U;
-                const uint32_t advanced = (one.ifds_written < room)
-                                              ? one.ifds_written
-                                              : room;
-                ifd_write_pos += advanced;
-                exif.ifds_written = ifd_write_pos;
-            } else if (block.aux_u32 == fourcc('x', 'm', 'l', ' ')) {
-                any_xmp = true;
-                const XmpDecodeResult one
-                    = decode_xmp_packet(block_bytes, store, EntryFlags::None,
-                                        options.xmp);
-                merge_xmp_status(&xmp.status, one.status,
-                             options.xmp.preserve_custom_structures);
-                xmp.entries_decoded += one.entries_decoded;
-            } else if (block.aux_u32 == fourcc('j', 'u', 'm', 'b')
-                       || block.aux_u32 == fourcc('c', '2', 'p', 'a')) {
-                const JumbfDecodeResult one
-                    = decode_jumbf_payload(block_bytes, store, EntryFlags::None,
-                                           options.jumbf);
-                merge_jumbf_result(&jumbf, one);
-            }
         }
     }
 
-    if (jpeg_xmp_link.present) {
+    if (jpeg_xmp_link.present
+        && !read_stopped(budget, store, exif, xmp, jumbf)) {
         if (!jpeg_xmp_link.valid || jpeg_xmp_link.duplicate) {
             report_jpeg_xmp_malformed(&xmp);
         } else {
@@ -2041,10 +2112,27 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
             if (extension_seed == UINT32_MAX) {
                 report_jpeg_xmp_malformed(&xmp);
             } else {
-                const PayloadResult extension_payload
-                    = extract_payload(file_bytes, blocks_view, extension_seed,
-                                      payload, payload_scratch_indices,
-                                      options.payload);
+                const ContainerBlockRef& extension_block
+                    = blocks_view[extension_seed];
+                PayloadOptions extraction = options.payload;
+                PayloadResult extension_payload;
+                if (!budget.prepare(extension_block, blocks_view.size(),
+                                    &extraction)) {
+                    extension_payload.status = PayloadStatus::LimitExceeded;
+                } else {
+                    extension_payload = extract_payload(file_bytes, blocks_view,
+                                                        extension_seed, payload,
+                                                        payload_scratch_indices,
+                                                        extraction);
+                    if (!budget.finish(extension_block, extraction,
+                                       extension_payload)
+                        || budget.work_left == 0U) {
+                        extension_payload.status = PayloadStatus::LimitExceeded;
+                    }
+                }
+                options.xmp.limits.max_total_decode_work_bytes
+                    = budget.allowance(
+                        configured.xmp.limits.max_total_decode_work_bytes);
                 merge_payload_result(&result.payload, extension_payload);
                 if (extension_payload.status == PayloadStatus::Malformed) {
                     report_jpeg_xmp_malformed(&xmp);
@@ -2074,6 +2162,7 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                             = detail::decode_jpeg_xmp_extension_packet(
                                 extension_bytes, store, EntryFlags::None,
                                 options.xmp);
+                        record_xmp_work(budget, xmp, extension);
                         xmp.entries_decoded += extension.entries_decoded;
                         if (extension.status == XmpDecodeStatus::Malformed) {
                             report_jpeg_xmp_malformed(&xmp);
@@ -2091,24 +2180,38 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
     // Standalone .xmp sidecar packets are containerless; scan_auto won't emit
     // dedicated XMP blocks for them. Decode directly when packet signatures are
     // present and no XMP block was seen.
-    if (!any_xmp && looks_like_xmp_packet(file_bytes)) {
-        any_xmp                   = true;
-        const XmpDecodeResult one = decode_xmp_packet(file_bytes, store,
-                                                      EntryFlags::None,
-                                                      options.xmp);
-        merge_xmp_status(&xmp.status, one.status,
+    if (!any_xmp && !read_stopped(budget, store, exif, xmp, jumbf)
+        && detail::looks_like_xmp_packet(
+            file_bytes,
+            budget.allowance(configured.xmp.limits.max_total_decode_work_bytes),
+            &budget.stopped)) {
+        options.xmp.limits.max_total_decode_work_bytes = budget.allowance(
+            configured.xmp.limits.max_total_decode_work_bytes);
+        if (budget.work_left == 0U) {
+            budget.stopped = true;
+        } else {
+            any_xmp                   = true;
+            const XmpDecodeResult one = decode_xmp_packet(file_bytes, store,
+                                                          EntryFlags::None,
+                                                          options.xmp);
+            merge_xmp_status(&xmp.status, one.status,
                              options.xmp.preserve_custom_structures);
-        xmp.entries_decoded += one.entries_decoded;
+            record_xmp_work(budget, xmp, one);
+            xmp.entries_decoded += one.entries_decoded;
+        }
     }
-
     if (options.exif.decode_makernote
+        && !read_stopped(budget, store, exif, xmp, jumbf)
         && mrw_internal::looks_like_mrw(file_bytes)) {
+        options.exif.limits.max_total_decode_work_bytes = budget.allowance(
+            configured.exif.limits.max_total_decode_work_bytes);
         const ExifDecodeResult mrw
             = mrw_internal::decode_mrw_native(file_bytes, store,
                                               options.exif.limits);
         if (mrw.status != ExifDecodeStatus::Unsupported
             || mrw.entries_decoded > 0U) {
             any_exif = true;
+            record_exif_work(budget, exif, mrw);
             merge_exif_status(&exif.status, mrw.status);
             exif.entries_decoded += mrw.entries_decoded;
         }
@@ -2120,7 +2223,10 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
         xmp.status = XmpDecodeStatus::Unsupported;
     }
 
-    exr = decode_exr_header(file_bytes, store, EntryFlags::None, options.exr);
+    if (!read_stopped(budget, store, exif, xmp, jumbf)) {
+        exr = decode_exr_header(file_bytes, store, EntryFlags::None,
+                                options.exr);
+    }
 
     if (store.resource_limit_exceeded()) {
         exif.status       = ExifDecodeStatus::LimitExceeded;
@@ -2140,6 +2246,117 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
     result.xmp   = xmp;
     return result;
 }
+
+static void
+record_decode_work(SimpleMetaResult& result, const detail::DecodeBudget& budget,
+                   uint32_t passes) noexcept
+{
+    result.decode_work_bytes              = budget.work_bytes;
+    result.decompressed_bytes             = budget.inflated_bytes;
+    result.decode_passes                  = passes;
+    result.jumbf.semantic_work_used       = budget.semantic_work_used;
+    result.jumbf.cbor_key_path_bytes_used = budget.cbor_key_path_bytes_used;
+    if (budget.stopped) {
+        result.payload.status = PayloadStatus::LimitExceeded;
+    }
+}
+
+
+SimpleMetaResult
+simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
+                 std::span<ContainerBlockRef> out_blocks,
+                 std::span<ExifIfdRef> out_ifds, std::span<std::byte> payload,
+                 std::span<uint32_t> payload_scratch_indices,
+                 const SimpleMetaDecodeOptions& options) noexcept
+{
+    detail::DecodeBudget budget(options.payload.limits);
+    const ScanResult scan = scan_auto(file_bytes, out_blocks);
+    SimpleMetaResult result
+        = decode_scanned_metadata(file_bytes, store, out_blocks, out_ifds,
+                                  payload, payload_scratch_indices, options,
+                                  scan, budget);
+    record_decode_work(result, budget, 1U);
+    return result;
+}
+
+
+SimpleMetaResult
+simple_meta_read_growing(std::span<const std::byte> file_bytes,
+                         MetaStore& store,
+                         std::vector<ContainerBlockRef>& blocks,
+                         std::vector<ExifIfdRef>& ifds,
+                         std::vector<std::byte>& payload,
+                         std::span<uint32_t> payload_scratch_indices,
+                         const SimpleMetaDecodeOptions& options)
+{
+    constexpr uint32_t kMaxDecodePasses = 4U;
+    const PayloadLimits& limits         = options.payload.limits;
+    const uint32_t max_blocks           = detail::block_limit(limits);
+    const uint32_t max_ifds = std::min(options.exif.limits.max_ifds != 0U
+                                           ? options.exif.limits.max_ifds
+                                           : ExifDecodeLimits {}.max_ifds,
+                                       kMaxContainerBlocks);
+    const uint64_t max_payload = std::min<uint64_t>(
+        limits.max_output_bytes != 0U ? limits.max_output_bytes
+                                      : PayloadLimits {}.max_output_bytes,
+        std::min<uint64_t>(payload.max_size(), UINT32_MAX));
+    detail::DecodeBudget budget(limits);
+    SimpleMetaResult result;
+    ScanResult scan = scan_auto(file_bytes, blocks);
+    if ((scan.status == ScanStatus::Ok
+         || scan.status == ScanStatus::OutputTruncated)
+        && scan.needed > blocks.size() && scan.needed <= max_blocks) {
+        blocks.resize(scan.needed);
+        scan = scan_auto(file_bytes, blocks);
+    }
+    if (scan.status == ScanStatus::LimitExceeded || scan.needed > max_blocks
+        || scan.status == ScanStatus::OutputTruncated) {
+        result.scan           = scan;
+        result.scan.status    = ScanStatus::LimitExceeded;
+        result.payload.status = PayloadStatus::LimitExceeded;
+        return result;
+    }
+    for (uint32_t pass = 1U; pass <= kMaxDecodePasses; ++pass) {
+        MetaStore trial = store;
+        result = decode_scanned_metadata(file_bytes, trial, blocks, ifds,
+                                         payload, payload_scratch_indices,
+                                         options, scan, budget);
+        record_decode_work(result, budget, pass);
+        // The fixed-buffer API treats an empty IFD span as a size query.
+        // The growing overload must also honor that successful sizing result.
+        const bool grow_ifds = (result.exif.status
+                                    == ExifDecodeStatus::OutputTruncated
+                                || result.exif.status == ExifDecodeStatus::Ok)
+                               && result.exif.ifds_needed > ifds.size();
+        const bool grow_payload = result.payload.status
+                                      == PayloadStatus::OutputTruncated
+                                  && result.payload.needed > payload.size();
+        if (result.payload.status == PayloadStatus::LimitExceeded
+            || result.exif.status == ExifDecodeStatus::LimitExceeded
+            || result.xmp.status == XmpDecodeStatus::LimitExceeded
+            || result.exr.status == ExrDecodeStatus::LimitExceeded
+            || result.jumbf.status == JumbfDecodeStatus::LimitExceeded
+            || (!grow_ifds && !grow_payload)) {
+            store = std::move(trial);
+            return result;
+        }
+        if (pass == kMaxDecodePasses
+            || (grow_ifds && result.exif.ifds_needed > max_ifds)
+            || (grow_payload && result.payload.needed > max_payload)) {
+            if (grow_ifds)
+                result.exif.status = ExifDecodeStatus::LimitExceeded;
+            if (grow_payload)
+                result.payload.status = PayloadStatus::LimitExceeded;
+            return result;
+        }
+        if (grow_ifds)
+            ifds.resize(result.exif.ifds_needed);
+        if (grow_payload)
+            payload.resize(static_cast<size_t>(result.payload.needed));
+    }
+    return result;
+}
+
 
 SimpleMetaResult
 simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,

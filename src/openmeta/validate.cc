@@ -2,31 +2,17 @@
 
 #include "openmeta/validate.h"
 
-#include "crt_file_compat.h"
+#include "xmp_sidecar_read_internal.h"
 #include "openmeta/mapped_file.h"
 #include "openmeta/xmp_decode.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <limits>
 #include <string_view>
-
-#if defined(_WIN32)
-#    include <io.h>
-#elif defined(_POSIX_VERSION)
-#    include <sys/types.h>
-#endif
 
 namespace openmeta {
 namespace {
-
-    enum class ReadFileStatus : uint8_t {
-        Ok,
-        OpenFailed,
-        TooLarge,
-        ReadFailed,
-    };
-
 
     static const char* ccm_issue_code_name(CcmIssueCode code) noexcept
     {
@@ -90,11 +76,7 @@ namespace {
     }
 
 
-    static bool seek_file(std::FILE* f, uint64_t offset, int whence) noexcept;
-    static bool tell_file_u64(std::FILE* f, uint64_t* out_offset) noexcept;
-
-    static constexpr uint32_t kMaxValidateRetryPasses   = 8U;
-    static constexpr uint64_t kMaxValidateBlocksHardCap = 1ULL << 17;
+    static constexpr uint64_t kMaxValidateBlocksHardCap = kMaxContainerBlocks;
 
     static uint64_t
     validate_block_retry_cap(const OpenMetaResourcePolicy& policy) noexcept
@@ -139,223 +121,6 @@ namespace {
                   "scratch_limit_exceeded", message);
         tally_issues(out);
         out->failed = true;
-    }
-
-
-    static void fail_validate_retry_count(ValidateResult* out,
-                                          uint32_t retry_count) noexcept
-    {
-        if (!out) {
-            return;
-        }
-
-        char message[160];
-        std::snprintf(message, sizeof(message),
-                      "validate retry pass cap exceeded (%u > %u)",
-                      static_cast<unsigned>(retry_count),
-                      static_cast<unsigned>(kMaxValidateRetryPasses));
-
-        out->status = ValidateStatus::ReadFailed;
-        add_issue(out, ValidateIssueSeverity::Error, "read",
-                  "retry_limit_exceeded", message);
-        tally_issues(out);
-        out->failed = true;
-    }
-
-
-    static bool file_size_u64(const char* path, uint64_t* out_size)
-    {
-        if (!path || !out_size) {
-            return false;
-        }
-        std::FILE* f = detail::open_binary_file(path, "rb");
-        if (!f) {
-            return false;
-        }
-        const bool ok = seek_file(f, 0U, SEEK_END)
-                        && tell_file_u64(f, out_size);
-        std::fclose(f);
-        return ok;
-    }
-
-
-    static bool seek_file(std::FILE* f, uint64_t offset, int whence) noexcept
-    {
-        if (!f) {
-            return false;
-        }
-#if defined(_WIN32)
-        if (offset
-            > static_cast<uint64_t>(std::numeric_limits<__int64>::max())) {
-            return false;
-        }
-        return ::_fseeki64(f, static_cast<__int64>(offset), whence) == 0;
-#elif defined(_POSIX_VERSION)
-        if (offset > static_cast<uint64_t>(std::numeric_limits<off_t>::max())) {
-            return false;
-        }
-        return ::fseeko(f, static_cast<off_t>(offset), whence) == 0;
-#else
-        if (offset > static_cast<uint64_t>(std::numeric_limits<long>::max())) {
-            return false;
-        }
-        return std::fseek(f, static_cast<long>(offset), whence) == 0;
-#endif
-    }
-
-
-    static bool tell_file_u64(std::FILE* f, uint64_t* out_offset) noexcept
-    {
-        if (!f || !out_offset) {
-            return false;
-        }
-#if defined(_WIN32)
-        const __int64 pos = ::_ftelli64(f);
-        if (pos < 0) {
-            return false;
-        }
-        *out_offset = static_cast<uint64_t>(pos);
-#elif defined(_POSIX_VERSION)
-        const off_t pos = ::ftello(f);
-        if (pos < 0) {
-            return false;
-        }
-        *out_offset = static_cast<uint64_t>(pos);
-#else
-        const long pos = std::ftell(f);
-        if (pos < 0) {
-            return false;
-        }
-        *out_offset = static_cast<uint64_t>(pos);
-#endif
-        return true;
-    }
-
-
-    static void xmp_sidecar_candidates(const char* path, std::string* out_a,
-                                       std::string* out_b)
-    {
-        if (out_a) {
-            out_a->clear();
-        }
-        if (out_b) {
-            out_b->clear();
-        }
-        if (!path || !*path || !out_a || !out_b) {
-            return;
-        }
-
-        const std::string s(path);
-        *out_b = s;
-        out_b->append(".xmp");
-
-        const size_t sep = s.find_last_of("/\\");
-        const size_t dot = s.find_last_of('.');
-        if (dot != std::string::npos
-            && (sep == std::string::npos || dot > sep)) {
-            *out_a = s.substr(0, dot);
-            out_a->append(".xmp");
-        } else {
-            *out_a = *out_b;
-        }
-
-        if (*out_a == *out_b) {
-            out_b->clear();
-        }
-    }
-
-
-    static ReadFileStatus read_file_bytes(const char* path,
-                                          std::vector<std::byte>* out,
-                                          uint64_t max_bytes,
-                                          uint64_t* file_size)
-    {
-        if (!out) {
-            return ReadFileStatus::ReadFailed;
-        }
-        out->clear();
-        if (file_size) {
-            *file_size = 0;
-        }
-        if (!path || !*path) {
-            return ReadFileStatus::OpenFailed;
-        }
-
-        std::FILE* f = detail::open_binary_file(path, "rb");
-        if (!f) {
-            return ReadFileStatus::OpenFailed;
-        }
-        if (!seek_file(f, 0U, SEEK_END)) {
-            std::fclose(f);
-            return ReadFileStatus::ReadFailed;
-        }
-        uint64_t sz = 0;
-        if (!tell_file_u64(f, &sz)) {
-            std::fclose(f);
-            return ReadFileStatus::ReadFailed;
-        }
-        if (file_size) {
-            *file_size = sz;
-        }
-        if (max_bytes != 0U && sz > max_bytes) {
-            std::fclose(f);
-            return ReadFileStatus::TooLarge;
-        }
-        if (!seek_file(f, 0U, SEEK_SET)) {
-            std::fclose(f);
-            return ReadFileStatus::ReadFailed;
-        }
-        if (sz > static_cast<uint64_t>(SIZE_MAX)) {
-            std::fclose(f);
-            return ReadFileStatus::TooLarge;
-        }
-        out->resize(static_cast<size_t>(sz));
-        if (sz > 0U) {
-            const size_t n = std::fread(out->data(), 1, out->size(), f);
-            if (n != out->size()) {
-                std::fclose(f);
-                out->clear();
-                return ReadFileStatus::ReadFailed;
-            }
-        }
-        std::fclose(f);
-        return ReadFileStatus::Ok;
-    }
-
-
-    static void merge_xmp_status(XmpDecodeStatus* out,
-                                 XmpDecodeStatus in) noexcept
-    {
-        if (!out) {
-            return;
-        }
-        if (*out == XmpDecodeStatus::LimitExceeded) {
-            return;
-        }
-        if (in == XmpDecodeStatus::LimitExceeded) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Malformed) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Malformed) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::OutputTruncated) {
-            return;
-        }
-        if (in == XmpDecodeStatus::OutputTruncated) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Ok) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Ok) {
-            *out = in;
-        }
     }
 
 
@@ -437,6 +202,9 @@ namespace {
         if (out->read.scan.status == ScanStatus::OutputTruncated) {
             add_issue(out, ValidateIssueSeverity::Warning, "scan",
                       "output_truncated", "output_truncated");
+        } else if (out->read.scan.status == ScanStatus::LimitExceeded) {
+            add_issue(out, ValidateIssueSeverity::Error, "scan",
+                      "limit_exceeded", "limit_exceeded");
         } else if (out->read.scan.status == ScanStatus::Malformed) {
             add_issue(out, ValidateIssueSeverity::Error, "scan", "malformed",
                       "malformed");
@@ -553,11 +321,11 @@ validate_file(const char* path, const ValidateOptions& options) noexcept
 
     MappedFile file;
     const MappedFileStatus map_status
-        = file.open(path, options.policy.max_file_bytes);
+        = file.open_with_size(path, options.policy.max_file_bytes,
+                              out.file_size);
     if (map_status != MappedFileStatus::Ok) {
         if (map_status == MappedFileStatus::TooLarge) {
             out.status = ValidateStatus::TooLarge;
-            (void)file_size_u64(path, &out.file_size);
             add_issue(&out, ValidateIssueSeverity::Error, "file", "too_large",
                       "too_large");
         } else if (map_status == MappedFileStatus::OpenFailed) {
@@ -574,8 +342,7 @@ validate_file(const char* path, const ValidateOptions& options) noexcept
         return out;
     }
 
-    out.status    = ValidateStatus::Ok;
-    out.file_size = file.size();
+    out.status = ValidateStatus::Ok;
 
     SimpleMetaDecodeOptions decode_options;
     apply_resource_policy(options.policy, &decode_options.exif,
@@ -599,8 +366,11 @@ validate_file(const char* path, const ValidateOptions& options) noexcept
 
     OpenMetaResourcePolicy normalized_policy = options.policy;
     normalize_resource_policy(&normalized_policy);
-    const uint64_t max_block_retry = validate_block_retry_cap(
-        normalized_policy);
+    const uint64_t max_block_retry = std::min<uint64_t>(
+        normalized_policy.payload_limits.max_container_blocks,
+        validate_block_retry_cap(normalized_policy));
+    decode_options.payload.limits.max_container_blocks = static_cast<uint32_t>(
+        max_block_retry);
     const uint64_t max_ifd_retry = static_cast<uint64_t>(
         normalized_policy.exif_limits.max_ifds);
     const uint64_t max_payload_retry
@@ -612,106 +382,55 @@ validate_file(const char* path, const ValidateOptions& options) noexcept
     std::vector<uint32_t> payload_parts(16384);
 
     MetaStore store;
-    uint32_t retry_count = 0U;
-    for (;;) {
-        if (retry_count > kMaxValidateRetryPasses) {
-            fail_validate_retry_count(&out, retry_count);
-            return out;
-        }
-
-        store    = MetaStore();
-        out.read = simple_meta_read(
-            file.bytes(), store,
-            std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-            std::span<ExifIfdRef>(ifd_refs.data(), ifd_refs.size()),
-            std::span<std::byte>(payload.data(), payload.size()),
-            std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-            decode_options);
-
-        if (out.read.scan.status == ScanStatus::OutputTruncated
-            && out.read.scan.needed > blocks.size()) {
-            if (out.read.scan.needed > max_block_retry) {
-                fail_validate_retry_growth(&out, "scan", out.read.scan.needed,
-                                           max_block_retry, "scan");
-                return out;
-            }
-            blocks.resize(out.read.scan.needed);
-            retry_count += 1U;
-            continue;
-        }
-        if (out.read.exif.status == ExifDecodeStatus::OutputTruncated
-            && out.read.exif.ifds_needed > ifd_refs.size()) {
-            if (out.read.exif.ifds_needed > max_ifd_retry) {
-                fail_validate_retry_growth(&out, "exif",
-                                           out.read.exif.ifds_needed,
-                                           max_ifd_retry, "ifd scratch");
-                return out;
-            }
-            ifd_refs.resize(out.read.exif.ifds_needed);
-            retry_count += 1U;
-            continue;
-        }
-        if (out.read.payload.status == PayloadStatus::OutputTruncated
-            && out.read.payload.needed > payload.size()) {
-            if (max_payload_retry != 0U
-                && out.read.payload.needed > max_payload_retry) {
-                fail_validate_retry_growth(&out, "payload",
-                                           out.read.payload.needed,
-                                           max_payload_retry,
-                                           "payload scratch");
-                return out;
-            }
-            if (out.read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
-                fail_validate_retry_growth(&out, "payload",
-                                           out.read.payload.needed,
-                                           static_cast<uint64_t>(SIZE_MAX),
-                                           "payload scratch");
-                return out;
-            }
-            payload.resize(static_cast<size_t>(out.read.payload.needed));
-            retry_count += 1U;
-            continue;
-        }
-        break;
+    out.read = simple_meta_read_growing(file.bytes(), store, blocks, ifd_refs,
+                                        payload, payload_parts, decode_options);
+    if (out.read.scan.status == ScanStatus::LimitExceeded
+        && out.read.scan.needed > max_block_retry) {
+        fail_validate_retry_growth(&out, "scan", out.read.scan.needed,
+                                   max_block_retry, "scan");
+        return out;
+    }
+    if (out.read.exif.status == ExifDecodeStatus::LimitExceeded
+        && out.read.exif.ifds_needed > ifd_refs.size()
+        && out.read.exif.ifds_needed > max_ifd_retry) {
+        fail_validate_retry_growth(&out, "exif", out.read.exif.ifds_needed,
+                                   max_ifd_retry, "ifd scratch");
+        return out;
+    }
+    if (out.read.payload.status == PayloadStatus::LimitExceeded
+        && max_payload_retry != 0U && out.read.payload.needed > payload.size()
+        && out.read.payload.needed > max_payload_retry) {
+        fail_validate_retry_growth(&out, "payload", out.read.payload.needed,
+                                   max_payload_retry, "payload scratch");
+        return out;
     }
 
-    if (options.include_xmp_sidecar) {
-        std::string sidecar_a;
-        std::string sidecar_b;
-        xmp_sidecar_candidates(path, &sidecar_a, &sidecar_b);
-
-        const char* candidates[2] = { sidecar_a.c_str(),
-                                      sidecar_b.empty() ? nullptr
-                                                        : sidecar_b.c_str() };
-        for (size_t i = 0; i < 2; ++i) {
-            const char* sp = candidates[i];
-            if (!sp || !*sp) {
+    if (options.include_xmp_sidecar && !detail::read_limit_reached(out.read)) {
+        const uint64_t cap
+            = detail::sidecar_byte_limit(decode_options.xmp.limits,
+                                         options.policy.max_file_bytes);
+        for (const std::string& sp : detail::xmp_sidecar_candidates(path)) {
+            if (sp.empty())
                 continue;
-            }
-            std::vector<std::byte> xmp_bytes;
-            uint64_t sidecar_size = 0;
-            const ReadFileStatus st
-                = read_file_bytes(sp, &xmp_bytes, options.policy.max_file_bytes,
-                                  &sidecar_size);
-            if (st == ReadFileStatus::OpenFailed) {
+            MappedFile sidecar;
+            const MappedFileStatus st = sidecar.open(sp.c_str(), cap);
+            if (st == MappedFileStatus::OpenFailed)
                 continue;
-            }
-            if (st == ReadFileStatus::TooLarge) {
+            if (st == MappedFileStatus::TooLarge) {
                 add_issue(&out, ValidateIssueSeverity::Error, "xmp_sidecar",
                           "too_large", "too_large");
                 continue;
             }
-            if (st != ReadFileStatus::Ok) {
+            if (st != MappedFileStatus::Ok) {
                 add_issue(&out, ValidateIssueSeverity::Error, "xmp_sidecar",
                           "read_failed", "read_failed");
                 continue;
             }
-
-            const XmpDecodeResult one = decode_xmp_packet(xmp_bytes, store,
-                                                          EntryFlags::None,
-                                                          decode_options.xmp);
-            merge_xmp_status(&out.read.xmp.status, one.status);
-            out.read.xmp.entries_decoded += one.entries_decoded;
+            const XmpDecodeResult one
+                = detail::decode_xmp_sidecar(sidecar.bytes(), store,
+                                             decode_options, out.read);
+            if (one.status == XmpDecodeStatus::LimitExceeded)
+                break;
         }
     }
 

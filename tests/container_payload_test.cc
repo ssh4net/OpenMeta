@@ -354,6 +354,39 @@ namespace {
     }
 
 
+    TEST(ContainerPayload, PngTextKeywordsUsePrintableLatin1)
+    {
+        for (const uint32_t type :
+             { fourcc('t', 'E', 'X', 't'), fourcc('z', 'T', 'X', 't'),
+               fourcc('i', 'T', 'X', 't') }) {
+            for (const std::string& key :
+                 { std::string("Author"), std::string("Caf\xE9"),
+                   std::string(79U, 'a'), std::string(80U, 'a'), std::string(),
+                   std::string("A\tB"), std::string("A  B"),
+                   std::string("A\x80"), std::string(" Lead"),
+                   std::string("Tail ") }) {
+                std::vector<std::byte> png = {
+                    std::byte { 0x89 }, std::byte { 0x50 }, std::byte { 0x4E },
+                    std::byte { 0x47 }, std::byte { 0x0D }, std::byte { 0x0A },
+                    std::byte { 0x1A }, std::byte { 0x0A },
+                };
+                std::vector<std::byte> data;
+                append_bytes(&data, key.c_str());
+                data.resize(data.size() + 5U);
+                append_png_chunk(&png, type, data);
+                append_png_chunk(&png, fourcc('I', 'E', 'N', 'D'), {});
+                const bool valid = key == "Author" || key == "Caf\xE9"
+                                   || key.size() == 79U;
+                std::array<ContainerBlockRef, 2U> blocks {};
+                const auto result = scan_auto(png, blocks);
+                EXPECT_EQ(result.status,
+                          valid ? ScanStatus::Ok : ScanStatus::Malformed);
+                EXPECT_EQ(result.written, valid ? 1U : 0U);
+            }
+        }
+    }
+
+
     TEST(ContainerPayload, JpegIccSeqTotal)
     {
         std::vector<std::byte> jpeg;
@@ -434,6 +467,56 @@ namespace {
         ASSERT_TRUE(random_result.complete());
         EXPECT_EQ(random_result.payload.status, PayloadStatus::Ok);
         EXPECT_EQ(std::memcmp(out.data(), "ABCD", 4U), 0);
+
+        std::span<ContainerBlockRef> pair(blocks.data(), 2U);
+        opts.limits.max_parts = 1U;
+        const auto capped = extract_payload(jpeg, pair, 0U, out, scratch, opts);
+        EXPECT_EQ(capped.status, PayloadStatus::LimitExceeded);
+        EXPECT_EQ(capped.needed, 0U);
+        opts.limits.max_parts = 0U;
+        EXPECT_EQ(extract_payload(jpeg, pair, 0U, out, scratch, opts).status,
+                  PayloadStatus::Ok);
+        std::array<uint32_t, 1> one_part {};
+        const PayloadResult insufficient = extract_payload(jpeg, pair, 0U, out,
+                                                           one_part, opts);
+        EXPECT_EQ(insufficient.status, PayloadStatus::LimitExceeded);
+        EXPECT_EQ(insufficient.needed, 0U);
+        const auto insufficient_random
+            = extract_payload_random_access(range, pair, 0U, out, one_part,
+                                            random_scratch, opts);
+        EXPECT_EQ(insufficient_random.payload.status,
+                  PayloadStatus::LimitExceeded);
+        EXPECT_EQ(insufficient_random.payload.needed, 0U);
+        std::swap(pair[0], pair[1]);
+        ASSERT_EQ(extract_payload(jpeg, pair, 0U, out, scratch, opts).status,
+                  PayloadStatus::Ok);
+        EXPECT_EQ(std::memcmp(out.data(), "ABCD", 4U), 0);
+        pair[0].part_index = 0U;
+        EXPECT_EQ(extract_payload(jpeg, pair, 0U, out, scratch, opts).status,
+                  PayloadStatus::Malformed);
+        EXPECT_EQ(extract_payload_random_access(range, pair, 0U, out, scratch,
+                                                random_scratch, opts)
+                      .payload.status,
+                  PayloadStatus::Malformed);
+
+        // The same profile must also be checked when only measuring the scan.
+        std::array<std::byte, 512> scan_window {};
+        ContainerRandomAccessScratch scan_scratch;
+        scan_scratch.read_window = scan_window;
+        const size_t header = static_cast<size_t>(pair[0].data_offset - 2U);
+        for (const uint8_t sequence : std::array<uint8_t, 3> { 0U, 1U, 3U }) {
+            jpeg[header] = std::byte { sequence };
+            EXPECT_EQ(scan_jpeg(jpeg, blocks).status, ScanStatus::Malformed);
+            EXPECT_EQ(measure_scan_jpeg_random_access(range, scan_scratch)
+                          .scan.status,
+                      ScanStatus::Malformed);
+        }
+        jpeg[header]      = std::byte { 2U };
+        jpeg[header + 1U] = std::byte { 3U };
+        EXPECT_EQ(scan_jpeg(jpeg, blocks).status, ScanStatus::Malformed);
+        EXPECT_EQ(
+            measure_scan_jpeg_random_access(range, scan_scratch).scan.status,
+            ScanStatus::Malformed);
     }
 
 

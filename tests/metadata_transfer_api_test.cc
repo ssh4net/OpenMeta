@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "jumbf_test_fixture.h"
 #include "capture_sync_fixture.h"
 
 #include "../src/openmeta/icc_profile_layout_internal.h"
@@ -4927,9 +4928,7 @@ static std::vector<std::byte>
 make_app11_jumbf_payload_with_cbor(std::string_view label,
                                    std::span<const std::byte> cbor_payload)
 {
-    std::vector<std::byte> jumd_payload;
-    append_bytes(&jumd_payload, label);
-    jumd_payload.push_back(std::byte { 0x00 });
+    const auto jumd_payload = openmeta::jumbf_test::cbor_description(label);
 
     std::vector<std::byte> jumd_box;
     append_bmff_box(&jumd_box, openmeta::fourcc('j', 'u', 'm', 'd'),
@@ -5345,9 +5344,7 @@ make_jpeg_with_draft_c2pa_invalidation()
     cbor_payload.push_back(std::byte { 0x6E });
     append_bytes(&cbor_payload, "unsigned_draft");
 
-    std::vector<std::byte> jumd_payload;
-    append_bytes(&jumd_payload, "c2pa");
-    jumd_payload.push_back(std::byte { 0x00 });
+    const auto jumd_payload = openmeta::jumbf_test::cbor_description("c2pa");
 
     std::vector<std::byte> jumd_box;
     append_bmff_box(&jumd_box, openmeta::fourcc('j', 'u', 'm', 'd'),
@@ -48557,6 +48554,33 @@ TEST(MetadataTransferApi,
 
 
 #if !defined(_WIN32)
+TEST(MetadataTransferApi, PersistPreparedTransferKeepsPrivateFileModeAndOwner)
+{
+    using namespace openmeta;
+    const std::string path = unique_temp_path(".jpg");
+    ExecutePreparedTransferFileResult prepared;
+    prepared.execute.edited_output = { std::byte { 1U } };
+    ASSERT_TRUE(write_bytes_file(path, prepared.execute.edited_output));
+    ASSERT_EQ(::chmod(path.c_str(), 0600), 0);
+    struct stat before {};
+    ASSERT_EQ(::stat(path.c_str(), &before), 0);
+    PersistPreparedTransferFileOptions options;
+    options.output_path      = path;
+    options.overwrite_output = true;
+    prepared.execute.edited_output.push_back(std::byte { 2U });
+    const auto persisted = persist_prepared_transfer_file_result(prepared,
+                                                                 options);
+    struct stat after {};
+    const int inspected = ::stat(path.c_str(), &after);
+    std::remove(path.c_str());
+    ASSERT_EQ(persisted.status, TransferStatus::Ok) << persisted.output_message;
+    ASSERT_EQ(inspected, 0);
+    EXPECT_EQ(after.st_size, 2);
+    EXPECT_EQ(after.st_uid, before.st_uid);
+    EXPECT_EQ(after.st_gid, before.st_gid);
+    EXPECT_EQ(after.st_mode & 0777U, before.st_mode & 0777U);
+}
+
 TEST(MetadataTransferApi,
      PersistPreparedTransferRejectsDanglingOutputSymlinkWithoutFollowingIt)
 {
@@ -59598,6 +59622,219 @@ TEST(MetadataTransferApi, EmitPreparedTransferCompiledBmffEmitterUsesBackend)
               openmeta::fourcc('c', 'o', 'l', 'r'));
     EXPECT_EQ(result.bmff_property_summary[0].property_subtype,
               openmeta::fourcc('p', 'r', 'o', 'f'));
+}
+
+TEST(MetadataTransferApi, BmffPreservesOnlyCompleteLocalMarkedXmpItems)
+{
+    using namespace openmeta;
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Heif;
+    PreparedTransferBlock xmp;
+    xmp.route = "bmff:item-xmp";
+    append_bytes(&xmp.payload, "<rating/>");
+    bundle.blocks.push_back(xmp);
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const auto first
+        = execute_prepared_transfer(&bundle, make_minimal_bmff_file(), options);
+    ASSERT_EQ(first.edit_apply.status, TransferStatus::Ok)
+        << first.edit_plan_message;
+    const auto& marked = first.edited_output;
+    size_t iloc = 0U, size = 0U, meta = 0U, meta_size = 0U;
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(marked,
+                                                   fourcc('i', 'l', 'o', 'c'),
+                                                   &iloc, &size));
+    ASSERT_TRUE(find_top_level_bmff_box(marked, fourcc('m', 'e', 't', 'a'),
+                                        &meta, &meta_size));
+    ASSERT_EQ(size, 40U);
+    PreparedTransferBundle edit;
+    edit.target_format = TransferTargetFormat::Heif;
+    PreparedTransferBlock exif;
+    exif.route   = "bmff:item-exif";
+    exif.payload = make_test_bmff_exif_item_payload();
+    edit.blocks.push_back(exif);
+
+    // Encode the same ordinary packet in two idat-relative extents.
+    auto split = marked;
+    ASSERT_TRUE(write_test_u_nbe(&split, iloc + 18U, 2U, 1U));
+    ASSERT_TRUE(write_test_u_nbe(&split, iloc + 22U, 8U, 0U));
+    ASSERT_TRUE(write_test_u_nbe(&split, iloc + 30U, 2U, 2U));
+    ASSERT_TRUE(write_test_u32be(&split, iloc + 36U, 3U));
+    std::vector<std::byte> continuation;
+    append_u32be(&continuation, 3U);
+    append_u32be(&continuation, static_cast<uint32_t>(xmp.payload.size() - 3U));
+    split.insert(split.begin() + static_cast<std::ptrdiff_t>(iloc + size),
+                 continuation.begin(), continuation.end());
+    ASSERT_TRUE(
+        write_test_u32be(&split, iloc, static_cast<uint32_t>(size + 8U)));
+    ASSERT_TRUE(
+        write_test_u32be(&split, meta, static_cast<uint32_t>(meta_size + 8U)));
+    for (const auto* input :
+         { &marked, static_cast<const std::vector<std::byte>*>(&split) }) {
+        auto current      = edit;
+        const auto result = execute_prepared_transfer(&current, *input,
+                                                      options);
+        ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+            << result.edit_plan_message;
+        const auto& output = result.edited_output;
+        EXPECT_NE(std::search(output.begin(), output.end(), xmp.payload.begin(),
+                              xmp.payload.end()),
+                  output.end());
+    }
+
+    auto outside = marked;
+    ASSERT_TRUE(write_test_u_nbe(&outside, iloc + 22U, 8U, 0U));
+    auto empty = marked;
+    ASSERT_TRUE(write_test_u32be(&empty, iloc + 36U, 0U));
+    auto repeated = split;
+    ASSERT_TRUE(write_test_u32be(&repeated, iloc + 40U, 0U));
+    ASSERT_TRUE(write_test_u32be(&repeated, iloc + 44U,
+                                 static_cast<uint32_t>(xmp.payload.size())));
+    for (const auto* input : { &outside, &empty, &repeated }) {
+        BufferByteWriter writer;
+        options.edit_output_writer = &writer;
+        auto current               = edit;
+        const auto result          = execute_prepared_transfer(&current, *input,
+                                                               options);
+        EXPECT_EQ(result.edit_plan_status, input == &repeated
+                                               ? TransferStatus::LimitExceeded
+                                               : TransferStatus::Malformed)
+            << result.edit_plan_message;
+        EXPECT_EQ(writer.writes, 0U);
+        EXPECT_TRUE(result.edited_output.empty());
+    }
+}
+
+TEST(MetadataTransferApi, BmffRebasesNarrowFileExtentsAcrossWidthBoundary)
+{
+    using namespace openmeta;
+    auto input = make_bmff_foreign_meta_iloc_method_target(
+        0U, 0U, false, false, false, fourcc('h', 'e', 'i', 'c'), 1U, 1U);
+    size_t iloc = 0U, size = 0U;
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(input,
+                                                   fourcc('i', 'l', 'o', 'c'),
+                                                   &iloc, &size));
+    ASSERT_EQ(size, 30U);
+    // The primary byte starts at 250 in mdat and moves past 255 when
+    // a colour property grows meta. Check the location, not just status.
+    ASSERT_LT(input.size() + 8U, 250U);
+    std::vector<std::byte> raster(251U - input.size() - 8U);
+    raster.back() = std::byte { 0x52 };
+    append_bmff_box(&input, fourcc('m', 'd', 'a', 't'), raster);
+    ASSERT_TRUE(write_test_u32be(&input, iloc + 22U, 250U));
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Heif;
+    PreparedTransferBlock icc;
+    icc.route = "bmff:property-colr-icc";
+    append_bytes(&icc.payload, "profdata");
+    bundle.blocks.push_back(icc);
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const auto result      = execute_prepared_transfer(&bundle, input, options);
+    ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+        << result.edit_plan_message;
+    const auto& output = result.edited_output;
+    TestBmffIlocRecordInfo primary;
+    ASSERT_TRUE(read_test_bmff_iloc_record(output, 1U, &primary));
+    EXPECT_GT(output.size(), 256U);
+    EXPECT_EQ(primary.base_offset + primary.extent_offset, output.size() - 1U);
+    EXPECT_EQ(output.back(), std::byte { 0x52 });
+}
+
+TEST(MetadataTransferApi, TiffRemovalScrubsOldRangesInMemoryAndPackageOutputs)
+{
+    using namespace openmeta;
+    std::vector<std::byte> target;
+    append_bytes(&target, "II");
+    append_u16le(&target, 42U);
+    append_u32le(&target, 8U);
+    append_u16le(&target, 3U);
+    append_tiff_test_entry(&target, 0x010FU, 2U, 10U, 68U, {}, false, false);
+    append_tiff_test_entry(&target, 0x0132U, 2U, 20U, 78U, {}, false, false);
+    append_tiff_test_entry(&target, 0x8769U, 4U, 1U, 50U, {}, false, false);
+    append_u32le(&target, 0U);
+    append_u16le(&target, 1U);
+    append_tiff_test_entry(&target, 0x9286U, 7U, 13U, 98U, {}, false, false);
+    append_u32le(&target, 0U);
+    ASSERT_EQ(target.size(), 68U);
+    append_bytes(&target, "OldCamera");
+    target.push_back(std::byte {});
+    append_bytes(&target, "2010:10:10 10:10:10");
+    target.push_back(std::byte {});
+    append_bytes(&target, "Prior comment");
+    ASSERT_EQ(target.size(), 111U);
+    PreparedTransferBundle bundle;
+    bundle.target_format      = TransferTargetFormat::Tiff;
+    bundle.tiff_ifd0_removals = { 0x010FU };
+    bundle.tiff_exif_removals = { 0x9286U };
+    PreparedTransferBlock update;
+    update.route   = "tiff:ifd-exif-app1";
+    update.payload = make_app1_exif_payload();
+    bundle.blocks.push_back(update);
+    const auto plan = plan_prepared_bundle_tiff_edit(target, bundle);
+    ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+    std::vector<std::byte> output;
+    const auto applied = apply_prepared_bundle_tiff_edit(target, bundle, plan,
+                                                         &output);
+    ASSERT_EQ(applied.status, TransferStatus::Ok) << applied.message;
+    ASSERT_GT(output.size(), target.size());
+    for (size_t i = 68U; i < target.size(); ++i) {
+        EXPECT_EQ(output[i], std::byte {}) << i;
+    }
+    const std::string_view image(reinterpret_cast<const char*>(output.data()),
+                                 output.size());
+    EXPECT_NE(image.find("2000:01:02 03:04:05"), std::string_view::npos);
+    PreparedTransferPackagePlan package;
+    const auto prepared = build_prepared_bundle_tiff_package(target, bundle,
+                                                             plan, &package);
+    ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+    BufferByteWriter writer;
+    ASSERT_EQ(
+        write_prepared_transfer_package(target, bundle, package, writer).status,
+        TransferStatus::Ok);
+    EXPECT_EQ(writer.out, output);
+}
+
+TEST(MetadataTransferApi, TiffSubIfdTablesHaveOneBoundedDefinition)
+{
+    using namespace openmeta;
+    for (const bool dng : { false, true }) {
+        for (const bool repeated : { false, true }) {
+            SCOPED_TRACE(dng);
+            SCOPED_TRACE(repeated);
+            std::vector<std::byte> target;
+            append_bytes(&target, "II");
+            append_u16le(&target, 42U);
+            append_u32le(&target, 8U);
+            const uint16_t count = static_cast<uint16_t>(1U + dng + repeated);
+            append_u16le(&target, count);
+            const uint32_t after = 14U + 12U * count;
+            append_tiff_test_entry(&target, 0x014AU, 4U, repeated ? 1U : 65U,
+                                   after, {}, false, false);
+            if (repeated) {
+                append_tiff_test_entry(&target, 0x014AU, 4U, 1U, after, {},
+                                       false, false);
+            }
+            if (dng) {
+                append_tiff_test_entry(&target, 0xC612U, 1U, 4U, 0x401U, {},
+                                       false, false);
+            }
+            append_u32le(&target, 0U);
+            target.resize(after + (repeated ? 6U : 65U * 4U));
+            PreparedTransferBundle bundle;
+            bundle.target_format = dng ? TransferTargetFormat::Dng
+                                       : TransferTargetFormat::Tiff;
+            PlanTiffEditOptions options;
+            options.strip_existing_xmp = true;
+            const auto plan = plan_prepared_bundle_tiff_edit(target, bundle,
+                                                             options);
+            EXPECT_EQ(plan.status, repeated ? TransferStatus::Malformed
+                                            : TransferStatus::LimitExceeded)
+                << plan.message;
+        }
+    }
 }
 
 TEST(MetadataTransferApi, ExecutePreparedTransferBmffEditAppendsMetaBox)

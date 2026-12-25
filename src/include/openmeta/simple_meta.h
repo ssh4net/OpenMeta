@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <span>
+#include <vector>
 
 /**
  * \file simple_meta.h
@@ -33,6 +34,10 @@ struct SimpleMetaResult final {
     ExifDecodeResult exif;
     JumbfDecodeResult jumbf;
     XmpDecodeResult xmp;
+    /// Work charged across all decode passes, including scratch retries.
+    uint64_t decode_work_bytes  = 0U;
+    uint64_t decompressed_bytes = 0U;
+    uint32_t decode_passes      = 0U;
 };
 
 /// Full decoder option set for \ref simple_meta_read.
@@ -66,7 +71,8 @@ struct SimpleMetaDecodeOptions final {
  * - XMP packets (\ref decode_xmp_packet)
  *
  * Caller provides the scratch buffers (blocks + decoded IFD list) to keep the
- * data flow explicit and allocation-free.
+ * data flow explicit. Repeated BMFF items use a bounded temporary index
+ * if the part-index scratch cannot hold the scanned block list.
  *
  * \param file_bytes Full file bytes in memory.
  * \param store Destination \ref MetaStore (entries are appended).
@@ -82,6 +88,23 @@ simple_meta_read(std::span<const std::byte> file_bytes, MetaStore& store,
                  std::span<ExifIfdRef> out_ifds, std::span<std::byte> payload,
                  std::span<uint32_t> payload_scratch_indices,
                  const SimpleMetaDecodeOptions& options) noexcept;
+
+/**
+ * \brief Read using caller-owned vectors with bounded scratch growth.
+ *
+ * Scans for the full descriptor count before decoding. Expands scratch within
+ * the configured ceilings and performs at most four decode passes. Retries
+ * share work limits and start from the original store, so prior entries keep
+ * their order and intermediate results are never appended twice.
+ */
+SimpleMetaResult
+simple_meta_read_growing(std::span<const std::byte> file_bytes,
+                         MetaStore& store,
+                         std::vector<ContainerBlockRef>& blocks,
+                         std::vector<ExifIfdRef>& ifds,
+                         std::vector<std::byte>& payload,
+                         std::span<uint32_t> payload_scratch_indices,
+                         const SimpleMetaDecodeOptions& options);
 
 /**
  * \brief Backward-compatible overload using EXIF and payload options only.

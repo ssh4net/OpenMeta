@@ -2,6 +2,7 @@
 
 #include "openmeta/jumbf_decode.h"
 
+#include "jumbf_description_internal.h"
 #include "openmeta/container_scan.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_value.h"
@@ -67,9 +68,11 @@ namespace {
         std::vector<ParsedBox> boxes;
         JumbfDecodeOptions options;
         mutable JumbfDecodeResult result;
+        size_t entry_begin                       = 0U;
         uint32_t order_in_block = 0;
         bool c2pa_emitted       = false;
         bool c2pa_detected      = false;
+        bool cbor_entry_emitted                  = false;
         mutable uint64_t semantic_work_remaining = 0U;
     };
 
@@ -80,13 +83,31 @@ namespace {
             return false;
         }
         if (work > ctx->semantic_work_remaining) {
+            ctx->result.semantic_work_used += ctx->semantic_work_remaining;
             ctx->semantic_work_remaining = 0U;
             ctx->result.status           = JumbfDecodeStatus::LimitExceeded;
             return false;
         }
         ctx->semantic_work_remaining -= work;
+        ctx->result.semantic_work_used += work;
         return true;
     }
+
+    static std::span<const Entry>
+    decode_entries(const DecodeContext& ctx) noexcept
+    {
+        if (!ctx.store) {
+            return {};
+        }
+        const std::span<const Entry> entries = ctx.store->entries();
+        if (ctx.entry_begin >= entries.size()) {
+            return {};
+        }
+        return entries.subspan(ctx.entry_begin);
+    }
+
+    static uint64_t cbor_limit_or_default(uint64_t configured,
+                                          uint64_t default_value) noexcept;
 
     static uint64_t saturating_add_u64(uint64_t a, uint64_t b) noexcept
     {
@@ -311,6 +332,18 @@ namespace {
         return true;
     }
 
+    static bool add_entry(DecodeContext* ctx, const Entry& entry) noexcept
+    {
+        if (!ctx || !ctx->store
+            || ctx->store->add_entry(entry) == kInvalidEntryId) {
+            if (ctx) {
+                ctx->result.status = JumbfDecodeStatus::LimitExceeded;
+            }
+            return false;
+        }
+        return true;
+    }
+
     static void normalize_jumbf_limits(JumbfDecodeLimits* limits) noexcept
     {
         if (!limits) {
@@ -363,7 +396,9 @@ namespace {
         entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
         entry.origin.wire_count     = 1U;
         entry.flags                 = ctx->flags | extra_flags;
-        (void)ctx->store->add_entry(entry);
+        if (!add_entry(ctx, entry)) {
+            return false;
+        }
         ctx->result.entries_decoded += 1U;
         return true;
     }
@@ -388,7 +423,9 @@ namespace {
         entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
         entry.origin.wire_count     = 1U;
         entry.flags                 = ctx->flags | extra_flags;
-        (void)ctx->store->add_entry(entry);
+        if (!add_entry(ctx, entry)) {
+            return false;
+        }
         ctx->result.entries_decoded += 1U;
         return true;
     }
@@ -413,7 +450,9 @@ namespace {
         entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
         entry.origin.wire_count     = 1U;
         entry.flags                 = ctx->flags | extra_flags;
-        (void)ctx->store->add_entry(entry);
+        if (!add_entry(ctx, entry)) {
+            return false;
+        }
         ctx->result.entries_decoded += 1U;
         return true;
     }
@@ -429,6 +468,20 @@ namespace {
                 ctx, semantic_byte_quanta(static_cast<uint64_t>(key.size())))) {
             return false;
         }
+        const uint64_t max_path_bytes
+            = cbor_limit_or_default(ctx->options.limits.max_cbor_key_path_bytes,
+                                    16U * 1024U);
+        const uint64_t max_total_path_bytes = cbor_limit_or_default(
+            ctx->options.limits.max_total_cbor_key_path_bytes,
+            16ULL * 1024ULL * 1024ULL);
+        const uint64_t path_bytes = static_cast<uint64_t>(key.size());
+        if (path_bytes > max_path_bytes
+            || ctx->result.cbor_key_path_bytes_used > max_total_path_bytes
+            || path_bytes > max_total_path_bytes
+                                - ctx->result.cbor_key_path_bytes_used) {
+            ctx->result.status = JumbfDecodeStatus::LimitExceeded;
+            return false;
+        }
         Entry entry;
         entry.key          = make_jumbf_cbor_key(ctx->store->arena(), key);
         entry.value        = value;
@@ -437,8 +490,12 @@ namespace {
         entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
         entry.origin.wire_count     = 1U;
         entry.flags                 = ctx->flags;
-        (void)ctx->store->add_entry(entry);
+        if (!add_entry(ctx, entry)) {
+            return false;
+        }
         ctx->result.entries_decoded += 1U;
+        ctx->result.cbor_key_path_bytes_used += path_bytes;
+        ctx->cbor_entry_emitted = true;
         return true;
     }
 
@@ -749,7 +806,7 @@ namespace {
             return false;
         }
         *out_entry                           = nullptr;
-        const std::span<const Entry> entries = ctx->store->entries();
+        const std::span<const Entry> entries = decode_entries(*ctx);
         for (const Entry& entry : entries) {
             if (!consume_semantic_work(ctx)) {
                 return false;
@@ -946,8 +1003,6 @@ namespace {
     static bool ascii_icase_contains_text(std::string_view haystack,
                                           std::string_view needle) noexcept;
     static std::string ascii_lower(std::string_view text);
-    static uint64_t cbor_limit_or_default(uint64_t configured,
-                                          uint64_t default_value) noexcept;
     static void append_unique_string_value(const DecodeContext* ctx,
                                            std::vector<std::string>* values,
                                            std::string_view value) noexcept;
@@ -1670,7 +1725,7 @@ namespace {
         };
 
         std::string full_key;
-        const std::span<const Entry> entries = ctx.store->entries();
+        const std::span<const Entry> entries = decode_entries(ctx);
         for (const std::string_view field : kClaimFields) {
             full_key.assign(claim_prefix);
             full_key.append(field.data(), field.size());
@@ -1879,7 +1934,7 @@ namespace {
         std::vector<std::string> referenced_claim_labels;
         referenced_claim_labels.reserve(8U);
         bool saw_nested_index_reference = false;
-        const std::span<const Entry> entries = ctx.store->entries();
+        const std::span<const Entry> entries = decode_entries(ctx);
         if (!consume_semantic_work(&ctx,
                                    static_cast<uint64_t>(entries.size()))) {
             return false;
@@ -2091,7 +2146,7 @@ namespace {
         if (!ctx.store || !out_candidates) {
             return;
         }
-        const std::span<const Entry> entries = ctx.store->entries();
+        const std::span<const Entry> entries = decode_entries(ctx);
         if (!consume_semantic_work(&ctx,
                                    static_cast<uint64_t>(entries.size()))) {
             return;
@@ -2419,49 +2474,6 @@ namespace {
         }
         return false;
     }
-
-    static bool parse_jumd_label(std::span<const std::byte> payload,
-                                 std::string* out_label) noexcept
-    {
-        if (!out_label) {
-            return false;
-        }
-        out_label->clear();
-        if (payload.empty()) {
-            return false;
-        }
-
-        size_t start = 0U;
-        if (payload.size() >= 4U + 16U + 1U) {
-            start = 20U;
-        }
-        if (start >= payload.size()) {
-            return false;
-        }
-
-        size_t end = start;
-        while (end < payload.size() && payload[end] != std::byte { 0x00 }) {
-            end += 1U;
-        }
-        if (end <= start) {
-            return false;
-        }
-        const size_t len = end - start;
-        if (len > 256U) {
-            return false;
-        }
-        for (size_t i = 0U; i < len; ++i) {
-            if (!is_printable_ascii(u8(payload[start + i]))) {
-                return false;
-            }
-        }
-        out_label->assign(reinterpret_cast<const char*>(payload.data() + start),
-                          len);
-        return !out_label->empty();
-    }
-
-    static uint64_t cbor_limit_or_default(uint64_t configured,
-                                          uint64_t default_value) noexcept;
 
     static int32_t find_ancestor_box_of_type(const DecodeContext& ctx,
                                              int32_t start_index,
@@ -3902,7 +3914,7 @@ namespace {
         }
         const uint8_t octets = static_cast<uint8_t>(first & 0x7FU);
         if (octets == 0U || octets > sizeof(size_t)
-            || *pos + octets > bytes.size()) {
+            || octets > bytes.size() - *pos) {
             return false;
         }
         size_t len = 0U;
@@ -3920,7 +3932,7 @@ namespace {
     static bool asn1_read_integer(std::span<const std::byte> bytes, size_t* pos,
                                   size_t end) noexcept
     {
-        if (!pos || *pos >= end || *pos >= bytes.size()) {
+        if (!pos || end > bytes.size() || *pos >= end) {
             return false;
         }
         if (u8(bytes[*pos]) != 0x02U) {
@@ -3928,10 +3940,10 @@ namespace {
         }
         *pos += 1U;
         size_t len = 0U;
-        if (!asn1_read_length(bytes, pos, &len) || len == 0U) {
+        if (!asn1_read_length(bytes.first(end), pos, &len) || len == 0U) {
             return false;
         }
-        if (*pos + len > end || *pos + len > bytes.size()) {
+        if (*pos > end || len > end - *pos) {
             return false;
         }
         const uint8_t first = u8(bytes[*pos]);
@@ -3961,10 +3973,10 @@ namespace {
         if (!asn1_read_length(bytes, &pos, &seq_len)) {
             return false;
         }
-        if (pos + seq_len != bytes.size()) {
+        if (pos > bytes.size() || seq_len != bytes.size() - pos) {
             return false;
         }
-        const size_t end = pos + seq_len;
+        const size_t end = bytes.size();
         if (!asn1_read_integer(bytes, &pos, end)) {
             return false;
         }
@@ -5505,7 +5517,7 @@ namespace {
         if (!ctx.store || !out_payloads || claim_prefix.empty()) {
             return;
         }
-        const std::span<const Entry> entries = ctx.store->entries();
+        const std::span<const Entry> entries = decode_entries(ctx);
         if (!consume_semantic_work(&ctx,
                                    static_cast<uint64_t>(entries.size()))) {
             return;
@@ -5681,7 +5693,7 @@ namespace {
         std::vector<ManifestProjection> manifests;
         manifests.reserve(8U);
 
-        const std::span<const Entry> entries = ctx->store->entries();
+        const std::span<const Entry> entries = decode_entries(*ctx);
         for (const Entry& e : entries) {
             if (!consume_semantic_work(ctx)) {
                 return false;
@@ -10358,7 +10370,7 @@ namespace {
             }
         }
 
-        const std::span<const Entry> entries = ctx->store->entries();
+        const std::span<const Entry> entries = decode_entries(*ctx);
         for (const Entry& e : entries) {
             if (!consume_semantic_work(ctx)) {
                 return false;
@@ -10851,6 +10863,55 @@ namespace {
         return true;
     }
 
+    static bool detect_c2pa_signatures(const DecodeContext* ctx,
+                                       bool* out_has_signatures) noexcept
+    {
+        if (!ctx || !ctx->store || !out_has_signatures
+            || ctx->result.status != JumbfDecodeStatus::Ok) {
+            return false;
+        }
+        *out_has_signatures = false;
+        for (const DecodeContext::ParsedBox& box : ctx->boxes) {
+            if (!consume_semantic_work(ctx)) {
+                return false;
+            }
+            if (box.type == fourcc('j', 'u', 'm', 'b') && box.has_jumb_label
+                && !consume_string_search_work(ctx, box.jumb_label.size(), 9U)) {
+                return false;
+            }
+            if (box.type == fourcc('j', 'u', 'm', 'b') && box.has_jumb_label
+                && ascii_icase_contains_text(box.jumb_label, "signature")) {
+                *out_has_signatures = true;
+                return true;
+            }
+        }
+
+        if (!ctx->cbor_entry_emitted) {
+            return true;
+        }
+        const std::span<const Entry> entries = decode_entries(*ctx);
+        for (const Entry& entry : entries) {
+            if (!consume_semantic_work(ctx)) {
+                return false;
+            }
+            if (entry.key.kind != MetaKeyKind::JumbfCborKey) {
+                continue;
+            }
+            const std::string_view key
+                = arena_string_view(ctx->store->arena(),
+                                    entry.key.data.jumbf_cbor_key.key);
+            if (!consume_semantic_key_work(ctx, key)) {
+                return false;
+            }
+            if (cbor_key_has_segment(key, "signature")
+                || cbor_key_has_segment(key, "signatures")) {
+                *out_has_signatures = true;
+                return true;
+            }
+        }
+        return true;
+    }
+
     static bool find_detached_payload_from_claim_bytes(
         const DecodeContext& ctx, const C2paVerifySignatureCandidate& candidate,
         std::vector<std::byte>* out_payload) noexcept
@@ -10883,7 +10944,7 @@ namespace {
         };
 
         std::string full_key;
-        const std::span<const Entry> entries = ctx.store->entries();
+        const std::span<const Entry> entries = decode_entries(ctx);
         for (const std::string_view field : claim_fields) {
             if (!consume_semantic_work(&ctx)) {
                 return false;
@@ -11442,14 +11503,18 @@ namespace {
             return false;
         }
 
-        bool has_signatures = false;
+        const bool requested = ctx->options.verify_c2pa;
+        bool has_signatures  = false;
         std::vector<C2paVerifySignatureCandidate> verify_candidates;
-        if (!collect_c2pa_verify_candidates(ctx, &has_signatures,
-                                            &verify_candidates)) {
+        if (requested) {
+            if (!collect_c2pa_verify_candidates(ctx, &has_signatures,
+                                                &verify_candidates)) {
+                return false;
+            }
+        } else if (!detect_c2pa_signatures(ctx, &has_signatures)) {
             return false;
         }
 
-        const bool requested           = ctx->options.verify_c2pa;
         C2paVerifyBackend selected     = C2paVerifyBackend::None;
         C2paVerifyStatus verify_status = C2paVerifyStatus::NotRequested;
         C2paVerifyEvaluation evaluation;
@@ -12212,12 +12277,49 @@ namespace {
                                 std::span<const std::byte> cbor, uint64_t* pos,
                                 uint32_t depth, std::string_view path) noexcept;
 
+    static bool append_cbor_path(DecodeContext* ctx, std::string_view parent,
+                                 std::string_view component,
+                                 std::string* out_path) noexcept
+    {
+        if (!ctx || !out_path) {
+            return false;
+        }
+        const uint64_t max_path_bytes
+            = cbor_limit_or_default(ctx->options.limits.max_cbor_key_path_bytes,
+                                    16U * 1024U);
+        const uint64_t parent_bytes    = static_cast<uint64_t>(parent.size());
+        const uint64_t component_bytes = static_cast<uint64_t>(
+            component.size());
+        const uint64_t path_bytes = saturating_add_u64(parent_bytes,
+                                                       component_bytes);
+        if (path_bytes > max_path_bytes || path_bytes > SIZE_MAX) {
+            ctx->result.status = JumbfDecodeStatus::LimitExceeded;
+            return false;
+        }
+        out_path->clear();
+        out_path->reserve(static_cast<size_t>(path_bytes));
+        if (!parent.empty()) {
+            out_path->append(parent.data(), parent.size());
+        }
+        if (!component.empty()) {
+            out_path->append(component.data(), component.size());
+        }
+        return true;
+    }
+
 
     static bool parse_cbor_item(DecodeContext* ctx,
                                 std::span<const std::byte> cbor, uint64_t* pos,
                                 uint32_t depth, std::string_view path) noexcept
     {
         if (!ctx || !pos || !cbor_depth_ok(ctx, depth)) {
+            return false;
+        }
+        const uint64_t max_path_bytes
+            = cbor_limit_or_default(ctx->options.limits.max_cbor_key_path_bytes,
+                                    16U * 1024U);
+        if (static_cast<uint64_t>(path.size()) > max_path_bytes) {
+            ctx->result.status = JumbfDecodeStatus::LimitExceeded;
             return false;
         }
 
@@ -12313,13 +12415,17 @@ namespace {
                 if (!head.indefinite && index >= head.arg) {
                     return true;
                 }
+                const std::string index_text = std::to_string(
+                    static_cast<unsigned long long>(index));
+                std::string index_component;
+                index_component.reserve(index_text.size() + 2U);
+                index_component.push_back('[');
+                index_component.append(index_text);
+                index_component.push_back(']');
                 std::string child_path;
-                child_path.reserve(path.size() + 24U);
-                child_path.append(path.data(), path.size());
-                child_path.push_back('[');
-                child_path.append(
-                    std::to_string(static_cast<unsigned long long>(index)));
-                child_path.push_back(']');
+                if (!append_cbor_path(ctx, path, index_component, &child_path)) {
+                    return false;
+                }
                 if (!parse_cbor_item(ctx, cbor, pos, depth + 1U, child_path)) {
                     return false;
                 }
@@ -12354,13 +12460,15 @@ namespace {
                     return false;
                 }
 
-                std::string child_path;
-                child_path.reserve(path.size() + key_segment.size() + 1U);
-                child_path.append(path.data(), path.size());
-                if (!child_path.empty()) {
-                    child_path.push_back('.');
+                std::string child_component;
+                if (!path.empty()) {
+                    child_component.push_back('.');
                 }
-                child_path.append(key_segment.data(), key_segment.size());
+                child_component.append(key_segment.data(), key_segment.size());
+                std::string child_path;
+                if (!append_cbor_path(ctx, path, child_component, &child_path)) {
+                    return false;
+                }
 
                 if (!parse_cbor_item(ctx, cbor, pos, depth + 1U, child_path)) {
                     return false;
@@ -12373,8 +12481,10 @@ namespace {
             if (head.indefinite) {
                 return false;
             }
-            std::string tag_field(path);
-            tag_field.append(".@tag");
+            std::string tag_field;
+            if (!append_cbor_path(ctx, path, ".@tag", &tag_field)) {
+                return false;
+            }
             if (!emit_cbor_value(ctx, tag_field, make_u64(head.arg))) {
                 return false;
             }
@@ -12513,8 +12623,8 @@ namespace {
                                                         payload.size())))) {
                     return false;
                 }
-                if (parse_jumd_label(payload, &jumb_label)
-                    && parent_box_index >= 0
+                jumb_label = detail::jumd_label(payload);
+                if (!jumb_label.empty() && parent_box_index >= 0
                     && static_cast<size_t>(parent_box_index) < ctx->boxes.size()
                     && ctx->boxes[static_cast<size_t>(parent_box_index)].type
                            == fourcc('j', 'u', 'm', 'b')
@@ -12866,6 +12976,7 @@ decode_jumbf_payload(std::span<const std::byte> bytes, MetaStore& store,
         out.status = JumbfDecodeStatus::LimitExceeded;
         return out;
     }
+    ctx.entry_begin = store.entries().size();
 
     if (!decode_jumbf_boxes(&ctx, bytes, 0U, bytes.size(), 0U, -1,
                             std::string_view {})) {
@@ -12875,9 +12986,11 @@ decode_jumbf_payload(std::span<const std::byte> bytes, MetaStore& store,
         return ctx.result;
     }
 
-    if (!append_c2pa_semantic_fields(&ctx)) {
-        if (ctx.result.status == JumbfDecodeStatus::Ok) {
-            ctx.result.status = JumbfDecodeStatus::Malformed;
+    if (ctx.cbor_entry_emitted) {
+        if (!append_c2pa_semantic_fields(&ctx)) {
+            if (ctx.result.status == JumbfDecodeStatus::Ok) {
+                ctx.result.status = JumbfDecodeStatus::Malformed;
+            }
         }
     }
     if (ctx.result.status == JumbfDecodeStatus::LimitExceeded) {
@@ -12896,8 +13009,21 @@ JumbfDecodeResult
 measure_jumbf_payload(std::span<const std::byte> bytes,
                       const JumbfDecodeOptions& options) noexcept
 {
+    JumbfDecodeOptions effective_options = options;
+    normalize_jumbf_limits(&effective_options.limits);
+    const uint64_t max_key_path_bytes = cbor_limit_or_default(
+        effective_options.limits.max_total_cbor_key_path_bytes,
+        16ULL * 1024ULL * 1024ULL);
+    const uint64_t scratch_arena_limit = saturating_add_u64(
+        saturating_add_u64(static_cast<uint64_t>(bytes.size()),
+                           max_key_path_bytes),
+        64ULL * 1024ULL * 1024ULL);
     MetaStore scratch;
-    return decode_jumbf_payload(bytes, scratch, EntryFlags::None, options);
+    // Measurement uses the same key-path caps and a finite arena as decode.
+    scratch.constrain_resources(effective_options.limits.max_entries,
+                                scratch_arena_limit);
+    return decode_jumbf_payload(bytes, scratch, EntryFlags::None,
+                                effective_options);
 }
 
 JumbfStructureEstimate

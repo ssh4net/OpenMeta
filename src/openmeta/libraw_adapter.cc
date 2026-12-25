@@ -213,7 +213,8 @@ namespace {
 
     static bool has_read_failure(const SimpleMetaResult& read) noexcept
     {
-        if (read.scan.status == ScanStatus::Malformed
+        if (read.scan.status == ScanStatus::LimitExceeded
+            || read.scan.status == ScanStatus::Malformed
             || read.payload.status == PayloadStatus::Malformed
             || read.payload.status == PayloadStatus::LimitExceeded
             || read.exif.status == ExifDecodeStatus::Malformed
@@ -402,41 +403,8 @@ map_meta_orientation_to_libraw_flip_from_file(
     std::vector<uint32_t> payload_parts(4096U);
     MetaStore store;
 
-    for (;;) {
-        store    = MetaStore();
-        out.read = simple_meta_read(
-            mapped.bytes(), store,
-            std::span<ContainerBlockRef>(blocks.data(), blocks.size()),
-            std::span<ExifIfdRef>(ifds.data(), ifds.size()),
-            std::span<std::byte>(payload.data(), payload.size()),
-            std::span<uint32_t>(payload_parts.data(), payload_parts.size()),
-            options.decode);
-
-        bool retried = false;
-        if (out.read.scan.status == ScanStatus::OutputTruncated
-            && out.read.scan.needed > blocks.size()) {
-            blocks.resize(out.read.scan.needed);
-            retried = true;
-        }
-        if (out.read.exif.status == ExifDecodeStatus::OutputTruncated
-            && out.read.exif.ifds_needed > ifds.size()) {
-            ifds.resize(out.read.exif.ifds_needed);
-            retried = true;
-        }
-        if (out.read.payload.status == PayloadStatus::OutputTruncated
-            && out.read.payload.needed > payload.size()) {
-            if (out.read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
-                out.file_status = LibRawOrientationFileStatus::DecodeFailed;
-                out.orientation.status = LibRawOrientationStatus::Unsupported;
-                return out;
-            }
-            payload.resize(static_cast<size_t>(out.read.payload.needed));
-            retried = true;
-        }
-        if (!retried) {
-            break;
-        }
-    }
+    out.read = simple_meta_read_growing(mapped.bytes(), store, blocks, ifds,
+                                        payload, payload_parts, options.decode);
 
     if (has_read_failure(out.read)) {
         out.file_status        = LibRawOrientationFileStatus::DecodeFailed;

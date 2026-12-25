@@ -5,6 +5,7 @@
 #include <openmeta/gps_edit.h>
 #include <openmeta/host_adoption.h>
 #include <openmeta/icc_serialize.h>
+#include <openmeta/mapped_file.h>
 #include <openmeta/meta_key.h>
 #include <openmeta/meta_value.h>
 #include <openmeta/metadata_authoring.h>
@@ -25,6 +26,43 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+static bool
+bounded_reader_contract_matches()
+{
+    openmeta::MappedFile file;
+    uint64_t observed = 1U;
+    if (file.open_with_size(nullptr, 128U, observed)
+            != openmeta::MappedFileStatus::OpenFailed
+        || observed != 0U) {
+        return false;
+    }
+
+    // A one-entry TIFF exercises automatic block and directory sizing.
+    constexpr std::array<uint8_t, 26> tiff {
+        0x49U, 0x49U, 42U, 0U, 8U, 0U, 0U, 0U, 1U, 0U,
+        0x0FU, 1U, 2U, 0U, 4U, 0U, 0U, 0U, 'O', 'M',
+    };
+    openmeta::MetaStore store;
+    std::vector<openmeta::ContainerBlockRef> blocks;
+    std::vector<openmeta::ExifIfdRef> ifds;
+    std::vector<std::byte> payload(128U);
+    std::array<uint32_t, 8U> indices {};
+    openmeta::SimpleMetaDecodeOptions options;
+    options.payload.limits.max_total_decode_work_bytes = 4096U;
+    if (!store.check_entry_capacity()) {
+        return false;
+    }
+    const auto result = openmeta::simple_meta_read_growing(
+        std::as_bytes(std::span(tiff)), store, blocks, ifds, payload, indices,
+        options);
+    return result.scan.status == openmeta::ScanStatus::Ok
+           && result.exif.status == openmeta::ExifDecodeStatus::Ok
+           && result.decode_passes >= 1U && result.decode_passes <= 4U
+           && result.decode_work_bytes > 0U && result.decode_work_bytes <= 4096U
+           && result.exif.entries_decoded == 1U && store.entries().size() == 1U;
+}
+
 
 static bool
 gps_position_contract_matches()
@@ -1162,6 +1200,7 @@ main()
                    || !capture_sync_contract_matches || !typed_contract_matches
                    || !location_creation_contract_matches
                    || !authoring_contract_matches
+                   || !bounded_reader_contract_matches()
                    || !gps_position_contract_matches()
                    || !descriptive_reconciliation_contract_matches()
                    || !primary_icc_removal_contract_matches()

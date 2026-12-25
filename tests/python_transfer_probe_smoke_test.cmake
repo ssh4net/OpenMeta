@@ -562,7 +562,7 @@ assert isinstance(pkg_u['chunks'][0]['bytes'], (bytes, bytearray)), pkg_u
 
 p_c2pa = Path(r'''${WORK_DIR}/sample_c2pa.jpg''')
 cbor = bytes([0xA1, 0x61, 0x61, 0x01])
-jumd = b'c2pa\\x00'
+jumd = bytes.fromhex('63626f7200110010800000aa00389b7103')+b'c2pa\\x00'
 box = lambda t, payload: (8 + len(payload)).to_bytes(4, 'big') + t + payload
 jumb = box(b'jumb', box(b'jumd', jumd) + box(b'cbor', cbor))
 seg = b'JP\\x00\\x00' + (1).to_bytes(4, 'big') + jumb

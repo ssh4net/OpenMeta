@@ -5,13 +5,7 @@
 #include <cstdint>
 #include <string>
 #if defined(_WIN32)
-#    ifndef WIN32_LEAN_AND_MEAN
-#        define WIN32_LEAN_AND_MEAN
-#    endif
-#    ifndef NOMINMAX
-#        define NOMINMAX
-#    endif
-#    include <windows.h>
+#    include "windows_path_internal.h"
 #else
 #    include <sys/stat.h>
 #endif
@@ -41,8 +35,11 @@ get_file_identity(const std::string& path, FileIdentity* out) noexcept
         return false;
     }
 #if defined(_WIN32)
+    const WindowsPath native(path.c_str());
+    if (!native.get())
+        return false;
     const DWORD flags = FILE_FLAG_BACKUP_SEMANTICS;
-    HANDLE handle     = CreateFileA(path.c_str(), 0,
+    HANDLE handle     = CreateFileW(native.get(), 0,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE
                                         | FILE_SHARE_DELETE,
                                     nullptr, OPEN_EXISTING, flags, nullptr);

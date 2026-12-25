@@ -94,6 +94,11 @@ struct JumbfDecodeLimits final {
     uint32_t max_cbor_text_bytes = 8U * 1024U * 1024U;
     /// Maximum CBOR byte-string value bytes.
     uint32_t max_cbor_bytes_bytes = 8U * 1024U * 1024U;
+    /// Maximum fully expanded CBOR key path. 0 uses the 16 KiB default.
+    uint32_t max_cbor_key_path_bytes = 16U * 1024U;
+    /// Maximum sum of emitted expanded CBOR key paths.
+    /// 0 uses the 16 MiB default.
+    uint64_t max_total_cbor_key_path_bytes = 16ULL * 1024ULL * 1024ULL;
 };
 
 /// Decoder options for \ref decode_jumbf_payload.
@@ -124,6 +129,10 @@ struct JumbfDecodeResult final {
     uint32_t entries_decoded                  = 0;
     C2paVerifyStatus verify_status            = C2paVerifyStatus::NotRequested;
     C2paVerifyBackend verify_backend_selected = C2paVerifyBackend::None;
+    /// Semantic work charged by this decode (bounded by max_semantic_work).
+    uint64_t semantic_work_used = 0;
+    /// Expanded CBOR key-path bytes emitted by this decode.
+    uint64_t cbor_key_path_bytes_used = 0;
 };
 
 /// Preflight structural estimate for a JUMBF/C2PA payload.

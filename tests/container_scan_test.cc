@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "jumbf_test_fixture.h"
 #include "openmeta/container_scan.h"
 #include "openmeta/simple_meta.h"
 
@@ -454,9 +455,8 @@ namespace {
     TEST(ContainerScan, TiffJumbfTag)
     {
         // Minimal JUMBF superbox: jumb -> jumd(label) + cbor(payload).
-        std::vector<std::byte> jumd_payload;
-        append_bytes(&jumd_payload, "c2pa");
-        jumd_payload.push_back(std::byte { 0x00 });
+        const auto jumd_payload = openmeta::jumbf_test::cbor_description(
+            "c2pa");
         std::vector<std::byte> jumd_box;
         append_bmff_box(&jumd_box, fourcc('j', 'u', 'm', 'd'), jumd_payload);
 
@@ -860,7 +860,47 @@ namespace {
                   ScanStatus::Malformed);
     }
 
-    TEST(ContainerScan, X3fSectionJpegMetadataUsesX3fFormat)
+    TEST(ContainerScan, X3fSectionLimitIsIndependentOfDescriptorSpace)
+    {
+        for (const uint32_t count : { 128U, 129U }) {
+            std::vector<std::byte> file;
+            append_bytes(&file, "FOVb");
+            append_u32le(&file, 0x00020003U);
+            file.resize(40U, std::byte { 0 });
+            for (uint32_t i = 0U; i < count; ++i) {
+                append_bytes(&file, "SECp");
+            }
+            const auto directory = static_cast<uint32_t>(file.size());
+            append_bytes(&file, "SECd");
+            append_u32le(&file, 0x00020000U);
+            append_u32le(&file, count);
+            for (uint32_t i = 0U; i < count; ++i) {
+                append_u32le(&file, 40U + 4U * i);
+                append_u32le(&file, 4U);
+                append_bytes(&file, "PROP");
+            }
+            append_u32le(&file, directory);
+            const auto expected = count == 128U ? ScanStatus::Ok
+                                                : ScanStatus::LimitExceeded;
+            EXPECT_EQ(measure_scan_auto(file).status, expected);
+            std::array<ContainerBlockRef, 4> blocks {};
+            EXPECT_EQ(scan_auto(file, blocks).status, expected);
+            JpegCallbackState callback { file };
+            const auto source
+                = make_callback_random_access_source(file.size(), &callback,
+                                                     jpeg_read_at);
+            std::array<std::byte, 64> window {};
+            ContainerRandomAccessScratch scratch;
+            scratch.read_window   = window;
+            const auto positional = scan_x3f_random_access(
+                make_random_access_source_range(source), blocks, scratch);
+            EXPECT_TRUE(positional.input.ok());
+            EXPECT_EQ(positional.scan.status, expected);
+        }
+    }
+
+
+    static void check_x3f_jpeg_section(uint32_t xmp_count)
     {
         std::vector<std::byte> jpeg;
         jpeg.push_back(std::byte { 0xff });
@@ -881,7 +921,9 @@ namespace {
         append_bytes(&xmp_payload, "http://ns.adobe.com/xap/1.0/");
         xmp_payload.push_back(std::byte { 0 });
         append_bytes(&xmp_payload, "<x:xmpmeta/>");
-        append_jpeg_segment(&jpeg, 0xffe1, xmp_payload);
+        for (uint32_t i = 0; i < xmp_count; ++i) {
+            append_jpeg_segment(&jpeg, 0xffe1, xmp_payload);
+        }
         jpeg.push_back(std::byte { 0xff });
         jpeg.push_back(std::byte { 0xd9 });
 
@@ -906,10 +948,31 @@ namespace {
         append_bytes(&x3f, "IMA2");
         append_u32le(&x3f, dir_off);
 
-        std::array<ContainerBlockRef, 8> blocks {};
+        std::array<ContainerBlockRef, 40> blocks {};
         const ScanResult res
             = scan_auto(std::span<const std::byte>(x3f.data(), x3f.size()),
                         blocks);
+        JpegCallbackState callback { x3f };
+        const auto source = make_callback_random_access_source(x3f.size(),
+                                                               &callback,
+                                                               jpeg_read_at);
+        std::array<std::byte, 64> window {};
+        ContainerRandomAccessScratch scratch;
+        scratch.read_window = window;
+        std::array<ContainerBlockRef, 40> other {};
+        const auto positional
+            = scan_x3f_random_access(make_random_access_source_range(source),
+                                     other, scratch);
+        ASSERT_TRUE(positional.input.ok());
+        ASSERT_EQ(positional.scan.status, res.status);
+        EXPECT_EQ(positional.scan.written, res.written);
+        if (xmp_count == 32U) {
+            // The outer array has room. Only the fixed per-section
+            // descriptor array (32 entries) is exhausted.
+            EXPECT_EQ(res.status, ScanStatus::LimitExceeded);
+            EXPECT_EQ(res.written, 32U);
+            return;
+        }
         ASSERT_EQ(res.status, ScanStatus::Ok);
         ASSERT_EQ(res.written, 2U);
         EXPECT_EQ(blocks[0].format, ContainerFormat::X3f);
@@ -917,6 +980,12 @@ namespace {
         EXPECT_EQ(blocks[1].format, ContainerFormat::X3f);
         EXPECT_EQ(blocks[1].kind, ContainerBlockKind::Xmp);
         EXPECT_GT(blocks[1].data_offset, static_cast<uint64_t>(section_off));
+    }
+
+    TEST(ContainerScan, X3fSectionJpegMetadataUsesX3fFormat)
+    {
+        check_x3f_jpeg_section(1U);
+        check_x3f_jpeg_section(32U);
     }
 
     TEST(ContainerScan, CrwRootBlockUsesCrwFormat)
@@ -1942,6 +2011,57 @@ namespace {
         append_fourcc(out, type);
         out->insert(out->end(), data.begin(), data.end());
         append_u32be(out, 0);  // crc ignored by scanner
+    }
+
+
+    TEST(ContainerScan, PngTextKeywordsUsePrintableLatin1InBothReaders)
+    {
+        constexpr std::string_view valid = "Caf\xe9 Photo";
+        constexpr std::string_view longest
+            = "0123456789012345678901234567890123456789"
+              "012345678901234567890123456789012345678";
+        static_assert(longest.size() == 79U);
+        constexpr std::string_view keywords[]
+            = { valid,
+                longest,
+                "",
+                " leading",
+                "double  space",
+                "trailing ",
+                "control\t",
+                "abc\x80",
+                "0123456789012345678901234567890123456789"
+                "0123456789012345678901234567890123456789" };
+        for (const std::string_view key : keywords) {
+            std::vector<std::byte> png;
+            append_bytes(&png, "\x89PNG\r\n\x1a\n");
+            std::vector<std::byte> data;
+            append_bytes(&data, key);
+            data.push_back(std::byte { 0 });
+            append_bytes(&data, "sample");
+            append_png_chunk(&png, fourcc('t', 'E', 'X', 't'), data);
+            append_png_chunk(&png, fourcc('I', 'E', 'N', 'D'), {});
+            const bool accepted = key == valid || key == longest;
+            const auto expected = accepted ? ScanStatus::Ok
+                                           : ScanStatus::Malformed;
+            std::array<ContainerBlockRef, 1> blocks {};
+            const ScanResult memory = scan_png(png, blocks);
+            EXPECT_EQ(memory.status, expected);
+            EXPECT_EQ(memory.written, accepted ? 1U : 0U);
+
+            JpegCallbackState callback { png };
+            const auto source
+                = make_callback_random_access_source(png.size(), &callback,
+                                                     jpeg_read_at);
+            std::array<std::byte, 32> window {};
+            ContainerRandomAccessScratch scratch;
+            scratch.read_window   = window;
+            const auto positional = scan_png_random_access(
+                make_random_access_source_range(source), blocks, scratch);
+            EXPECT_TRUE(positional.input.ok());
+            EXPECT_EQ(positional.scan.status, expected);
+            EXPECT_EQ(positional.scan.written, memory.written);
+        }
     }
 
 
@@ -3653,9 +3773,8 @@ namespace {
         std::vector<std::byte> iinf_box;
         append_bmff_box(&iinf_box, fourcc('i', 'i', 'n', 'f'), iinf_payload);
 
-        std::vector<std::byte> jumd_payload;
-        append_bytes(&jumd_payload, "c2pa");
-        jumd_payload.push_back(std::byte { 0x00 });
+        const auto jumd_payload = openmeta::jumbf_test::cbor_description(
+            "c2pa");
         std::vector<std::byte> jumd_box;
         append_bmff_box(&jumd_box, fourcc('j', 'u', 'm', 'd'), jumd_payload);
 

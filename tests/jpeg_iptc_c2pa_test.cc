@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "jumbf_test_fixture.h"
 #include "openmeta/meta_edit.h"
 #include "../src/openmeta/crt_file_compat.h"
 #include "test_environment.h"
@@ -97,10 +98,7 @@ make_app11_c2pa_payload()
     constexpr std::array<char, 4U> cbor_type = { 'c', 'b', 'o', 'r' };
     constexpr std::array<char, 4U> jumb_type = { 'j', 'u', 'm', 'b' };
 
-    std::vector<std::byte> jumd_payload = {
-        std::byte { 'c' }, std::byte { '2' }, std::byte { 'p' },
-        std::byte { 'a' }, std::byte { 0U },
-    };
+    const auto jumd_payload = openmeta::jumbf_test::cbor_description("c2pa");
     std::vector<std::byte> jumb_payload;
     append_box(&jumb_payload, jumd_type, jumd_payload);
     append_box(&jumb_payload, cbor_type, cbor_payload);

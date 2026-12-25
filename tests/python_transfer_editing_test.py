@@ -193,6 +193,11 @@ def test_transfer(directory):
     tiff = om.TransferTargetFormat.Tiff
     assert transfer(directory, empty, JPEG, jpeg, projection, "unchanged.jpg") == JPEG
     assert transfer(directory, empty, TIFF, tiff, projection, "unchanged.tif") == TIFF
+    unicode_name = "写真-č-📷.tif"
+    assert transfer(directory, empty, TIFF, tiff, projection, unicode_name) == TIFF
+    reopened = om.read(str(directory / unicode_name))
+    assert reopened.file_size == len(TIFF)
+    del reopened
     projection.emit_empty_xmp = True
     seeded = transfer(directory, empty, JPEG, jpeg, projection, "packet.jpg")
     assert len(seeded) > len(JPEG) and b"xmpmeta" in seeded

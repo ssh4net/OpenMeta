@@ -9,8 +9,7 @@
 #include <cstring>
 
 #if defined(_WIN32)
-#    define WIN32_LEAN_AND_MEAN
-#    include <windows.h>
+#    include "windows_path_internal.h"
 #else
 #    include <fcntl.h>
 #    include <sys/stat.h>
@@ -300,6 +299,7 @@ namespace quick_internal {
             return reader.fail(QuickInfoStatus::Unsupported);
         case ScanStatus::Malformed:
             return reader.fail(QuickInfoStatus::Malformed);
+        case ScanStatus::LimitExceeded:
         case ScanStatus::OutputTruncated:
             return reader.fail(QuickInfoStatus::LimitExceeded);
         }
@@ -584,8 +584,12 @@ read_image_quick_info(const char* path, const QuickInfoOptions& options,
     }
     result.status = QuickInfoStatus::IoError;
 #if defined(_WIN32)
-    HANDLE file = ::CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const detail::WindowsPath native(path);
+    if (!native.get())
+        return result;
+    HANDLE file = ::CreateFileW(native.get(), GENERIC_READ, FILE_SHARE_READ,
+                                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         return result;
     }

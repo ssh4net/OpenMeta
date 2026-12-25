@@ -54,6 +54,8 @@ enum class PreviewScanStatus : uint8_t {
 /// Limits for preview candidate discovery.
 struct PreviewScanLimits final {
     uint32_t max_ifds          = 256;
+    /// Separate per-scan ceilings for directory entries and attempted IFD
+    /// links (including duplicates). Each SubIFDs array has at most 32 links.
     uint32_t max_total_entries = 8192;
     uint64_t max_preview_bytes = 512ULL * 1024ULL * 1024ULL;
 };

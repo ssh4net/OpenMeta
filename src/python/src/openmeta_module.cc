@@ -32,8 +32,9 @@
 #include "openmeta/validate.h"
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
+#include "../../openmeta/atomic_file_internal.h"
 #include "array_bytes.h"
-#include "../../openmeta/crt_file_compat.h"
+#include "../../openmeta/xmp_sidecar_read_internal.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -118,6 +119,16 @@ namespace {
                                    "surrogateescape");
         if (!decoded) {
             throw nb::python_error();
+        }
+        return nb::steal<nb::str>(nb::handle(decoded));
+    }
+
+    static nb::str png_keyword_to_py(std::string_view s)
+    {
+        PyObject* decoded = PyUnicode_DecodeLatin1(
+            s.data(), static_cast<Py_ssize_t>(s.size()), nullptr);
+        if (!decoded) {
+            nb::raise_python_error();
         }
         return nb::steal<nb::str>(nb::handle(decoded));
     }
@@ -403,6 +414,7 @@ namespace {
         case ScanStatus::OutputTruncated: return "output_truncated";
         case ScanStatus::Unsupported: return "unsupported";
         case ScanStatus::Malformed: return "malformed";
+        case ScanStatus::LimitExceeded: return "limit_exceeded";
         }
         return "unknown";
     }
@@ -464,6 +476,18 @@ namespace {
     }
 
 
+    // Keep the Python tool writers on the same publication path as the
+    // native tools, including exclusive creation and overwrite checks.
+    static bool write_cli_output_bytes(const std::string& path,
+                                       const nb::bytes& data, bool overwrite)
+    {
+        const std::span<const std::byte> bytes(
+            reinterpret_cast<const std::byte*>(data.data()), data.size());
+        return detail::atomic_write_file_bytes(path, bytes, overwrite)
+               == detail::AtomicWriteStatus::Ok;
+    }
+
+
     static std::vector<std::byte> bytes_object_to_vector(nb::object obj)
     {
         std::vector<std::byte> out;
@@ -522,39 +546,17 @@ namespace {
         if (!path || !*path) {
             throw std::runtime_error("empty path");
         }
-        std::FILE* f = detail::open_binary_file(path, "rb");
-        if (!f) {
-            throw std::runtime_error("failed to open file");
-        }
-
-        std::vector<std::byte> bytes;
-        if (std::fseek(f, 0, SEEK_END) != 0) {
-            std::fclose(f);
-            throw std::runtime_error("failed to seek file");
-        }
-        const long size_long = std::ftell(f);
-        if (size_long < 0) {
-            std::fclose(f);
-            throw std::runtime_error("failed to stat file");
-        }
-        const uint64_t size = static_cast<uint64_t>(size_long);
-        if (max_file_bytes != 0U && size > max_file_bytes) {
-            std::fclose(f);
+        MappedFile file;
+        const MappedFileStatus status = file.open(path, max_file_bytes);
+        if (status == MappedFileStatus::TooLarge) {
             throw std::runtime_error("file too large");
         }
-        if (std::fseek(f, 0, SEEK_SET) != 0) {
-            std::fclose(f);
-            throw std::runtime_error("failed to rewind file");
+        if (status != MappedFileStatus::Ok) {
+            throw std::runtime_error("failed to open file");
         }
-
-        bytes.resize(static_cast<size_t>(size));
-        const size_t n = std::fread(bytes.data(), 1, bytes.size(), f);
-        std::fclose(f);
-
-        if (n != bytes.size()) {
-            throw std::runtime_error("failed to read file");
-        }
-        return bytes;
+        if (file.bytes().empty())
+            return {};
+        return { file.bytes().begin(), file.bytes().end() };
     }
 
 
@@ -6309,6 +6311,36 @@ struct PyDocument final {
     bool translation_utf8_charset_added     = false;
 };
 
+static uint64_t
+document_decode_work_bytes(const PyDocument& document) noexcept
+{
+    return document.result.decode_work_bytes;
+}
+
+static uint64_t
+document_decompressed_bytes(const PyDocument& document) noexcept
+{
+    return document.result.decompressed_bytes;
+}
+
+static uint32_t
+document_decode_passes(const PyDocument& document) noexcept
+{
+    return document.result.decode_passes;
+}
+
+static uint64_t
+document_jumbf_work(const PyDocument& document) noexcept
+{
+    return document.result.jumbf.semantic_work_used;
+}
+
+static uint64_t
+document_jumbf_path_bytes(const PyDocument& document) noexcept
+{
+    return document.result.jumbf.cbor_key_path_bytes_used;
+}
+
 template<class TranslationResult>
 static void
 record_translation_result(PyDocument& document, const char* family,
@@ -8987,29 +9019,10 @@ decode_document_bytes(PyDocument& doc, std::span<const std::byte> bytes,
     doc.payload.resize(1024U * 1024U);
     doc.payload_parts.resize(16384U);
 
-    for (;;) {
-        doc.store  = MetaStore();
-        doc.result = simple_meta_read(
-            doc.file_bytes, doc.store,
-            std::span<ContainerBlockRef>(doc.blocks.data(), doc.blocks.size()),
-            std::span<ExifIfdRef>(doc.ifds.data(), doc.ifds.size()),
-            std::span<std::byte>(doc.payload.data(), doc.payload.size()),
-            std::span<uint32_t>(doc.payload_parts.data(),
-                                doc.payload_parts.size()),
-            decode_options);
-
-        if (doc.result.scan.status == ScanStatus::OutputTruncated
-            && doc.result.scan.needed > doc.blocks.size()) {
-            doc.blocks.resize(doc.result.scan.needed);
-            continue;
-        }
-        if (doc.result.payload.status == PayloadStatus::OutputTruncated
-            && doc.result.payload.needed > doc.payload.size()) {
-            doc.payload.resize(static_cast<size_t>(doc.result.payload.needed));
-            continue;
-        }
-        break;
-    }
+    doc.store  = MetaStore();
+    doc.result = simple_meta_read_growing(doc.file_bytes, doc.store, doc.blocks,
+                                          doc.ifds, doc.payload,
+                                          doc.payload_parts, decode_options);
 
     doc.blocks.resize(doc.result.scan.written);
     const uint32_t ifds_written = doc.result.exif.ifds_written;
@@ -9124,86 +9137,28 @@ read_document(const std::string& path, bool include_pointer_tags,
     }
     decode_document_bytes(*doc, doc->file.bytes(), decode_options);
 
-    auto merge_xmp_status = [](XmpDecodeStatus* out,
-                               XmpDecodeStatus in) noexcept {
-        if (!out) {
-            return;
-        }
-        if (*out == XmpDecodeStatus::LimitExceeded) {
-            return;
-        }
-        if (in == XmpDecodeStatus::LimitExceeded) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Malformed) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Malformed) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::OutputTruncated) {
-            return;
-        }
-        if (in == XmpDecodeStatus::OutputTruncated) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Ok) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Ok) {
-            *out = in;
-            return;
-        }
-    };
-
-    if (include_xmp_sidecar) {
-        std::string sidecar_a;
-        std::string sidecar_b;
-        {
-            const std::string s(path);
-            sidecar_b = s + ".xmp";
-
-            const size_t sep = s.find_last_of("/\\");
-            const size_t dot = s.find_last_of('.');
-            if (dot != std::string::npos
-                && (sep == std::string::npos || dot > sep)) {
-                sidecar_a = s.substr(0, dot) + ".xmp";
-            } else {
-                sidecar_a = sidecar_b;
-            }
-            if (sidecar_a == sidecar_b) {
-                sidecar_b.clear();
-            }
-        }
-
-        auto try_read = [&](const std::string& p) -> bool {
-            if (p.empty()) {
-                return false;
-            }
-            std::FILE* f = detail::open_binary_file(p.c_str(), "rb");
-            if (!f) {
-                return false;
-            }
-            std::fclose(f);
-            return true;
-        };
-
-        const std::string* candidates[2] = { &sidecar_a, &sidecar_b };
-        for (int i = 0; i < 2; ++i) {
-            const std::string& sp = *candidates[i];
-            if (sp.empty() || !try_read(sp)) {
+    if (include_xmp_sidecar && !detail::read_limit_reached(doc->result)) {
+        const uint64_t cap
+            = detail::sidecar_byte_limit(decode_options.xmp.limits,
+                                         policy.max_file_bytes);
+        for (const std::string& sp : detail::xmp_sidecar_candidates(path)) {
+            if (sp.empty())
                 continue;
+            MappedFile sidecar;
+            const MappedFileStatus status = sidecar.open(sp.c_str(), cap);
+            if (status == MappedFileStatus::OpenFailed)
+                continue;
+            if (status == MappedFileStatus::TooLarge) {
+                throw std::runtime_error("sidecar file too large");
             }
-            const std::vector<std::byte> xmp_bytes
-                = read_file_bytes(sp.c_str(), policy.max_file_bytes);
-            const XmpDecodeResult one = decode_xmp_packet(xmp_bytes, doc->store,
-                                                          EntryFlags::None,
-                                                          decode_options.xmp);
-            merge_xmp_status(&doc->result.xmp.status, one.status);
-            doc->result.xmp.entries_decoded += one.entries_decoded;
+            if (status != MappedFileStatus::Ok) {
+                throw std::runtime_error("failed to read sidecar file");
+            }
+            const XmpDecodeResult one
+                = detail::decode_xmp_sidecar(sidecar.bytes(), doc->store,
+                                             decode_options, doc->result);
+            if (one.status == XmpDecodeStatus::LimitExceeded)
+                break;
         }
     }
 
@@ -9219,6 +9174,8 @@ NB_MODULE(_openmeta, m)
 
     m.doc()               = "OpenMeta metadata reading bindings (nanobind).";
     m.attr("__version__") = OPENMETA_VERSION_STRING;
+    m.def("_write_output_bytes", &write_cli_output_bytes, "path"_a, "data"_a,
+          "overwrite"_a);
     m.attr("INTEROP_EXPORT_CONTRACT_VERSION") = nb::int_(
         kInteropExportContractVersion);
     m.attr("FLAT_HOST_EXPORT_CONTRACT_VERSION") = nb::int_(
@@ -9250,7 +9207,8 @@ NB_MODULE(_openmeta, m)
         .value("Ok", ScanStatus::Ok)
         .value("OutputTruncated", ScanStatus::OutputTruncated)
         .value("Unsupported", ScanStatus::Unsupported)
-        .value("Malformed", ScanStatus::Malformed);
+        .value("Malformed", ScanStatus::Malformed)
+        .value("LimitExceeded", ScanStatus::LimitExceeded);
 
     nb::enum_<PayloadStatus>(m, "PayloadStatus")
         .value("Ok", PayloadStatus::Ok)
@@ -11742,7 +11700,16 @@ NB_MODULE(_openmeta, m)
     nb::class_<PayloadLimits>(m, "PayloadLimits")
         .def(nb::init<>())
         .def_rw("max_parts", &PayloadLimits::max_parts)
-        .def_rw("max_output_bytes", &PayloadLimits::max_output_bytes);
+        .def_rw("max_output_bytes", &PayloadLimits::max_output_bytes)
+        .def_rw("max_decompressed_bytes",
+                &PayloadLimits::max_decompressed_bytes)
+        .def_rw("max_decompression_ratio",
+                &PayloadLimits::max_decompression_ratio)
+        .def_rw("max_total_decompressed_bytes",
+                &PayloadLimits::max_total_decompressed_bytes)
+        .def_rw("max_total_decode_work_bytes",
+                &PayloadLimits::max_total_decode_work_bytes)
+        .def_rw("max_container_blocks", &PayloadLimits::max_container_blocks);
 
     nb::class_<ExifDecodeLimits>(m, "ExifDecodeLimits")
         .def(nb::init<>())
@@ -11764,7 +11731,9 @@ NB_MODULE(_openmeta, m)
         .def_rw("max_value_bytes", &XmpDecodeLimits::max_value_bytes)
         .def_rw("max_total_value_bytes",
                 &XmpDecodeLimits::max_total_value_bytes)
-        .def_rw("max_arena_bytes", &XmpDecodeLimits::max_arena_bytes);
+        .def_rw("max_arena_bytes", &XmpDecodeLimits::max_arena_bytes)
+        .def_rw("max_total_decode_work_bytes",
+                &XmpDecodeLimits::max_total_decode_work_bytes);
 
     nb::class_<ExrDecodeLimits>(m, "ExrDecodeLimits")
         .def(nb::init<>())
@@ -11776,7 +11745,9 @@ NB_MODULE(_openmeta, m)
         .def_rw("max_type_name_bytes", &ExrDecodeLimits::max_type_name_bytes)
         .def_rw("max_attribute_bytes", &ExrDecodeLimits::max_attribute_bytes)
         .def_rw("max_total_attribute_bytes",
-                &ExrDecodeLimits::max_total_attribute_bytes);
+                &ExrDecodeLimits::max_total_attribute_bytes)
+        .def_rw("max_total_entries", &ExrDecodeLimits::max_total_entries)
+        .def_rw("max_arena_bytes", &ExrDecodeLimits::max_arena_bytes);
 
     nb::class_<JumbfDecodeLimits>(m, "JumbfDecodeLimits")
         .def(nb::init<>())
@@ -11790,26 +11761,36 @@ NB_MODULE(_openmeta, m)
         .def_rw("max_cbor_key_bytes", &JumbfDecodeLimits::max_cbor_key_bytes)
         .def_rw("max_cbor_text_bytes", &JumbfDecodeLimits::max_cbor_text_bytes)
         .def_rw("max_cbor_bytes_bytes",
-                &JumbfDecodeLimits::max_cbor_bytes_bytes);
+                &JumbfDecodeLimits::max_cbor_bytes_bytes)
+        .def_rw("max_cbor_key_path_bytes",
+                &JumbfDecodeLimits::max_cbor_key_path_bytes)
+        .def_rw("max_total_cbor_key_path_bytes",
+                &JumbfDecodeLimits::max_total_cbor_key_path_bytes);
 
     nb::class_<IccDecodeLimits>(m, "IccDecodeLimits")
         .def(nb::init<>())
         .def_rw("max_tags", &IccDecodeLimits::max_tags)
         .def_rw("max_tag_bytes", &IccDecodeLimits::max_tag_bytes)
-        .def_rw("max_total_tag_bytes", &IccDecodeLimits::max_total_tag_bytes);
+        .def_rw("max_total_tag_bytes", &IccDecodeLimits::max_total_tag_bytes)
+        .def_rw("max_total_entries", &IccDecodeLimits::max_total_entries)
+        .def_rw("max_arena_bytes", &IccDecodeLimits::max_arena_bytes);
 
     nb::class_<IptcIimDecodeLimits>(m, "IptcIimDecodeLimits")
         .def(nb::init<>())
         .def_rw("max_datasets", &IptcIimDecodeLimits::max_datasets)
         .def_rw("max_dataset_bytes", &IptcIimDecodeLimits::max_dataset_bytes)
-        .def_rw("max_total_bytes", &IptcIimDecodeLimits::max_total_bytes);
+        .def_rw("max_total_bytes", &IptcIimDecodeLimits::max_total_bytes)
+        .def_rw("max_total_entries", &IptcIimDecodeLimits::max_total_entries)
+        .def_rw("max_arena_bytes", &IptcIimDecodeLimits::max_arena_bytes);
 
     nb::class_<PhotoshopIrbDecodeLimits>(m, "PhotoshopIrbDecodeLimits")
         .def(nb::init<>())
         .def_rw("max_resources", &PhotoshopIrbDecodeLimits::max_resources)
         .def_rw("max_total_bytes", &PhotoshopIrbDecodeLimits::max_total_bytes)
-        .def_rw("max_resource_len",
-                &PhotoshopIrbDecodeLimits::max_resource_len);
+        .def_rw("max_resource_len", &PhotoshopIrbDecodeLimits::max_resource_len)
+        .def_rw("max_total_entries",
+                &PhotoshopIrbDecodeLimits::max_total_entries)
+        .def_rw("max_arena_bytes", &PhotoshopIrbDecodeLimits::max_arena_bytes);
 
     nb::class_<PreviewScanLimits>(m, "PreviewScanLimits")
         .def(nb::init<>())
@@ -12013,6 +11994,12 @@ NB_MODULE(_openmeta, m)
                      [](const PyDocument& d) {
                          return static_cast<uint64_t>(d.file_bytes.size());
                      })
+        .def_prop_ro("decode_work_bytes", &document_decode_work_bytes)
+        .def_prop_ro("decompressed_bytes", &document_decompressed_bytes)
+        .def_prop_ro("decode_passes", &document_decode_passes)
+        .def_prop_ro("jumbf_semantic_work_used", &document_jumbf_work)
+        .def_prop_ro("jumbf_cbor_key_path_bytes_used",
+                     &document_jumbf_path_bytes)
         .def_prop_ro("scan_status",
                      [](const PyDocument& d) { return d.result.scan.status; })
         .def_prop_ro("scan_written",
@@ -12827,8 +12814,8 @@ NB_MODULE(_openmeta, m)
             = XmpExistingNamespacePolicy::KnownPortableOnly,
             "existing_standard_namespace_policy"_a
             = XmpExistingStandardNamespacePolicy::PreserveAll,
-            "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior,
-            "profile"_a         = XmpPortableProfile::Compatibility,
+            "conflict_policy"_a    = XmpConflictPolicy::CurrentBehavior,
+            "profile"_a            = XmpPortableProfile::Compatibility,
             "preferred_prefixes"_a = nb::none())
         .def(
             "dump_xmp_sidecar",
@@ -12865,8 +12852,8 @@ NB_MODULE(_openmeta, m)
             = XmpExistingNamespacePolicy::KnownPortableOnly,
             "existing_standard_namespace_policy"_a
             = XmpExistingStandardNamespacePolicy::PreserveAll,
-            "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior,
-            "profile"_a         = XmpPortableProfile::Compatibility,
+            "conflict_policy"_a    = XmpConflictPolicy::CurrentBehavior,
+            "profile"_a            = XmpPortableProfile::Compatibility,
             "preferred_prefixes"_a = nb::none())
         .def(
             "prepare_exr_attributes",
@@ -13001,7 +12988,7 @@ NB_MODULE(_openmeta, m)
                          const std::string ifd
                              = arena_string(e.doc->store.arena(),
                                             en.key.data.exif_tag.ifd);
-                         return nb::str(ifd.c_str(), ifd.size());
+                         return sv_to_py(ifd);
                      })
         .def_prop_ro("tag",
                      [](const PyEntry& e) -> nb::object {
@@ -13028,7 +13015,7 @@ NB_MODULE(_openmeta, m)
                          const std::string s
                              = arena_string(e.doc->store.arena(),
                                             en.key.data.exr_attribute.name);
-                         return nb::str(s.c_str(), s.size());
+                         return sv_to_py(s);
                      })
         .def_prop_ro("geotiff_key_id",
                      [](const PyEntry& e) -> nb::object {
@@ -13076,7 +13063,7 @@ NB_MODULE(_openmeta, m)
                          const std::string s = arena_string(
                              e.doc->store.arena(),
                              en.key.data.photoshop_irb_field.field);
-                         return nb::str(s.c_str(), s.size());
+                         return sv_to_py(s);
                      })
         .def_prop_ro("icc_header_offset",
                      [](const PyEntry& e) -> nb::object {
@@ -13103,7 +13090,7 @@ NB_MODULE(_openmeta, m)
                          const std::string s
                              = arena_string(e.doc->store.arena(),
                                             en.key.data.xmp_property.schema_ns);
-                         return nb::str(s.c_str(), s.size());
+                         return sv_to_py(s);
                      })
         .def_prop_ro("xmp_path",
                      [](const PyEntry& e) -> nb::object {
@@ -13114,7 +13101,7 @@ NB_MODULE(_openmeta, m)
                          const std::string s = arena_string(
                              e.doc->store.arena(),
                              en.key.data.xmp_property.property_path);
-                         return nb::str(s.c_str(), s.size());
+                         return sv_to_py(s);
                      })
         .def_prop_ro("png_text_keyword",
                      [](const PyEntry& e) -> nb::object {
@@ -13125,7 +13112,7 @@ NB_MODULE(_openmeta, m)
                          const std::string s
                              = arena_string(e.doc->store.arena(),
                                             en.key.data.png_text.keyword);
-                         return nb::str(s.c_str(), s.size());
+                         return png_keyword_to_py(s);
                      })
         .def_prop_ro("png_text_field",
                      [](const PyEntry& e) -> nb::object {
@@ -13136,7 +13123,7 @@ NB_MODULE(_openmeta, m)
                          const std::string s
                              = arena_string(e.doc->store.arena(),
                                             en.key.data.png_text.field);
-                         return nb::str(s.c_str(), s.size());
+                         return sv_to_py(s);
                      })
         .def_prop_ro(
             "name",
@@ -13149,7 +13136,7 @@ NB_MODULE(_openmeta, m)
                     if (n.empty()) {
                         return nb::none();
                     }
-                    return nb::str(n.data(), n.size());
+                    return sv_to_py(n);
                 }
                 if (en.key.kind == MetaKeyKind::Comment) {
                     return nb::str("comment");
@@ -13160,7 +13147,7 @@ NB_MODULE(_openmeta, m)
                     if (n.empty()) {
                         return nb::none();
                     }
-                    return nb::str(n.data(), n.size());
+                    return sv_to_py(n);
                 }
                 if (en.key.kind == MetaKeyKind::IccTag) {
                     const std::string_view n = icc_tag_name(
@@ -13168,43 +13155,43 @@ NB_MODULE(_openmeta, m)
                     if (n.empty()) {
                         return nb::none();
                     }
-                    return nb::str(n.data(), n.size());
+                    return sv_to_py(n);
                 }
                 if (en.key.kind == MetaKeyKind::ExrAttribute) {
                     const std::string s
                         = arena_string(e.doc->store.arena(),
                                        en.key.data.exr_attribute.name);
-                    return nb::str(s.c_str(), s.size());
+                    return sv_to_py(s);
                 }
                 if (en.key.kind == MetaKeyKind::PhotoshopIrbField) {
                     const std::string s
                         = arena_string(e.doc->store.arena(),
                                        en.key.data.photoshop_irb_field.field);
-                    return nb::str(s.c_str(), s.size());
+                    return sv_to_py(s);
                 }
                 if (en.key.kind == MetaKeyKind::BmffField) {
                     const std::string s
                         = arena_string(e.doc->store.arena(),
                                        en.key.data.bmff_field.field);
-                    return nb::str(s.c_str(), s.size());
+                    return sv_to_py(s);
                 }
                 if (en.key.kind == MetaKeyKind::JumbfField) {
                     const std::string s
                         = arena_string(e.doc->store.arena(),
                                        en.key.data.jumbf_field.field);
-                    return nb::str(s.c_str(), s.size());
+                    return sv_to_py(s);
                 }
                 if (en.key.kind == MetaKeyKind::JumbfCborKey) {
                     const std::string s
                         = arena_string(e.doc->store.arena(),
                                        en.key.data.jumbf_cbor_key.key);
-                    return nb::str(s.c_str(), s.size());
+                    return sv_to_py(s);
                 }
                 if (en.key.kind == MetaKeyKind::PngText) {
                     const std::string s
                         = arena_string(e.doc->store.arena(),
                                        en.key.data.png_text.keyword);
-                    return nb::str(s.c_str(), s.size());
+                    return png_keyword_to_py(s);
                 }
                 return nb::none();
             })
@@ -13249,7 +13236,7 @@ NB_MODULE(_openmeta, m)
                          const std::string s
                              = arena_string(e.doc->store.arena(),
                                             en.origin.wire_type_name);
-                         return nb::str(s.c_str(), s.size());
+                         return sv_to_py(s);
                      })
         .def_prop_ro("wire_count",
                      [](const PyEntry& e) {

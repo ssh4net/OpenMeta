@@ -86,7 +86,9 @@ struct GpsPositionEditResult final {
 
 /// Edit a JPEG, PNG or TIFF using its own GPSVersionID and byte order.
 /// Preserve unselected native fields, image data and other carriers.
-/// Removal is a logical metadata edit, not forensic erasure.
+/// Changed TIFF directories clear superseded values when their storage can
+/// be separated from live data. Aliases and opaque data can retain a copy.
+/// Use a separate sanitization step if disclosure requires complete erasure.
 /// On failure the output vector is unchanged. The input may alias the output.
 GpsPositionEditResult
 edit_gps_position(std::span<const std::byte> input, const GpsPositionEdit& edit,

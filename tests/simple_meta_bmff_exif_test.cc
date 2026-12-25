@@ -16,6 +16,16 @@
 #include <span>
 #include <vector>
 
+#if defined(OPENMETA_TEST_PTHREADS)
+#    include <pthread.h>
+#elif defined(_WIN32)
+#    if !defined(NOMINMAX)
+#        define NOMINMAX
+#    endif
+#    include <process.h>
+#    include <windows.h>
+#endif
+
 namespace openmeta {
 namespace {
 
@@ -616,7 +626,125 @@ namespace {
                                                            scratch, options);
     }
 
+    static std::vector<std::byte>
+    make_heif_exif_ranges(std::span<const std::byte> tiff, uint16_t extents,
+                          uint32_t meta_count, bool implicit_width = false)
+    {
+        const auto exif = make_bmff_exif_item_with_preamble(tiff);
+        std::vector<std::byte> file;
+        std::vector<std::byte> ftyp;
+        append_bytes(&ftyp, "heic");
+        append_u32be(&ftyp, 0U);
+        append_bytes(&ftyp, "mif1");
+        append_bmff_box(&file, fourcc('f', 't', 'y', 'p'), ftyp);
+        const uint32_t offset = static_cast<uint32_t>(file.size()) + 8U;
+        append_bmff_box(&file, fourcc('m', 'd', 'a', 't'), exif);
+
+        std::vector<std::byte> infe;
+        append_fullbox_header(&infe, 2U);
+        append_u16be(&infe, 1U);
+        append_u16be(&infe, 0U);
+        append_bytes(&infe, "Exif");
+        infe.push_back(std::byte { 0 });
+        std::vector<std::byte> iinf;
+        append_fullbox_header(&iinf, 0U);
+        append_u16be(&iinf, 1U);
+        append_bmff_box(&iinf, fourcc('i', 'n', 'f', 'e'), infe);
+        std::vector<std::byte> iloc;
+        append_fullbox_header(&iloc, 1U);
+        append_u16be(&iloc, implicit_width ? 0U : 0x4400U);
+        append_u16be(&iloc, 1U);
+        append_u16be(&iloc, 1U);
+        append_u16be(&iloc, implicit_width ? 1U : 0U);
+        append_u16be(&iloc, 0U);
+        append_u16be(&iloc, extents);
+        if (!implicit_width) {
+            const uint32_t length = static_cast<uint32_t>(exif.size());
+            const uint32_t first  = extents == 2U ? 20U : length;
+            append_u32be(&iloc, offset);
+            append_u32be(&iloc, first);
+            if (extents == 2U) {
+                append_u32be(&iloc, offset + first);
+                append_u32be(&iloc, length - first);
+            }
+        }
+
+        std::vector<std::byte> meta;
+        append_fullbox_header(&meta, 0U);
+        append_bmff_box(&meta, fourcc('i', 'i', 'n', 'f'), iinf);
+        append_bmff_box(&meta, fourcc('i', 'l', 'o', 'c'), iloc);
+        if (implicit_width)
+            append_bmff_box(&meta, fourcc('i', 'd', 'a', 't'), exif);
+        for (uint32_t i = 0U; i < meta_count; ++i) {
+            append_bmff_box(&file, fourcc('m', 'e', 't', 'a'), meta);
+        }
+        return file;
+    }
+
+#if defined(OPENMETA_TEST_PTHREADS) || defined(_WIN32)
+    struct SmallStackRead final {
+        std::span<const std::byte> file;
+        MetaStore store;
+        SimpleMetaResult result;
+    };
+
+
+#    if defined(OPENMETA_TEST_PTHREADS)
+    static void* read_on_small_stack(void* context)
+#    else
+    static unsigned __stdcall read_on_small_stack(void* context)
+#    endif
+    {
+        auto& read = *static_cast<SmallStackRead*>(context);
+        std::array<ContainerBlockRef, 4> blocks {};
+        std::array<ExifIfdRef, 4> ifds {};
+        std::array<std::byte, 128> payload {};
+        std::array<uint32_t, 8> indices {};
+        read.result = simple_meta_read(read.file, read.store, blocks, ifds,
+                                       payload, indices,
+                                       SimpleMetaDecodeOptions {});
+        return 0;
+    }
+#endif
+
 }  // namespace
+
+#if defined(OPENMETA_TEST_PTHREADS) || defined(_WIN32)
+TEST(SimpleMetaRead, ReadsHeifOn256KiBThread)
+{
+    const auto tiff = make_tiff_ifd0_imagewidth_u32(640U);
+    const auto file = make_heif_exif_ranges(tiff, 1U, 1U);
+    SmallStackRead read;
+    read.file                      = file;
+    constexpr unsigned stack_bytes = 256U * 1024U;
+#    if defined(OPENMETA_TEST_PTHREADS)
+    pthread_attr_t attr;
+    ASSERT_EQ(pthread_attr_init(&attr), 0);
+    const int configured = pthread_attr_setstacksize(&attr, stack_bytes);
+    pthread_t thread {};
+    const int started = configured == 0
+                            ? pthread_create(&thread, &attr,
+                                             read_on_small_stack, &read)
+                            : configured;
+    EXPECT_EQ(pthread_attr_destroy(&attr), 0);
+    ASSERT_EQ(started, 0);
+    ASSERT_EQ(pthread_join(thread, nullptr), 0);
+#    else
+    const uintptr_t started
+        = _beginthreadex(nullptr, stack_bytes, read_on_small_stack, &read,
+                         STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+    ASSERT_NE(started, 0U);
+    HANDLE thread      = reinterpret_cast<HANDLE>(started);
+    const DWORD waited = WaitForSingleObject(thread, INFINITE);
+    EXPECT_TRUE(CloseHandle(thread));
+    ASSERT_EQ(waited, WAIT_OBJECT_0);
+#    endif
+    EXPECT_EQ(read.result.scan.status, ScanStatus::Ok);
+    EXPECT_EQ(read.result.exif.ifds_written, 1U);
+    read.store.finalize();
+    EXPECT_EQ(read.store.find_all(exif_key("ifd0", 0x0100)).size(), 1U);
+}
+#endif
 
 TEST(SimpleMetaRead, Cr3CanonMetadataCarriersRemainBounded)
 {
@@ -1340,6 +1468,99 @@ TEST(SimpleMetaRead, RecoversStandaloneExifAfterMalformedJpegPrefix)
     ASSERT_EQ(entry.value.kind, MetaValueKind::Scalar);
     EXPECT_EQ(static_cast<uint32_t>(entry.value.data.u64), 320U);
 }
+
+TEST(SimpleMetaRead, CountsAllMetaBoxesAndDecodesOnePhysicalRange)
+{
+    const auto tiff = make_tiff_ifd0_imagewidth_u32(640U);
+    const auto file = make_heif_exif_ranges(tiff, 1U, 4U);
+    std::vector<ContainerBlockRef> blocks(1U);
+    const auto scan = scan_auto(file, blocks);
+    ASSERT_EQ(scan.status, ScanStatus::OutputTruncated);
+    EXPECT_EQ(scan.needed, 4U);
+    EXPECT_EQ(measure_scan_auto(file).needed, scan.needed);
+    std::vector<ExifIfdRef> ifds(4U);
+    std::vector<std::byte> payload(128U);
+    std::array<uint32_t, 8> indices {};
+    MetaStore store;
+    SimpleMetaDecodeOptions options;
+    options.payload.limits.max_container_blocks = 3U;
+    const auto limited = simple_meta_read_growing(file, store, blocks, ifds,
+                                                  payload, indices, options);
+    EXPECT_EQ(limited.scan.status, ScanStatus::LimitExceeded);
+    EXPECT_EQ(limited.decode_passes, 0U);
+    EXPECT_EQ(blocks.size(), 1U);
+    EXPECT_TRUE(store.entries().empty());
+    options.payload.limits.max_container_blocks = 4U;
+    const auto read = simple_meta_read_growing(file, store, blocks, ifds,
+                                               payload, indices, options);
+    ASSERT_EQ(read.scan.status, ScanStatus::Ok);
+    EXPECT_EQ(read.scan.written, 4U);
+    EXPECT_EQ(read.decode_passes, 1U);
+    EXPECT_EQ(read.exif.ifds_written, 1U);
+    store.finalize();
+    EXPECT_EQ(store.find_all(exif_key("ifd0", 0x0100)).size(), 1U);
+
+    const auto single = make_heif_exif_ranges(tiff, 1U, 1U, true);
+    EXPECT_EQ(scan_auto(single, blocks).status, ScanStatus::Ok);
+    EXPECT_EQ(blocks[0].data_size, tiff.size());
+    const auto invalid = make_heif_exif_ranges(tiff, 2U, 1U, true);
+    EXPECT_EQ(scan_auto(invalid, blocks).status, ScanStatus::Malformed);
+    EXPECT_EQ(measure_scan_auto(invalid).status, ScanStatus::Malformed);
+}
+
+
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+TEST(SimpleMetaRead, MultipartExifSearchesXmpBeforeReusingScratchForIcc)
+{
+    std::vector<std::byte> body;
+    append_bytes(&body, "http://ns.adobe.com/xap/1.0/");
+    body.push_back(std::byte { 0 });
+    append_bytes(&body,
+                 "<m:xmpmeta xmlns:m='adobe:ns:meta/'>"
+                 "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+                 "<r:Description xmlns:p='http://ns.adobe.com/xap/1.0/' "
+                 "p:Rating='4'/></r:RDF></m:xmpmeta>");
+    std::vector<std::byte> tiff;
+    append_bytes(&tiff, "II");
+    append_u16le(&tiff, 42U);
+    append_u32le(&tiff, 8U);
+    append_u16le(&tiff, 1U);
+    append_u16le(&tiff, 0x8773U);
+    append_u16le(&tiff, 7U);
+    append_u32le(&tiff, 132U);
+    append_u32le(&tiff, 26U + static_cast<uint32_t>(body.size()));
+    append_u32le(&tiff, 0U);
+    tiff.insert(tiff.end(), body.begin(), body.end());
+    std::vector<std::byte> icc(132U);
+    write_u32be(&icc, 0U, 132U);
+    write_u32be(&icc, 36U, fourcc('a', 'c', 's', 'p'));
+    tiff.insert(tiff.end(), icc.begin(), icc.end());
+
+    const auto file = make_heif_exif_ranges(tiff, 2U, 1U);
+    std::vector<ContainerBlockRef> blocks(1U);
+    std::vector<ExifIfdRef> ifds(8U);
+    std::vector<std::byte> payload(8U);
+    std::array<uint32_t, 4U> indices {};
+    SimpleMetaDecodeOptions options;
+    options.exif.decode_embedded_containers = true;
+    MetaStore store;
+    const auto read = simple_meta_read_growing(file, store, blocks, ifds,
+                                               payload, indices, options);
+    ASSERT_EQ(read.scan.status, ScanStatus::Ok);
+    ASSERT_EQ(read.scan.written, 2U);
+    EXPECT_EQ(read.decode_passes, 2U);
+    EXPECT_EQ(read.payload.status, PayloadStatus::Ok);
+    EXPECT_EQ(read.exif.status, ExifDecodeStatus::Ok);
+    EXPECT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(read.xmp.entries_decoded, 1U);
+    bool saw_icc = false;
+    for (const Entry& entry : store.entries()) {
+        saw_icc |= entry.key.kind == MetaKeyKind::IccHeaderField;
+    }
+    EXPECT_TRUE(saw_icc);
+}
+#endif
+
 
 TEST(SimpleMetaRead, BmffMetaExifItemFromIdatDecodes)
 {

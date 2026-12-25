@@ -376,11 +376,15 @@ namespace {
         uint32_t tipa_property_index        = 3U;
         uint8_t tipa_version                = 0U;
         uint32_t tipa_flags                 = 0U;
+        uint8_t ipma_version                = 0U;
+        uint32_t ipma_flags                 = 0U;
         uint32_t deti_extra_flags           = 0U;
         uint8_t external_directory_flags    = 1U;
         bool omit_external_template_nul     = false;
         bool include_tile_sizes             = true;
         bool sequential_order               = false;
+        bool split_offset_table_extents     = false;
+        bool nonzero_offset_table_start     = false;
         uint32_t declared_offset_table_size = 16U;
         uint32_t first_tile_offset          = 16U;
         uint32_t first_tile_size            = 4U;
@@ -402,16 +406,32 @@ namespace {
         uint32_t mdat_payload_size   = 0U;
         if (!options.external_tiles) {
             std::vector<std::byte> mdat_payload;
-            append_u32be(&mdat_payload, options.first_tile_offset);
-            if (options.include_tile_sizes) {
-                append_u32be(&mdat_payload, options.first_tile_size);
+            if (options.split_offset_table_extents) {
+                append_u32be(&mdat_payload, options.first_tile_offset);
+                if (options.include_tile_sizes) {
+                    append_u32be(&mdat_payload, options.first_tile_size);
+                }
+                append_u32be(&mdat_payload, 0x11111111U);
+                append_u32be(&mdat_payload, options.second_tile_offset);
+                if (options.include_tile_sizes) {
+                    append_u32be(&mdat_payload, options.second_tile_size);
+                }
+                append_u32be(&mdat_payload, 0x22222222U);
+            } else {
+                if (options.nonzero_offset_table_start) {
+                    append_u32be(&mdat_payload, 0xA1B2C3D4U);
+                }
+                append_u32be(&mdat_payload, options.first_tile_offset);
+                if (options.include_tile_sizes) {
+                    append_u32be(&mdat_payload, options.first_tile_size);
+                }
+                append_u32be(&mdat_payload, options.second_tile_offset);
+                if (options.include_tile_sizes) {
+                    append_u32be(&mdat_payload, options.second_tile_size);
+                }
+                append_u32be(&mdat_payload, 0x11111111U);
+                append_u32be(&mdat_payload, 0x22222222U);
             }
-            append_u32be(&mdat_payload, options.second_tile_offset);
-            if (options.include_tile_sizes) {
-                append_u32be(&mdat_payload, options.second_tile_size);
-            }
-            append_u32be(&mdat_payload, 0x11111111U);
-            append_u32be(&mdat_payload, 0x22222222U);
             mdat_payload_offset = static_cast<uint32_t>(file.size() + 8U);
             mdat_payload_size   = static_cast<uint32_t>(mdat_payload.size());
             append_bmff_box(&file, fourcc('m', 'd', 'a', 't'), mdat_payload);
@@ -481,12 +501,22 @@ namespace {
         append_bmff_box(&ipco_box, fourcc('i', 'p', 'c', 'o'), ipco_payload);
 
         std::vector<std::byte> ipma_payload;
-        append_fullbox_header(&ipma_payload, 0U);
+        append_fullbox_header(&ipma_payload, options.ipma_version,
+                              options.ipma_flags);
         append_u32be(&ipma_payload, 1U);
-        append_u16be(&ipma_payload, 1U);
+        if (options.ipma_version == 0U) {
+            append_u16be(&ipma_payload, 1U);
+        } else {
+            append_u32be(&ipma_payload, 1U);
+        }
         ipma_payload.push_back(std::byte { 2U });
-        ipma_payload.push_back(std::byte { 1U });
-        ipma_payload.push_back(std::byte { 0x82U });
+        if ((options.ipma_flags & 1U) == 0U) {
+            ipma_payload.push_back(std::byte { 1U });
+            ipma_payload.push_back(std::byte { 0x82U });
+        } else {
+            append_u16be(&ipma_payload, 1U);
+            append_u16be(&ipma_payload, 0x8002U);
+        }
         std::vector<std::byte> ipma_box;
         append_bmff_box(&ipma_box, fourcc('i', 'p', 'm', 'a'), ipma_payload);
 
@@ -524,7 +554,8 @@ namespace {
                 deti_payload.push_back(std::byte { 0U });
             }
         } else {
-            append_u32be(&deti_payload, 0U);
+            append_u32be(&deti_payload,
+                         options.nonzero_offset_table_start ? 4U : 0U);
             append_u32be(&deti_payload, options.declared_offset_table_size);
         }
         std::vector<std::byte> deti_box;
@@ -547,8 +578,20 @@ namespace {
         append_u16be(&iloc_payload, 1U);
         append_u16be(&iloc_payload, options.construction_method);
         append_u16be(&iloc_payload, options.data_reference_index);
-        append_u16be(&iloc_payload, options.external_tiles ? 0U : 1U);
-        if (!options.external_tiles) {
+        append_u16be(&iloc_payload,
+                     options.external_tiles
+                         ? 0U
+                         : (options.split_offset_table_extents ? 4U : 1U));
+        if (!options.external_tiles && options.split_offset_table_extents) {
+            append_u32be(&iloc_payload, mdat_payload_offset);
+            append_u32be(&iloc_payload, 8U);
+            append_u32be(&iloc_payload, mdat_payload_offset + 12U);
+            append_u32be(&iloc_payload, 8U);
+            append_u32be(&iloc_payload, mdat_payload_offset + 8U);
+            append_u32be(&iloc_payload, 4U);
+            append_u32be(&iloc_payload, mdat_payload_offset + 20U);
+            append_u32be(&iloc_payload, 4U);
+        } else if (!options.external_tiles) {
             append_u32be(&iloc_payload, mdat_payload_offset);
             append_u32be(&iloc_payload, mdat_payload_size);
         }
@@ -5578,6 +5621,76 @@ TEST(BmffDerivedFieldsDecode, ValidatesCompleteInternalTiledImageLayout)
               std::vector<uint64_t>({ 16U, 20U }));
     EXPECT_EQ(collect_u64_values(store, "tiled_image.offset.size"),
               std::vector<uint64_t>({ 4U, 4U }));
+}
+
+TEST(BmffDerivedFieldsDecode, ReadsOffsetTableAcrossDisjointItemExtents)
+{
+    CompleteTiledImageOptions options;
+    options.split_offset_table_extents = true;
+    const std::vector<std::byte> file = make_complete_tiled_image_file(options);
+    MetaStore store;
+    decode_bmff_test_file(file, &store);
+
+    EXPECT_EQ(collect_u8_values(store, "tiled_image.offset_table_valid"),
+              std::vector<uint8_t>({ 1U }));
+    EXPECT_EQ(collect_u64_values(store, "tiled_image.logical_item_data_size"),
+              std::vector<uint64_t>({ 24U }));
+    EXPECT_EQ(collect_u64_values(store, "tiled_image.offset.start"),
+              std::vector<uint64_t>({ 16U, 20U }));
+    EXPECT_EQ(collect_u64_values(store, "tiled_image.offset.size"),
+              std::vector<uint64_t>({ 4U, 4U }));
+}
+
+TEST(BmffDerivedFieldsDecode, SeeksToOffsetTableAfterUnequalPrefixBytes)
+{
+    CompleteTiledImageOptions options;
+    options.nonzero_offset_table_start = true;
+    options.first_tile_offset          = 20U;
+    options.second_tile_offset         = 24U;
+    const std::vector<std::byte> file = make_complete_tiled_image_file(options);
+    MetaStore store;
+    decode_bmff_test_file(file, &store);
+
+    EXPECT_EQ(collect_u8_values(store, "tiled_image.offset_table_valid"),
+              std::vector<uint8_t>({ 1U }));
+    EXPECT_EQ(collect_u64_values(store, "tiled_image.offset_table_start"),
+              std::vector<uint64_t>({ 4U }));
+    EXPECT_EQ(collect_u64_values(store, "tiled_image.logical_item_data_size"),
+              std::vector<uint64_t>({ 28U }));
+    EXPECT_EQ(collect_u64_values(store, "tiled_image.offset.start"),
+              std::vector<uint64_t>({ 20U, 24U }));
+}
+
+TEST(BmffDerivedFieldsDecode, IpmaVersionZeroAllowsWideAssociations)
+{
+    CompleteTiledImageOptions options;
+    options.ipma_flags                = 1U;
+    const std::vector<std::byte> file = make_complete_tiled_image_file(options);
+    MetaStore store;
+    decode_bmff_test_file(file, &store);
+
+    EXPECT_EQ(collect_u32_values(store, "ipma.property_index"),
+              std::vector<uint32_t>({ 1U, 2U }));
+    EXPECT_EQ(collect_u8_values(store, "ipma.essential"),
+              std::vector<uint8_t>({ 0U, 1U }));
+    EXPECT_EQ(collect_u8_values(store, "tiled_image.offset_table_valid"),
+              std::vector<uint8_t>({ 1U }));
+}
+
+TEST(BmffDerivedFieldsDecode, IpmaVersionOneAllowsShortAssociations)
+{
+    CompleteTiledImageOptions options;
+    options.ipma_version              = 1U;
+    const std::vector<std::byte> file = make_complete_tiled_image_file(options);
+    MetaStore store;
+    decode_bmff_test_file(file, &store);
+
+    EXPECT_EQ(collect_u32_values(store, "ipma.property_index"),
+              std::vector<uint32_t>({ 1U, 2U }));
+    EXPECT_EQ(collect_u8_values(store, "ipma.essential"),
+              std::vector<uint8_t>({ 0U, 1U }));
+    EXPECT_EQ(collect_u8_values(store, "tiled_image.offset_table_valid"),
+              std::vector<uint8_t>({ 1U }));
 }
 
 TEST(BmffDerivedFieldsDecode, ValidatesCompleteExternalTiledImageLayout)

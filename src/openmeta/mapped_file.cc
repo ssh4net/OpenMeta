@@ -7,8 +7,7 @@
 #include <limits>
 
 #if defined(_WIN32)
-#    define WIN32_LEAN_AND_MEAN
-#    include <windows.h>
+#    include "windows_path_internal.h"
 #else
 #    include <fcntl.h>
 #    include <sys/mman.h>
@@ -62,15 +61,28 @@ MappedFile::operator=(MappedFile&& other) noexcept
 MappedFileStatus
 MappedFile::open(const char* path, uint64_t max_file_bytes) noexcept
 {
-    close();
+    uint64_t observed_bytes = 0;
+    return open_with_size(path, max_file_bytes, observed_bytes);
+}
 
+
+MappedFileStatus
+MappedFile::open_with_size(const char* path, uint64_t max_file_bytes,
+                           uint64_t& observed_bytes) noexcept
+{
+    close();
+    observed_bytes = 0U;
     if (!path || !*path) {
         return MappedFileStatus::OpenFailed;
     }
 
 #if defined(_WIN32)
-    HANDLE h = ::CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
-                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    const detail::WindowsPath native(path);
+    if (!native.get())
+        return MappedFileStatus::OpenFailed;
+    HANDLE h = ::CreateFileW(native.get(), GENERIC_READ, FILE_SHARE_READ,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                             nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return MappedFileStatus::OpenFailed;
     }
@@ -86,6 +98,7 @@ MappedFile::open(const char* path, uint64_t max_file_bytes) noexcept
     }
 
     const uint64_t size_u64 = static_cast<uint64_t>(sz.QuadPart);
+    observed_bytes          = size_u64;
     if (max_file_bytes != 0U && size_u64 > max_file_bytes) {
         ::CloseHandle(h);
         return MappedFileStatus::TooLarge;
@@ -141,6 +154,7 @@ MappedFile::open(const char* path, uint64_t max_file_bytes) noexcept
     }
 
     const uint64_t size_u64 = static_cast<uint64_t>(st.st_size);
+    observed_bytes          = size_u64;
     if (max_file_bytes != 0U && size_u64 > max_file_bytes) {
         ::close(fd);
         return MappedFileStatus::TooLarge;

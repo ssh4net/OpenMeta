@@ -4,6 +4,7 @@
 
 #include "jpeg_xmp_read_internal.h"
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 
@@ -62,52 +63,66 @@ namespace {
     }
 
 
-    static uint32_t safe_u32(uint64_t v) noexcept
+    static uint32_t part_limit(const PayloadLimits& limits) noexcept
     {
-        return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<uint32_t>(v);
+        return limits.max_parts != 0U ? limits.max_parts
+                                      : PayloadLimits {}.max_parts;
     }
 
 
-    static void insertion_sort_by_part_index(
-        std::span<uint32_t> indices,
-        std::span<const ContainerBlockRef> blocks) noexcept
+    // Each successful swap puts one entry in its final slot. Reject a
+    // repeated sequence number before it can cause a cycle.
+    static PayloadStatus order_numbered_parts(
+        std::span<uint32_t> indices, std::span<const ContainerBlockRef> blocks,
+        const ContainerBlockRef& seed, const PayloadOptions& options) noexcept
     {
-        for (size_t i = 1; i < indices.size(); ++i) {
-            const uint32_t key = indices[i];
-            const uint32_t key_part
-                = blocks[key].part_index;  // stable, no bounds checks here.
-            size_t j = i;
-            while (j > 0) {
-                const uint32_t prev = indices[j - 1];
-                if (blocks[prev].part_index <= key_part) {
-                    break;
-                }
-                indices[j] = prev;
-                j -= 1;
-            }
-            indices[j] = key;
+        const uint32_t total = seed.part_count;
+        const bool icc       = seed.chunking == BlockChunking::JpegApp2SeqTotal;
+        if (total == 0U || (icc && total > 255U)) {
+            return PayloadStatus::Malformed;
         }
+        if (total > part_limit(options.limits)) {
+            return PayloadStatus::LimitExceeded;
+        }
+        if (indices.size() != total) {
+            return PayloadStatus::Malformed;
+        }
+        for (uint32_t i = 0U; i < total;) {
+            const ContainerBlockRef& part = blocks[indices[i]];
+            const uint32_t target         = part.part_index;
+            if (target >= total || (icc && part.part_count != total)) {
+                return PayloadStatus::Malformed;
+            }
+            if (target == i) {
+                ++i;
+            } else if (blocks[indices[target]].part_index == target) {
+                return PayloadStatus::Malformed;
+            } else {
+                std::swap(indices[i], indices[target]);
+            }
+        }
+        return PayloadStatus::Ok;
     }
 
 
-    static void insertion_sort_by_logical_offset(
-        std::span<uint32_t> indices,
-        std::span<const ContainerBlockRef> blocks) noexcept
-    {
-        for (size_t i = 1; i < indices.size(); ++i) {
-            const uint32_t key     = indices[i];
-            const uint64_t key_off = blocks[key].logical_offset;
-            size_t j               = i;
-            while (j > 0) {
-                const uint32_t prev = indices[j - 1];
-                if (blocks[prev].logical_offset <= key_off) {
-                    break;
-                }
-                indices[j] = prev;
-                j -= 1;
-            }
-            indices[j] = key;
+    struct LogicalOffsetOrder final {
+        std::span<const ContainerBlockRef> blocks;
+
+        bool operator()(uint32_t a, uint32_t b) const noexcept
+        {
+            const uint64_t left  = blocks[a].logical_offset;
+            const uint64_t right = blocks[b].logical_offset;
+            return left == right ? a < b : left < right;
         }
+    };
+
+
+    static void
+    sort_by_logical_offset(std::span<uint32_t> indices,
+                           std::span<const ContainerBlockRef> blocks) noexcept
+    {
+        std::sort(indices.begin(), indices.end(),
+                  LogicalOffsetOrder { blocks });
     }
 
 
@@ -179,7 +194,41 @@ namespace {
         return res;
     }
 
+#if (defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB) \
+    || (defined(OPENMETA_HAS_BROTLI) && OPENMETA_HAS_BROTLI)
+    static uint64_t decompression_cap(uint64_t compressed,
+                                      const PayloadLimits& limits) noexcept
+    {
+        const PayloadLimits defaults;
+        const uint64_t ratio = limits.max_decompression_ratio != 0U
+                                   ? limits.max_decompression_ratio
+                                   : defaults.max_decompression_ratio;
+        uint64_t cap         = limits.max_decompressed_bytes != 0U
+                                   ? limits.max_decompressed_bytes
+                                   : defaults.max_decompressed_bytes;
+        cap = std::min(cap, limits.max_total_decompressed_bytes != 0U
+                                ? limits.max_total_decompressed_bytes
+                                : defaults.max_total_decompressed_bytes);
+        cap = std::min(cap, limits.max_total_decode_work_bytes != 0U
+                                ? limits.max_total_decode_work_bytes
+                                : defaults.max_total_decode_work_bytes);
+        if (limits.max_output_bytes != 0U) {
+            cap = std::min(cap, limits.max_output_bytes);
+        }
+        if (compressed != 0U && compressed <= UINT64_MAX / ratio) {
+            cap = std::min(cap, compressed * ratio);
+        }
+        return cap;
+    }
+#endif
+
 #if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
+    static uint32_t safe_u32(uint64_t v) noexcept
+    {
+        return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFU : static_cast<uint32_t>(v);
+    }
+
+
     static PayloadResult inflate_zlib(std::span<const std::byte> in,
                                       std::span<std::byte> out,
                                       const PayloadOptions& options) noexcept
@@ -203,7 +252,7 @@ namespace {
         uint64_t written  = 0;
         uint64_t produced = 0;
 
-        const uint64_t max_out = options.limits.max_output_bytes;
+        const uint64_t max_out = decompression_cap(in.size(), options.limits);
 
         for (;;) {
             if (strm.avail_in == 0 && in_off < in.size()) {
@@ -314,7 +363,7 @@ namespace {
         uint64_t written  = 0;
         uint64_t produced = 0;
 
-        const uint64_t max_out = options.limits.max_output_bytes;
+        const uint64_t max_out = decompression_cap(in.size(), options.limits);
 
         for (;;) {
             uint8_t* next_out = nullptr;
@@ -460,10 +509,6 @@ namespace {
             return false;
         }
         if (b.chunking != BlockChunking::JpegApp2SeqTotal) {
-            return false;
-        }
-        if (seed.part_count != 0U && b.part_count != 0U
-            && b.part_count != seed.part_count) {
             return false;
         }
         return true;
@@ -775,14 +820,12 @@ extract_payload(std::span<const std::byte> file_bytes,
                 return res;
             }
         }
-        if (count >= static_cast<size_t>(options.limits.max_parts)) {
+        if (count >= static_cast<size_t>(part_limit(options.limits))) {
             res.status = PayloadStatus::LimitExceeded;
-            res.needed = static_cast<uint64_t>(count);
             return res;
         }
         if (count >= scratch_indices.size()) {
             res.status = PayloadStatus::LimitExceeded;
-            res.needed = static_cast<uint64_t>(count + 1U);
             return res;
         }
         if (i > static_cast<size_t>(0xFFFFFFFFU)) {
@@ -801,31 +844,16 @@ extract_payload(std::span<const std::byte> file_bytes,
     const std::span<uint32_t> parts = scratch_indices.first(count);
 
     if (seed.chunking == BlockChunking::JpegApp2SeqTotal) {
-        insertion_sort_by_part_index(parts, blocks);
-        const uint32_t expected_total = (seed.part_count != 0U)
-                                            ? seed.part_count
-                                            : static_cast<uint32_t>(count);
-        if (expected_total == 0U || expected_total > options.limits.max_parts) {
-            res.status = PayloadStatus::LimitExceeded;
+        res.status = order_numbered_parts(parts, blocks, seed, options);
+        if (res.status != PayloadStatus::Ok) {
             return res;
-        }
-        if (static_cast<uint32_t>(count) != expected_total) {
-            res.status = PayloadStatus::Malformed;
-            return res;
-        }
-        for (uint32_t i = 0; i < static_cast<uint32_t>(count); ++i) {
-            const ContainerBlockRef& b = blocks[parts[i]];
-            if (b.part_index != i) {
-                res.status = PayloadStatus::Malformed;
-                return res;
-            }
         }
         return extract_concat_parts(file_bytes, blocks, parts, out_payload,
                                     options);
     }
 
     if (seed.chunking == BlockChunking::JpegXmpExtendedGuidOffset) {
-        insertion_sort_by_logical_offset(parts, blocks);
+        sort_by_logical_offset(parts, blocks);
 
         uint64_t logical_size = seed.logical_size;
         if (logical_size == 0U) {
@@ -846,7 +874,6 @@ extract_payload(std::span<const std::byte> file_bytes,
     }
 
     if (seed.part_count > 1U) {
-        insertion_sort_by_part_index(parts, blocks);
 
         bool any_offsets = false;
         for (uint32_t i = 0; i < static_cast<uint32_t>(count); ++i) {
@@ -856,7 +883,7 @@ extract_payload(std::span<const std::byte> file_bytes,
             }
         }
         if (any_offsets) {
-            insertion_sort_by_logical_offset(parts, blocks);
+            sort_by_logical_offset(parts, blocks);
             uint64_t logical_size = 0;
             uint64_t max_end      = 0;
             for (uint32_t i = 0; i < static_cast<uint32_t>(count); ++i) {
@@ -878,23 +905,9 @@ extract_payload(std::span<const std::byte> file_bytes,
                                         out_payload, options);
         }
 
-        const uint32_t expected_total = (seed.part_count != 0U)
-                                            ? seed.part_count
-                                            : static_cast<uint32_t>(count);
-        if (expected_total == 0U || expected_total > options.limits.max_parts) {
-            res.status = PayloadStatus::LimitExceeded;
+        res.status = order_numbered_parts(parts, blocks, seed, options);
+        if (res.status != PayloadStatus::Ok) {
             return res;
-        }
-        if (static_cast<uint32_t>(count) != expected_total) {
-            res.status = PayloadStatus::Malformed;
-            return res;
-        }
-        for (uint32_t i = 0; i < static_cast<uint32_t>(count); ++i) {
-            const ContainerBlockRef& b = blocks[parts[i]];
-            if (b.part_index != i) {
-                res.status = PayloadStatus::Malformed;
-                return res;
-            }
         }
         return extract_concat_parts(file_bytes, blocks, parts, out_payload,
                                     options);
@@ -1223,10 +1236,9 @@ namespace {
                     return res;
                 }
             }
-            if (count >= options.limits.max_parts
+            if (count >= part_limit(options.limits)
                 || count >= scratch_indices.size() || i > UINT32_MAX) {
                 res.status = PayloadStatus::LimitExceeded;
-                res.needed = count + 1U;
                 return res;
             }
             scratch_indices[count++] = static_cast<uint32_t>(i);
@@ -1238,30 +1250,16 @@ namespace {
         std::span<uint32_t> parts = scratch_indices.first(count);
 
         if (seed.chunking == BlockChunking::JpegApp2SeqTotal) {
-            insertion_sort_by_part_index(parts, blocks);
-            const uint32_t expected_total = seed.part_count != 0U
-                                                ? seed.part_count
-                                                : static_cast<uint32_t>(count);
-            if (expected_total == 0U
-                || expected_total > options.limits.max_parts
-                || count != expected_total) {
-                res.status = (expected_total > options.limits.max_parts)
-                                 ? PayloadStatus::LimitExceeded
-                                 : PayloadStatus::Malformed;
+            res.status = order_numbered_parts(parts, blocks, seed, options);
+            if (res.status != PayloadStatus::Ok) {
                 return res;
-            }
-            for (uint32_t i = 0U; i < count; ++i) {
-                if (blocks[parts[i]].part_index != i) {
-                    res.status = PayloadStatus::Malformed;
-                    return res;
-                }
             }
             return extract_random_parts(reader, blocks, parts, 0U, false,
                                         out_payload, options);
         }
 
         if (seed.chunking == BlockChunking::JpegXmpExtendedGuidOffset) {
-            insertion_sort_by_logical_offset(parts, blocks);
+            sort_by_logical_offset(parts, blocks);
             uint64_t logical_size = seed.logical_size;
             if (logical_size == 0U) {
                 for (uint32_t index : parts) {
@@ -1278,13 +1276,12 @@ namespace {
                                         true, out_payload, options);
         }
 
-        insertion_sort_by_part_index(parts, blocks);
         bool any_offsets = false;
         for (uint32_t index : parts) {
             any_offsets = any_offsets || blocks[index].logical_offset != 0U;
         }
         if (any_offsets) {
-            insertion_sort_by_logical_offset(parts, blocks);
+            sort_by_logical_offset(parts, blocks);
             uint64_t logical_size = 0U;
             for (uint32_t index : parts) {
                 const ContainerBlockRef& block = blocks[index];
@@ -1304,21 +1301,9 @@ namespace {
                                         true, out_payload, options);
         }
 
-        const uint32_t expected_total = seed.part_count != 0U
-                                            ? seed.part_count
-                                            : static_cast<uint32_t>(count);
-        if (expected_total == 0U || expected_total > options.limits.max_parts
-            || count != expected_total) {
-            res.status = (expected_total > options.limits.max_parts)
-                             ? PayloadStatus::LimitExceeded
-                             : PayloadStatus::Malformed;
+        res.status = order_numbered_parts(parts, blocks, seed, options);
+        if (res.status != PayloadStatus::Ok) {
             return res;
-        }
-        for (uint32_t i = 0U; i < count; ++i) {
-            if (blocks[parts[i]].part_index != i) {
-                res.status = PayloadStatus::Malformed;
-                return res;
-            }
         }
         return extract_random_parts(reader, blocks, parts, 0U, false,
                                     out_payload, options);

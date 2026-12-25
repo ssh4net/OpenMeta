@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
 
 namespace openmeta {
@@ -697,7 +699,7 @@ namespace {
     };
 
     struct TiledImageUrl final {
-        std::array<char, kMaxTiledImageUrlBytes> bytes {};
+        uint64_t input_offset = 0U;
         uint32_t stored_bytes = 0U;
         uint32_t total_bytes  = 0U;
         bool truncated        = false;
@@ -726,6 +728,12 @@ namespace {
         TiledImageUrl url_extension {};
         TiledImageUrl tile_request_template {};
     };
+
+    static constexpr uint32_t kMaxMetaStructuralSteps = 1U << 16U;
+    static constexpr uint32_t kMaxMetaExtentWork      = 1U << 14U;
+    static constexpr uint32_t kMaxItemResolveSteps    = 4096U;
+    static constexpr uint64_t kMaxItemDataReadBytes = (1U << 22U) + (1U << 16U);
+    static constexpr uint32_t kMaxResolvedItemSpans = 256U;
 
     struct U8Prop final {
         uint32_t index = 0;  // 1-based ipco index
@@ -927,6 +935,11 @@ namespace {
 
 
     struct PrimaryProps final {
+        mutable uint32_t structural_steps_remaining   = kMaxMetaStructuralSteps;
+        mutable uint32_t extent_work_remaining        = kMaxMetaExtentWork;
+        mutable uint32_t item_resolve_steps_remaining = kMaxItemResolveSteps;
+        mutable uint64_t item_data_read_bytes_remaining = kMaxItemDataReadBytes;
+
         bool have_item_id = false;
         uint32_t item_id  = 0;
 
@@ -1035,6 +1048,33 @@ namespace {
 
         std::array<AuxItemInfo, 256> aux_items {};
         uint32_t aux_item_count = 0;
+    };
+
+    struct BmffMetaWorkspace final {
+        PrimaryProps primary {};
+        std::array<uint32_t, 512> auxl_from_ids {};
+        std::array<uint32_t, 512> auxl_to_ids {};
+        std::array<uint32_t, 512> dimg_from_ids {};
+        std::array<uint32_t, 512> dimg_to_ids {};
+        std::array<uint32_t, 512> thmb_from_ids {};
+        std::array<uint32_t, 512> thmb_to_ids {};
+        std::array<uint32_t, 512> cdsc_from_ids {};
+        std::array<uint32_t, 512> cdsc_to_ids {};
+        std::array<uint32_t, 512> auxl_item_ids {};
+        std::array<uint32_t, 512> auxl_item_out_counts {};
+        std::array<uint32_t, 512> auxl_item_in_counts {};
+        std::array<uint32_t, 512> dimg_item_ids {};
+        std::array<uint32_t, 512> dimg_item_out_counts {};
+        std::array<uint32_t, 512> dimg_item_in_counts {};
+        std::array<uint32_t, 512> thmb_item_ids {};
+        std::array<uint32_t, 512> thmb_item_out_counts {};
+        std::array<uint32_t, 512> thmb_item_in_counts {};
+        std::array<uint32_t, 512> cdsc_item_ids {};
+        std::array<uint32_t, 512> cdsc_item_out_counts {};
+        std::array<uint32_t, 512> cdsc_item_in_counts {};
+        std::array<uint32_t, 512> iref_item_ids {};
+        std::array<uint32_t, 512> iref_item_out_edge_counts {};
+        std::array<uint32_t, 512> iref_item_in_edge_counts {};
     };
 
     static void push_primary_rel(std::span<uint32_t> out, uint32_t* io_count,
@@ -3121,6 +3161,11 @@ namespace {
     }
 
     struct ItemDataCursor final {
+        struct Span final {
+            uint64_t offset = 0U;
+            uint64_t length = 0U;
+        };
+
         std::span<const std::byte> bytes;
         const PrimaryProps* props                  = nullptr;
         uint32_t item_id                           = 0U;
@@ -3128,6 +3173,11 @@ namespace {
         uint64_t logical_offset                    = 0U;
         uint64_t logical_size                      = 0U;
         uint32_t reference_depth                   = 0U;
+        std::array<Span, kMaxResolvedItemSpans> spans {};
+        uint32_t span_count          = 0U;
+        uint32_t span_index          = 0U;
+        uint64_t span_offset         = 0U;
+        uint64_t span_logical_offset = 0U;
     };
 
     struct ItemResolveContext final {
@@ -3139,8 +3189,6 @@ namespace {
         std::array<uint32_t, 16> path {};
         uint32_t path_count = 0U;
     };
-
-    static constexpr uint32_t kMaxItemResolveSteps = 4096U;
 
     static bool item_data_reference_allowed(const ItemResolveContext& context,
                                             const ItemLocation& location,
@@ -3197,13 +3245,19 @@ namespace {
     static bool get_iloc_reference_item(const PrimaryProps& p,
                                         uint32_t from_item_id,
                                         uint64_t reference_index,
+                                        uint32_t* remaining_steps,
                                         uint32_t* out_item_id) noexcept
     {
-        if (!out_item_id || reference_index == 0U || p.iref_truncated) {
+        if (!remaining_steps || !out_item_id || reference_index == 0U
+            || p.iref_truncated) {
             return false;
         }
         uint64_t current = 0U;
         for (uint32_t i = 0U; i < p.iref_edge_count; ++i) {
+            if (*remaining_steps == 0U) {
+                return false;
+            }
+            *remaining_steps -= 1U;
             if (p.iref_edges[i].ref_type != fourcc('i', 'l', 'o', 'c')
                 || p.iref_edges[i].from_item_id != from_item_id) {
                 continue;
@@ -3259,7 +3313,8 @@ namespace {
                          : extent.index);
         uint32_t source_item_id = 0U;
         if (!get_iloc_reference_item(*context.props, location.item_id,
-                                     reference_index, &source_item_id)
+                                     reference_index, context.remaining_steps,
+                                     &source_item_id)
             || !item_data_size(context, source_item_id, out_source_size,
                                io_max_depth)) {
             return false;
@@ -3320,14 +3375,19 @@ namespace {
         return true;
     }
 
-    static bool read_item_data_byte_at(ItemResolveContext context,
+    static bool append_item_data_range(ItemResolveContext context,
                                        uint32_t item_id,
-                                       uint64_t logical_offset, uint8_t* out,
+                                       uint64_t logical_offset,
+                                       uint64_t logical_length,
+                                       ItemDataCursor* cursor,
                                        uint32_t* io_max_depth) noexcept
     {
-        if (!out || !context.props
+        if (!cursor || !context.props
             || !enter_item_resolve(&context, item_id, io_max_depth)) {
             return false;
+        }
+        if (logical_length == 0U) {
+            return true;
         }
         const ItemLocation* location = find_item_location(*context.props,
                                                           item_id);
@@ -3340,7 +3400,11 @@ namespace {
             return false;
         }
 
-        uint64_t remaining = logical_offset;
+        uint64_t requested_end = 0U;
+        if (!checked_add_u64(logical_offset, logical_length, &requested_end)) {
+            return false;
+        }
+        uint64_t extent_logical_start = 0U;
         for (uint32_t i = 0U; i < location->extent_record_count; ++i) {
             const ItemLocationExtent& extent = location->extents[i];
             uint64_t source_size             = 0U;
@@ -3365,35 +3429,71 @@ namespace {
             } else if (extent_length > source_size - source_offset) {
                 return false;
             }
-            if (remaining >= extent_length) {
-                remaining -= extent_length;
-                continue;
-            }
-            if (!checked_add_u64(source_offset, remaining, &source_offset)) {
+            uint64_t extent_logical_end = 0U;
+            if (!checked_add_u64(extent_logical_start, extent_length,
+                                 &extent_logical_end)) {
                 return false;
             }
-            if (location->construction_method == 0U) {
-                if (source_offset >= context.bytes.size()) {
+            const uint64_t overlap_start = std::max(logical_offset,
+                                                    extent_logical_start);
+            const uint64_t overlap_end   = std::min(requested_end,
+                                                    extent_logical_end);
+            if (overlap_start < overlap_end) {
+                const uint64_t within_extent = overlap_start
+                                               - extent_logical_start;
+                const uint64_t range_length = overlap_end - overlap_start;
+                if (!checked_add_u64(source_offset, within_extent,
+                                     &source_offset)) {
                     return false;
                 }
-                *out = u8(context.bytes[source_offset]);
-                return true;
-            }
-            if (location->construction_method == 1U) {
-                uint64_t absolute = 0U;
-                if (!checked_add_u64(context.props->idat_payload_offset,
-                                     source_offset, &absolute)
-                    || absolute >= context.props->idat_payload_end
-                    || absolute >= context.bytes.size()) {
-                    return false;
+                if (location->construction_method == 2U) {
+                    if (!append_item_data_range(context, source_item_id,
+                                                source_offset, range_length,
+                                                cursor, io_max_depth)) {
+                        return false;
+                    }
+                } else {
+                    uint64_t physical_offset = source_offset;
+                    if (location->construction_method == 1U
+                        && !checked_add_u64(context.props->idat_payload_offset,
+                                            source_offset, &physical_offset)) {
+                        return false;
+                    }
+                    if (physical_offset > context.bytes.size()
+                        || range_length
+                               > context.bytes.size() - physical_offset) {
+                        return false;
+                    }
+                    if (cursor->span_count > 0U) {
+                        ItemDataCursor::Span& previous
+                            = cursor->spans[cursor->span_count - 1U];
+                        uint64_t previous_end = 0U;
+                        if (checked_add_u64(previous.offset, previous.length,
+                                            &previous_end)
+                            && previous_end == physical_offset) {
+                            if (!checked_add_u64(previous.length, range_length,
+                                                 &previous.length)) {
+                                return false;
+                            }
+                        } else {
+                            if (cursor->span_count >= cursor->spans.size()) {
+                                return false;
+                            }
+                            cursor->spans[cursor->span_count++]
+                                = { physical_offset, range_length };
+                        }
+                    } else {
+                        cursor->spans[cursor->span_count++] = { physical_offset,
+                                                                range_length };
+                    }
                 }
-                *out = u8(context.bytes[absolute]);
-                return true;
             }
-            return read_item_data_byte_at(context, source_item_id,
-                                          source_offset, out, io_max_depth);
+            extent_logical_start = extent_logical_end;
+            if (extent_logical_start >= requested_end) {
+                break;
+            }
         }
-        return false;
+        return true;
     }
 
     static bool init_item_data_cursor_with_reference(
@@ -3406,10 +3506,9 @@ namespace {
         }
         *out = ItemDataCursor {};
         ItemResolveContext context;
-        uint32_t remaining_steps = kMaxItemResolveSteps;
         context.bytes            = bytes;
         context.props            = &p;
-        context.remaining_steps  = &remaining_steps;
+        context.remaining_steps  = &p.item_resolve_steps_remaining;
         context.root_item_id     = item_id;
         context.allowed_root_data_reference_index = allowed_data_reference_index;
         uint64_t logical_size    = 0U;
@@ -3423,6 +3522,24 @@ namespace {
         out->allowed_root_data_reference_index = allowed_data_reference_index;
         out->logical_size                      = logical_size;
         out->reference_depth                   = reference_depth;
+        if (!append_item_data_range(context, item_id, 0U, logical_size, out,
+                                    &out->reference_depth)
+            || (logical_size != 0U && out->span_count == 0U)) {
+            *out = ItemDataCursor {};
+            return false;
+        }
+        uint64_t resolved_bytes = 0U;
+        for (uint32_t i = 0U; i < out->span_count; ++i) {
+            if (!checked_add_u64(resolved_bytes, out->spans[i].length,
+                                 &resolved_bytes)) {
+                *out = ItemDataCursor {};
+                return false;
+            }
+        }
+        if (resolved_bytes != logical_size) {
+            *out = ItemDataCursor {};
+            return false;
+        }
         return true;
     }
 
@@ -3439,20 +3556,48 @@ namespace {
             || cursor->logical_offset >= cursor->logical_size) {
             return false;
         }
-        ItemResolveContext context;
-        uint32_t remaining_steps = kMaxItemResolveSteps;
-        context.bytes            = cursor->bytes;
-        context.props            = cursor->props;
-        context.remaining_steps  = &remaining_steps;
-        context.root_item_id     = cursor->item_id;
-        context.allowed_root_data_reference_index
-            = cursor->allowed_root_data_reference_index;
-        if (!read_item_data_byte_at(context, cursor->item_id,
-                                    cursor->logical_offset, out,
-                                    &cursor->reference_depth)) {
+        if (cursor->props->item_data_read_bytes_remaining == 0U) {
             return false;
         }
+        uint32_t span_index  = cursor->span_index;
+        uint64_t span_offset = cursor->span_offset;
+        if (cursor->logical_offset != cursor->span_logical_offset) {
+            span_index                = 0U;
+            span_offset               = 0U;
+            uint64_t logical_position = 0U;
+            while (span_index < cursor->span_count) {
+                const uint64_t span_length = cursor->spans[span_index].length;
+                if (cursor->logical_offset < logical_position + span_length) {
+                    break;
+                }
+                logical_position += cursor->spans[span_index].length;
+                span_index += 1U;
+            }
+            if (span_index >= cursor->span_count
+                || cursor->logical_offset < logical_position) {
+                return false;
+            }
+            span_offset = cursor->logical_offset - logical_position;
+            if (span_offset >= cursor->spans[span_index].length) {
+                return false;
+            }
+        }
+        if (span_index >= cursor->span_count
+            || span_offset >= cursor->spans[span_index].length) {
+            return false;
+        }
+        *out = u8(
+            cursor->bytes[cursor->spans[span_index].offset + span_offset]);
+        cursor->props->item_data_read_bytes_remaining -= 1U;
+        span_offset += 1U;
+        if (span_offset >= cursor->spans[span_index].length) {
+            span_index += 1U;
+            span_offset = 0U;
+        }
+        cursor->span_index  = span_index;
+        cursor->span_offset = span_offset;
         cursor->logical_offset += 1U;
+        cursor->span_logical_offset = cursor->logical_offset;
         return true;
     }
 
@@ -5465,6 +5610,11 @@ namespace {
         }
 
         const uint8_t version = u8(bytes[payload_off + 0]);
+        const uint32_t flags
+            = (static_cast<uint32_t>(u8(bytes[payload_off + 1U])) << 16U)
+              | (static_cast<uint32_t>(u8(bytes[payload_off + 2U])) << 8U)
+              | static_cast<uint32_t>(u8(bytes[payload_off + 3U]));
+        const bool wide_associations = (flags & 1U) != 0U;
 
         uint32_t entry_count = 0;
         if (!read_u32be(bytes, payload_off + 4, &entry_count)) {
@@ -5479,6 +5629,14 @@ namespace {
         const uint32_t kMaxEntries  = 1U << 16;
         const uint32_t take_entries = (entry_count < kMaxEntries) ? entry_count
                                                                   : kMaxEntries;
+        if (take_entries > out->structural_steps_remaining) {
+            out->ipma_truncated = true;
+            return;
+        }
+        out->structural_steps_remaining -= take_entries;
+        if (take_entries < entry_count) {
+            out->ipma_truncated = true;
+        }
         for (uint32_t i = 0; i < take_entries; ++i) {
             uint32_t item_id = 0;
             if (version < 1) {
@@ -5510,17 +5668,32 @@ namespace {
             const bool is_primary = (item_id == primary_item_id);
             const bool is_primary_aux
                 = (!is_primary && is_primary_auxl_item(*out, item_id));
+            if (assoc_count > out->structural_steps_remaining) {
+                out->ipma_truncated = true;
+                return;
+            }
+            out->structural_steps_remaining -= assoc_count;
 
             if (version < 1) {
                 for (uint32_t j = 0; j < assoc_count; ++j) {
-                    if (off + 1 > end) {
+                    const uint32_t association_bytes = wide_associations ? 2U
+                                                                         : 1U;
+                    if (off + association_bytes > end) {
                         return;
                     }
-                    const uint8_t v = u8(bytes[off]);
-                    off += 1;
+                    uint16_t v = 0U;
+                    if (wide_associations) {
+                        if (!read_u16be(bytes, off, &v)) {
+                            return;
+                        }
+                    } else {
+                        v = u8(bytes[off]);
+                    }
+                    off += association_bytes;
                     const uint8_t essential = static_cast<uint8_t>(
-                        (v & 0x80U) ? 1U : 0U);
-                    const uint32_t prop_index = static_cast<uint32_t>(v & 0x7F);
+                        (v & (wide_associations ? 0x8000U : 0x80U)) ? 1U : 0U);
+                    const uint32_t prop_index = static_cast<uint32_t>(
+                        v & (wide_associations ? 0x7FFFU : 0x7FU));
                     if (prop_index != 0U) {
                         uint32_t prop_type   = 0;
                         const bool have_type = bmff_property_type_for_index(
@@ -5609,18 +5782,24 @@ namespace {
                 }
             } else {
                 for (uint32_t j = 0; j < assoc_count; ++j) {
-                    if (off + 2 > end) {
+                    const uint32_t association_bytes = wide_associations ? 2U
+                                                                         : 1U;
+                    if (off + association_bytes > end) {
                         return;
                     }
                     uint16_t v = 0;
-                    if (!read_u16be(bytes, off, &v)) {
-                        return;
+                    if (wide_associations) {
+                        if (!read_u16be(bytes, off, &v)) {
+                            return;
+                        }
+                    } else {
+                        v = u8(bytes[off]);
                     }
-                    off += 2;
+                    off += association_bytes;
                     const uint8_t essential = static_cast<uint8_t>(
-                        (v & 0x8000U) ? 1U : 0U);
-                    const uint32_t prop_index = static_cast<uint32_t>(v
-                                                                      & 0x7FFF);
+                        (v & (wide_associations ? 0x8000U : 0x80U)) ? 1U : 0U);
+                    const uint32_t prop_index = static_cast<uint32_t>(
+                        v & (wide_associations ? 0x7FFFU : 0x7FU));
                     if (prop_index != 0U) {
                         uint32_t prop_type   = 0;
                         const bool have_type = bmff_property_type_for_index(
@@ -5905,6 +6084,10 @@ namespace {
         if (!init_item_data_cursor_with_reference(
                 bytes, p, state->item_id, state->location->data_reference_index,
                 &cursor)) {
+            if (p.item_data_read_bytes_remaining == 0U
+                || p.item_resolve_steps_remaining == 0U) {
+                state->offset_table_validation_truncated = true;
+            }
             return false;
         }
         state->logical_item_data_size = cursor.logical_size;
@@ -5928,6 +6111,7 @@ namespace {
                 || (data_ref.size_field_bytes != 0U
                     && !read_item_data_uint_n(&cursor, data_ref.size_field_bytes,
                                               &tile_size))) {
+                state->offset_table_validation_truncated = true;
                 return false;
             }
             const bool empty           = start_offset == UINT32_MAX;
@@ -6325,10 +6509,15 @@ namespace {
                     for (uint32_t j = 0U; j < 3U; ++j) {
                         emit_u32_field(store, block, (*io_order)++,
                                        byte_fields[j], urls[j]->total_bytes);
-                        if (!urls[j]->truncated) {
+                        if (!urls[j]->truncated
+                            && checked_range(urls[j]->input_offset,
+                                             urls[j]->stored_bytes,
+                                             bytes.size())) {
                             emit_utf8_field(
                                 store, block, (*io_order)++, text_fields[j],
-                                std::string_view(urls[j]->bytes.data(),
+                                std::string_view(reinterpret_cast<const char*>(
+                                                     bytes.data()
+                                                     + urls[j]->input_offset),
                                                  urls[j]->stored_bytes));
                         } else {
                             emit_u8_field(store, block, (*io_order)++,
@@ -6727,9 +6916,7 @@ namespace {
         out->total_bytes  = length;
         out->stored_bytes = std::min(length, kMaxTiledImageUrlBytes);
         out->truncated    = out->stored_bytes != length;
-        for (uint32_t i = 0U; i < out->stored_bytes; ++i) {
-            out->bytes[i] = static_cast<char>(u8(text[i]));
-        }
+        out->input_offset = start;
         *io_offset = p + 1U;
         return true;
     }
@@ -6975,9 +7162,11 @@ namespace {
 
         const uint32_t kMaxItems          = 1U << 18;
         const uint32_t kMaxExtentsPerItem = 1U << 14;
-        if (item_count > kMaxItems) {
+        if (item_count > kMaxItems
+            || item_count > out->structural_steps_remaining) {
             return false;
         }
+        out->structural_steps_remaining -= item_count;
 
         out->have_item_location_sizes       = true;
         out->item_location_version          = version;
@@ -7053,9 +7242,22 @@ namespace {
             }
             p += 2U;
             const uint32_t extent_count = static_cast<uint32_t>(extent_count16);
-            if (extent_count > kMaxExtentsPerItem) {
+            if (extent_count > kMaxExtentsPerItem
+                || extent_count > out->extent_work_remaining
+                || extent_count > out->structural_steps_remaining) {
                 return false;
             }
+            const uint32_t extent_record_width
+                = static_cast<uint32_t>(idx_size)
+                  + static_cast<uint32_t>(off_size)
+                  + static_cast<uint32_t>(len_size);
+            if ((extent_record_width == 0U && extent_count > 1U)
+                || (extent_record_width != 0U
+                    && extent_count > (payload_end - p) / extent_record_width)) {
+                return false;
+            }
+            out->extent_work_remaining -= extent_count;
+            out->structural_steps_remaining -= extent_count;
 
             if (out->item_location_total == UINT32_MAX) {
                 return false;
@@ -7375,7 +7577,12 @@ namespace {
     static void bmff_emit_meta(std::span<const std::byte> bytes,
                                const BmffBox& box, ScanCtx* ctx) noexcept
     {
-        PrimaryProps p {};
+        std::unique_ptr<BmffMetaWorkspace> workspace(new (std::nothrow)
+                                                         BmffMetaWorkspace {});
+        if (!workspace) {
+            return;
+        }
+        PrimaryProps& p = workspace->primary;
         if (bmff_decode_meta_primary(bytes, box, &p)) {
             if (p.item_info_count > 0) {
                 emit_u32_field(*ctx->store, ctx->block, (*ctx->order)++,
@@ -7643,26 +7850,46 @@ namespace {
                     uint32_t dimg_edge_count = 0;
                     uint32_t thmb_edge_count = 0;
                     uint32_t cdsc_edge_count = 0;
-                    std::array<uint32_t, 512> auxl_from_ids {};
-                    std::array<uint32_t, 512> auxl_to_ids {};
-                    std::array<uint32_t, 512> dimg_from_ids {};
-                    std::array<uint32_t, 512> dimg_to_ids {};
-                    std::array<uint32_t, 512> thmb_from_ids {};
-                    std::array<uint32_t, 512> thmb_to_ids {};
-                    std::array<uint32_t, 512> cdsc_from_ids {};
-                    std::array<uint32_t, 512> cdsc_to_ids {};
-                    std::array<uint32_t, 512> auxl_item_ids {};
-                    std::array<uint32_t, 512> auxl_item_out_counts {};
-                    std::array<uint32_t, 512> auxl_item_in_counts {};
-                    std::array<uint32_t, 512> dimg_item_ids {};
-                    std::array<uint32_t, 512> dimg_item_out_counts {};
-                    std::array<uint32_t, 512> dimg_item_in_counts {};
-                    std::array<uint32_t, 512> thmb_item_ids {};
-                    std::array<uint32_t, 512> thmb_item_out_counts {};
-                    std::array<uint32_t, 512> thmb_item_in_counts {};
-                    std::array<uint32_t, 512> cdsc_item_ids {};
-                    std::array<uint32_t, 512> cdsc_item_out_counts {};
-                    std::array<uint32_t, 512> cdsc_item_in_counts {};
+                    std::array<uint32_t, 512>& auxl_from_ids
+                        = workspace->auxl_from_ids;
+                    std::array<uint32_t, 512>& auxl_to_ids
+                        = workspace->auxl_to_ids;
+                    std::array<uint32_t, 512>& dimg_from_ids
+                        = workspace->dimg_from_ids;
+                    std::array<uint32_t, 512>& dimg_to_ids
+                        = workspace->dimg_to_ids;
+                    std::array<uint32_t, 512>& thmb_from_ids
+                        = workspace->thmb_from_ids;
+                    std::array<uint32_t, 512>& thmb_to_ids
+                        = workspace->thmb_to_ids;
+                    std::array<uint32_t, 512>& cdsc_from_ids
+                        = workspace->cdsc_from_ids;
+                    std::array<uint32_t, 512>& cdsc_to_ids
+                        = workspace->cdsc_to_ids;
+                    std::array<uint32_t, 512>& auxl_item_ids
+                        = workspace->auxl_item_ids;
+                    std::array<uint32_t, 512>& auxl_item_out_counts
+                        = workspace->auxl_item_out_counts;
+                    std::array<uint32_t, 512>& auxl_item_in_counts
+                        = workspace->auxl_item_in_counts;
+                    std::array<uint32_t, 512>& dimg_item_ids
+                        = workspace->dimg_item_ids;
+                    std::array<uint32_t, 512>& dimg_item_out_counts
+                        = workspace->dimg_item_out_counts;
+                    std::array<uint32_t, 512>& dimg_item_in_counts
+                        = workspace->dimg_item_in_counts;
+                    std::array<uint32_t, 512>& thmb_item_ids
+                        = workspace->thmb_item_ids;
+                    std::array<uint32_t, 512>& thmb_item_out_counts
+                        = workspace->thmb_item_out_counts;
+                    std::array<uint32_t, 512>& thmb_item_in_counts
+                        = workspace->thmb_item_in_counts;
+                    std::array<uint32_t, 512>& cdsc_item_ids
+                        = workspace->cdsc_item_ids;
+                    std::array<uint32_t, 512>& cdsc_item_out_counts
+                        = workspace->cdsc_item_out_counts;
+                    std::array<uint32_t, 512>& cdsc_item_in_counts
+                        = workspace->cdsc_item_in_counts;
                     uint32_t auxl_from_count = 0;
                     uint32_t auxl_to_count   = 0;
                     uint32_t dimg_from_count = 0;
@@ -7675,9 +7902,12 @@ namespace {
                     uint32_t dimg_item_count = 0;
                     uint32_t thmb_item_count = 0;
                     uint32_t cdsc_item_count = 0;
-                    std::array<uint32_t, 512> iref_item_ids {};
-                    std::array<uint32_t, 512> iref_item_out_edge_counts {};
-                    std::array<uint32_t, 512> iref_item_in_edge_counts {};
+                    std::array<uint32_t, 512>& iref_item_ids
+                        = workspace->iref_item_ids;
+                    std::array<uint32_t, 512>& iref_item_out_edge_counts
+                        = workspace->iref_item_out_edge_counts;
+                    std::array<uint32_t, 512>& iref_item_in_edge_counts
+                        = workspace->iref_item_in_edge_counts;
                     uint32_t iref_item_count = 0;
                     std::array<uint32_t, 32> dynamic_iref_types {};
                     std::array<std::array<char, 5>, 32> dynamic_iref_tokens {};

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "jumbf_test_fixture.h"
 #include "openmeta/simple_meta.h"
 
 #include "openmeta/meta_key.h"
+#include "openmeta/metadata_transfer.h"
 
 #include <gtest/gtest.h>
 
@@ -105,9 +107,8 @@ namespace {
             std::byte { 0x01 },
         };
 
-        std::vector<std::byte> jumd_payload;
-        append_bytes(&jumd_payload, "c2pa");
-        jumd_payload.push_back(std::byte { 0x00 });
+        const auto jumd_payload = openmeta::jumbf_test::cbor_description(
+            "c2pa");
         std::vector<std::byte> jumd_box;
         append_bmff_box(&jumd_box, fourcc('j', 'u', 'm', 'd'), jumd_payload);
 
@@ -380,6 +381,93 @@ namespace {
         EXPECT_TRUE(store_has_jumbf_cbor_key(store, "box.0.1.cbor.a"));
     }
 
+
+    TEST(C2paContainers, SharesSemanticWorkBetweenJumbfBoxesAndReadAttempts)
+    {
+        std::vector<std::byte> jxl;
+        append_u32be(&jxl, 12U);
+        append_fourcc(&jxl, fourcc('J', 'X', 'L', ' '));
+        append_u32be(&jxl, 0x0D0A870AU);
+        const auto jumb = make_sample_jumbf_payload();
+        jxl.insert(jxl.end(), jumb.begin(), jumb.end());
+        std::vector<ContainerBlockRef> blocks(4U);
+        std::vector<ExifIfdRef> ifds(4U);
+        std::vector<std::byte> payload(4096U);
+        std::array<uint32_t, 8U> indices {};
+        SimpleMetaDecodeOptions options;
+        MetaStore one;
+        const auto read = simple_meta_read(jxl, one, blocks, ifds, payload,
+                                           indices, options);
+        ASSERT_EQ(read.jumbf.status, JumbfDecodeStatus::Ok);
+        const uint64_t used = read.jumbf.semantic_work_used;
+        ASSERT_GT(used, 0U);
+
+        jxl.insert(jxl.end(), jumb.begin(), jumb.end());
+        options.jumbf.limits.max_semantic_work = used;
+        MetaStore capped;
+        const auto two = simple_meta_read(jxl, capped, blocks, ifds, payload,
+                                          indices, options);
+        ASSERT_EQ(two.scan.written, 2U);
+        EXPECT_EQ(two.jumbf.status, JumbfDecodeStatus::LimitExceeded);
+        EXPECT_EQ(two.jumbf.semantic_work_used, used);
+        EXPECT_EQ(two.jumbf.entries_decoded, read.jumbf.entries_decoded);
+        options.jumbf.limits.max_semantic_work = used * 2U;
+        MetaStore exact;
+        const auto both = simple_meta_read(jxl, exact, blocks, ifds, payload,
+                                           indices, options);
+        EXPECT_EQ(both.jumbf.status, JumbfDecodeStatus::Ok);
+        EXPECT_EQ(both.jumbf.semantic_work_used, used * 2U);
+        const auto paths = read.jumbf.cbor_key_path_bytes_used;
+        ASSERT_GT(paths, 0U);
+        EXPECT_EQ(both.jumbf.cbor_key_path_bytes_used, paths * 2U);
+        options.jumbf.limits.max_total_cbor_key_path_bytes = paths;
+        MetaStore path_capped;
+        const auto path_read = simple_meta_read(jxl, path_capped, blocks, ifds,
+                                                payload, indices, options);
+        EXPECT_EQ(path_read.jumbf.status, JumbfDecodeStatus::LimitExceeded);
+        EXPECT_EQ(path_read.jumbf.cbor_key_path_bytes_used, paths);
+        EXPECT_EQ(path_read.jumbf.entries_decoded, read.jumbf.entries_decoded);
+        options.jumbf.limits.max_total_cbor_key_path_bytes = 0U;
+
+        std::array<std::byte, 4096U> window {}, values {};
+        ReadTransferSourceSnapshotRandomAccessScratch scratch;
+        scratch.blocks          = blocks;
+        scratch.ifds            = ifds;
+        scratch.payload         = payload;
+        scratch.payload_indices = indices;
+        scratch.read_window     = window;
+        scratch.value           = values;
+        ReadTransferSourceSnapshotRandomAccessOptions positional;
+        positional.policy.jumbf_limits.max_semantic_work = used;
+        const auto source   = make_memory_random_access_source(jxl);
+        const auto range    = make_random_access_source_range(source, 0U,
+                                                              jxl.size());
+        const auto snapshot = read_transfer_source_snapshot_random_access(
+            range, ContainerFormat::Jxl, scratch, positional);
+        EXPECT_EQ(snapshot.status, TransferStatus::LimitExceeded);
+        EXPECT_EQ(snapshot.read.jumbf.status, JumbfDecodeStatus::LimitExceeded);
+        EXPECT_EQ(snapshot.read.jumbf.semantic_work_used, used);
+
+        // A later EXIF directory needs a larger scratch array. Replaying the
+        // first box must not reset the budget used by the first pass.
+        jxl.resize(12U + jumb.size());
+        std::vector<std::byte> exif;
+        append_u32be(&exif, 0U);
+        append_bytes(&exif, "MM");
+        append_u16be(&exif, 42U);
+        append_u32be(&exif, 8U);
+        append_u16be(&exif, 0U);
+        append_u32be(&exif, 0U);
+        append_bmff_box(&jxl, fourcc('E', 'x', 'i', 'f'), exif);
+        options.jumbf.limits.max_semantic_work = used;
+        ifds.clear();
+        MetaStore retried;
+        const auto retry = simple_meta_read_growing(jxl, retried, blocks, ifds,
+                                                    payload, indices, options);
+        EXPECT_EQ(retry.decode_passes, 2U);
+        EXPECT_EQ(retry.jumbf.status, JumbfDecodeStatus::LimitExceeded);
+        EXPECT_EQ(retry.jumbf.semantic_work_used, used);
+    }
 
     TEST(C2paContainers, PngCaBxJumbfIntegrated)
     {
@@ -676,18 +764,39 @@ namespace {
     TEST(C2paContainers, JxlBrobDispatchesExif)
     {
         std::vector<std::byte> exif_payload;
-        append_u32be(&exif_payload, 4U);
+        append_u32be(&exif_payload, 0U);
         append_bytes(&exif_payload, "II");
         append_u16le(&exif_payload, 42U);
         append_u32le(&exif_payload, 8U);
-        append_u16le(&exif_payload, 1U);
+        append_u16le(&exif_payload, 2U);
         append_u16le(&exif_payload, 0x010FU);
         append_u16le(&exif_payload, 2U);
         append_u32le(&exif_payload, 6U);
-        append_u32le(&exif_payload, 26U);
+        append_u32le(&exif_payload, 38U);
+        // Embedded XMP occupies the same scratch prefix later reused for ICC.
+        std::vector<std::byte> embedded;
+        append_bytes(&embedded, "http://ns.adobe.com/xap/1.0/");
+        embedded.push_back(std::byte { 0U });
+        append_bytes(
+            &embedded,
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+            "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+            "<r:Description xmlns:p='http://ns.adobe.com/xap/1.0/' "
+            "p:Rating='4'/></r:RDF></x:xmpmeta>");
+        append_u16le(&exif_payload, 0x8773U);
+        append_u16le(&exif_payload, 7U);
+        append_u32le(&exif_payload, 132U);
+        append_u32le(&exif_payload,
+                     44U + static_cast<uint32_t>(embedded.size()));
         append_u32le(&exif_payload, 0U);
         append_bytes(&exif_payload, "Canon");
         exif_payload.push_back(std::byte { 0x00 });
+        exif_payload.insert(exif_payload.end(), embedded.begin(),
+                            embedded.end());
+        append_u32be(&exif_payload, 132U);
+        exif_payload.insert(exif_payload.end(), 32U, std::byte { 0 });
+        append_bytes(&exif_payload, "acsp");
+        exif_payload.insert(exif_payload.end(), 92U, std::byte { 0 });
 
         const std::vector<std::byte> brotli = brotli_compress(exif_payload);
         ASSERT_FALSE(brotli.empty());
@@ -708,6 +817,7 @@ namespace {
         std::array<std::byte, 65536> payload {};
         std::array<uint32_t, 128> payload_parts {};
         SimpleMetaDecodeOptions options;
+        options.exif.decode_embedded_containers = true;
 
         const SimpleMetaResult read = simple_meta_read(jxl, store, blocks, ifds,
                                                        payload, payload_parts,
@@ -715,6 +825,16 @@ namespace {
         EXPECT_EQ(read.scan.status, ScanStatus::Ok);
         EXPECT_EQ(read.exif.status, ExifDecodeStatus::Ok);
         EXPECT_GT(read.exif.entries_decoded, 0U);
+        EXPECT_EQ(read.decompressed_bytes, exif_payload.size());
+#    if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+        EXPECT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+        EXPECT_EQ(read.xmp.entries_decoded, 1U);
+#    endif
+        bool saw_icc = false;
+        for (const Entry& entry : store.entries()) {
+            saw_icc |= entry.key.kind == MetaKeyKind::IccHeaderField;
+        }
+        EXPECT_TRUE(saw_icc);
 
         store.finalize();
         EXPECT_TRUE(store_has_exif_text_value(store, "ifd0", 0x010FU, "Canon"));
@@ -778,6 +898,73 @@ namespace {
 #if defined(OPENMETA_HAS_BROTLI) && OPENMETA_HAS_BROTLI                    \
     && defined(OPENMETA_HAS_BROTLI_ENCODER) && OPENMETA_HAS_BROTLI_ENCODER \
     && defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+
+    TEST(C2paContainers, CompressedMetadataSharesLimitsAcrossBlocksAndRetries)
+    {
+        std::vector<std::byte> xml;
+        append_bytes(
+            &xml,
+            "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+            "<rdf:Description xmlns:p='http://ns.adobe.com/xap/1.0/'"
+            " p:CreatorTool='OpenMeta'/></rdf:RDF></x:xmpmeta>");
+        const auto compressed = brotli_compress(xml);
+        ASSERT_FALSE(compressed.empty());
+        ASSERT_LT(compressed.size(), xml.size());
+        std::vector<std::byte> brob;
+        append_bytes(&brob, "xml ");
+        brob.insert(brob.end(), compressed.begin(), compressed.end());
+        std::vector<std::byte> jxl;
+        append_u32be(&jxl, 12U);
+        append_bytes(&jxl, "JXL ");
+        append_u32be(&jxl, 0x0D0A870AU);
+        append_bmff_box(&jxl, fourcc('b', 'r', 'o', 'b'), brob);
+        const size_t single = jxl.size();
+        append_bmff_box(&jxl, fourcc('b', 'r', 'o', 'b'), brob);
+        std::vector<ContainerBlockRef> blocks(2U);
+        std::vector<ExifIfdRef> ifds(4U);
+        std::vector<std::byte> payload(xml.size());
+        std::array<uint32_t, 4U> scratch {};
+        SimpleMetaDecodeOptions options;
+        options.payload.limits.max_total_decompressed_bytes = 2U * xml.size();
+        MetaStore store;
+        const auto exact = simple_meta_read(jxl, store, blocks, ifds, payload,
+                                            scratch, options);
+        EXPECT_EQ(exact.payload.status, PayloadStatus::Ok);
+        EXPECT_EQ(exact.decompressed_bytes, 2U * xml.size());
+
+        --options.payload.limits.max_total_decompressed_bytes;
+        MetaStore limited;
+        const auto over = simple_meta_read(jxl, limited, blocks, ifds, payload,
+                                           scratch, options);
+        EXPECT_EQ(over.payload.status, PayloadStatus::LimitExceeded);
+        EXPECT_EQ(over.decompressed_bytes,
+                  options.payload.limits.max_total_decompressed_bytes);
+
+        jxl.resize(single);
+        payload.resize(1U);
+        MetaStore retried;
+        const auto retry = simple_meta_read_growing(jxl, retried, blocks, ifds,
+                                                    payload, scratch, options);
+        EXPECT_EQ(retry.payload.status, PayloadStatus::LimitExceeded);
+        EXPECT_EQ(retry.decode_passes, 2U);
+        options.payload.limits.max_decompression_ratio = 1U;
+        MetaStore capped;
+        const auto ratio = simple_meta_read(jxl, capped, blocks, ifds, payload,
+                                            scratch, options);
+        EXPECT_EQ(ratio.payload.status, PayloadStatus::LimitExceeded);
+        EXPECT_LE(ratio.payload.written, compressed.size());
+
+        // A non-metadata box remains available for passthrough without inflating it.
+        jxl[20] = std::byte { 'a' };
+        MetaStore ignored;
+        const auto other = simple_meta_read(jxl, ignored, blocks, ifds, payload,
+                                            scratch, options);
+        EXPECT_EQ(other.scan.written, 1U);
+        EXPECT_EQ(other.payload.status, PayloadStatus::Ok);
+        EXPECT_EQ(other.decompressed_bytes, 0U);
+    }
+
 
     TEST(C2paContainers, JxlBrobDispatchesXmp)
     {

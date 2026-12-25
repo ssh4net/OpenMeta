@@ -33,8 +33,21 @@ enum class PayloadStatus : uint8_t {
 
 /// Resource limits applied during payload extraction to bound hostile inputs.
 struct PayloadLimits final {
-    uint32_t max_parts        = 1U << 14;
+    /// Maximum parts in a reassembled payload. Zero selects the default.
+    uint32_t max_parts = 1U << 14;
+    /// Byte ceiling for one output. Zero removes this particular limit.
+    /// The decompression limits below still apply.
     uint64_t max_output_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    /// Zero selects the corresponding default for the following ceilings.
+    /// Decompression is subject to all three limits, including measurement.
+    uint64_t max_decompressed_bytes       = 16ULL * 1024ULL * 1024ULL;
+    uint32_t max_decompression_ratio      = 1024U;
+    uint64_t max_total_decompressed_bytes = 64ULL * 1024ULL * 1024ULL;
+    /// Aggregate work across blocks and scratch retries in a high-level read.
+    uint64_t max_total_decode_work_bytes = 256ULL * 1024ULL * 1024ULL;
+    /// Applies to read helpers. The scanner also enforces kMaxContainerBlocks.
+    uint32_t max_container_blocks = kMaxContainerBlocks;
 };
 
 /// Options for payload extraction.
@@ -47,6 +60,7 @@ struct PayloadOptions final {
 struct PayloadResult final {
     PayloadStatus status = PayloadStatus::Ok;
     uint64_t written     = 0;
+    /// Output bytes, or zero if the size is unknown. Never a count of parts.
     uint64_t needed      = 0;
 };
 

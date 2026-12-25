@@ -371,6 +371,26 @@ TEST(ValidateFile, ReportsLargeSparseFileSize)
     EXPECT_TRUE(has_issue(result, "file", "too_large"));
 }
 
+TEST(ValidateFile, EnforcesPacketLimitWhenOpeningSidecars)
+{
+    const std::string jpeg = make_temp_path(".jpg");
+    ASSERT_TRUE(write_bytes_file(jpeg, make_minimal_jpeg()));
+    const ScopedFile cleanup_jpeg(jpeg);
+    const std::string sidecar = jpeg + ".xmp";
+    ASSERT_TRUE(write_text_file(sidecar, "<xmpmeta/>"));
+    const ScopedFile cleanup_sidecar(sidecar);
+
+    ValidateOptions options;
+    options.include_xmp_sidecar               = true;
+    options.policy.xmp_limits.max_input_bytes = 9U;
+    const ValidateResult rejected = validate_file(jpeg.c_str(), options);
+    EXPECT_TRUE(rejected.failed);
+    EXPECT_TRUE(has_issue(rejected, "xmp_sidecar", "too_large"));
+    options.policy.xmp_limits.max_input_bytes = 10U;
+    const ValidateResult fit = validate_file(jpeg.c_str(), options);
+    EXPECT_FALSE(has_issue(fit, "xmp_sidecar", "too_large"));
+}
+
 TEST(ValidateFile, WarningsAsErrorsPromotesFailure)
 {
     const std::string jpeg_path = make_temp_path(".jpg");

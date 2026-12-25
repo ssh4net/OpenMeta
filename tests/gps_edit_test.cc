@@ -329,6 +329,67 @@ namespace {
     }
 #endif
 
+    TEST(GpsEdit, ClearsDisplacedCoordinatesButKeepsSharedValuesAndPixels)
+    {
+        using namespace container_test;
+        for (const bool shared : { false, true }) {
+            SCOPED_TRACE(shared);
+            Bytes tiff = bytes("II");
+            append_tiff_uint(&tiff, 2, 42, false);
+            append_tiff_uint(&tiff, 4, 8, false);
+            append_tiff_uint(&tiff, 2, 4, false);
+            append_tiff_scalar_entry(&tiff, {}, 0x0111, 4,
+                                     shared ? 128U : 176U);
+            append_tiff_scalar_entry(&tiff, {}, 0x0117, 4, 4U);
+            append_tiff_entry(&tiff, {}, 0x013B, 2, 8, {},
+                              shared ? 136U : 180U);
+            append_tiff_scalar_entry(&tiff, {}, 0x8825, 4, 62U);
+            append_tiff_uint(&tiff, 4, 0, false);
+            ASSERT_EQ(tiff.size(), 62U);
+            append_tiff_uint(&tiff, 2, 5, false);
+            append_tiff_entry(&tiff, {}, 0, 1, 4, bytes("\x02\x03"), 0);
+            append_tiff_entry(&tiff, {}, 1, 2, 2, bytes("N"), 0);
+            append_tiff_entry(&tiff, {}, 2, 5, 3, {}, 128U);
+            append_tiff_entry(&tiff, {}, 3, 2, 2, bytes("E"), 0);
+            append_tiff_entry(&tiff, {}, 4, 5, 3, {}, 152U);
+            append_tiff_uint(&tiff, 4, 0, false);
+            ASSERT_EQ(tiff.size(), 128U);
+            for (uint32_t value : { 38U, 42U, 5U, 9U, 7U, 27U }) {
+                append_tiff_uint(&tiff, 4, value, false);
+                append_tiff_uint(&tiff, 4, 1, false);
+            }
+            append_bytes(&tiff, bytes("dataExample"));
+            tiff.push_back(std::byte { 0 });
+            GpsPositionEdit edit;
+            edit.position = GpsEditAction::Remove;
+            Bytes output;
+            const auto result = edit_gps_position(tiff, edit, &output);
+            ASSERT_TRUE(result.ok()) << result.message;
+            // The version field goes away with the last position fields.
+            EXPECT_EQ(result.native_removed, 5U);
+            ASSERT_GE(output.size(), tiff.size());
+            EXPECT_EQ(output[84], std::byte { 0 });   // Old inline N
+            EXPECT_EQ(output[108], std::byte { 0 });  // Old inline E
+            for (size_t i = 128U; i < 176U; ++i) {
+                const bool retained = shared
+                                      && (i < 132U || (i >= 136U && i < 144U));
+                EXPECT_EQ(output[i], retained ? tiff[i] : std::byte { 0 }) << i;
+            }
+            EXPECT_EQ(text(tiff).substr(176U), text(output).substr(176U, 12U));
+        }
+    }
+
+    TEST(GpsEdit, RefusesOversizedDirectoryBeforePublishing)
+    {
+        using namespace container_test;
+        Bytes tiff = bytes("II");
+        append_tiff_uint(&tiff, 2, 42, false);
+        append_tiff_uint(&tiff, 4, 8, false);
+        append_tiff_uint(&tiff, 2, 4097U, false);
+        tiff.resize(10U + 4097U * 12U + 4U);
+        expect_failure(tiff, position(), GpsEditStatus::LimitExceeded);
+    }
+
     TEST(GpsEdit, RejectsAmbiguousOrUnsafeTargetsWithoutPublishing)
     {
         using namespace container_test;
