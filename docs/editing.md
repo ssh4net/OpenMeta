@@ -50,7 +50,7 @@ canonical portable-XMP entries in a finalized `MetaStore` without requiring a
 host to work with namespace paths or entry IDs.
 
 The API is experimental and versioned by
-`kMetadataEditingContractVersion == 1`.
+`kMetadataEditingContractVersion == 2`.
 
 ## Profile native lifecycle (0.8.12)
 
@@ -113,6 +113,13 @@ multiple active copies, single-value `Set` and `Remove` return
 `AmbiguousTarget`; use `RemoveAll` followed by `Add` when that repair is
 intended. Missing targets are errors rather than silent no-ops.
 
+GPS altitude and image direction edit a value and its reference in the
+same transaction. Set and single removal require an unambiguous complete
+pair from the same block. `RemoveAll` can clear duplicate or incomplete
+members before a fresh Add. Counts reflect the number of entries changed.
+For a paired latitude and longitude update of an existing file, use
+[the position editor](gps_editing.md).
+
 ## Provenance And Blocks
 
 `Set` changes only the value and dirty flag. `Remove` changes only entry flags.
@@ -167,9 +174,31 @@ mutated. The result can be queried, dumped as XMP, or converted into a transfer
 snapshot. Invalid requests raise `ValueError` with the C++ status and rejected
 operation index.
 
+### Exact keys from Python
+
+Use the same key in creation and editing. The returned document owns the
+result and leaves its source unchanged.
+
+```python
+import openmeta as om
+
+key = om.metadata_typed_xmp_key("urn:example:camera", "Tilt")
+entry = om.metadata_typed_entry
+value = om.metadata_typed_srational
+source = om.create_metadata_store([entry(key, value(-3, 2))])
+edited = source.edit_metadata_typed([om.metadata_typed_set(entry(key, value(1, 4)))])
+assert source[0].value() == (-3, 2)
+assert edited[0].value() == (1, 4)
+```
+
+Use `metadata_typed_add`, `metadata_typed_set`, `metadata_typed_remove` and
+`metadata_typed_remove_all`. Set and remove require a unique active key
+unless you supply a zero-based occurrence. See
+[generic authoring](generic_authoring.md) for the available value types.
+
 ## Current Scope
 
-The logical API edits the 24 fields listed in [creation.md](creation.md).
+The logical API edits the 32 fields listed in [creation.md](creation.md).
 The exact-key API below covers supported typed EXIF/IPTC/XMP/custom entries.
 Structural block editing, a full EXIF/IPTC/XMP synchronization engine and direct
 in-place file patching remain separate concerns. Supported edited creation dates can
@@ -180,7 +209,7 @@ persistence.
 
 ## Exact typed keys (0.5.6)
 
-`edit_metadata_typed(...)` adds an experimental v1 C++ contract for exact
+`edit_metadata_typed(...)` provides experimental contract 2 for exact
 EXIF/TIFF, IPTC-IIM and XMP keys, including private EXIF and custom XMP. It uses
 `MetadataAuthoringEntry` and the borrowed `MetaValueView` helpers from generic
 authoring. It copies all supplied keys and payloads. The logical-field API above
@@ -227,9 +256,9 @@ there are no library atomics or mutexes in this path.
 
 The combined capture fixture now edits typed XMP, translates sixteen API groups,
 serializes/restores a transfer snapshot, and checks native and portable values
-through JPEG, classic TIFF and BigTIFF add/replace workflows. Exact-key authoring
-and editing remain C++ APIs; Python retains logical editing and mirrors the
-capture translation calls.
+through JPEG, classic TIFF and BigTIFF add/replace workflows. Python supports exact EXIF and XMP keys, logical
+editing and the capture translation calls. Other key families remain available
+through C++.
 
 The 0.5.8 structured capture batch adds OECF, SpatialFrequencyResponse,
 CFAPattern and DeviceSettingDescription through

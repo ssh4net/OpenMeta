@@ -1,5 +1,22 @@
 # Quick Start
 
+## Read bytes or update a camera position from Python
+
+`openmeta.read_bytes(buffer, max_file_bytes=...)` checks the effective byte
+limit before it copies a contiguous buffer. The document owns the snapshot,
+including bytes used for later payload extraction. It cannot discover a
+sidecar. Use `read(path, include_xmp_sidecar=True)` to opt in to that search.
+
+A standalone XMP packet can have `scan_status == ScanStatus.Unsupported`
+because it has no image container. Check `xmp_status` and
+`xmp_entries_decoded` for the XML result. A bare RDF root may use another
+prefix when it binds the RDF namespace. XMP parsing requires Expat.
+
+For a camera position update, see [GPS editing](gps_editing.md). For exact
+EXIF or XMP entries, see [generic authoring](generic_authoring.md) and
+[typed editing](editing.md). The wheel contains the Python package,
+extension, generated stub and `py.typed`. Install the SDK separately for C++.
+
 This guide is for the normal OpenMeta use case: a C++ application that needs
 to read, query, prepare, and transfer image metadata.
 

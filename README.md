@@ -111,6 +111,8 @@ stable prepare-once typed codec handoff.
   search contract, quality gates, and benchmark
 - [docs/creation.md](docs/creation.md): bounded fresh metadata construction,
   field mapping, validation, and Python use
+- [Edit a camera position](docs/gps_editing.md) in JPEG, PNG or TIFF bytes
+  and files from C++ or Python. Choose how to handle embedded XMP.
 - [docs/editing.md](docs/editing.md): transactional logical add, set, remove,
   provenance, conflict, and Python behavior
 - [docs/shared_library.md](docs/shared_library.md): shared-library ABI,

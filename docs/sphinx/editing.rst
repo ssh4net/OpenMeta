@@ -48,7 +48,7 @@ portable-XMP entries in a finalized ``MetaStore`` without requiring namespace
 paths or entry IDs.
 
 The API is experimental and versioned by
-``kMetadataEditingContractVersion == 1``.
+``kMetadataEditingContractVersion == 2``.
 
 In 0.6.0, dirty native tombstones for IFD0 ImageDescription, Artist and Copyright
 can reach TIFF/BigTIFF edit writers through the prepared bundle's explicit
@@ -159,10 +159,15 @@ Python owns operation text and invokes the same C++ contract. The method
 returns a detached edited ``Document`` and does not mutate the source. Invalid
 requests raise ``ValueError`` with the C++ status and operation index.
 
+GPS altitude and direction each require a complete value/reference pair
+from one block for Set or single removal. Use RemoveAll to clear partial
+or duplicate properties. See :doc:`gps_editing` for selective paired
+latitude and longitude updates to encoded images.
+
 Current scope
 -------------
 
-This milestone covers the 24 logical fields documented by Creation. It does
+This contract covers the 32 logical fields documented by Creation. It does
 not yet provide high-level arbitrary wire/custom keys, non-default language
 selection, structural block editing, full cross-family synchronization, or
 direct in-place file patching. Supported edited creation dates can be projected
@@ -177,7 +182,10 @@ Exact typed keys (0.5.6)
 for EXIF/TIFF, IPTC-IIM and XMP, including private/custom entries. Inputs are
 copied; every supplied value and the complete final candidate are validated
 before publication. A failed batch leaves source and output unchanged, even
-when they alias. This experimental v1 API is C++ only.
+when they alias. Contract 2 also supports exact EXIF and XMP keys from Python.
+Call ``Document.edit_metadata_typed`` with ``metadata_typed_add``,
+``metadata_typed_set``, ``metadata_typed_remove`` or
+``metadata_typed_remove_all``. See :doc:`generic_authoring`.
 
 Add defaults to ``FailIfPresent``; explicit ``Append`` allows repeated keys,
 subject to final schema singleton checks. Set and Remove default to

@@ -57,6 +57,7 @@ and must not be used as an asset-authenticity or trust gate.
    structured_xmp_editing
    descriptive_reconciliation
    editing
+   gps_editing
    translation
    capture_sync_milestone
    exif_authoring_inventory

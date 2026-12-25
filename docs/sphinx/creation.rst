@@ -16,7 +16,7 @@ namespace paths. OpenMeta validates the complete request and returns a
 finalized ``MetaStore`` containing canonical portable-XMP entries.
 
 The API is experimental and versioned by
-``kMetadataCreationContractVersion == 1``.
+``kMetadataCreationContractVersion == 2``.
 
 C++ example
 -----------
@@ -134,14 +134,44 @@ Current mapping
      - Unsigned integer
      - ``exif:ISO``
      - Nonzero
+   * - ``GpsLatitude`` / ``GpsLongitude``
+     - Signed angle, exact DMS or coordinate text
+     - ``exif:GPSLatitude`` / ``exif:GPSLongitude``
+     - Supply the matching hemisphere for DMS
+   * - ``GpsAltitude``
+     - Signed metres or magnitude and reference
+     - ``exif:GPSAltitude`` and ``exif:GPSAltitudeRef``
+     - Metres relative to sea level
+   * - ``GpsTimestamp``
+     - Timestamp with time zone
+     - ``exif:GPSTimeStamp``
+     - Translates to UTC date and time
+   * - ``GpsImageDirection``
+     - Rational degrees and reference
+     - ``exif:GPSImgDirection`` and ``exif:GPSImgDirectionRef``
+     - True or magnetic north
+   * - ``GpsHorizontalError`` / ``GpsMapDatum``
+     - Rational metres / printable ASCII
+     - ``exif:GPSHPositioningError`` / ``exif:GPSMapDatum``
+     - Horizontal error also accepts exact text
+   * - ``FocalLengthIn35mmFilm``
+     - Unsigned integer
+     - ``exif:FocalLengthIn35mmFilm``
+     - Zero means unknown. Portable output retains the older Format alias.
+
+Altitude and direction each create two entries for one logical field. Use
+``make_metadata_creation_angle`` with signed decimal degrees or
+``make_metadata_creation_angle_dms`` for exact seconds with a finite
+decimal representation. Python omits the ``make_`` prefix. For a paired
+position update in an existing file, see :doc:`gps_editing`.
 
 Validation and threading
 ------------------------
 
 Text must be non-empty valid UTF-8 containing XML 1.0 character data. Hard
 limits are 1024 fields, 1 MiB of text per field, and 8 MiB of text per request.
-Request limits may lower but not raise those bounds. Date text is preserved but
-not parsed or normalized in this milestone.
+Request limits may lower but not raise those bounds. CreateDate and ModifyDate retain
+the input text. The navigation translator checks the GPS timestamp syntax.
 
 The function uses no global state. Concurrent calls are safe when each call
 uses a distinct output store.

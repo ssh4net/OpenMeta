@@ -266,7 +266,7 @@ Host-facing API map
        helpers
      - ``openmeta/metadata_creation.h``
      - Experimental
-     - Transactional v1 contract for bounded host-provided logical fields.
+     - Transactional v2 contract for bounded host-provided logical fields.
        Produces a finalized canonical portable-XMP ``MetaStore``, preserves
        additive creator/keyword order, rejects duplicate singletons, validates
        UTF-8/XML text and typed numeric constraints, and exposes the same C++
@@ -280,7 +280,7 @@ Host-facing API map
      - Transactional bounded construction of finalized EXIF/TIFF/DNG-style,
        XMP, IPTC-IIM and ICC header/tag entries. Unknown/private EXIF and custom XMP
        namespaces remain authorable; safe scalar/indexed custom XMP is
-       supported. C++ only in this milestone. See :doc:`generic_authoring`.
+       supported. Python supports exact EXIF and XMP keys. See :doc:`generic_authoring`.
    * - Detached store/schema validation: ``validate_entry(...)`` and
        ``validate_store(...)``
      - ``openmeta/validate.h``
@@ -314,11 +314,16 @@ Host-facing API map
      - Target-neutral opaque handles for typed EXIF/IPTC and emitted scalar XMP
        values. Preparation and worker creation may allocate; mixed batches,
        payload access and library replay do not. Failure changes no payload. See :doc:`canonical_patching`.
+   * - Primary camera position editing
+     - ``openmeta/gps_edit.h``
+     - Experimental v1
+     - C++ and Python update a JPEG, PNG or TIFF transactionally. See
+       :doc:`gps_editing`.
    * - Logical metadata editing: ``edit_metadata(...)`` and add/set/remove
        helpers
      - ``openmeta/metadata_editing.h``
      - Experimental
-     - Transactional v1 contract over finalized stores and the Creation
+     - Transactional v2 contract over finalized stores and the Creation
        logical field map. Set/remove preserve provenance through dirty values
        and tombstones; add handles deterministic repeated fields and explicit
        singleton conflicts. Python returns a detached edited ``Document``
@@ -432,33 +437,33 @@ Host-facing API map
    * - Primary GPS translation: ``translate_xmp_gps_metadata(...)``
      - ``openmeta/metadata_translation.h``
      - Experimental
-     - Transactional v1 latitude/longitude and altitude/reference writeback.
+     - Transactional v2 latitude/longitude and altitude/reference writeback.
        Exact rational precision, paired source/native reconciliation, GPS version
        handling, and resource limits are explicit. Python provides the same
        operation. See :doc:`translation`.
    * - GPS time/navigation translation: ``translate_xmp_gps_navigation_metadata(...)``
      - ``openmeta/metadata_translation.h``
      - Experimental
-     - Transactional v1 UTC date/time, speed/unit, track/reference, and image
+     - Transactional v2 UTC date/time, speed/unit, track/reference, and image
        direction/reference writeback. Exact precision, UTC rollover, version
        support, paired conflicts/removal, and portable reference aliases are
        explicit. Python provides the same operation. See :doc:`translation`.
    * - Destination GPS translation: ``translate_xmp_gps_destination_metadata(...)``
      - ``openmeta/metadata_translation.h``
      - Experimental
-     - Transactional v1 destination coordinates, bearing/reference, and distance/unit
+     - Transactional v2 destination coordinates, bearing/reference, and distance/unit
        writeback. Exact precision, paired conflicts/removal, version retention,
        and historical distance-label compatibility are explicit. Python provides
        the same operation. See :doc:`translation`.
    * - GPS quality translation: ``translate_xmp_gps_quality_metadata(...)``
      - ``openmeta/metadata_translation.h``
      - Experimental
-     - Transactional v1 status, measurement mode, DOP, differential correction, and horizontal error with explicit enum, precision, version, and removal contracts.
+     - Transactional v2 status, measurement mode, DOP, differential correction, and horizontal error with explicit enum, precision, version, and removal contracts.
        Python provides the same operation. See :doc:`translation`.
    * - GPS text translation: ``translate_xmp_gps_text_metadata(...)``
      - ``openmeta/metadata_translation.h``
      - Experimental
-     - Transactional v1 satellites, map datum, processing method, and area with explicit ASCII/Unicode encoding, version, conflict, and removal contracts.
+     - Transactional v2 satellites, map datum, processing method, and area with explicit ASCII/Unicode encoding, version, conflict, and removal contracts.
        Python provides the same operation. See :doc:`translation`.
    * - LightSource translation: ``translate_xmp_light_source_metadata(...)``
      - ``openmeta/metadata_translation.h``

@@ -15,7 +15,7 @@ XMP namespace paths. OpenMeta validates the complete request and returns one
 finalized `MetaStore` containing canonical portable-XMP entries.
 
 The API is experimental and versioned by
-`kMetadataCreationContractVersion == 1`.
+`kMetadataCreationContractVersion == 2`.
 
 ## C++ Example
 
@@ -80,10 +80,36 @@ creates an empty finalized store.
 | `FNumber` | Unsigned rational | `exif:FNumber` | Nonzero numerator and denominator |
 | `IsoSensitivity` | Unsigned integer | `exif:ISO` | Must be nonzero |
 | `FocalLength` | Unsigned rational | `exif:FocalLength` | Nonzero numerator and denominator |
+| `GpsLatitude`, `GpsLongitude` | Angle or exact coordinate text | `exif:GPSLatitude`, `exif:GPSLongitude` | Signed degrees or DMS with the matching hemisphere |
+| `GpsAltitude` | Altitude | `exif:GPSAltitude`, `exif:GPSAltitudeRef` | Nonnegative rational metres with reference 0 or 1 |
+| `GpsTimestamp` | Text | `exif:GPSTimeStamp` | Full date and time with UTC designator or numeric offset |
+| `GpsImageDirection` | Direction | `exif:GPSImgDirection`, `exif:GPSImgDirectionRef` | Degrees in [0, 360) with `T` or `M` |
+| `GpsHorizontalError` | Unsigned rational or exact text | `exif:GPSHPositioningError` | Metres |
+| `GpsMapDatum` | Text | `exif:GPSMapDatum` | Printable ASCII |
+| `FocalLengthIn35mmFilm` | Unsigned integer | `exif:FocalLengthIn35mmFilm` | 0 through 65535 mm. Zero means unknown |
 
 Creators and keywords may be repeated and retain request order. Every other
 logical field is a singleton; duplicate singleton fields are rejected rather
 than silently selecting a winner.
+
+## GPS creation
+
+Use `make_metadata_creation_angle(kind, degrees, second_decimals)` or
+`make_metadata_creation_angle_dms(kind, degrees, minutes, numer, denom, hemisphere)`.
+The exact DMS path accepts rational seconds with a finite decimal
+representation that the translator can recover without rounding.
+`make_metadata_creation_altitude(metres, decimals)` accepts signed sea-level
+height. Its exact counterpart `make_metadata_creation_altitude_rational`
+takes a magnitude numerator, denominator and reference. Direction uses
+`make_metadata_creation_direction(numer, denom, reference)`. The Python
+functions omit the `make_` prefix.
+
+Altitude and direction each create two properties. `field_count` counts
+requests and `entries_created` counts expanded entries. Hosts can work on
+one axis in a store. Use [the position editor](gps_editing.md) to write a
+complete position to an existing image. The logical focal length field
+accepts the older `FocalLengthIn35mmFormat` name during editing. The portable
+writer continues to serialize this compatibility name.
 
 ## Validation And Limits
 
@@ -94,9 +120,9 @@ The current hard maxima are:
 - `1 MiB` of UTF-8 text per field
 - `8 MiB` of UTF-8 text per request
 
-`MetadataCreationRequest::limits` may lower but not raise these bounds. Date
-strings are not parsed or normalized in this milestone; callers must provide
-valid XMP date lexical values.
+`MetadataCreationRequest::limits` may lower but not raise these bounds. Supply valid XMP date strings for
+`CreateDate` and `ModifyDate`. GPS timestamps use the stricter grammar of
+the navigation translator.
 
 Each result identifies its stable status and, when applicable, the rejected
 field index. Creation uses no global state. Concurrent calls are safe when
@@ -129,6 +155,18 @@ Invalid requests raise `ValueError` with the C++ status and rejected field
 index. The returned object is a normal `Document`: it can be queried, dumped,
 or converted into a transfer snapshot.
 
+```python
+camera = openmeta.create_metadata([
+    openmeta.metadata_creation_angle(K.GpsLatitude, 38.5, 7),
+    openmeta.metadata_creation_angle_dms(K.GpsLongitude, 9, 7, 217, 8, "W"),
+    openmeta.metadata_creation_altitude_rational(661, 20, 0),
+    openmeta.metadata_creation_direction(91, 2, "M"),
+    openmeta.metadata_creation_u32(K.FocalLengthIn35mmFilm, 50),
+])
+native = camera.translate_gps_metadata().translate_gps_navigation_metadata()
+native = native.translate_capture_additional_metadata()
+```
+
 Use the matching transactional Editing API to modify these fields in an
 existing finalized store. See [editing.md](editing.md).
 
@@ -147,7 +185,7 @@ buffer. Do not copy those values from a differently sized, rotated, converted,
 or color-transformed source image.
 
 The logical-field API does not expose arbitrary custom properties, binary
-values, or direct EXIF/IPTC construction. C++ hosts that know exact keys and
+values, or direct EXIF/IPTC construction. C++ and Python hosts that know exact keys and
 types can use the transactional generic builder in
 [generic_authoring.md](generic_authoring.md), including safe scalar/indexed
 custom XMP. Full arbitrary RDF structures remain outside the current authoring scope.

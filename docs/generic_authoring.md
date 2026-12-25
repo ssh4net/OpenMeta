@@ -174,9 +174,31 @@ layout, black/white levels, color transforms, exposure, and other image- or
 frame-dependent facts. Supply validation context where available, and do not
 reuse constant capture metadata for values that can vary per frame.
 
-This is currently a C++ API. A future Python surface must remain a thin wrapper
-over this implementation rather than duplicate construction or validation
-logic.
+### Python EXIF and XMP entries
+
+`create_metadata_store` accepts a list or tuple of `metadata_typed_entry`
+objects. Build keys with `metadata_typed_exif_key(ifd, tag)` or
+`metadata_typed_xmp_key(schema_ns, property_path)`. The Python factories
+own the input until C++ completes its validation and copy.
+
+```python
+import openmeta as om
+
+orientation = om.metadata_typed_exif_key("ifd0", 0x0112)
+entry = om.metadata_typed_entry(orientation, om.metadata_typed_integer(om.MetaElementType.U16, 1))
+doc = om.create_metadata_store([entry])
+assert doc.find_exif("ifd0", 0x0112)[0].value() == 1
+```
+
+The other factories are `metadata_typed_text` for UTF-8 or ASCII,
+`metadata_typed_urational`, `metadata_typed_srational` and
+`metadata_typed_array`. Integer arrays take a list or tuple of integers.
+Rational arrays take numerator and denominator pairs. For example,
+`metadata_typed_array(MetaElementType.URational, [(1, 2), (3, 4)])` stores
+two exact fractions. Select `MetadataAuthoringDuplicatePolicy.RejectExactKeys`
+when duplicate keys must fail at creation. For writeback of custom XMP,
+select `XmpExistingNamespacePolicy.PreserveCustom` on the relevant output
+path. Creation alone does not select an export policy.
 
 Existing stores can use the same borrowed entry/value types through
 `edit_metadata_typed(...)`. See [exact typed editing](editing.md#exact-typed-keys-056)

@@ -1,6 +1,14 @@
 Quick Start
 ===========
 
+In Python, ``openmeta.read_bytes`` accepts a contiguous buffer and checks
+the file limit before copying it into a document. The document owns the
+snapshot. Use ``read(path, include_xmp_sidecar=True)`` for sidecar discovery.
+For standalone XMP, check ``xmp_status`` and ``xmp_entries_decoded``. A
+container scan can report ``Unsupported`` for a successfully decoded packet.
+The XML root can use an alternate prefix bound to the RDF namespace.
+See :doc:`gps_editing` for camera position updates in memory or on disk.
+
 This guide is for the usual OpenMeta use case: a C++ application that needs
 to read, query, prepare, and transfer image metadata.
 

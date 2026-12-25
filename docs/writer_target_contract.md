@@ -1,5 +1,19 @@
 # Writer Target Contract
 
+## Whole carriers and selective edits
+
+In JPEG and PNG transfer planning, `replaced_exif_carriers` and
+`replaced_xmp_carriers` count destination segments or chunks selected for
+replacement. They do not count dropped properties. The JPEG plan and the
+execution result expose these counts. Python transfer results include them
+in the edit diagnostics. If apply was requested and planning failed, the
+apply message identifies the skipped stage and includes the planning reason.
+
+A JPEG writer emits ordinary APP1 XMP. Extended XMP is supported for reading.
+A TIFF transfer can append another directory even when the caller supplies
+the same metadata a second time. Use [selective GPS editing](gps_editing.md)
+for position-only changes with byte-identical repeats.
+
 ## Shared target-profile validation (0.8.13)
 
 Opt-in primary-image EXIF checks now share explicit host target facts across

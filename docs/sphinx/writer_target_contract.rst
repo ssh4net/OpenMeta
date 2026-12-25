@@ -1,6 +1,13 @@
 Writer Target Contract
 ======================
 
+JPEG and PNG transfer planning reports ``replaced_exif_carriers`` and
+``replaced_xmp_carriers`` in the execution result. These count whole
+destination segments or chunks. JPEG writing uses ordinary APP1 packets.
+Extended XMP support is read-only. General TIFF transfers can append
+metadata even on a repeated request. For byte-identical repeat edits of
+the primary camera position, see :doc:`gps_editing`.
+
 The 0.8.12 profile lifecycle adds RelatedSoundFile to the 85-tag ExifIFD
 merge/removal allowlist. ColorSpace is separately eligible for destination
 ExifIFD preservation, but is excluded from removal permission. Source

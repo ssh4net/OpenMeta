@@ -1,6 +1,16 @@
 Metadata Translation
 ====================
 
+Python results
+--------------
+
+A successful translation returns a new document. Its ``translation_result``
+dictionary identifies the translation family, source property count, groups
+translated, preserved or unchanged, and entries added, updated or removed
+by that call. A fresh or read document returns ``None``. The default
+``DirtyOnly`` selects edited properties. Use the family's ``All`` mode
+to include clean source metadata.
+
 Shared descriptive reconciliation (0.8.27)
 ------------------------------------------
 
@@ -204,7 +214,10 @@ The APIs are experimental and versioned by
 ``kMetadataIptcDateToXmpContractVersion == 1`` and
 ``kMetadataGpsTranslationContractVersion == 2`` and
 ``kMetadataStructuredLocationTranslationContractVersion == 1`` and
-``kMetadataGpsNavigationTranslationContractVersion == 1`` and
+``kMetadataGpsNavigationTranslationContractVersion == 2`` and
+``kMetadataGpsDestinationTranslationContractVersion == 2`` and
+``kMetadataGpsQualityTranslationContractVersion == 2`` and
+``kMetadataGpsTextTranslationContractVersion == 2`` and
 ``kMetadataDevelopmentCorrectionTranslationContractVersion == 2`` and
 ``kMetadataLearningOptOutInTranslationContractVersion == 2`` and
 ``kMetadataProfileTranslationContractVersion == 2``.
@@ -1125,7 +1138,7 @@ Primary GPS writeback
 ---------------------
 
 ``translate_xmp_gps_metadata(...)`` accepts ``MetadataGpsTranslationOptions``
-and returns ``MetadataGpsTranslationResult``. Contract version 1 covers three
+and returns ``MetadataGpsTranslationResult``. Contract version 2 covers three
 primary EXIF GPS groups, each with an independent flag. It does not select
 structured IPTC locations, destination coordinates, GPS time, navigation data,
 or nonstandard standalone XMP latitude/longitude reference properties.
@@ -1226,7 +1239,7 @@ GPS time and navigation writeback
 
 ``translate_xmp_gps_navigation_metadata(...)`` uses independent
 ``MetadataGpsNavigationTranslationOptions`` and the shared GPS result, source
-mode, conflict policy, and diagnostic enums. Contract version 1 adds four
+mode, conflict policy, and diagnostic enums. Contract version 1 introduced four
 atomic groups. The existing primary GPS API retains its options and mapping set.
 
 .. list-table::
@@ -1332,7 +1345,7 @@ Destination GPS writeback
 
 ``translate_xmp_gps_destination_metadata(...)`` uses independent
 ``MetadataGpsDestinationTranslationOptions`` and the shared GPS result, source
-mode, conflict policy, and diagnostic enums. Contract version 1 adds four
+mode, conflict policy, and diagnostic enums. Contract version 1 introduced four
 atomic groups; the primary GPS and navigation APIs keep their existing scopes.
 
 .. list-table::
@@ -1416,7 +1429,7 @@ GPS receiver quality writeback
 
 ``translate_xmp_gps_quality_metadata(...)`` and Python
 ``Document.translate_gps_quality_metadata(...)`` add five independent singleton
-mappings with ``MetadataGpsQualityTranslationOptions``, contract version 1.
+mappings with ``MetadataGpsQualityTranslationOptions``, contract version 2.
 Exact unindexed paths use ``http://ns.adobe.com/exif/1.0/``.
 
 .. list-table::
@@ -1451,7 +1464,7 @@ DOP is retained without calculating an accuracy estimate. Horizontal error is
 in meters; no unit conversion or receiver-state inference occurs. The field
 identities follow `CIPA EXIF/XMP mapping <https://cipa.jp/std/documents/e/DC-X010-2017.pdf>`_.
 
-The v1 version contract accepts GPS 2.2 through 2.4 for differential correction
+The translator accepts GPS 2.2 through 2.4 for differential correction
 and GPS 2.3 through 2.4 for horizontal error. Earlier or unknown versions fail
 when the corresponding active field is selected. Other quality fields retain
 any well-formed native BYTE[4] version. Versions are never upgraded. A missing
@@ -1479,7 +1492,7 @@ GPS text writeback
 
 ``translate_xmp_gps_text_metadata(...)`` and Python
 ``Document.translate_gps_text_metadata(...)`` add four independent singleton
-mappings with ``MetadataGpsTextTranslationOptions``, contract version 1.
+mappings with ``MetadataGpsTextTranslationOptions``, contract version 2.
 Exact unindexed paths use ``http://ns.adobe.com/exif/1.0/``.
 
 .. list-table::

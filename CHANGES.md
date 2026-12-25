@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Edit camera coordinates and altitude in JPEG, PNG and TIFF from C++ or
+  Python. Preserve unrelated fields and image data, handle conflicts with
+  embedded XMP explicitly, and avoid changes on an identical repeat.
+- Add GPS and 35 mm equivalent focal length to logical creation and editing
+  contract 2. Expose Python byte reads, typed EXIF/XMP store operations and
+  per-call translation counts. Ship typed Python wheels without the C++ SDK.
+- Recognize standalone RDF roots by namespace. Report JPEG and PNG carrier
+  replacement and distinguish skipped apply after a failed plan. Rebuild
+  consumers with matching headers and binaries within development ABI 4.
 - Read nonnegative GPS components stored as signed rationals and exact
   whole-number 35 mm equivalents stored as fractions in the quick reader.
 - Add selective C++ EXIF reads with optional native dimension checks,

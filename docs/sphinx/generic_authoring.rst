@@ -1,6 +1,22 @@
 Generic Typed Metadata Authoring
 ================================
 
+Python EXIF and XMP entries
+---------------------------
+
+Use ``metadata_typed_exif_key`` or ``metadata_typed_xmp_key`` with integer,
+rational, text or array values. Rational arrays take numerator/denominator
+pairs. The C++ transaction validates and copies the input. For changes to
+an existing document, see :doc:`editing`.
+
+.. code-block:: python
+
+   import openmeta as om
+
+   key = om.metadata_typed_exif_key("ifd0", 0x0112)
+   value = om.metadata_typed_integer(om.MetaElementType.U16, 1)
+   doc = om.create_metadata_store([om.metadata_typed_entry(key, value)])
+
 Custom structured XMP (0.8.26)
 ------------------------------
 
@@ -79,7 +95,7 @@ and frame-varying capture facts.
 See the complete contract in ``docs/generic_authoring.md``.
 
 Standard field validation in 0.5.10
-----------------------------------
+-----------------------------------
 
 All 64 reverse targets missing fixed schemas in the 0.5.9 audit now have native
 IFD/type/count/singleton rules. Five registered Interop fields and three structural
