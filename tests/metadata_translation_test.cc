@@ -15886,6 +15886,7 @@ namespace {
                   kEncodingOk);
         for (const auto tag : std::array<uint16_t, 2> { 0x8828U, 0xa20cU }) {
             auto raw = structured_native_bytes(valid, tag);
+            ASSERT_GE(raw.size(), 4U) << tag;
             std::fill(raw.end() - 4, raw.end(), std::byte { 0 });
             MetaStore source;
             add_xmp_value(&source, kInvalidBlockId, kEncodingExif,

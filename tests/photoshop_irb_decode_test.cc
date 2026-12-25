@@ -233,6 +233,7 @@ namespace {
         return nullptr;
     }
 
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
     static const Entry* find_xmp_property(const MetaStore& store,
                                           std::string_view schema_ns,
                                           std::string_view path) noexcept
@@ -251,6 +252,7 @@ namespace {
         }
         return nullptr;
     }
+#endif
 
 
     static const Entry*
