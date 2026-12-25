@@ -20,6 +20,7 @@
 #include "metadata_projection_internal.h"
 #include "metadata_xmp_editing_internal.h"
 #include "xmp_patch_internal.h"
+#include "xmp_prefix_internal.h"
 #include "xmp_projection_internal.h"
 #include "xmp_structure_internal.h"
 
@@ -1765,120 +1766,47 @@ namespace {
     }
 
 
+    static constexpr std::array<XmpNsDecl, 27U> kKnownPortableNamespaces = {
+        XmpNsDecl { "xmp", kXmpNsXmp },
+        XmpNsDecl { "tiff", kXmpNsTiff },
+        XmpNsDecl { "exif", kXmpNsExif },
+        XmpNsDecl { "exifEX", kXmpNsExifEX },
+        XmpNsDecl { "aux", kXmpNsExifAux },
+        XmpNsDecl { "dc", kXmpNsDc },
+        XmpNsDecl { "pdf", kXmpNsPdf },
+        XmpNsDecl { "xmpBJ", kXmpNsXmpBJ },
+        XmpNsDecl { "plus", kXmpNsPlus },
+        XmpNsDecl { "crs", kXmpNsCrs },
+        XmpNsDecl { "dng", kXmpNsDng },
+        XmpNsDecl { "lr", kXmpNsLr },
+        XmpNsDecl { "xmpDM", kXmpNsXmpDM },
+        XmpNsDecl { "xmpMM", kXmpNsXmpMM },
+        XmpNsDecl { "xmpTPg", kXmpNsXmpTPg },
+        XmpNsDecl { "xmpRights", kXmpNsXmpRights },
+        XmpNsDecl { "stDim", kXmpNsStDim },
+        XmpNsDecl { "stEvt", kXmpNsStEvt },
+        XmpNsDecl { "stFnt", kXmpNsStFnt },
+        XmpNsDecl { "stJob", kXmpNsStJob },
+        XmpNsDecl { "stMfs", kXmpNsStMfs },
+        XmpNsDecl { "stRef", kXmpNsStRef },
+        XmpNsDecl { "stVer", kXmpNsStVer },
+        XmpNsDecl { "xmpG", kXmpNsXmpG },
+        XmpNsDecl { "photoshop", kXmpNsPhotoshop },
+        XmpNsDecl { "Iptc4xmpCore", kXmpNsIptc4xmpCore },
+        XmpNsDecl { "Iptc4xmpExt", kXmpNsIptc4xmpExt },
+    };
+
     static bool xmp_ns_to_portable_prefix(std::string_view ns,
                                           std::string_view* out_prefix) noexcept
     {
-        if (!out_prefix) {
+        if (!out_prefix)
             return false;
-        }
         *out_prefix = {};
-        if (ns == kXmpNsXmp) {
-            *out_prefix = "xmp";
-            return true;
-        }
-        if (ns == kXmpNsTiff) {
-            *out_prefix = "tiff";
-            return true;
-        }
-        if (ns == kXmpNsExif) {
-            *out_prefix = "exif";
-            return true;
-        }
-        if (ns == kXmpNsExifEX) {
-            *out_prefix = "exifEX";
-            return true;
-        }
-        if (ns == kXmpNsExifAux) {
-            *out_prefix = "aux";
-            return true;
-        }
-        if (ns == kXmpNsDc) {
-            *out_prefix = "dc";
-            return true;
-        }
-        if (ns == kXmpNsPdf) {
-            *out_prefix = "pdf";
-            return true;
-        }
-        if (ns == kXmpNsXmpBJ) {
-            *out_prefix = "xmpBJ";
-            return true;
-        }
-        if (ns == kXmpNsPlus) {
-            *out_prefix = "plus";
-            return true;
-        }
-        if (ns == kXmpNsCrs) {
-            *out_prefix = "crs";
-            return true;
-        }
-        if (ns == kXmpNsDng) {
-            *out_prefix = "dng";
-            return true;
-        }
-        if (ns == kXmpNsLr) {
-            *out_prefix = "lr";
-            return true;
-        }
-        if (ns == kXmpNsXmpDM) {
-            *out_prefix = "xmpDM";
-            return true;
-        }
-        if (ns == kXmpNsXmpMM) {
-            *out_prefix = "xmpMM";
-            return true;
-        }
-        if (ns == kXmpNsXmpTPg) {
-            *out_prefix = "xmpTPg";
-            return true;
-        }
-        if (ns == kXmpNsXmpRights) {
-            *out_prefix = "xmpRights";
-            return true;
-        }
-        if (ns == kXmpNsStDim) {
-            *out_prefix = "stDim";
-            return true;
-        }
-        if (ns == kXmpNsStEvt) {
-            *out_prefix = "stEvt";
-            return true;
-        }
-        if (ns == kXmpNsStFnt) {
-            *out_prefix = "stFnt";
-            return true;
-        }
-        if (ns == kXmpNsStJob) {
-            *out_prefix = "stJob";
-            return true;
-        }
-        if (ns == kXmpNsStMfs) {
-            *out_prefix = "stMfs";
-            return true;
-        }
-        if (ns == kXmpNsStRef) {
-            *out_prefix = "stRef";
-            return true;
-        }
-        if (ns == kXmpNsStVer) {
-            *out_prefix = "stVer";
-            return true;
-        }
-        if (ns == kXmpNsXmpG) {
-            *out_prefix = "xmpG";
-            return true;
-        }
-        if (ns == kXmpNsPhotoshop) {
-            *out_prefix = "photoshop";
-            return true;
-        }
-        if (ns == kXmpNsIptc4xmpCore) {
-            *out_prefix = "Iptc4xmpCore";
-            return true;
-        }
-        if (ns == kXmpNsIptc4xmpExt) {
-            *out_prefix = "Iptc4xmpExt";
-            return true;
+        for (const XmpNsDecl& name_space : kKnownPortableNamespaces) {
+            if (name_space.uri == ns) {
+                *out_prefix = name_space.prefix;
+                return true;
+            }
         }
         return false;
     }
@@ -1892,6 +1820,45 @@ namespace {
             const unsigned char c = static_cast<unsigned char>(uri[i]);
             if (c < 0x20U || c > 0x7EU || c == '"' || c == '&' || c == '<'
                 || c == '>') {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool portable_prefix_is_standard(std::string_view prefix) noexcept
+    {
+        if (prefix == "x" || prefix == "rdf" || prefix == "xml")
+            return true;
+        return std::any_of(
+            kKnownPortableNamespaces.begin(), kKnownPortableNamespaces.end(),
+            [prefix](const XmpNsDecl& name_space) {
+                return name_space.prefix == prefix;
+            });
+    }
+
+    static bool prefix_is_xml_reserved(std::string_view prefix) noexcept
+    {
+        return prefix.size() >= 3U
+               && (prefix[0] == 'x' || prefix[0] == 'X')
+               && (prefix[1] == 'm' || prefix[1] == 'M')
+               && (prefix[2] == 'l' || prefix[2] == 'L');
+    }
+
+    static bool preferred_prefix_ncname_ascii(std::string_view prefix) noexcept
+    {
+        if (prefix.empty())
+            return false;
+        const auto name_start = [](unsigned char c) noexcept {
+            return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                   || c == '_';
+        };
+        if (!name_start(static_cast<unsigned char>(prefix.front())))
+            return false;
+        for (size_t i = 1U; i < prefix.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(prefix[i]);
+            if (!name_start(c) && !(c >= '0' && c <= '9') && c != '.'
+                && c != '-') {
                 return false;
             }
         }
@@ -11285,10 +11252,49 @@ namespace {
 
         std::sort(uris.begin(), uris.end(), portable_custom_ns_uri_less);
         uris.erase(std::unique(uris.begin(), uris.end()), uris.end());
+
+        std::array<std::string_view, kMaxXmpNamespacePrefixes>
+            active_preferred_prefixes {};
+        size_t active_preferred_count = 0U;
+        for (const XmpNamespacePrefix& preferred : options.preferred_prefixes) {
+            if (std::binary_search(uris.begin(), uris.end(), preferred.uri)) {
+                active_preferred_prefixes[active_preferred_count]
+                    = preferred.prefix;
+                ++active_preferred_count;
+            }
+        }
         out->reserve(uris.size());
+        size_t next_fallback_number = 1U;
         for (size_t i = 0U; i < uris.size(); ++i) {
             PortableCustomNsDecl decl;
-            decl.prefix = "omns" + std::to_string(i + 1U);
+            const auto preferred = std::find_if(
+                options.preferred_prefixes.begin(),
+                options.preferred_prefixes.end(),
+                [&uris, i](const XmpNamespacePrefix& candidate) {
+                    return candidate.uri == uris[i];
+                });
+            if (preferred != options.preferred_prefixes.end()) {
+                decl.prefix = preferred->prefix;
+            } else {
+                size_t fallback_number
+                    = std::max(i + 1U, next_fallback_number);
+                for (;;) {
+                    decl.prefix = "omns" + std::to_string(fallback_number);
+                    const std::string_view candidate = decl.prefix;
+                    if (std::find(active_preferred_prefixes.begin(),
+                                  active_preferred_prefixes.begin()
+                                      + static_cast<std::ptrdiff_t>(
+                                          active_preferred_count),
+                                  candidate)
+                        == active_preferred_prefixes.begin()
+                               + static_cast<std::ptrdiff_t>(
+                                   active_preferred_count)) {
+                        break;
+                    }
+                    ++fallback_number;
+                }
+                next_fallback_number = fallback_number + 1U;
+            }
             decl.uri    = uris[i];
             out->push_back(std::move(decl));
         }
@@ -16035,6 +16041,48 @@ namespace {
 }  // namespace
 
 
+const char* detail::validate_xmp_namespace_prefixes(
+    std::span<const XmpNamespacePrefix> prefixes) noexcept
+{
+    if (prefixes.size() > kMaxXmpNamespacePrefixes)
+        return "preferred namespace prefix count exceeds 64";
+
+    for (size_t i = 0U; i < prefixes.size(); ++i) {
+        const XmpNamespacePrefix& item = prefixes[i];
+        if (item.uri.empty())
+            return "preferred namespace URI is empty";
+        if (item.uri.size() > kMaxXmpNamespaceUriBytes)
+            return "preferred namespace URI exceeds 4096 bytes";
+        if (!xmp_namespace_uri_is_xml_attr_safe(item.uri)
+            || std::any_of(item.uri.begin(), item.uri.end(), [](char c) {
+                   return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+               })) {
+            return "preferred namespace URI is not XML-safe";
+        }
+        if (detail::xmp_structure_is_standard_namespace(item.uri))
+            return "preferred namespace URI is a standard XML or XMP namespace";
+        if (!detail::xmp_structure_namespace_is_custom(item.uri))
+            return "preferred namespace URI is not a valid custom namespace";
+        if (item.prefix.size() > kMaxXmpNamespacePrefixBytes)
+            return "preferred namespace prefix exceeds 64 bytes";
+        if (!preferred_prefix_ncname_ascii(item.prefix))
+            return "preferred namespace prefix is not an ASCII NCName";
+        if (prefix_is_xml_reserved(item.prefix))
+            return "preferred namespace prefix uses the reserved XML name";
+        if (portable_prefix_is_standard(item.prefix))
+            return "preferred namespace prefix is reserved by a standard namespace";
+
+        for (size_t j = 0U; j < i; ++j) {
+            if (prefixes[j].uri == item.uri)
+                return "preferred namespace URI is duplicated";
+            if (prefixes[j].prefix == item.prefix)
+                return "preferred namespace prefix is duplicated";
+        }
+    }
+    return nullptr;
+}
+
+
 static XmpDumpResult
 dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
                        const XmpPortableOptions& options,
@@ -16043,6 +16091,10 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
                        = {}) noexcept
 {
     XmpDumpResult r;
+    if (detail::validate_xmp_namespace_prefixes(options.preferred_prefixes)) {
+        r.status = XmpDumpStatus::InvalidOptions;
+        return r;
+    }
     if (!outcomes.empty()) {
         std::fill(outcomes.begin(), outcomes.end(),
                   detail::ProjectionOutcome::Unmapped);
@@ -17155,6 +17207,12 @@ dump_xmp_sidecar_impl(const MetaStore& store, std::vector<std::byte>* out,
         r.status = XmpDumpStatus::InvalidOptions;
         return r;
     }
+    if (options.format == XmpSidecarFormat::Portable
+        && detail::validate_xmp_namespace_prefixes(
+               options.portable.preferred_prefixes)) {
+        r.status = XmpDumpStatus::InvalidOptions;
+        return r;
+    }
 
     uint64_t initial_bytes = options.initial_output_bytes;
     if (initial_bytes == 0U) {
@@ -17261,6 +17319,17 @@ make_xmp_sidecar_options(const XmpSidecarRequest& request) noexcept
     options.portable.exiftool_gpsdatetime_alias
         = request.portable_exiftool_gpsdatetime_alias;
     options.portable.structures = request.portable_structures;
+    if (request.format == XmpSidecarFormat::Portable) {
+        if (detail::validate_xmp_namespace_prefixes(
+                request.portable_preferred_prefixes)) {
+            // Preserve invalidity without copying an oversized or malformed
+            // caller vector into the converted options.
+            options.portable.preferred_prefixes.emplace_back();
+        } else {
+            options.portable.preferred_prefixes
+                = request.portable_preferred_prefixes;
+        }
+    }
 
     options.lossless.limits         = request.limits;
     options.lossless.include_origin = request.include_origin;
@@ -17275,8 +17344,20 @@ XmpDumpResult
 dump_xmp_sidecar(const MetaStore& store, std::vector<std::byte>* out,
                  const XmpSidecarRequest& request) noexcept
 {
+    if (!out) {
+        XmpDumpResult r;
+        r.status = XmpDumpStatus::LimitExceeded;
+        return r;
+    }
+    if (request.format == XmpSidecarFormat::Portable
+        && detail::validate_xmp_namespace_prefixes(
+               request.portable_preferred_prefixes)) {
+        XmpDumpResult r;
+        r.status = XmpDumpStatus::InvalidOptions;
+        return r;
+    }
     const XmpSidecarOptions options = make_xmp_sidecar_options(request);
-    return dump_xmp_sidecar(store, out, options);
+    return dump_xmp_sidecar_impl(store, out, options, {});
 }
 
 XmpDumpResult
@@ -17285,6 +17366,23 @@ detail::dump_xmp_sidecar_tracked(
     const XmpSidecarRequest& request,
     std::span<detail::ProjectionOutcome> outcomes) noexcept
 {
+    if (!out) {
+        XmpDumpResult r;
+        r.status = XmpDumpStatus::LimitExceeded;
+        return r;
+    }
+    if (!outcomes.empty() && outcomes.size() != store.entries().size()) {
+        XmpDumpResult r;
+        r.status = XmpDumpStatus::InvalidOptions;
+        return r;
+    }
+    if (request.format == XmpSidecarFormat::Portable
+        && detail::validate_xmp_namespace_prefixes(
+               request.portable_preferred_prefixes)) {
+        XmpDumpResult r;
+        r.status = XmpDumpStatus::InvalidOptions;
+        return r;
+    }
     const XmpSidecarOptions options = make_xmp_sidecar_options(request);
     return dump_xmp_sidecar_impl(store, out, options, outcomes);
 }

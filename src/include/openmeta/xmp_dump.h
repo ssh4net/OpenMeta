@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 /**
@@ -88,6 +89,22 @@ struct XmpDumpOptions final {
     bool include_wire  = true;
     bool include_flags = true;
     bool include_names = true;
+};
+
+/// Per-call preference for a custom namespace prefix in portable XMP output.
+/// Portable dumps accept at most 64 preferences. Each URI must name a unique,
+/// custom XML-safe namespace and may contain at most 4096 bytes. Each prefix
+/// must be unique, at most 64 bytes, and a safe ASCII NCName; XML-reserved and
+/// standard XMP prefixes and namespaces are rejected with `InvalidOptions`.
+inline constexpr size_t kMaxXmpNamespacePrefixes    = 64U;
+inline constexpr size_t kMaxXmpNamespaceUriBytes    = 4096U;
+inline constexpr size_t kMaxXmpNamespacePrefixBytes = 64U;
+
+struct XmpNamespacePrefix final {
+    /// Exact custom XMP namespace URI.
+    std::string uri;
+    /// Preferred XML namespace prefix for this URI.
+    std::string prefix;
 };
 
 /// Options for \ref dump_xmp_portable.
@@ -170,6 +187,9 @@ struct XmpPortableOptions final {
     XmpStructureLimits structures;
     /// Portable naming profile. Compatibility preserves the historical output.
     XmpPortableProfile profile = XmpPortableProfile::Compatibility;
+    /// Per-call prefixes for custom namespaces emitted under PreserveCustom.
+    /// Unlisted custom namespaces keep their deterministic `omnsN` prefixes.
+    std::vector<XmpNamespacePrefix> preferred_prefixes {};
 };
 
 /// Sidecar format selection for \ref dump_xmp_sidecar.
@@ -219,6 +239,8 @@ struct XmpSidecarRequest final {
     XmpStructureLimits portable_structures;
     /// Portable naming profile used when format is Portable.
     XmpPortableProfile portable_profile = XmpPortableProfile::Compatibility;
+    /// Per-call prefixes for custom namespaces emitted under PreserveCustom.
+    std::vector<XmpNamespacePrefix> portable_preferred_prefixes {};
 };
 
 /// Dump result (size stats + how many entries were emitted).

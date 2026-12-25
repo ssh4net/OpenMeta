@@ -356,8 +356,10 @@ main()
                              TextEncoding::Unknown, 4U };
     std::array<MetadataPatchHandle, 5> handles;
     PreparedMetadataPatchPlan plan;
-    if (!prepare_metadata_patch_plan(store, requests, { .plan_id = 1U },
-                                     handles, &plan)
+    MetadataPatchPlanOptions options;
+    options.plan_id                = 1U;
+    options.xmp.preferred_prefixes = { { std::string(ns), "capture" } };
+    if (!prepare_metadata_patch_plan(store, requests, options, handles, &plan)
              .ok())
         return 3;
     std::array<PreparedMetadataPatchInstance, 64> workers;
@@ -365,6 +367,7 @@ main()
         if (!create_prepared_metadata_patch_instance(plan, &worker).ok())
             return 4;
     plan.reset();
+    options.xmp.preferred_prefixes.clear();
     const std::array<MetadataPatchUpdate, 5> good = { {
         { handles[0], make_value_view_u32(UINT32_MAX) },
         { handles[1], make_value_view_text("123456789", TextEncoding::Ascii) },
@@ -427,6 +430,14 @@ main()
                     == iptc.data();
     }
     counting = false;
+    const auto payload = workers.front().payload(MetadataPatchPayload::Xmp);
+    if (payload.empty())
+        return 5;
+    const std::string_view packet(reinterpret_cast<const char*>(payload.data()),
+                                  payload.size());
+    ok = ok
+         && packet.find("<capture:Frame>4294967295</capture:Frame>")
+                != std::string_view::npos;
     if (!ok || allocations != 0U) {
         std::fprintf(stderr, "patch/replay result=%d allocations=%llu\n", ok,
                      static_cast<unsigned long long>(allocations));

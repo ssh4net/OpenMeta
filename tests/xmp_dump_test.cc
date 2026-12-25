@@ -4,14 +4,17 @@
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_store.h"
 #include "openmeta/meta_value.h"
+#include "openmeta/metadata_authoring.h"
 #include "openmeta/xmp_dump.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace openmeta {
@@ -3393,6 +3396,285 @@ TEST(XmpDump, PortableCanPreserveCustomExistingNamespaces)
               std::string_view::npos);
     EXPECT_NE(s.find("<omns1:Flag>Alpha</omns1:Flag>"),
               std::string_view::npos);
+}
+
+TEST(XmpDump, PortablePreferredCustomPrefixesKeepSortedFallbackStable)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const std::array<std::pair<std::string_view, std::string_view>, 3U> fields {
+        std::pair { "urn:vendor:a", "PreferredA" },
+        std::pair { "urn:vendor:b", "FallbackB" },
+        std::pair { "urn:vendor:c", "PreferredC" },
+    };
+    for (size_t i = 0U; i < fields.size(); ++i) {
+        Entry entry;
+        entry.key = make_xmp_property_key(store.arena(), fields[i].first,
+                                          fields[i].second);
+        entry.value = make_text(store.arena(), fields[i].second,
+                                TextEncoding::Utf8);
+        entry.origin.block = block;
+        entry.origin.order_in_block = static_cast<uint32_t>(i);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    }
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif = false;
+    options.include_iptc = false;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    options.preferred_prefixes = { { "urn:vendor:a", "omns2" },
+                                   { "urn:vendor:c", "vendorC" } };
+
+    std::vector<std::byte> first(4096U);
+    const XmpDumpResult first_result = dump_xmp_portable(store, first, options);
+    ASSERT_EQ(first_result.status, XmpDumpStatus::Ok);
+    first.resize(static_cast<size_t>(first_result.written));
+    const std::string first_xml(reinterpret_cast<const char*>(first.data()),
+                                first.size());
+    EXPECT_NE(first_xml.find("xmlns:omns2=\"urn:vendor:a\""),
+              std::string::npos);
+    EXPECT_NE(first_xml.find("<omns2:PreferredA>PreferredA</omns2:PreferredA>"),
+              std::string::npos);
+    EXPECT_NE(first_xml.find("xmlns:omns3=\"urn:vendor:b\""),
+              std::string::npos);
+    EXPECT_NE(first_xml.find("<omns3:FallbackB>FallbackB</omns3:FallbackB>"),
+              std::string::npos);
+    EXPECT_NE(first_xml.find("xmlns:vendorC=\"urn:vendor:c\""),
+              std::string::npos);
+
+    std::reverse(options.preferred_prefixes.begin(),
+                 options.preferred_prefixes.end());
+    std::vector<std::byte> second(4096U);
+    const XmpDumpResult second_result
+        = dump_xmp_portable(store, second, options);
+    ASSERT_EQ(second_result.status, XmpDumpStatus::Ok);
+    ASSERT_EQ(second_result.written, first.size());
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(second.data()),
+                               static_cast<size_t>(second_result.written)),
+              std::string_view(first_xml));
+}
+
+TEST(XmpDump, UnusedPreferredCustomPrefixDoesNotChangePortableOutput)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    Entry entry;
+    entry.key = make_xmp_property_key(store.arena(), "urn:vendor:used", "Flag");
+    entry.value = make_text(store.arena(), "value", TextEncoding::Utf8);
+    entry.origin.block = block;
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif = false;
+    options.include_iptc = false;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    std::vector<std::byte> baseline(4096U);
+    const XmpDumpResult baseline_result
+        = dump_xmp_portable(store, baseline, options);
+    ASSERT_EQ(baseline_result.status, XmpDumpStatus::Ok);
+    baseline.resize(static_cast<size_t>(baseline_result.written));
+
+    options.preferred_prefixes = { { "urn:vendor:unused", "notUsed" } };
+    std::vector<std::byte> unused_preference(4096U);
+    const XmpDumpResult unused_result
+        = dump_xmp_portable(store, unused_preference, options);
+    ASSERT_EQ(unused_result.status, XmpDumpStatus::Ok);
+    ASSERT_EQ(unused_result.written, baseline.size());
+    EXPECT_EQ(std::string_view(
+                  reinterpret_cast<const char*>(unused_preference.data()),
+                  static_cast<size_t>(unused_result.written)),
+              std::string_view(reinterpret_cast<const char*>(baseline.data()),
+                               baseline.size()));
+}
+
+TEST(XmpDump, PortablePreferredCustomPrefixesApplyToStructuredNamespaces)
+{
+    constexpr std::string_view root_uri = "urn:vendor:root";
+    constexpr std::string_view child_uri = "urn:vendor:child";
+    constexpr std::string_view child_path
+        = "Record/nsu_75726e3a76656e646f723a6368696c64:Label";
+
+    std::array<MetadataAuthoringEntry, 2U> entries {};
+    entries[0] = make_xmp_container_entry(root_uri, "Record",
+                                          XmpContainerKind::Struct);
+    entries[1].key = make_xmp_property_key_view(root_uri, child_path);
+    entries[1].value = make_value_view_text("nested", TextEncoding::Utf8);
+    MetaStore store;
+    const MetadataAuthoringResult create_result
+        = create_metadata_store(entries, &store);
+    ASSERT_TRUE(create_result.ok());
+
+    XmpPortableOptions options;
+    options.include_exif = false;
+    options.include_iptc = false;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    options.preferred_prefixes = { { std::string(root_uri), "rootNs" },
+                                   { std::string(child_uri), "childNs" } };
+
+    std::vector<std::byte> output(4096U);
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_NE(xml.find("xmlns:rootNs=\"urn:vendor:root\""),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("xmlns:childNs=\"urn:vendor:child\""),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<rootNs:Record rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<childNs:Label>nested</childNs:Label>"),
+              std::string_view::npos);
+}
+
+TEST(XmpDump, PortablePreferredCustomPrefixValidationIsAtomic)
+{
+    std::vector<std::vector<XmpNamespacePrefix>> invalid = {
+        { { "", "vendor" } },
+        { { "urn:vendor:one", "bad:prefix" } },
+        { { "urn:vendor:one", "1vendor" } },
+        { { "urn:vendor:one", "xmlVendor" } },
+        { { "urn:vendor:one", "xmp" } },
+        { { "http://ns.adobe.com/xap/1.0/", "vendor" } },
+        { { "http://www.w3.org/2000/xmlns/", "vendor" } },
+        { { "urn:vendor:one", "vendor" },
+          { "urn:vendor:one", "second" } },
+        { { "urn:vendor:one", "shared" },
+          { "urn:vendor:two", "shared" } },
+        { { "urn:vendor:unsafe\"uri", "vendor" } },
+    };
+    invalid.emplace_back();
+    invalid.back().push_back(
+        { "urn:vendor:one", std::string(65U, 'p') });
+    invalid.emplace_back();
+    invalid.back().push_back(
+        { std::string(4097U, 'u'), "vendor" });
+    invalid.emplace_back();
+    for (size_t i = 0U; i <= kMaxXmpNamespacePrefixes; ++i) {
+        invalid.back().push_back(
+            { "urn:vendor:" + std::to_string(i),
+              "vendor" + std::to_string(i) });
+    }
+
+    MetaStore store;
+    for (const std::vector<XmpNamespacePrefix>& prefixes : invalid) {
+        XmpPortableOptions options;
+        options.preferred_prefixes = prefixes;
+        std::array<std::byte, 64U> output {};
+        output.fill(std::byte { 0x5a });
+        const XmpDumpResult result = dump_xmp_portable(store, output, options);
+        EXPECT_EQ(result.status, XmpDumpStatus::InvalidOptions);
+        EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](std::byte value) {
+            return value == std::byte { 0x5a };
+        }));
+    }
+}
+
+TEST(XmpDump, SidecarRequestForwardsPreferredCustomPrefixes)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    Entry entry;
+    entry.key = make_xmp_property_key(store.arena(), "urn:vendor:request",
+                                      "Flag");
+    entry.value = make_text(store.arena(), "forwarded", TextEncoding::Utf8);
+    entry.origin.block = block;
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format = XmpSidecarFormat::Portable;
+    request.include_exif = false;
+    request.include_iptc = false;
+    request.include_existing_xmp = true;
+    request.portable_existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    request.portable_preferred_prefixes = { { "urn:vendor:request", "requestNs" } };
+
+    std::vector<std::byte> output;
+    const XmpDumpResult result = dump_xmp_sidecar(store, &output, request);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(xml.find("xmlns:requestNs=\"urn:vendor:request\""),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<requestNs:Flag>forwarded</requestNs:Flag>"),
+              std::string_view::npos);
+}
+
+TEST(XmpDump, InvalidPreferredPrefixesLeaveSidecarAndTrackingOutputsUntouched)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    Entry entry;
+    entry.key = make_xmp_property_key(store.arena(), "urn:vendor:atomic",
+                                      "Flag");
+    entry.value = make_text(store.arena(), "value", TextEncoding::Utf8);
+    entry.origin.block = block;
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    store.finalize();
+
+    std::vector<XmpNamespacePrefix> over_limit;
+    for (size_t i = 0U; i <= kMaxXmpNamespacePrefixes; ++i) {
+        over_limit.push_back({ "urn:vendor:" + std::to_string(i),
+                               "vendor" + std::to_string(i) });
+    }
+
+    XmpSidecarOptions options;
+    options.format = XmpSidecarFormat::Portable;
+    options.portable.preferred_prefixes = over_limit;
+    std::vector<std::byte> options_output { std::byte { 0x31 },
+                                            std::byte { 0x32 } };
+    const XmpDumpResult options_result
+        = dump_xmp_sidecar(store, &options_output, options);
+    EXPECT_EQ(options_result.status, XmpDumpStatus::InvalidOptions);
+    EXPECT_EQ(options_output,
+              (std::vector<std::byte> { std::byte { 0x31 },
+                                        std::byte { 0x32 } }));
+
+    XmpSidecarRequest request;
+    request.format = XmpSidecarFormat::Portable;
+    request.portable_preferred_prefixes = over_limit;
+    const XmpSidecarOptions converted = make_xmp_sidecar_options(request);
+    ASSERT_EQ(converted.portable.preferred_prefixes.size(), 1U);
+    EXPECT_TRUE(converted.portable.preferred_prefixes.front().uri.empty());
+
+    std::vector<std::byte> request_output { std::byte { 0x41 },
+                                            std::byte { 0x42 } };
+    const XmpDumpResult request_result
+        = dump_xmp_sidecar(store, &request_output, request);
+    EXPECT_EQ(request_result.status, XmpDumpStatus::InvalidOptions);
+    EXPECT_EQ(request_output,
+              (std::vector<std::byte> { std::byte { 0x41 },
+                                        std::byte { 0x42 } }));
+
+    std::array<detail::ProjectionOutcome, 1U> outcomes {
+        detail::ProjectionOutcome::Emitted };
+    std::vector<std::byte> tracked_output { std::byte { 0x51 } };
+    const XmpDumpResult tracked_result
+        = detail::dump_xmp_sidecar_tracked(store, &tracked_output, request,
+                                           outcomes);
+    EXPECT_EQ(tracked_result.status, XmpDumpStatus::InvalidOptions);
+    EXPECT_EQ(tracked_output, (std::vector<std::byte> { std::byte { 0x51 } }));
+    EXPECT_EQ(outcomes[0U], detail::ProjectionOutcome::Emitted);
+
+    request.format = XmpSidecarFormat::Lossless;
+    const XmpSidecarOptions lossless = make_xmp_sidecar_options(request);
+    EXPECT_TRUE(lossless.portable.preferred_prefixes.empty());
+    std::vector<std::byte> lossless_output;
+    EXPECT_EQ(dump_xmp_sidecar(store, &lossless_output, request).status,
+              XmpDumpStatus::Ok);
 }
 
 TEST(XmpDump, PortableCustomNamespaceDoesNotHijackStandardPrefix)
