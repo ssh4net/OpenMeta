@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Prepare typed, per-part EXR camera attributes and author native EXR keys
+  in C++ and Python. Keep the host in control of EXR file writing.
+- Add an opt-in standard portable XMP profile for camera properties,
+  including offset and subsecond date companions. Report omitted properties
+  by entry and destination, with optional strict rejection before publication.
+- Assemble selected JPEG and TIFF EXIF profiles from explicit encoder facts.
+  Reject LONG PhotographicSensitivity and nonpositive FNumber on fresh output.
+  Rebuild consumers for authoring and typed editing contract 4 under ABI 4.
+
 - Edit camera coordinates and altitude in JPEG, PNG and TIFF from C++ or
   Python. Preserve unrelated fields and image data, handle conflicts with
   embedded XMP explicitly, and avoid changes on an identical repeat.

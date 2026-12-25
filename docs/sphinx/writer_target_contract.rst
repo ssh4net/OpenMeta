@@ -419,7 +419,7 @@ Target Summary
        and remap ``iprp``/``ipco``/``ipma`` for bounded ICC.
      - Does not rewrite arbitrary BMFF scene/property graphs.
    * - ``EXR``
-     - safe string header attributes through the EXR transfer emitter or
+     - flat text or typed per-part metadata through the EXR emitter or
        adapter batch
      - No file rewrite contract today; host applies prepared attributes
        through its own EXR writer.
@@ -490,7 +490,7 @@ unchanged during TIFF/DNG rewrite. Fresh output therefore contains neither a
 dangling source offset nor a partially reconstructed auxiliary directory.
 
 The same target-owned rule is applied before packaging EXIF/XMP metadata for
-JPEG, PNG, WebP, JP2, JXL, BMFF-family targets, and EXR string attributes.
+JPEG, PNG, WebP, JP2, JXL, BMFF-family targets, and EXR text attributes.
 Source descriptive tags such as make/model/date/GPS/copyright continue to
 transfer; source image-buffer facts do not become target image facts unless a
 host supplies target-correct values through ``target_image_spec`` or another
@@ -732,12 +732,9 @@ bounded shape are reported as unsupported instead of being guessed.
 EXR
 ---
 
-EXR is a transfer target and host-emitter path, not a file rewrite path.
-
-OpenMeta prepares safe flattened string attributes for transfer and exposes
-the EXR attribute batch helpers for host-owned EXR writers. Existing EXR file
-metadata preservation is therefore owned by the host writer, not by an
-OpenMeta file edit helper.
+OpenMeta can prepare flat text or typed, per-part EXR metadata for a
+host writer. The writer owns the file, including preservation of existing
+attributes and pixel layout. See :doc:`transfer_projection`.
 
 One important host use case is late-bound EXR metadata. Streaming tile or
 scanline writers sometimes only know a value after pixel data is finished,

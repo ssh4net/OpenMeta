@@ -199,7 +199,7 @@ unless you supply a zero-based occurrence. See
 ## Current Scope
 
 The logical API edits the 32 fields listed in [creation.md](creation.md).
-The exact-key API below covers supported typed EXIF/IPTC/XMP/custom entries.
+The exact-key API covers EXIF, IPTC, XMP, ICC and native EXR metadata.
 Structural block editing, a full EXIF/IPTC/XMP synchronization engine and direct
 in-place file patching remain separate concerns. Supported edited creation dates can
 be projected explicitly into native EXIF/IPTC groups before persistence; see
@@ -209,8 +209,11 @@ persistence.
 
 ## Exact typed keys (0.5.6)
 
-`edit_metadata_typed(...)` provides experimental contract 2 for exact
-EXIF/TIFF, IPTC-IIM and XMP keys, including private EXIF and custom XMP. It uses
+Contract 4 adds exact EXR metadata keys by name and part index, including
+Python `metadata_typed_exr_key`. See [the camera transfer guide](sphinx/transfer_projection.rst).
+
+`edit_metadata_typed(...)` provides experimental contract 4 for exact
+EXIF/TIFF, IPTC-IIM, XMP, ICC and EXR keys, including private EXIF and custom XMP. It uses
 `MetadataAuthoringEntry` and the borrowed `MetaValueView` helpers from generic
 authoring. It copies all supplied keys and payloads. The logical-field API above
 continues to provide its own field-specific aliases and repeated-list behavior.

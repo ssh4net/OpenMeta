@@ -1,0 +1,264 @@
+Camera metadata for rendered images
+===================================
+
+Choose a representation for each destination. The default EXR mode
+produces flat text for existing host writers. Portable XMP defaults to
+the compatibility spellings. Both choices are independent of the
+per-property report. Rebuild consumers with matching headers and binaries
+within development ABI 4.
+
+Typed EXR attributes
+--------------------
+
+Use ``TransferExrMode::Standard`` for typed camera and native EXR
+attributes. ``StandardWithText`` also sends unclaimed entries through the
+existing flat text mapping. Some entries have no text representation.
+Inspect ``property_report`` before passing the batch to the EXR writer.
+
+.. code-block:: cpp
+
+   #include <openmeta/exr_adapter.h>
+   #include <openmeta/metadata_authoring.h>
+   #include <openmeta/metadata_transfer.h>
+   #include <array>
+
+   int main()
+   {
+       using namespace openmeta;
+       const std::array fields {
+           MetadataAuthoringEntry {make_exif_tag_key_view("exififd", 0x829D),
+                                   make_value_view_urational(28, 10)},
+           MetadataAuthoringEntry {make_exr_attribute_key_view(1, "samples"),
+                                   make_value_view_i32(64)}
+       };
+       MetaStore source;
+       if (!create_metadata_store(fields, &source).ok())
+           return 1;
+       PrepareTransferRequest request;
+       request.target_format = TransferTargetFormat::Exr;
+       request.exr_mode = TransferExrMode::Standard;
+       request.loss_policy = TransferLossPolicy::Strict;
+       PreparedTransferBundle bundle;
+       auto prepared = prepare_metadata_for_target(source, request, &bundle);
+       if (prepared.status != TransferStatus::Ok)
+           return 2;
+       ExrAdapterBatch batch;
+       auto built = build_prepared_exr_attribute_batch(bundle, &batch);
+       if (built.status != ExrAdapterStatus::Ok || batch.attributes.size() != 2)
+           return 3;
+       return batch.attributes[0].name == "aperture"
+               && batch.attributes[0].type_name == "float"
+               && batch.attributes[1].part_index == 1 ? 0 : 4;
+   }
+
+Projected fields go to ``exr_target_part`` (zero by default). Native keys
+keep their original part. Each part has its own attribute names. The
+host checks that those parts exist and owns header layout and pixel data.
+The prepared path accepts up to 4,096 typed attributes. Attribute names
+use at most 255 UTF-8 bytes. Author text, signed 32-bit integers, finite
+32- or 64-bit floats and signed rationals with positive denominators.
+Structural names such as ``channels`` and ``dataWindow`` are reserved.
+Use the direct adapter for its wider native type support.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 31 30 39
+
+   * - Capture field
+     - EXR attribute
+     - Meaning
+   * - FNumber, ExposureTime
+     - ``aperture``, ``expTime``
+     - Positive floats, f-number and seconds
+   * - PhotographicSensitivity and matching ISO speed fields
+     - ``isoSpeed``
+     - A known speed representable as a float
+   * - FocalLength
+     - ``nominalFocalLength``
+     - Millimetres. Set ``exr_focal_length_is_pinhole`` only for a known
+       pinhole focal length to emit ``pinholeFocalLength`` instead.
+   * - SubjectDistance
+     - ``focus``
+     - Metres, only when the host sets ``exr_subject_distance_is_focus``
+   * - LensMake, LensModel
+     - ``lensMake``, ``lensModel``
+     - Text
+   * - DateTimeOriginal, OffsetTimeOriginal
+     - ``capDate``, ``utcOffset``
+     - Whole-second local time and seconds to add to obtain UTC.
+       An EXIF offset of ``+09:00`` becomes ``-32400``.
+
+An EXR float cannot represent every integer above 16,777,216. An inexact
+ISO speed is reported as unrepresentable. A sensitivity type that specifies
+only standard output sensitivity or recommended exposure index produces no
+``isoSpeed``. The text fallback can still carry the declared fields.
+
+Use an explicit owner field for ownership. A copyright notice alone
+does not identify the owner. See :doc:`exr_metadata_contract` for the
+reverse mappings and part selection.
+
+.. code-block:: python
+
+   import openmeta as om
+   import struct
+
+   key = om.metadata_typed_exr_key(2, "aperture")
+   f = om.metadata_typed_float(om.MetaElementType.F32, 2.8)
+   doc = om.create_metadata_store([om.metadata_typed_entry(key, f)])
+   options = om.TransferProjectionOptions()
+   options.exr_mode = om.TransferExrMode.Standard
+   options.loss_policy = om.TransferLossPolicy.Strict
+   result = doc.prepare_exr_attributes(options, include_values=True)
+   assert result["prepare_status"] == om.TransferStatus.Ok
+   attribute, = result["exr_attribute_batch"]
+   assert attribute["part_index"] == 2
+   assert attribute["value"] == struct.pack("<f", 2.8)
+
+Python returns owned little-endian payload bytes when requested.
+Otherwise ``value`` is ``None``. File helpers including
+``openmeta.python.get_exr_attribute_batch`` accept ``projection=options``.
+The C++ CLI accepts ``--target-exr --exr-mode standard --exr-part 2``.
+
+Portable XMP
+------------
+
+Select ``XmpPortableProfile::Standard`` in ``XmpPortableOptions::profile``,
+``XmpSidecarRequest::portable_profile`` or
+``PrepareTransferRequest::xmp_portable_profile``. The C++ CLI flag is
+``--xmp-profile standard``. The profile applies to portable output.
+Alias reads and the compatibility option remain available.
+
+.. code-block:: python
+
+   import openmeta as om
+
+   key = om.metadata_typed_exif_key("exififd", 0x8827)
+   iso = om.metadata_typed_integer(om.MetaElementType.U16, 100)
+   doc = om.create_metadata_store([om.metadata_typed_entry(key, iso)])
+   packet, result = doc.dump_xmp_portable(profile=om.XmpPortableProfile.Standard)
+   assert result.status == om.XmpDumpStatus.Ok
+   assert b"<exifEX:PhotographicSensitivity>100<" in packet
+
+The standard profile emits numeric ``exif:ColorSpace`` and uses
+``exif:PixelXDimension``, ``exif:PixelYDimension``, ``tiff:ImageLength``,
+``exif:ExposureBiasValue`` and ``exif:FocalLengthIn35mmFilm``. Native
+and existing aliases compete for the same output property.
+When re-exporting compatibility packets, the standard profile converts
+the known ColorSpace labels to their numeric codes. It maps scalar
+``exif:ISO`` and scalar ``exif:ISOSpeedRatings`` to
+``exifEX:PhotographicSensitivity`` only for integers from 1 to 65535.
+An ordered ``exif:ISOSpeedRatings`` array keeps its array structure.
+The writer reports an invalid or out-of-range scalar without guessing
+the sensitivity measure.
+
+The three local times use their corresponding EXIF companions.
+
+.. list-table::
+   :header-rows: 1
+
+   * - EXIF date
+     - Companion tags
+     - XMP destination
+   * - DateTime
+     - SubSecTime, OffsetTime
+     - ``xmp:ModifyDate``
+   * - DateTimeOriginal
+     - SubSecTimeOriginal, OffsetTimeOriginal
+     - ``exif:DateTimeOriginal``
+   * - DateTimeDigitized
+     - SubSecTimeDigitized, OffsetTimeDigitized
+     - ``xmp:CreateDate``
+
+For example, a fraction of ``0042`` and an offset of ``+09:00`` produce
+``2026-12-25T11:00:00.0042+09:00``. A missing zone remains unspecified.
+The writer joins companions only within a known source block. When it
+reads a compatibility packet, the base time must agree with the XMP
+alias before it can supply a fraction or offset for that alias. A
+different date edited by the host keeps its own time. Standalone
+companions that cannot be joined appear in the transfer omission report.
+
+The profile covers selected camera properties. It makes no general claim
+of full XMP or EXIF specification conformance.
+
+Fresh EXIF
+----------
+
+Set ``exif_requirements.version`` to 300 or 310 for a rendered EXIF
+carrier. The version-only option requests the four bytes ``0300`` or
+``0310``. Conflicting source versions fail. To assemble and validate
+a fresh JPEG or uncompressed TIFF profile also select the profile and
+supply the encoder facts. A zero-initialized request leaves assembly off.
+
+.. code-block:: python
+
+   import openmeta as om
+
+   spec = om.TransferTargetImageSpec()
+   spec.has_dimensions, spec.width, spec.height = True, 640, 480
+   spec.has_samples_per_pixel, spec.samples_per_pixel = True, 3
+   spec.bits_per_sample = [8]
+   spec.has_exif_color_space, spec.exif_color_space = True, 1
+   options = om.TransferProjectionOptions()
+   options.xmp_portable_profile = om.XmpPortableProfile.Standard
+   facts = options.exif_requirements
+   facts.profile = om.MetadataTargetProfile.ExifJpeg
+   facts.version = 300
+   facts.ycbcr_positioning = 1
+
+Supply ``target_image_spec=spec`` and ``projection=options`` to
+``transfer_snapshot_file`` with the actual target. The example assumes
+a three-component YCbCr JPEG, centred chroma and sRGB. JPEG assembly
+sets ComponentsConfiguration, YCbCrPositioning, the EXIF pixel dimensions
+and ColorSpace. The JPEG frame retains authority over sample layout.
+For TIFF, supply the actual bits per sample, compression, photometric
+interpretation and applicable planar layout. YCbCr TIFF also needs
+positioning and subsampling of ``(2, 1)`` or ``(2, 2)``.
+See :doc:`target_profile_validation` for the exact rule subset.
+
+Use a positive rational for a known FNumber. Omit an unknown aperture.
+Author PhotographicSensitivity (0x8827) as SHORT. To express ISO speed
+100000 supply SHORT 65535, SensitivityType (0x8830) SHORT 3 and ISOSpeed
+(0x8833) LONG 100000. A lone 65535 cannot establish the exact speed.
+Decoding old files remains separate from validation of fresh output.
+
+Omission reports and strict preparation
+---------------------------------------
+
+Read ``PrepareTransferResult::property_report`` or the Python
+``prepare_property_report`` dictionary. ``omitted`` counts source and
+route pairs. ``affected_entries`` counts distinct source entries.
+``retained_elsewhere`` identifies omissions with a successful contribution
+on another selected route. For example, a private EXIF tag can survive
+in EXIF and have no portable XMP mapping. A duplicate with an equivalent
+value can be represented once.
+
+Each detail gives a source entry ID, a bounded display key, a route and
+a reason. Values stay out of diagnostics. Display keys can contain custom
+names. Treat keys as untrusted when logging. ``max_omission_details``
+defaults to 64 and accepts 0 through 4096. Totals remain available after
+``truncated`` becomes true.
+
+* ``Report`` is the default. Inspect warnings and the report before use.
+* ``Strict`` rejects unplanned omissions, including a loss on one selected
+  route when another retained the value. The preparation code is
+  ``PropertyLoss`` and no partial bundle or edited output is published.
+  Explicit policy filtering is counted separately and is allowed.
+* ``Ignore`` skips reporting without changing which values can be emitted.
+
+The CLI options ``--loss-policy strict`` and ``--max-omission-details 0``
+reject unplanned omissions and keep only the totals. Omit the second
+option to see which fields failed.
+
+The report covers selected regenerated EXIF, IPTC-IIM, portable XMP and
+EXR output. It describes preparation after source safety and privacy
+filters. It excludes host-generated facts, disabled routes and raw
+carrier copies. It does not measure every property in the original file,
+guarantee removal of arbitrary private data or verify a host writer.
+Check the preparation, edit plan and final apply status separately.
+
+References
+----------
+
+* `OpenEXR standard attributes <https://openexr.com/en/latest/StandardAttributes.html>`_
+* `Adobe EXIF names <https://developer.adobe.com/xmp/docs/xmp-namespaces/exif/>`_
+* `Adobe TIFF names <https://developer.adobe.com/xmp/docs/xmp-namespaces/tiff/>`_

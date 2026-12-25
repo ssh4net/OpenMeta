@@ -44,8 +44,8 @@ Typed operation views
 
 ``prepared_transfer_handoff_operation(...)`` returns a borrowed view containing
 the semantic family, stable ``PreparedTransferAdapterOp``, and prepared payload.
-EXR operations additionally expose explicit attribute name, type, value, and
-opacity fields. Hosts never parse route strings. ``block_index`` is an opaque
+EXR operations also expose ``exr_part_index``, attribute name, type,
+value and opacity. A detached instance retains the type and original part. Hosts never parse route strings. ``block_index`` is an opaque
 correlation value, not an index into host-visible storage.
 
 Views remain valid until the handoff is successfully prepared again, reset,

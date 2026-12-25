@@ -1,6 +1,15 @@
 API Stability
 =============
 
+Camera transfer and native EXR keys
+-----------------------------------
+
+Authoring and exact typed editing now use contract 4. Preparation options,
+results, EXR operation views and summaries have grown. Rebuild callers
+and libraries together under development ABI 4. The typed EXR route
+requires a reader that understands part and type. Flat text keeps the
+existing encoding. See :doc:`transfer_projection`.
+
 Scoped metadata services (0.8.30)
 ---------------------------------
 
@@ -276,11 +285,11 @@ Host-facing API map
        borrowed key/value helpers, and ``MetaStore::reserve(...)``
      - ``openmeta/metadata_authoring.h``, ``openmeta/meta_key.h``,
        ``openmeta/meta_value.h``, ``openmeta/meta_store.h``
-     - Experimental v2
+     - Experimental v4
      - Transactional bounded construction of finalized EXIF/TIFF/DNG-style,
-       XMP, IPTC-IIM and ICC header/tag entries. Unknown/private EXIF and custom XMP
+       XMP, IPTC-IIM, ICC and per-part EXR metadata. Unknown/private EXIF and custom XMP
        namespaces remain authorable; safe scalar/indexed custom XMP is
-       supported. Python supports exact EXIF and XMP keys. See :doc:`generic_authoring`.
+       supported. Python supports exact EXIF, XMP and EXR keys. See :doc:`generic_authoring`.
    * - Detached store/schema validation: ``validate_entry(...)`` and
        ``validate_store(...)``
      - ``openmeta/validate.h``
@@ -330,8 +339,8 @@ Host-facing API map
        without mutating its source. See :doc:`editing`.
    * - Exact-key typed editing: ``edit_metadata_typed(...)``
      - ``openmeta/metadata_editing.h``
-     - Experimental v2
-     - Transactional C++ EXIF/IPTC/XMP/ICC Add/Set/Remove, explicit occurrence
+     - Experimental v4
+     - Transactional C++ EXIF/IPTC/XMP/ICC/EXR Add/Set/Remove, explicit occurrence
        and conflict policy, wire hints and resource limits. See :doc:`editing`.
    * - Reverse creation-date translation:
        ``translate_xmp_creation_dates(...)``

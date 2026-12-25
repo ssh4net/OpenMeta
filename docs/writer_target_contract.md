@@ -241,7 +241,7 @@ stage or validate the host's descriptor against a codestream.
 | `JXL` | top-level `Exif`, XMP `xml` box, `jumb`, `c2pa` | Replace matching top-level boxes; preserve signature and non-managed boxes; classify `jumb` as generic JUMBF or C2PA | ICC is encoder handoff only; file edit emits uncompressed prepared metadata boxes |
 | `HEIF` / `AVIF` / `CR3` | BMFF metadata items (`Exif`, XMP `mime`, JUMBF/C2PA), bounded `colr/prof` ICC properties, plus OpenMeta-authored metadata-only `meta` boxes | Preserve non-`meta` top-level boxes; replace prior OpenMeta-authored metadata `meta`; merge/replace/strip item metadata in parseable foreign top-level `meta` graphs by extending `iinf`/`iloc`/`idat`/`iref`; remap unambiguous managed item replacements across `iref`/version-0 `grpl`/`ipma`; consolidate multiple valid `ipma` tables; replace prior ICC `colr` properties and remap `iprp`/`ipco`/`ipma` for bounded ICC | Does not rewrite arbitrary BMFF scene/property graphs |
 | `PSD` | EXIF, XMP, IIM and ICC image resources | Preserve unselected resources and all bytes after the resource section | Existing PSD v1 only |
-| `EXR` | safe string header attributes through the EXR transfer emitter or adapter batch | No file rewrite contract today; host applies prepared attributes through its own EXR writer | Attribute-emitter target, not a file edit path |
+| `EXR` | flat text or typed per-part metadata through the EXR emitter or adapter batch | No file rewrite contract today; host applies prepared attributes through its own EXR writer | Attribute-emitter target, not a file edit path |
 
 When any decoded IPTC dataset is dirty, JPEG APP13 and TIFF tag 33723 payloads
 are rebuilt from the active decoded datasets. A preserved raw Photoshop IPTC
@@ -304,7 +304,7 @@ during TIFF/DNG rewrite. Fresh output therefore contains neither a dangling
 source offset nor a partially reconstructed auxiliary directory.
 
 The same target-owned rule is applied before packaging EXIF/XMP metadata for
-JPEG, PNG, WebP, JP2, JXL, BMFF-family targets, and EXR string attributes.
+JPEG, PNG, WebP, JP2, JXL, BMFF-family targets, and EXR text attributes.
 Source descriptive tags such as make/model/date/GPS/copyright continue to
 transfer; source image-buffer facts do not become target image facts unless a
 host supplies target-correct values through `target_image_spec` or another
@@ -594,12 +594,9 @@ model. The host owns the color conversion and the meaning of the new profile.
 
 ## EXR
 
-EXR is a transfer target and host-emitter path, not a file rewrite path.
-
-OpenMeta prepares safe flattened string attributes for transfer and exposes
-the EXR attribute batch helpers for host-owned EXR writers. Existing EXR file
-metadata preservation is therefore owned by the host writer, not by an
-OpenMeta file edit helper.
+OpenMeta can prepare flat text or typed, per-part EXR metadata for a
+host writer. The writer owns the file, including preservation of existing
+attributes and pixel layout. See [camera metadata for rendered images](sphinx/transfer_projection.rst).
 
 One important host use case is late-bound EXR metadata. Streaming tile or
 scanline writers sometimes only know a value after pixel data is finished,

@@ -1,6 +1,10 @@
 Target-profile validation
 =========================
 
+To assemble fresh JPEG or TIFF fields during transfer, supply the
+profile, explicit version and encoder facts as described in
+:doc:`transfer_projection`. The validator itself remains read-only.
+
 OpenMeta 0.8.13 adds opt-in shared logical destination checks through
 ``MetadataValidationOptions::target_profile``. Creation, typed editing,
 ``validate_store()`` and canonical serialization share the checks. Target-profile

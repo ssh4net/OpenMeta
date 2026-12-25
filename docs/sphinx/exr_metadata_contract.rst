@@ -67,7 +67,14 @@ and portable XMP to existing BMP and Netpbm images.
    * - ``aperture`` (float, f-number)
      - FNumber, positive unsigned rational
    * - ``isoSpeed`` (float)
-     - PhotographicSensitivity, positive 16-bit integer
+     - Positive integral speed. High values use PhotographicSensitivity,
+       SensitivityType and ISOSpeed.
+   * - ``focus`` (float, metres)
+     - SubjectDistance
+   * - ``nominalFocalLength`` (float, millimetres)
+     - FocalLength
+   * - ``lensMake`` and ``lensModel`` (strings)
+     - LensMake and LensModel
    * - ``capDate`` (string, local time)
      - DateTimeOriginal
    * - ``utcOffset`` (float, seconds to UTC)
@@ -97,13 +104,11 @@ adapter for its supported attributes and preserves their part association.
 Document metadata to EXR
 ------------------------
 
-``build_exr_attribute_batch_from_file`` can prepare document metadata for
-an EXR host writer. The prepared batch uses EXR ``string`` attributes
-assigned to part 0. The host selects the portable capture and editorial
-fields it will apply. Use the EXR standard type and units when mapping a
-field to a standard attribute. For example, a validated local capture
-timestamp can become ``capDate`` as a string. A standard field such as
-``expTime`` requires a host conversion to float seconds.
+Use ``build_exr_attribute_batch_from_file`` or an in-memory prepared
+bundle. The default mode emits strings in part 0. The two typed modes
+preserve native part indices and assign projected camera metadata to the
+requested part. See :doc:`transfer_projection` for supported types,
+explicit focus and focal length options, and omission reporting.
 
 Keep channel layout, data and display windows, compression, line order,
 chromaticities and output color under the EXR writer's authority. The

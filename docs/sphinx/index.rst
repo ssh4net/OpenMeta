@@ -72,6 +72,7 @@ and must not be used as an asset-authenticity or trust gate.
    migration_0_7
    development
    interop_api
+   transfer_projection
    exr_metadata_contract
    testing
    security

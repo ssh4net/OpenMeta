@@ -1,5 +1,12 @@
 # Generic Typed Metadata Authoring
 
+## Native EXR metadata
+
+Authoring and typed editing contract 4 support per-part EXR keys through
+`make_exr_attribute_key_view`. Use `metadata_typed_exr_key` in Python and
+`metadata_typed_float` for F32 and F64. See [the transfer guide](sphinx/transfer_projection.rst)
+for allowed values, reserved names, and C++ and Python examples.
+
 ## Custom structured XMP (0.8.26)
 
 Explicit bounded custom Struct/Bag/Seq/LangAlt declarations share whole-tree
@@ -36,7 +43,7 @@ is preserved. Option layouts grow under unfrozen ABI 4; rebuild consumers with
 matching headers and binaries. See [the target-profile contract](target_profile_validation.md)
 for profiles, required and forbidden fields, transaction behavior and limits.
 
-`openmeta/metadata_authoring.h` provides the C++ contract-2 construction path for
+`openmeta/metadata_authoring.h` provides the C++ contract-4 construction path for
 applications that already know the exact metadata keys and types they need to
 write. It complements the logical-field API in `metadata_creation.h`; it does
 not replace that simpler API.
@@ -47,6 +54,7 @@ The API currently authors these writable families:
 - XMP properties by namespace URI plus property path
 - IPTC-IIM datasets by record plus dataset number
 - ICC header fields by byte offset and opaque typed tags by signature
+- EXR metadata attributes by part index and exact name
 
 Unknown/private EXIF tags and custom XMP namespace URIs do not require an
 OpenMeta registry update. Inputs are borrowed for the call and copied into a

@@ -209,12 +209,10 @@ In practice:
   in a parseable foreign top-level `meta` graph. Arbitrary BMFF
   scene/property-graph rewrite remains out of scope for the bounded writer
   path.
-- EXR is still narrower than the container-edit targets: it emits safe string
-  header attributes through the transfer core, can materialize a prepared
-  `ExrAdapterBatch` for host exporters, and Python can inspect that prepared
-  EXR attribute batch through the direct `build_exr_attribute_batch_from_file`
-  binding or the helper-layer `openmeta.python.get_exr_attribute_batch(...)`,
-  but OpenMeta does not rewrite full EXR files yet.
+- [Camera metadata for rendered images](docs/sphinx/transfer_projection.rst)
+  covers typed EXR, portable XMP names, fresh EXIF and omission reports.
+  C++ and Python can prepare per-part EXR attributes for a host writer.
+  Flat text and compatible XMP spellings remain the defaults.
 - Writer-side sync behavior is now partially explicit instead of implicit:
   generated XMP can independently keep or suppress EXIF-derived and
   IPTC-derived projection during transfer preparation.

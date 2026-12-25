@@ -1,5 +1,9 @@
 # Target-profile validation
 
+To assemble fresh JPEG or TIFF fields during transfer, supply the
+profile, explicit version and encoder facts as described in
+[the camera transfer guide](sphinx/transfer_projection.rst). The validator itself remains read-only.
+
 OpenMeta 0.8.13 adds opt-in, read-only validation of logical destination metadata
 through `MetadataValidationOptions::target_profile`. Creation, typed editing,
 `validate_store()` and canonical TIFF/EXIF serialization use the same checks.

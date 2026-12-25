@@ -1,6 +1,14 @@
 Generic Typed Metadata Authoring
 ================================
 
+Native EXR metadata
+-------------------
+
+Use ``make_exr_attribute_key_view`` or Python ``metadata_typed_exr_key``
+to author a metadata attribute by exact name and part index. Use
+``metadata_typed_float`` for finite F32 and F64 values in Python.
+See :doc:`transfer_projection` for value types and reserved names.
+
 Python EXIF and XMP entries
 ---------------------------
 
@@ -40,12 +48,12 @@ illuminant encoding. ABI 4 and existing layouts are retained. Full RDF authoring
 remains open; ICC class/tag/color semantics stay host-owned.
 See :doc:`icc_authoring` for the complete contract.
 
-``openmeta/metadata_authoring.h`` provides the C++ contract-2 construction path for
+``openmeta/metadata_authoring.h`` provides the C++ contract-4 construction path for
 applications that know their exact writable keys. It complements the simpler
 logical-field Creation API.
 
 The transactional builder accepts borrowed typed entries for EXIF/TIFF and
-DNG-style tags, XMP properties, and IPTC-IIM datasets. Keys and values are
+DNG-style tags, XMP, IPTC-IIM, ICC and EXR metadata. Keys and values are
 deep-copied into a finalized ``MetaStore``. Unknown/private EXIF tags and custom
 XMP namespace URIs do not require registry changes.
 

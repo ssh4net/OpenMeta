@@ -179,10 +179,10 @@ Exact typed keys (0.5.6)
 ------------------------
 
 ``edit_metadata_typed`` uses borrowed ``MetadataAuthoringEntry`` keys and values
-for EXIF/TIFF, IPTC-IIM and XMP, including private/custom entries. Inputs are
+for EXIF/TIFF, IPTC-IIM, XMP, ICC and per-part EXR metadata. Inputs are
 copied; every supplied value and the complete final candidate are validated
 before publication. A failed batch leaves source and output unchanged, even
-when they alias. Contract 2 also supports exact EXIF and XMP keys from Python.
+when they alias. Contract 4 supports exact EXIF, XMP and EXR keys in Python.
 Call ``Document.edit_metadata_typed`` with ``metadata_typed_add``,
 ``metadata_typed_set``, ``metadata_typed_remove`` or
 ``metadata_typed_remove_all``. See :doc:`generic_authoring`.

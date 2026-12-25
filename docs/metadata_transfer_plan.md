@@ -669,12 +669,10 @@ That keeps EXR host integrations on the transfer path: callers can prepare one
 `TransferTargetFormat::Exr` bundle, then materialize a native
 `ExrAdapterBatch` without re-projecting from the source `MetaStore`.
 
-Current EXR transfer scope is intentionally conservative and final for the
-current roadmap:
-- safe flattened `string` header attributes
-- backend emission through `ExrTransferEmitter`
-- no OpenMeta file-based EXR metadata rewrite/edit path
-- no typed EXR attribute synthesis beyond the current safe string projection
+See [the camera projection guide](sphinx/transfer_projection.rst) for the
+two typed modes, per-part native authoring and transfer loss policy. Flat
+text remains the default. The host owns the EXR file and receives either
+representation through `ExrTransferEmitter` or an adapter batch.
 
 Important user use case to keep visible:
 - A tile/region streaming EXR writer may know some metadata only after all
