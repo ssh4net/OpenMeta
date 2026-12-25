@@ -5,6 +5,7 @@
 #include "openmeta/byte_arena.h"
 #include "openmeta/simple_meta.h"
 #include "openmeta/vendor_raw_processing.h"
+#include "../src/openmeta/exif_tiff_decode_internal.h"
 #include "../src/openmeta/raf_decode_internal.h"
 
 #include <gtest/gtest.h>
@@ -292,6 +293,58 @@ namespace {
         EXPECT_TRUE(store.resource_limit_exceeded());
         EXPECT_LE(store.arena().bytes().size(), 20U);
         EXPECT_LT(store.entries().size(), 2U);
+    }
+
+    TEST(ExifTiffDecodeTest, SharedDecodeWorkBudgetStopsAliasedTextScans)
+    {
+        std::vector<std::byte> tiff;
+        append_bytes(&tiff, "II");
+        append_u16le(&tiff, 42U);
+        append_u32le(&tiff, 8U);
+        append_u16le(&tiff, 2U);
+        for (uint16_t tag : { uint16_t { 0x010E }, uint16_t { 0x010F } }) {
+            append_u16le(&tiff, tag);
+            append_u16le(&tiff, 2U);
+            append_u32le(&tiff, 20U);
+            append_u32le(&tiff, 38U);
+        }
+        append_u32le(&tiff, 0U);
+        append_bytes(&tiff, "12345678901234567890");
+
+        ExifDecodeOptions options;
+        options.limits.max_total_decode_work_bytes = 50U;
+        MetaStore store;
+        const ExifDecodeResult result = decode_exif_tiff(tiff, store, {},
+                                                         options);
+
+        EXPECT_EQ(result.status, ExifDecodeStatus::LimitExceeded);
+        EXPECT_EQ(result.limit_reason,
+                  ExifLimitReason::MaxTotalDecodeWorkBytes);
+        EXPECT_EQ(result.decode_work_bytes, 44U);
+        EXPECT_EQ(store.entries().size(), 1U);
+
+        TiffCallbackState callback { tiff };
+        const RandomAccessSource source
+            = make_callback_random_access_source(tiff.size(), &callback,
+                                                 tiff_read_at);
+        std::array<std::byte, 32> read_window {};
+        std::array<std::byte, 64> value_scratch {};
+        ExifRandomAccessScratch scratch;
+        scratch.read_window = read_window;
+        scratch.value       = value_scratch;
+        MetaStore callback_store;
+        const ExifRandomAccessDecodeResult callback_result
+            = decode_exif_tiff_random_access(make_random_access_source_range(
+                                                 source),
+                                             callback_store, {}, scratch,
+                                             options);
+
+        EXPECT_TRUE(callback_result.input.ok());
+        EXPECT_EQ(callback_result.decode.status, result.status);
+        EXPECT_EQ(callback_result.decode.limit_reason, result.limit_reason);
+        EXPECT_EQ(callback_result.decode.decode_work_bytes,
+                  result.decode_work_bytes);
+        EXPECT_EQ(callback_store.entries().size(), store.entries().size());
     }
 
     struct X3fPropPair final {
@@ -972,6 +1025,30 @@ TEST(ExifTiffDecode, DecodesIfd0AndExifIfd_LittleEndian)
     EXPECT_EQ(dt.origin.wire_count, 20U);
     EXPECT_EQ(dt.value.kind, MetaValueKind::Text);
     EXPECT_EQ(arena_string(store.arena(), dt.value), "2024:01:01 00:00:00");
+}
+
+
+TEST(ExifTiffDecodeTest, CachedAsciiValueSurvivesArenaGrowth)
+{
+    const std::vector<std::byte> tiff = make_test_tiff_le();
+    MetaStore store;
+    const ExifDecodeResult decoded = decode_exif_tiff(tiff, store, {}, {});
+    ASSERT_EQ(decoded.status, ExifDecodeStatus::Ok);
+
+    exif_internal::ExifContext context(store);
+    std::string_view before;
+    ASSERT_TRUE(context.find_first_ascii("ifd0", 0x010FU, &before));
+    ASSERT_EQ(before, "Canon");
+
+    std::array<char, 4096> growth {};
+    growth.fill('x');
+    const ByteSpan appended = store.arena().append_string(
+        std::string_view(growth.data(), growth.size()));
+    ASSERT_EQ(appended.size, growth.size());
+
+    std::string_view after;
+    ASSERT_TRUE(context.find_first_ascii("ifd0", 0x010FU, &after));
+    EXPECT_EQ(after, "Canon");
 }
 
 

@@ -8,6 +8,15 @@
 namespace openmeta::exif_internal {
 namespace {
 
+    static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept
+    {
+        if (!out || a > UINT64_MAX - b) {
+            return false;
+        }
+        *out = a + b;
+        return true;
+    }
+
     static bool starts_with_kdk(std::span<const std::byte> bytes) noexcept
     {
         return bytes.size() >= 3 && match_bytes(bytes, 0, "KDK", 3);
@@ -715,9 +724,89 @@ namespace {
     }
 
 
+    // Test the recorded Kodak directory before the byte-order probes. A
+    // configured entry ceiling must not turn a complete root into an
+    // unrecognized format. A count at a speculative nearby offset is not
+    // evidence that the recorded directory exceeded the limit.
+    static bool kodak_root_limited(std::span<const std::byte> note,
+                                   uint64_t note_offset,
+                                   const ExifDecodeLimits& limits,
+                                   ExifDecodeResult* result) noexcept
+    {
+        if (note.size() < 6U)
+            return false;
+        const bool marked = (u8(note[0]) == 'I' || u8(note[0]) == 'M')
+                            && note[0] == note[1];
+        TiffConfig cfg;
+        cfg.bigtiff     = false;
+        uint64_t offset = marked ? 2U : 0U;
+        bool limited    = false;
+        for (unsigned pass = 0U; pass < (marked ? 1U : 2U); ++pass) {
+            cfg.le         = marked ? u8(note[0]) == 'I' : pass == 0U;
+            uint16_t count = 0U;
+            if (!read_tiff_u16(cfg, note, offset, &count))
+                continue;
+            if (marked && count == 42U) {
+                uint32_t first = 0U;
+                if (!read_tiff_u32(cfg, note, 4U, &first) || first == 0U
+                    || !read_tiff_u16(cfg, note, first, &count))
+                    return false;
+                offset = first;
+            }
+            if (count == 0U || offset > note.size()
+                || 6ULL + 12ULL * count > note.size() - offset)
+                continue;
+            if (count <= limits.max_entries_per_ifd)
+                return false;
+            limited = true;
+        }
+        if (limited) {
+            update_status(result, ExifDecodeStatus::LimitExceeded);
+            if (result && result->limit_reason == ExifLimitReason::None) {
+                result->limit_reason     = ExifLimitReason::MaxEntriesPerIfd;
+                result->limit_ifd_offset = note_offset + offset;
+                result->limit_tag        = 0x927CU;
+            }
+        }
+        return limited;
+    }
+
+
+    static bool score_ifd_candidate_with_budget(
+        const TiffConfig& cfg, std::span<const std::byte> bytes,
+        uint64_t ifd_off, const ExifDecodeLimits& limits,
+        ExifDecodeResult* status_out, ClassicIfdCandidate* out) noexcept
+    {
+        if (!charge_decode_work(limits, status_out, 2U, ifd_off)) {
+            return false;
+        }
+        uint16_t entry_count = 0U;
+        if (!read_tiff_u16(cfg, bytes, ifd_off, &entry_count)
+            || entry_count == 0U || entry_count > limits.max_entries_per_ifd
+            || entry_count > 512U) {
+            return false;
+        }
+        const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+        uint64_t entries_off       = 0U;
+        uint64_t table_end         = 0U;
+        uint64_t needed            = 0U;
+        if (!checked_add_u64(ifd_off, 2U, &entries_off)
+            || !checked_add_u64(entries_off, table_bytes, &table_end)
+            || !checked_add_u64(table_end, 4U, &needed)
+            || needed > bytes.size()) {
+            return false;
+        }
+        if (!charge_decode_work(limits, status_out, table_bytes, ifd_off)) {
+            return false;
+        }
+        return score_classic_ifd_candidate(cfg, bytes, ifd_off, limits, out);
+    }
+
+
     static bool find_best_ifd_near(std::span<const std::byte> bytes,
                                    uint64_t approx_off, uint64_t radius,
                                    const ExifDecodeLimits& limits,
+                                   ExifDecodeResult* status_out,
                                    ClassicIfdCandidate* out) noexcept
     {
         if (!out) {
@@ -737,8 +826,13 @@ namespace {
             cfg.le      = endian == 0;
             cfg.bigtiff = false;
             ClassicIfdCandidate candidate;
-            if (score_classic_ifd_candidate(cfg, bytes, approx_off, limits,
-                                            &candidate)
+            const bool scored = score_ifd_candidate_with_budget(
+                cfg, bytes, approx_off, limits, status_out, &candidate);
+            if (status_out
+                && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return false;
+            }
+            if (scored
                 && (!found || candidate.valid_entries > best.valid_entries)) {
                 // A complete directory at the recorded pointer takes
                 // precedence over larger unrelated directories nearby.
@@ -749,6 +843,11 @@ namespace {
                 best  = candidate;
                 found = true;
             }
+        }
+
+        if (status_out
+            && status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return false;
         }
 
         const uint64_t start = (approx_off > radius) ? (approx_off - radius)
@@ -764,8 +863,14 @@ namespace {
                 cfg.bigtiff = false;
 
                 ClassicIfdCandidate cand;
-                if (!score_classic_ifd_candidate(cfg, bytes, off, limits,
-                                                 &cand)) {
+                const bool scored
+                    = score_ifd_candidate_with_budget(cfg, bytes, off, limits,
+                                                      status_out, &cand);
+                if (status_out
+                    && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                    return false;
+                }
+                if (!scored) {
                     continue;
                 }
 
@@ -793,6 +898,21 @@ namespace {
     }
 
 
+    static uint32_t kodak_pointer_tag_slot(uint16_t tag) noexcept
+    {
+        if (tag >= 0xFC00U && tag <= 0xFC06U) {
+            return static_cast<uint32_t>(tag - 0xFC00U);
+        }
+        if (tag == 0xFCFFU) {
+            return 7U;
+        }
+        if (tag == 0xFF00U) {
+            return 8U;
+        }
+        return UINT32_MAX;
+    }
+
+
     static bool decode_kodak_tiff_subifd0(std::span<const std::byte> mn,
                                           uint64_t ptr_off,
                                           std::string_view mk_prefix,
@@ -805,7 +925,8 @@ namespace {
         }
 
         ClassicIfdCandidate cand;
-        if (!find_best_ifd_near(mn, ptr_off, 512, options.limits, &cand)) {
+        if (!find_best_ifd_near(mn, ptr_off, 512, options.limits, status_out,
+                                &cand)) {
             return false;
         }
 
@@ -869,8 +990,9 @@ namespace {
                 tmp.bigtiff = false;
                 tmp.le      = (endian == 0);
                 ClassicIfdCandidate cand;
-                if (!score_classic_ifd_candidate(tmp, bytes, 0, options.limits,
-                                                 &cand)) {
+                if (!score_ifd_candidate_with_budget(tmp, bytes, 0,
+                                                     options.limits, status_out,
+                                                     &cand)) {
                     continue;
                 }
                 if (!have_best || cand.valid_entries > best.valid_entries) {
@@ -1090,8 +1212,8 @@ namespace {
                 tmp.bigtiff = false;
                 tmp.le      = (endian == 0);
                 ClassicIfdCandidate cand;
-                if (!score_classic_ifd_candidate(tmp, mn, 0, options.limits,
-                                                 &cand)) {
+                if (!score_ifd_candidate_with_budget(tmp, mn, 0, options.limits,
+                                                     status_out, &cand)) {
                     continue;
                 }
                 if (!have_best || cand.valid_entries > best.valid_entries) {
@@ -1116,6 +1238,10 @@ namespace {
         if (!read_tiff_u16(cfg, mn, ifd0_off, &entry_count)) {
             return true;
         }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            return true;
+        }
         const uint64_t entries_off = ifd0_off + 2;
         const uint64_t table_bytes = uint64_t(entry_count) * 12ULL;
         if (entries_off + table_bytes + 4ULL > mn.size()) {
@@ -1124,7 +1250,15 @@ namespace {
 
         uint32_t fc00  = 0;
         bool have_fc00 = false;
-        for (uint32_t i = 0; i < entry_count; ++i) {
+        std::array<bool, 9> followed_pointer_tags {};
+        for (uint32_t i = 0;
+             i < entry_count
+             && (!status_out
+                 || status_out->status != ExifDecodeStatus::LimitExceeded);
+             ++i) {
+            if (!charge_decode_work(options.limits, status_out, 12U, ifd0_off)) {
+                return true;
+            }
             const uint64_t eoff = entries_off + uint64_t(i) * 12ULL;
             uint16_t tag        = 0;
             uint16_t type       = 0;
@@ -1157,7 +1291,10 @@ namespace {
                 case 0xFF00: table = "camerainfo"; break;
                 default: break;
                 }
-                if (!table.empty()) {
+                const uint32_t slot = kodak_pointer_tag_slot(tag);
+                if (!table.empty() && slot < followed_pointer_tags.size()
+                    && !followed_pointer_tags[slot]) {
+                    followed_pointer_tags[slot] = true;
                     const uint64_t off = value32;
                     if (off < mn.size()) {
                         bool decoded = false;
@@ -1196,7 +1333,8 @@ namespace {
                         if (!decoded) {
                             ClassicIfdCandidate cand;
                             if (find_best_ifd_near(mn, off, 2048,
-                                                   options.limits, &cand)) {
+                                                   options.limits, status_out,
+                                                   &cand)) {
                                 char scratch[64];
                                 const std::string_view ifd_token
                                     = make_mk_subtable_ifd_token(
@@ -1231,7 +1369,10 @@ namespace {
                 case 0xFCFF: table = "subifd255"; break;
                 default: break;
                 }
-                if (!table.empty()) {
+                const uint32_t slot = kodak_pointer_tag_slot(tag);
+                if (!table.empty() && slot < followed_pointer_tags.size()
+                    && !followed_pointer_tags[slot]) {
+                    followed_pointer_tags[slot] = true;
                     const uint64_t unit = tiff_type_size(type);
                     if (unit != 0) {
                         const uint64_t value_bytes = uint64_t(count) * unit;
@@ -1254,6 +1395,11 @@ namespace {
         }
 
         if (!have_fc00) {
+            return true;
+        }
+
+        if (status_out
+            && status_out->status == ExifDecodeStatus::LimitExceeded) {
             return true;
         }
 
@@ -1329,9 +1475,10 @@ namespace {
                 tmp.bigtiff = false;
                 tmp.le      = (endian == 0);
                 ClassicIfdCandidate cand;
-                if (!score_classic_ifd_candidate(tmp, tiff_bytes,
-                                                 maker_note_off, options.limits,
-                                                 &cand)) {
+                if (!score_ifd_candidate_with_budget(tmp, tiff_bytes,
+                                                     maker_note_off,
+                                                     options.limits, status_out,
+                                                     &cand)) {
                     continue;
                 }
                 if (!have_best || cand.valid_entries > best.valid_entries) {
@@ -1350,9 +1497,17 @@ namespace {
 
         decode_classic_ifd_no_header(cfg, tiff_bytes, ifd0_off, main_ifd, store,
                                      options, status_out, EntryFlags::None);
+        if (status_out
+            && status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
 
         uint16_t entry_count = 0;
         if (!read_tiff_u16(cfg, tiff_bytes, ifd0_off, &entry_count)) {
+            return true;
+        }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
             return true;
         }
         const uint64_t entries_off = ifd0_off + 2;
@@ -1365,7 +1520,15 @@ namespace {
 
         uint32_t fc00  = 0;
         bool have_fc00 = false;
-        for (uint32_t i = 0; i < entry_count; ++i) {
+        std::array<bool, 9> followed_pointer_tags {};
+        for (uint32_t i = 0;
+             i < entry_count
+             && (!status_out
+                 || status_out->status != ExifDecodeStatus::LimitExceeded);
+             ++i) {
+            if (!charge_decode_work(options.limits, status_out, 12U, ifd0_off)) {
+                return true;
+            }
             const uint64_t eoff = entries_off + uint64_t(i) * 12ULL;
             uint16_t tag        = 0;
             uint16_t type       = 0;
@@ -1397,7 +1560,10 @@ namespace {
                 case 0xFF00: table = "camerainfo"; break;
                 default: break;
                 }
-                if (!table.empty()) {
+                const uint32_t slot = kodak_pointer_tag_slot(tag);
+                if (!table.empty() && slot < followed_pointer_tags.size()
+                    && !followed_pointer_tags[slot]) {
+                    followed_pointer_tags[slot] = true;
                     const uint64_t dir_off = value32;
                     if (dir_off + 4 <= tiff_bytes.size()) {
                         const uint8_t m0 = u8(
@@ -1433,7 +1599,8 @@ namespace {
                         if (!decoded) {
                             ClassicIfdCandidate cand;
                             if (find_best_ifd_near(tiff_bytes, dir_off, 2048,
-                                                   options.limits, &cand)) {
+                                                   options.limits, status_out,
+                                                   &cand)) {
                                 char scratch[64];
                                 const std::string_view ifd_token
                                     = make_mk_subtable_ifd_token(
@@ -1469,7 +1636,10 @@ namespace {
                 case 0xFCFF: table = "subifd255"; break;
                 default: break;
                 }
-                if (!table.empty()) {
+                const uint32_t slot = kodak_pointer_tag_slot(tag);
+                if (!table.empty() && slot < followed_pointer_tags.size()
+                    && !followed_pointer_tags[slot]) {
+                    followed_pointer_tags[slot] = true;
                     const uint64_t unit = tiff_type_size(type);
                     if (unit != 0) {
                         const uint64_t value_bytes = uint64_t(count) * unit;
@@ -1485,6 +1655,11 @@ namespace {
                     }
                 }
             }
+        }
+
+        if (status_out
+            && status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
         }
 
         // SubIFD0 (FC00) is not preceded by a byte order mark. It uses the
@@ -1511,7 +1686,7 @@ namespace {
                 // Fallback: scan near the pointer for a plausible IFD.
                 ClassicIfdCandidate cand;
                 if (find_best_ifd_near(tiff_bytes, fc00, 512, options.limits,
-                                       &cand)) {
+                                       status_out, &cand)) {
                     char scratch[64];
                     const std::string_view ifd_token
                         = make_mk_subtable_ifd_token(mk_prefix, "subifd0", 0,
@@ -1652,8 +1827,12 @@ namespace {
     static bool score_source_kodak_ifd(SourceTiffReader* source,
                                        const TiffConfig& cfg, uint64_t ifd_off,
                                        const ExifDecodeLimits& limits,
+                                       ExifDecodeResult* status_out,
                                        ClassicIfdCandidate* out) noexcept
     {
+        if (!charge_decode_work(limits, status_out, 2U, ifd_off)) {
+            return false;
+        }
         std::span<const std::byte> count_raw;
         if (!source || cfg.bigtiff
             || !source_tiff_contains(*source, ifd_off, 2U)
@@ -1663,8 +1842,10 @@ namespace {
 
         uint16_t entry_count = 0U;
         if (!read_tiff_u16(cfg, count_raw, 0U, &entry_count)
-            || entry_count == 0U || entry_count > 512U
-            || entry_count > limits.max_entries_per_ifd) {
+            || entry_count == 0U || entry_count > 512U) {
+            return false;
+        }
+        if (entry_count > limits.max_entries_per_ifd) {
             return false;
         }
 
@@ -1674,6 +1855,9 @@ namespace {
         if (!kodak_checked_add(ifd_off, 2U, &entries_off)
             || !kodak_checked_add(table_bytes, 4U, &needed)
             || !source_tiff_contains(*source, entries_off, needed)) {
+            return false;
+        }
+        if (!charge_decode_work(limits, status_out, table_bytes, ifd_off)) {
             return false;
         }
 
@@ -1723,11 +1907,13 @@ namespace {
     }
 
 
-    static bool
-    source_kodak_ifd_structural(SourceTiffReader* source, const TiffConfig& cfg,
-                                uint64_t ifd_off,
-                                const ExifDecodeLimits& limits) noexcept
+    static bool source_kodak_ifd_structural(
+        SourceTiffReader* source, const TiffConfig& cfg, uint64_t ifd_off,
+        const ExifDecodeLimits& limits, ExifDecodeResult* status_out) noexcept
     {
+        if (!charge_decode_work(limits, status_out, 2U, ifd_off)) {
+            return false;
+        }
         std::span<const std::byte> count_raw;
         if (!source || cfg.bigtiff
             || !source_tiff_contains(*source, ifd_off, 2U)
@@ -1737,22 +1923,30 @@ namespace {
 
         uint16_t entry_count = 0U;
         if (!read_tiff_u16(cfg, count_raw, 0U, &entry_count)
-            || entry_count == 0U || entry_count > 512U
-            || entry_count > limits.max_entries_per_ifd) {
+            || entry_count == 0U || entry_count > 512U) {
+            return false;
+        }
+        if (entry_count > limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
             return false;
         }
 
         uint64_t entries_off = 0U;
         uint64_t needed      = 0U;
-        return kodak_checked_add(ifd_off, 2U, &entries_off)
-               && kodak_checked_add(uint64_t(entry_count) * 12U, 4U, &needed)
-               && source_tiff_contains(*source, entries_off, needed);
+        if (!kodak_checked_add(ifd_off, 2U, &entries_off)
+            || !kodak_checked_add(uint64_t(entry_count) * 12U, 4U, &needed)
+            || !source_tiff_contains(*source, entries_off, needed)
+            || !charge_decode_work(limits, status_out, needed, ifd_off)) {
+            return false;
+        }
+        return true;
     }
 
 
     static bool find_source_kodak_ifd_near(SourceTiffReader* source,
                                            uint64_t approx_off, uint64_t radius,
                                            const ExifDecodeLimits& limits,
+                                           ExifDecodeResult* status_out,
                                            ClassicIfdCandidate* out) noexcept
     {
         if (!source || !source->range || !out
@@ -1771,8 +1965,14 @@ namespace {
             cfg.le      = endian == 0U;
             cfg.bigtiff = false;
             ClassicIfdCandidate candidate;
-            if (score_source_kodak_ifd(source, cfg, approx_off, limits,
-                                       &candidate)
+            const bool scored = score_source_kodak_ifd(source, cfg, approx_off,
+                                                       limits, status_out,
+                                                       &candidate);
+            if (status_out
+                && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return false;
+            }
+            if (scored
                 && (!found || candidate.valid_entries > best.valid_entries)) {
                 if (candidate.valid_entries == candidate.entry_count) {
                     *out = candidate;
@@ -1788,8 +1988,14 @@ namespace {
                 cfg.le      = endian == 0U;
                 cfg.bigtiff = false;
                 ClassicIfdCandidate candidate;
-                if (!score_source_kodak_ifd(source, cfg, off, limits,
-                                            &candidate)) {
+                const bool scored = score_source_kodak_ifd(source, cfg, off,
+                                                           limits, status_out,
+                                                           &candidate);
+                if (status_out
+                    && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                    return false;
+                }
+                if (!scored) {
                     continue;
                 }
                 const uint64_t distance = off >= approx_off ? off - approx_off
@@ -1846,10 +2052,14 @@ namespace {
         ClassicIfdCandidate candidate;
         if (preferred_cfg
             && source_kodak_ifd_structural(source, *preferred_cfg, pointer,
-                                           options.limits)) {
+                                           options.limits, status_out)) {
             return decode_source_kodak_named_ifd(source, *preferred_cfg,
                                                  pointer, mk_prefix, table,
                                                  store, options, status_out);
+        }
+        if (status_out
+            && status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return false;
         }
 
         if (source_tiff_contains(*source, pointer, 2U)) {
@@ -1866,17 +2076,23 @@ namespace {
                 cfg.bigtiff = false;
                 if (kodak_checked_add(pointer, 2U, &ifd_off)
                     && source_kodak_ifd_structural(source, cfg, ifd_off,
-                                                   options.limits)) {
+                                                   options.limits,
+                                                   status_out)) {
                     return decode_source_kodak_named_ifd(source, cfg, ifd_off,
                                                          mk_prefix, table,
                                                          store, options,
                                                          status_out);
                 }
+                if (status_out
+                    && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                    return false;
+                }
             }
         }
 
         if (!find_source_kodak_ifd_near(source, pointer, scan_radius,
-                                        options.limits, &candidate)) {
+                                        options.limits, status_out,
+                                        &candidate)) {
             return false;
         }
         TiffConfig cfg;
@@ -1927,8 +2143,12 @@ namespace {
             cfg.le = u8(mn[0]) == 'I';
             if (!kodak_checked_add(maker_note_off, 2U, &main_ifd_off)
                 || !score_source_kodak_ifd(source, cfg, main_ifd_off,
-                                           options.limits, &main)) {
+                                           options.limits, status_out, &main)) {
                 return SourceKodakResult::NotRecognized;
+            }
+            if (status_out
+                && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return SourceKodakResult::Incomplete;
             }
         } else {
             bool found = false;
@@ -1937,9 +2157,15 @@ namespace {
                 candidate_cfg.le      = endian == 0U;
                 candidate_cfg.bigtiff = false;
                 ClassicIfdCandidate candidate;
-                if (!score_source_kodak_ifd(source, candidate_cfg,
-                                            maker_note_off, options.limits,
-                                            &candidate)) {
+                const bool scored
+                    = score_source_kodak_ifd(source, candidate_cfg,
+                                             maker_note_off, options.limits,
+                                             status_out, &candidate);
+                if (status_out
+                    && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                    return SourceKodakResult::Incomplete;
+                }
+                if (!scored) {
                     continue;
                 }
                 if (!found || candidate.valid_entries > main.valid_entries) {
@@ -1965,6 +2191,10 @@ namespace {
                                             status_out, EntryFlags::None)) {
             return SourceKodakResult::Incomplete;
         }
+        if (status_out
+            && status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return SourceKodakResult::Incomplete;
+        }
 
         uint64_t entries_off = 0U;
         if (!kodak_checked_add(main_ifd_off, 2U, &entries_off)) {
@@ -1975,7 +2205,16 @@ namespace {
         uint32_t fc00                    = 0U;
         bool have_fc00                   = false;
         bool complete                    = true;
+        std::array<bool, 9> followed_pointer_tags {};
         for (uint32_t i = 0U; i < main.entry_count; ++i) {
+            if (status_out
+                && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return SourceKodakResult::Incomplete;
+            }
+            if (!charge_decode_work(options.limits, status_out, 12U,
+                                    main_ifd_off)) {
+                return SourceKodakResult::Incomplete;
+            }
             uint64_t entry_off = 0U;
             if (!kodak_checked_add(entries_off, uint64_t(i) * 12U, &entry_off)) {
                 return SourceKodakResult::Incomplete;
@@ -2009,13 +2248,22 @@ namespace {
                 case 0xFF00U: table = "camerainfo"; break;
                 default: break;
                 }
-                if (!table.empty()
-                    && !decode_source_kodak_pointer_ifd(
-                        source, entry.value_or_off32, nullptr, 2048U, mk_prefix,
-                        table, store, options, status_out)
-                    && (!source->result->input.ok()
-                        || source->result->value_scratch_needed != 0U)) {
-                    complete = false;
+                const uint32_t slot = kodak_pointer_tag_slot(entry.tag);
+                if (!table.empty() && slot < followed_pointer_tags.size()
+                    && !followed_pointer_tags[slot]) {
+                    followed_pointer_tags[slot] = true;
+                    if (!decode_source_kodak_pointer_ifd(
+                            source, entry.value_or_off32, nullptr, 2048U,
+                            mk_prefix, table, store, options, status_out)
+                        && (!source->result->input.ok()
+                            || source->result->value_scratch_needed != 0U)) {
+                        complete = false;
+                    }
+                    if (status_out
+                        && status_out->status
+                               == ExifDecodeStatus::LimitExceeded) {
+                        return SourceKodakResult::Incomplete;
+                    }
                 }
             }
 
@@ -2033,11 +2281,18 @@ namespace {
                 case 0xFCFFU: table = "subifd255"; break;
                 default: break;
                 }
-                if (!table.empty()) {
+                const uint32_t slot = kodak_pointer_tag_slot(entry.tag);
+                if (!table.empty() && slot < followed_pointer_tags.size()
+                    && !followed_pointer_tags[slot]) {
+                    followed_pointer_tags[slot] = true;
                     const uint64_t value_bytes = entry.count32;
-                    if (value_bytes <= options.limits.max_value_bytes
-                        && source_tiff_contains(*source, entry.value_or_off32,
-                                                value_bytes)) {
+                    if (value_bytes > options.limits.max_value_bytes) {
+                        update_status(status_out,
+                                      ExifDecodeStatus::LimitExceeded);
+                        return SourceKodakResult::Incomplete;
+                    }
+                    if (source_tiff_contains(*source, entry.value_or_off32,
+                                             value_bytes)) {
                         std::span<const std::byte> sub_bytes;
                         if (!source_tiff_value(source, entry.value_or_off32,
                                                value_bytes, &sub_bytes)) {
@@ -2046,6 +2301,11 @@ namespace {
                             decode_kodak_embedded_subifd(sub_bytes, mk_prefix,
                                                          table, store, options,
                                                          status_out);
+                            if (status_out
+                                && status_out->status
+                                       == ExifDecodeStatus::LimitExceeded) {
+                                return SourceKodakResult::Incomplete;
+                            }
                         }
                     }
                 }
@@ -2059,6 +2319,10 @@ namespace {
             && (!source->result->input.ok()
                 || source->result->value_scratch_needed != 0U)) {
             complete = false;
+        }
+        if (status_out
+            && status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return SourceKodakResult::Incomplete;
         }
 
         return complete ? SourceKodakResult::Complete
@@ -2120,6 +2384,10 @@ decode_kodak_makernote(const TiffConfig& parent_cfg,
                        const ExifDecodeOptions& options,
                        ExifDecodeResult* status_out) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
+    }
     if (mk_ifd0.empty()) {
         return false;
     }
@@ -2142,6 +2410,9 @@ decode_kodak_makernote(const TiffConfig& parent_cfg,
         return true;
     }
 
+    if (kodak_root_limited(mn, maker_note_off, options.limits, status_out)) {
+        return true;
+    }
     if (decode_kodak_type8_absolute(parent_cfg, tiff_bytes, maker_note_off,
                                     maker_note_bytes, mk_ifd0, model, store,
                                     options, status_out)) {
@@ -2161,6 +2432,9 @@ decode_kodak_makernote_from_source(SourceTiffReader* source,
                                    const ExifDecodeOptions& options,
                                    ExifDecodeResult* status_out) noexcept
 {
+    if (!status_out && source && source->result) {
+        status_out = &source->result->decode;
+    }
     if (!source || !source->result || mk_ifd0.empty()
         || !source_tiff_contains(*source, maker_note_off, maker_note.size())) {
         return false;
@@ -2174,6 +2448,10 @@ decode_kodak_makernote_from_source(SourceTiffReader* source,
         return true;
     }
 
+    if (kodak_root_limited(maker_note, maker_note_off, options.limits,
+                           status_out)) {
+        return true;
+    }
     const SourceKodakResult source_result
         = decode_kodak_type8_from_source(source, parent_cfg, maker_note_off,
                                          maker_note, mk_ifd0, model, store,

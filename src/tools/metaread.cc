@@ -73,6 +73,8 @@ namespace {
         case ExifLimitReason::ValueCountTooLarge:
             return "value_count_too_large";
         case ExifLimitReason::MaxArenaBytes: return "max_arena_bytes";
+        case ExifLimitReason::MaxTotalDecodeWorkBytes:
+            return "max_total_decode_work_bytes";
         }
         return "unknown";
     }

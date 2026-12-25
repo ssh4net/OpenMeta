@@ -158,12 +158,8 @@ namespace {
 
     static bool contains_nul(std::span<const std::byte> bytes) noexcept
     {
-        for (size_t i = 0; i < bytes.size(); ++i) {
-            if (bytes[i] == std::byte { 0 }) {
-                return true;
-            }
-        }
-        return false;
+        return !bytes.empty()
+               && std::memchr(bytes.data(), 0, bytes.size()) != nullptr;
     }
 
 
@@ -1007,6 +1003,10 @@ namespace {
             return false;
         }
 
+        if (!exif_internal::charge_decode_work(limits, status_out, 6U)) {
+            return false;
+        }
+
         uint32_t entry_off32 = 0;
         if (!read_u32(cfg, dir_bytes, dir_bytes.size() - 4, &entry_off32)) {
             update_status(status_out, ExifDecodeStatus::Malformed);
@@ -1047,7 +1047,15 @@ namespace {
             status_out->ifds_written += 1U;
         }
 
-        for (uint32_t i = 0; i < entry_count; ++i) {
+        for (uint32_t i = 0;
+             i < entry_count
+             && (!status_out
+                 || status_out->status != ExifDecodeStatus::LimitExceeded);
+             ++i) {
+            if (!exif_internal::charge_decode_work(limits, status_out, 10U,
+                                                   entry_off, 0U)) {
+                break;
+            }
             const uint64_t eoff = entries_start + uint64_t(i) * 10ULL;
 
             uint16_t tag = 0;
@@ -1128,6 +1136,13 @@ namespace {
                 && (status_out->entries_decoded + 1U)
                        > limits.max_total_entries) {
                 update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                break;
+            }
+
+            if (value_bytes <= limits.max_value_bytes
+                && !exif_internal::charge_decode_work(limits, status_out,
+                                                      value_bytes, eoff,
+                                                      tag_id)) {
                 break;
             }
 
@@ -1233,6 +1248,11 @@ namespace {
             return false;
         }
 
+        if (!exif_internal::charge_decode_work(limits, status_out, 6U,
+                                               directory_base)) {
+            return false;
+        }
+
         std::span<const std::byte> bytes;
         if (!ciff_source_view(reader, directory_base + directory_size - 4U, 4U,
                               &bytes)) {
@@ -1280,7 +1300,15 @@ namespace {
         }
 
         bool any = false;
-        for (uint32_t i = 0U; i < entry_count; ++i) {
+        for (uint32_t i = 0U;
+             i < entry_count
+             && (!status_out
+                 || status_out->status != ExifDecodeStatus::LimitExceeded);
+             ++i) {
+            if (!exif_internal::charge_decode_work(limits, status_out, 10U,
+                                                   directory_base, 0U)) {
+                break;
+            }
             const uint64_t entry_offset_in_directory
                 = entries_start + static_cast<uint64_t>(i) * 10ULL;
             if (!ciff_source_view(reader,
@@ -1356,6 +1384,12 @@ namespace {
                 update_status(status_out, ExifDecodeStatus::LimitExceeded);
                 break;
             }
+            if (value_bytes <= limits.max_value_bytes
+                && !exif_internal::charge_decode_work(
+                    limits, status_out, value_bytes,
+                    directory_base + value_offset, tag_id)) {
+                break;
+            }
             std::span<const std::byte> raw;
             bool value_available = value_bytes > limits.max_value_bytes;
             if (value_bytes <= limits.max_value_bytes) {
@@ -1380,6 +1414,15 @@ namespace {
     {
         std::string_view model;
         const size_t original_count = store.entries().size();
+        if (entry_begin > original_count) {
+            return;
+        }
+        const size_t entries_to_scan = original_count - entry_begin;
+        if (entries_to_scan > UINT64_MAX / 12U
+            || !exif_internal::charge_decode_work(
+                limits, result, static_cast<uint64_t>(entries_to_scan) * 12U)) {
+            return;
+        }
         const auto model_key        = make_exif_tag_key_view("ifd0", 0x0110U);
         for (size_t i = entry_begin; i < original_count; ++i) {
             const Entry& entry = store.entries()[i];
@@ -1396,11 +1439,19 @@ namespace {
         const size_t model_size = model.size() < model_storage.size()
                                       ? model.size()
                                       : model_storage.size() - 1U;
+        if (!exif_internal::charge_decode_work(
+                limits, result, static_cast<uint64_t>(model_size))) {
+            return;
+        }
         if (model_size != 0U)
             std::memcpy(model_storage.data(), model.data(), model_size);
         model = std::string_view(model_storage.data(), model_size);
         std::array<uint32_t, 8> indexes {};
         uint32_t derived_groups = 0U;
+        if (!exif_internal::charge_decode_work(
+                limits, result, static_cast<uint64_t>(entries_to_scan) * 12U)) {
+            return;
+        }
         for (size_t i = entry_begin; i < original_count; ++i) {
             const Entry entry = store.entries()[i];
             if (entry.key.kind != MetaKeyKind::ExifTag
@@ -1439,6 +1490,10 @@ namespace {
                 update_status(result, ExifDecodeStatus::LimitExceeded);
                 return;
             }
+            if (!exif_internal::charge_decode_work(
+                    limits, result, static_cast<uint64_t>(bytes.size()))) {
+                return;
+            }
             ++derived_groups;
             std::unique_ptr<std::byte[]> stable(new (std::nothrow)
                                                     std::byte[bytes.size()]);
@@ -1466,6 +1521,10 @@ namespace {
                 }
                 CiffConfig cfg;
                 cfg.le = std::endian::native == std::endian::little;
+                if (!exif_internal::charge_decode_work(
+                        limits, result, static_cast<uint64_t>(raw.size()))) {
+                    return;
+                }
                 for (uint16_t tag = 1U;
                      tag <= 4U && size_t(tag) * 2U + 2U <= raw.size(); ++tag) {
                     if (tag > limits.max_entries_per_ifd) {
@@ -1486,7 +1545,9 @@ namespace {
                     entry.key.data.exif_tag.tag, indexes[slot] - 1U, model,
                     store, limits, result);
             }
-            if (store.resource_limit_exceeded()) {
+            if (store.resource_limit_exceeded()
+                || (result
+                    && result->status == ExifDecodeStatus::LimitExceeded)) {
                 update_status(result, ExifDecodeStatus::LimitExceeded);
                 return;
             }
@@ -1499,9 +1560,11 @@ decode_crw_ciff(std::span<const std::byte> file_bytes, MetaStore& store,
                 const ExifDecodeLimits& limits, ExifDecodeResult* status_out,
                 bool decode_vendor_tables) noexcept
 {
-    if (status_out) {
-        status_out->status = ExifDecodeStatus::Unsupported;
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
     }
+    status_out->status = ExifDecodeStatus::Unsupported;
     if (file_bytes.size() < 14) {
         update_status(status_out, ExifDecodeStatus::Unsupported);
         return false;

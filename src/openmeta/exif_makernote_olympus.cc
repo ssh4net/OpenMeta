@@ -2,9 +2,95 @@
 
 #include "exif_tiff_decode_internal.h"
 
+#include <algorithm>
+#include <memory>
+#include <new>
+
 namespace openmeta::exif_internal {
 
 namespace {
+
+    class OlympusOffsetSet final {
+    public:
+        bool initialize(size_t expected, const ExifDecodeLimits& limits,
+                        ExifDecodeResult* status_out,
+                        uint64_t ifd_offset) noexcept
+        {
+            if (expected == 0U) {
+                return true;
+            }
+            size_t needed = expected;
+            if (needed > SIZE_MAX / 2U) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return false;
+            }
+            needed *= 2U;
+            capacity_ = 1U;
+            while (capacity_ < needed) {
+                if (capacity_ > SIZE_MAX / 2U) {
+                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                    return false;
+                }
+                capacity_ *= 2U;
+            }
+            if (capacity_ > SIZE_MAX / sizeof(uint64_t)) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return false;
+            }
+            const uint64_t bytes = static_cast<uint64_t>(capacity_)
+                                   * sizeof(uint64_t);
+            if (!charge_decode_work(limits, status_out, bytes, ifd_offset)) {
+                return false;
+            }
+            slots_.reset(new (std::nothrow) uint64_t[capacity_]);
+            if (!slots_) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return false;
+            }
+            std::fill_n(slots_.get(), capacity_, UINT64_MAX);
+            return true;
+        }
+
+        bool insert(uint64_t offset, const ExifDecodeLimits& limits,
+                    ExifDecodeResult* status_out, bool* inserted) noexcept
+        {
+            if (!inserted || capacity_ == 0U || !slots_) {
+                return false;
+            }
+            uint64_t hash = offset;
+            hash ^= hash >> 33U;
+            hash *= 0xff51afd7ed558ccdULL;
+            hash ^= hash >> 33U;
+            size_t slot = static_cast<size_t>(hash) & (capacity_ - 1U);
+            for (size_t probe = 0U; probe < capacity_; ++probe) {
+                if (!charge_decode_work(limits, status_out, 8U, offset)) {
+                    return false;
+                }
+                if (slots_[slot] == offset) {
+                    *inserted = false;
+                    return true;
+                }
+                if (slots_[slot] == UINT64_MAX) {
+                    slots_[slot] = offset;
+                    *inserted    = true;
+                    return true;
+                }
+                slot = (slot + 1U) & (capacity_ - 1U);
+            }
+            return false;
+        }
+
+    private:
+        std::unique_ptr<uint64_t[]> slots_ {};
+        size_t capacity_ = 0U;
+    };
+
+    static bool
+    olympus_limit_reached(const ExifDecodeResult* status_out) noexcept
+    {
+        return status_out
+               && status_out->status == ExifDecodeStatus::LimitExceeded;
+    }
 
     static std::string_view olympus_main_subifd_table(uint16_t tag) noexcept
     {
@@ -56,6 +142,26 @@ namespace {
         if (!read_tiff_u16(cfg, mn, ifd_off, &entry_count)) {
             return;
         }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            return;
+        }
+        const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+        if (ifd_off > mn.size() || mn.size() - static_cast<size_t>(ifd_off) < 2U
+            || table_bytes > mn.size() - static_cast<size_t>(ifd_off) - 2U
+            || !charge_decode_work(options.limits, status_out, 2U + table_bytes,
+                                   ifd_off)) {
+            if (status_out
+                && status_out->status != ExifDecodeStatus::LimitExceeded) {
+                update_status(status_out, ExifDecodeStatus::Malformed);
+            }
+            return;
+        }
+        OlympusOffsetSet seen_offsets;
+        if (!seen_offsets.initialize(entry_count, options.limits, status_out,
+                                     ifd_off)) {
+            return;
+        }
 
         const uint64_t entries_off = ifd_off + 2;
         for (uint32_t i = 0; i < entry_count; ++i) {
@@ -99,6 +205,15 @@ namespace {
                 || mn.size() - static_cast<size_t>(sub_ifd_off) < 2U) {
                 continue;
             }
+            bool inserted = false;
+            if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
+                                     &inserted)) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return;
+            }
+            if (!inserted) {
+                continue;
+            }
 
             char ifd_buf[96];
             const std::string_view ifd_token
@@ -109,6 +224,9 @@ namespace {
             }
             olympus_decode_ifd(cfg, mn, sub_ifd_off, ifd_token, store, options,
                                status_out);
+            if (olympus_limit_reached(status_out)) {
+                return;
+            }
         }
     }
 
@@ -136,6 +254,7 @@ namespace {
                                            const TiffConfig& cfg,
                                            uint64_t ifd_off,
                                            const ExifDecodeLimits& limits,
+                                           ExifDecodeResult* status_out,
                                            uint16_t* out) noexcept
     {
         if (!out) {
@@ -143,9 +262,13 @@ namespace {
         }
         std::span<const std::byte> raw;
         uint16_t count = 0U;
-        if (!source_tiff_view(source, ifd_off, 2U, &raw)
-            || !read_tiff_u16(cfg, raw, 0U, &count) || count == 0U
-            || count > limits.max_entries_per_ifd) {
+        if (!charge_decode_work(limits, status_out, 2U, ifd_off)
+            || !source_tiff_view(source, ifd_off, 2U, &raw)
+            || !read_tiff_u16(cfg, raw, 0U, &count) || count == 0U) {
+            return false;
+        }
+        if (count > limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
             return false;
         }
         *out = count;
@@ -153,17 +276,19 @@ namespace {
     }
 
 
-    static bool
-    olympus_source_ifd_plausible(SourceTiffReader* source,
-                                 const TiffConfig& cfg, uint64_t ifd_off,
-                                 const ExifDecodeLimits& limits) noexcept
+    static bool olympus_source_ifd_plausible(
+        SourceTiffReader* source, const TiffConfig& cfg, uint64_t ifd_off,
+        const ExifDecodeLimits& limits, ExifDecodeResult* status_out) noexcept
     {
         uint16_t entry_count = 0U;
         if (!olympus_source_entry_count(source, cfg, ifd_off, limits,
-                                        &entry_count)) {
+                                        status_out, &entry_count)) {
             return false;
         }
         const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+        if (!charge_decode_work(limits, status_out, table_bytes, ifd_off)) {
+            return false;
+        }
         if (ifd_off > UINT64_MAX - 2U || table_bytes > UINT64_MAX - ifd_off - 2U
             || !source_tiff_contains(*source, ifd_off + 2U + table_bytes, 4U)) {
             return false;
@@ -202,7 +327,17 @@ namespace {
     {
         uint16_t entry_count = 0U;
         if (!olympus_source_entry_count(source, cfg, ifd_off, options.limits,
-                                        &entry_count)) {
+                                        status_out, &entry_count)) {
+            return;
+        }
+        const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+        if (!charge_decode_work(options.limits, status_out, table_bytes,
+                                ifd_off)) {
+            return;
+        }
+        OlympusOffsetSet seen_offsets;
+        if (!seen_offsets.initialize(entry_count, options.limits, status_out,
+                                     ifd_off)) {
             return;
         }
 
@@ -225,6 +360,15 @@ namespace {
             if (subtable.empty()) {
                 continue;
             }
+            bool inserted = false;
+            if (!seen_offsets.insert(entry.value_or_off32, options.limits,
+                                     status_out, &inserted)) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return;
+            }
+            if (!inserted) {
+                continue;
+            }
 
             char ifd_buf[96];
             const std::string_view ifd_token
@@ -233,8 +377,12 @@ namespace {
             if (ifd_token.empty()) {
                 continue;
             }
-            if (!olympus_source_ifd_plausible(source, cfg, entry.value_or_off32,
-                                              options.limits)) {
+            const bool plausible = olympus_source_ifd_plausible(
+                source, cfg, entry.value_or_off32, options.limits, status_out);
+            if (olympus_limit_reached(status_out)) {
+                return;
+            }
+            if (!plausible) {
                 continue;
             }
             const OffsetPolicy offsets;
@@ -242,6 +390,9 @@ namespace {
                                                  entry.value_or_off32, offsets,
                                                  ifd_token, store, options,
                                                  status_out, EntryFlags::None);
+            if (olympus_limit_reached(status_out)) {
+                return;
+            }
         }
     }
 
@@ -253,7 +404,18 @@ namespace {
     {
         uint16_t entry_count = 0U;
         if (!olympus_source_entry_count(source, cfg, main_ifd_off,
-                                        options.limits, &entry_count)) {
+                                        options.limits, status_out,
+                                        &entry_count)) {
+            return;
+        }
+        const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+        if (!charge_decode_work(options.limits, status_out, table_bytes,
+                                main_ifd_off)) {
+            return;
+        }
+        OlympusOffsetSet seen_offsets;
+        if (!seen_offsets.initialize(entry_count, options.limits, status_out,
+                                     main_ifd_off)) {
             return;
         }
 
@@ -280,6 +442,17 @@ namespace {
             }
             if (value_bytes > options.limits.max_value_bytes) {
                 update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return;
+            }
+
+            const uint64_t sub_ifd_off = entry.value_or_off32;
+            bool inserted              = false;
+            if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
+                                     &inserted)) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return;
+            }
+            if (!inserted) {
                 continue;
             }
 
@@ -292,9 +465,13 @@ namespace {
                 continue;
             }
 
-            const uint64_t sub_ifd_off = entry.value_or_off32;
-            if (!olympus_source_ifd_plausible(source, cfg, sub_ifd_off,
-                                              options.limits)) {
+            const bool plausible
+                = olympus_source_ifd_plausible(source, cfg, sub_ifd_off,
+                                               options.limits, status_out);
+            if (olympus_limit_reached(status_out)) {
+                return;
+            }
+            if (!plausible) {
                 continue;
             }
             const OffsetPolicy offsets;
@@ -311,6 +488,9 @@ namespace {
                                                             store, options,
                                                             status_out);
             }
+            if (olympus_limit_reached(status_out)) {
+                return;
+            }
         }
     }
 
@@ -324,6 +504,10 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
                          const ExifDecodeOptions& options,
                          ExifDecodeResult* status_out) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
+    }
     if (maker_note_off > tiff_bytes.size()) {
         return false;
     }
@@ -368,6 +552,20 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         if (!read_tiff_u16(cfg, mn, main_ifd_off, &entry_count)) {
             return true;
         }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            return true;
+        }
+        const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+        if (!charge_decode_work(options.limits, status_out, 2U + table_bytes,
+                                main_ifd_off)) {
+            return true;
+        }
+        OlympusOffsetSet seen_offsets;
+        if (!seen_offsets.initialize(entry_count, options.limits, status_out,
+                                     main_ifd_off)) {
+            return true;
+        }
 
         const std::string_view vendor_prefix = options.tokens.ifd_prefix;
         uint32_t idx_fetags                  = 0;
@@ -409,6 +607,15 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
             if (sub_ifd_off >= mn.size()) {
                 continue;
             }
+            bool inserted = false;
+            if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
+                                     &inserted)) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return true;
+            }
+            if (!inserted) {
+                continue;
+            }
 
             char ifd_buf[96];
             const uint32_t sub_idx = (table == "fetags") ? idx_fetags++ : 0;
@@ -421,11 +628,17 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
 
             olympus_decode_ifd(cfg, mn, sub_ifd_off, sub_ifd_token, store,
                                options, status_out);
+            if (olympus_limit_reached(status_out)) {
+                return true;
+            }
 
             if (table == "camerasettings") {
                 olympus_decode_camerasettings_nested(cfg, mn, sub_ifd_off,
                                                      vendor_prefix, store,
                                                      options, status_out);
+                if (olympus_limit_reached(status_out)) {
+                    return true;
+                }
             }
         }
 
@@ -450,9 +663,22 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         if (!read_tiff_u16(parent_cfg, tiff_bytes, ifd_off, &entry_count)) {
             return true;
         }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            return true;
+        }
         const uint64_t entries_off = ifd_off + 2;
         const uint64_t table_bytes = uint64_t(entry_count) * 12ULL;
         if (entries_off + table_bytes + 4ULL > tiff_bytes.size()) {
+            return true;
+        }
+        if (!charge_decode_work(options.limits, status_out, 2U + table_bytes,
+                                ifd_off)) {
+            return true;
+        }
+        OlympusOffsetSet seen_offsets;
+        if (!seen_offsets.initialize(entry_count, options.limits, status_out,
+                                     ifd_off)) {
             return true;
         }
 
@@ -495,16 +721,22 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
                     continue;
                 }
                 if (value_bytes > options.limits.max_value_bytes) {
-                    if (status_out) {
-                        update_status(status_out,
-                                      ExifDecodeStatus::LimitExceeded);
-                    }
-                    continue;
+                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                    return true;
                 }
                 sub_ifd_off = value_or_off32;
             }
 
             if (sub_ifd_off == UINT64_MAX || sub_ifd_off >= tiff_bytes.size()) {
+                continue;
+            }
+            bool inserted = false;
+            if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
+                                     &inserted)) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return true;
+            }
+            if (!inserted) {
                 continue;
             }
 
@@ -518,6 +750,9 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
 
             olympus_decode_ifd(parent_cfg, tiff_bytes, sub_ifd_off, ifd_token,
                                store, options, status_out);
+            if (olympus_limit_reached(status_out)) {
+                return true;
+            }
             if (table == "camerasettings") {
                 olympus_decode_camerasettings_nested(parent_cfg, tiff_bytes,
                                                      sub_ifd_off, vendor_prefix,
@@ -547,6 +782,20 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
 
         uint16_t entry_count = 0;
         if (!read_tiff_u16(parent_cfg, tiff_bytes, main_ifd_off, &entry_count)) {
+            return true;
+        }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            return true;
+        }
+        const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+        if (!charge_decode_work(options.limits, status_out, table_bytes,
+                                main_ifd_off)) {
+            return true;
+        }
+        OlympusOffsetSet seen_offsets;
+        if (!seen_offsets.initialize(entry_count, options.limits, status_out,
+                                     main_ifd_off)) {
             return true;
         }
 
@@ -591,16 +840,22 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
                     continue;
                 }
                 if (value_bytes > options.limits.max_value_bytes) {
-                    if (status_out) {
-                        update_status(status_out,
-                                      ExifDecodeStatus::LimitExceeded);
-                    }
-                    continue;
+                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                    return true;
                 }
                 sub_ifd_off = value_or_off32;
             }
 
             if (sub_ifd_off == UINT64_MAX || sub_ifd_off >= tiff_bytes.size()) {
+                continue;
+            }
+            bool inserted = false;
+            if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
+                                     &inserted)) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return true;
+            }
+            if (!inserted) {
                 continue;
             }
 
@@ -615,11 +870,17 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
 
             olympus_decode_ifd(parent_cfg, tiff_bytes, sub_ifd_off,
                                sub_ifd_token, store, options, status_out);
+            if (olympus_limit_reached(status_out)) {
+                return true;
+            }
             if (table == "camerasettings") {
                 olympus_decode_camerasettings_nested(parent_cfg, tiff_bytes,
                                                      sub_ifd_off, vendor_prefix,
                                                      store, options,
                                                      status_out);
+                if (olympus_limit_reached(status_out)) {
+                    return true;
+                }
             }
         }
 
@@ -658,6 +919,20 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
 
     uint16_t entry_count = 0;
     if (!read_tiff_u16(cfg, mn, main_ifd_off, &entry_count)) {
+        return true;
+    }
+    if (entry_count > options.limits.max_entries_per_ifd) {
+        update_status(status_out, ExifDecodeStatus::LimitExceeded);
+        return true;
+    }
+    const uint64_t table_bytes = uint64_t(entry_count) * 12U;
+    if (!charge_decode_work(options.limits, status_out, 2U + table_bytes,
+                            main_ifd_off)) {
+        return true;
+    }
+    OlympusOffsetSet seen_offsets;
+    if (!seen_offsets.initialize(entry_count, options.limits, status_out,
+                                 main_ifd_off)) {
         return true;
     }
 
@@ -702,6 +977,15 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         if (sub_ifd_off >= mn.size()) {
             continue;
         }
+        bool inserted = false;
+        if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
+                                 &inserted)) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            return true;
+        }
+        if (!inserted) {
+            continue;
+        }
 
         char ifd_buf[96];
         const uint32_t sub_idx = (table == "fetags") ? idx_fetags++ : 0;
@@ -714,6 +998,9 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
 
         olympus_decode_ifd(cfg, mn, sub_ifd_off, sub_ifd_token, store, options,
                            status_out);
+        if (olympus_limit_reached(status_out)) {
+            return true;
+        }
 
         // Camerasettings commonly contains nested IFD offsets (AFTargetInfo,
         // SubjectDetectInfo).
@@ -721,6 +1008,9 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
             olympus_decode_camerasettings_nested(cfg, mn, sub_ifd_off,
                                                  vendor_prefix, store, options,
                                                  status_out);
+            if (olympus_limit_reached(status_out)) {
+                return true;
+            }
         }
     }
 
@@ -737,6 +1027,10 @@ decode_olympus_makernote_from_source(SourceTiffReader* source,
                                      const ExifDecodeOptions& options,
                                      ExifDecodeResult* status_out) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
+    }
     if (!source || mk_ifd0.empty() || maker_note.size() < 10U) {
         return false;
     }
@@ -767,6 +1061,9 @@ decode_olympus_makernote_from_source(SourceTiffReader* source,
                                         offsets, mk_ifd0, store, options,
                                         status_out, EntryFlags::None)) {
         return false;
+    }
+    if (olympus_limit_reached(status_out)) {
+        return true;
     }
     olympus_decode_source_subifds(source, parent_cfg, main_ifd_off,
                                   options.tokens.ifd_prefix, store, options,

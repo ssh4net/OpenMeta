@@ -10012,7 +10012,9 @@ NB_MODULE(_openmeta, m)
         .value("MaxEntriesPerIfd", ExifLimitReason::MaxEntriesPerIfd)
         .value("MaxTotalEntries", ExifLimitReason::MaxTotalEntries)
         .value("ValueCountTooLarge", ExifLimitReason::ValueCountTooLarge)
-        .value("MaxArenaBytes", ExifLimitReason::MaxArenaBytes);
+        .value("MaxArenaBytes", ExifLimitReason::MaxArenaBytes)
+        .value("MaxTotalDecodeWorkBytes",
+               ExifLimitReason::MaxTotalDecodeWorkBytes);
 
     nb::enum_<ExrDecodeStatus>(m, "ExrDecodeStatus")
         .value("Ok", ExrDecodeStatus::Ok)
@@ -11748,7 +11750,9 @@ NB_MODULE(_openmeta, m)
         .def_rw("max_entries_per_ifd", &ExifDecodeLimits::max_entries_per_ifd)
         .def_rw("max_total_entries", &ExifDecodeLimits::max_total_entries)
         .def_rw("max_value_bytes", &ExifDecodeLimits::max_value_bytes)
-        .def_rw("max_arena_bytes", &ExifDecodeLimits::max_arena_bytes);
+        .def_rw("max_arena_bytes", &ExifDecodeLimits::max_arena_bytes)
+        .def_rw("max_total_decode_work_bytes",
+                &ExifDecodeLimits::max_total_decode_work_bytes);
 
     nb::class_<XmpDecodeLimits>(m, "XmpDecodeLimits")
         .def(nb::init<>())

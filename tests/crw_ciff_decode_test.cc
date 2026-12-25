@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/simple_meta.h"
+#include "../src/openmeta/crw_ciff_decode_internal.h"
 
 #include <gtest/gtest.h>
 
@@ -463,6 +464,28 @@ TEST(CrwCiffDecode, DecodesMinimalDirectory)
     EXPECT_EQ(e.value.kind, MetaValueKind::Text);
     EXPECT_EQ(e.value.text_encoding, TextEncoding::Ascii);
     EXPECT_EQ(arena_string(store.arena(), e.value), "CIFFTEST");
+}
+
+
+TEST(CrwCiffDecode, CanonProjectionWalkHonorsCallerWorkBudget)
+{
+    const std::vector<std::byte> file = make_minimal_crw_ciff();
+
+    MetaStore control_store;
+    ExifDecodeResult control;
+    ASSERT_TRUE(ciff_internal::decode_crw_ciff(file, control_store, {},
+                                               &control, true));
+    ASSERT_EQ(control.status, ExifDecodeStatus::Ok);
+
+    ExifDecodeLimits limits;
+    limits.max_total_decode_work_bytes = 40U;
+    MetaStore limited_store;
+    ExifDecodeResult limited;
+    ASSERT_TRUE(ciff_internal::decode_crw_ciff(file, limited_store, limits,
+                                               &limited, true));
+    EXPECT_EQ(limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.limit_reason, ExifLimitReason::MaxTotalDecodeWorkBytes);
+    EXPECT_LE(limited.decode_work_bytes, limits.max_total_decode_work_bytes);
 }
 
 

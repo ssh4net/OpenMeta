@@ -1443,6 +1443,82 @@ canon_dir_bytes(uint16_t entry_count, uint64_t* out) noexcept
     return true;
 }
 
+static bool
+canon_enforce_makernote_entry_limit(uint16_t entry_count,
+                                    const ExifDecodeOptions& options,
+                                    ExifDecodeResult* result,
+                                    uint64_t maker_note_off) noexcept
+{
+    if (entry_count <= options.limits.max_entries_per_ifd) {
+        return false;
+    }
+
+    update_status(result, ExifDecodeStatus::LimitExceeded);
+    if (result && result->limit_reason == ExifLimitReason::None) {
+        result->limit_reason     = ExifLimitReason::MaxEntriesPerIfd;
+        result->limit_ifd_offset = maker_note_off;
+        result->limit_tag        = 0x927CU;
+    }
+    return true;
+}
+
+bool
+select_canon_makernote_directory(const TiffConfig& outer_cfg,
+                                 std::span<const std::byte> count_header,
+                                 uint64_t maker_note_bytes,
+                                 uint64_t available_tiff_bytes,
+                                 TiffConfig* selected_cfg,
+                                 uint16_t* selected_entry_count,
+                                 uint64_t* selected_ifd_bytes) noexcept
+{
+    if (count_header.size() < 2U || !selected_cfg || !selected_entry_count
+        || !selected_ifd_bytes) {
+        return false;
+    }
+
+    const auto fits = [&](const TiffConfig& candidate_cfg,
+                          uint16_t* candidate_count,
+                          uint64_t* candidate_ifd_bytes) noexcept {
+        if (!candidate_count || !candidate_ifd_bytes
+            || !read_tiff_u16(candidate_cfg, count_header, 0U, candidate_count)
+            || *candidate_count == 0U
+            || !canon_dir_bytes(*candidate_count, candidate_ifd_bytes)
+            || *candidate_ifd_bytes > available_tiff_bytes) {
+            return false;
+        }
+
+        if (maker_note_bytes != 0U) {
+            const uint64_t max_dir_bytes = maker_note_bytes <= UINT64_MAX / 8ULL
+                                               ? maker_note_bytes * 8ULL
+                                               : UINT64_MAX;
+            if (*candidate_ifd_bytes > max_dir_bytes) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    uint16_t entry_count = 0U;
+    uint64_t ifd_bytes   = 0U;
+    if (fits(outer_cfg, &entry_count, &ifd_bytes)) {
+        *selected_cfg         = outer_cfg;
+        *selected_entry_count = entry_count;
+        *selected_ifd_bytes   = ifd_bytes;
+        return true;
+    }
+
+    TiffConfig alternate_cfg = outer_cfg;
+    alternate_cfg.le         = !alternate_cfg.le;
+    if (!fits(alternate_cfg, &entry_count, &ifd_bytes)) {
+        return false;
+    }
+
+    *selected_cfg         = alternate_cfg;
+    *selected_entry_count = entry_count;
+    *selected_ifd_bytes   = ifd_bytes;
+    return true;
+}
+
 bool
 canon_recover_ifd_extent(const TiffConfig& cfg,
                          std::span<const std::byte> maker_note,
@@ -3203,6 +3279,8 @@ canon_afinfo2_payload_looks_valid(const TiffConfig& cfg,
         afinfo3_context_known);
 }
 
+static constexpr uint32_t kCanonAfInfo2MaxScanProbes = 4096U;
+
 static bool
 canon_find_afinfo2_payload(
     const TiffConfig& cfg, std::span<const std::byte> tiff_bytes,
@@ -3210,9 +3288,11 @@ canon_find_afinfo2_payload(
     uint64_t maker_note_span_bytes, uint64_t value_bytes,
     uint64_t default_value_off, const ExifDecodeLimits& limits,
     CanonAfInfo2ModelClass model_class, bool afinfo3_present,
-    bool afinfo3_context_known, uint64_t* out_value_off) noexcept
+    bool afinfo3_context_known, uint64_t* out_value_off,
+    ExifDecodeResult* status_out) noexcept
 {
-    if (!out_value_off || maker_note_off > tiff_bytes.size()) {
+    if (!out_value_off || value_bytes < 16U
+        || maker_note_off > tiff_bytes.size()) {
         return false;
     }
 
@@ -3225,14 +3305,21 @@ canon_find_afinfo2_payload(
         return false;
     }
 
-    const uint64_t last = maker_note_off + (span_bytes - value_bytes);
-    for (uint64_t off = maker_note_off; off <= last; off += 2U) {
+    const uint64_t candidate_count = (span_bytes - value_bytes) / 2U + 1U;
+    const uint64_t probe_count = candidate_count < kCanonAfInfo2MaxScanProbes
+                                     ? candidate_count
+                                     : kCanonAfInfo2MaxScanProbes;
+    for (uint64_t probe = 0U; probe < probe_count; ++probe) {
+        const uint64_t off = maker_note_off + probe * 2U;
         if (off == default_value_off) {
             continue;
         }
         if (canon_value_overlaps_ifd(off, value_bytes, maker_note_off,
                                      maker_note_ifd_bytes)) {
             continue;
+        }
+        if (!charge_decode_work(limits, status_out, 16U, off, 0x0026U)) {
+            return false;
         }
         if (canon_afinfo2_payload_looks_valid(cfg, tiff_bytes, off, value_bytes,
                                               limits, model_class,
@@ -3241,6 +3328,9 @@ canon_find_afinfo2_payload(
             *out_value_off = off;
             return true;
         }
+    }
+    if (candidate_count > probe_count) {
+        update_status(status_out, ExifDecodeStatus::LimitExceeded);
     }
     return false;
 }
@@ -3255,6 +3345,10 @@ decode_canon_afinfo2(const TiffConfig& cfg,
                      ExifDecodeResult* status_out,
                      bool* fields_complete_out) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
+    }
     if (fields_complete_out) {
         *fields_complete_out = false;
     }
@@ -3272,6 +3366,10 @@ decode_canon_afinfo2(const TiffConfig& cfg,
         return false;
     }
     if ((value_bytes % 2U) != 0U) {
+        return false;
+    }
+    if (!charge_decode_work(options.limits, status_out, value_bytes, value_off,
+                            0x0026U)) {
         return false;
     }
 
@@ -3466,11 +3564,6 @@ decode_canon_afinfo2(const TiffConfig& cfg,
 }
 
 
-// The fallback examines at most this many two-byte-aligned candidates. The
-// limit is independent of caller I/O ceilings; exhaustion remains visible as
-// LimitExceeded plus the existing MakerNote residual.
-static constexpr uint32_t kCanonAfInfo2MaxScanProbes = 4096U;
-
 static bool
 canon_afinfo2_read_source_header(SourceTiffReader* source, uint64_t offset,
                                  std::span<const std::byte>* header) noexcept
@@ -3482,7 +3575,7 @@ canon_afinfo2_read_source_header(SourceTiffReader* source, uint64_t offset,
         || source->window.storage.size() >= 16U) {
         return source_tiff_view(source, offset, 16U, header);
     }
-    return source_tiff_value(source, offset, 16U, header);
+    return source_tiff_value_unaccounted(source, offset, 16U, header);
 }
 
 static void
@@ -3556,6 +3649,10 @@ canon_scan_afinfo2_from_source(const TiffConfig& cfg, uint64_t value_bytes,
                                      context.excluded_value_span.offset,
                                      context.excluded_value_span.size)) {
             continue;
+        }
+        if (!charge_decode_work(options.limits, status_out, 16U,
+                                absolute_candidate_offset, 0x0026U)) {
+            return SourceIfdValueExpansionStatus::Incomplete;
         }
 
         std::span<const std::byte> header;
@@ -4231,6 +4328,7 @@ struct CanonMakerNoteValueContext final {
     uint32_t value_or_off32 = 0U;
     int64_t auto_value_base = INT64_MIN;
     int64_t schema_value_base = INT64_MIN;
+    bool* afinfo2_fallback_scanned = nullptr;
 };
 
 static SourceIfdValueExpansionStatus
@@ -4239,8 +4337,9 @@ expand_canon_makernote_value(
     std::span<const std::byte> value, std::string_view ifd_name,
     MetaStore& store, const ExifDecodeOptions& options,
     ExifDecodeResult* status_out, const CanonMakerNoteValueContext* context,
-    bool* afinfo2_recognized_out, CanonAfInfo2ModelClass model_class,
-    bool afinfo3_present, bool afinfo3_context_known) noexcept
+    std::string_view model, bool* afinfo2_recognized_out,
+    CanonAfInfo2ModelClass model_class, bool afinfo3_present,
+    bool afinfo3_context_known) noexcept
 {
     if (afinfo2_recognized_out) {
         *afinfo2_recognized_out = false;
@@ -4249,9 +4348,6 @@ expand_canon_makernote_value(
         return SourceIfdValueExpansionStatus::NotApplicable;
     }
 
-    char model_buffer[128] {};
-    const std::string_view model
-        = canon_find_model_text(store, std::span<char>(model_buffer));
     const bool known_tag
         = (entry.type == 1U && entry.tag == 0x0029U
            && model == "Canon PowerShot G9")
@@ -4592,6 +4688,9 @@ expand_canon_makernote_value(
         return SourceIfdValueExpansionStatus::Expanded;
     }
     if (entry.type == 3U && entry.tag == 0x0026U) {
+        if (value.size() < 16U) {
+            return SourceIfdValueExpansionStatus::Incomplete;
+        }
         const std::string_view sub_ifd = make_mk_subtable_ifd_token(
             prefix, "afinfo2", 0U, std::span<char>(sub_ifd_buffer));
         bool fields_complete = false;
@@ -4600,14 +4699,20 @@ expand_canon_makernote_value(
                                    sub_ifd, model_class, afinfo3_present,
                                    afinfo3_context_known, store, options,
                                    status_out, &fields_complete);
-        if (!decoded && context) {
+        const bool scan_available = context
+                                    && (!context->afinfo2_fallback_scanned
+                                        || !*context->afinfo2_fallback_scanned);
+        if (!decoded && scan_available) {
+            if (context->afinfo2_fallback_scanned) {
+                *context->afinfo2_fallback_scanned = true;
+            }
             uint64_t alternate_off = 0U;
             if (canon_find_afinfo2_payload(
                     cfg, tiff_bytes, context->maker_note_off,
                     context->maker_note_ifd_bytes,
                     context->maker_note_span_bytes, value.size(), abs_value_off,
                     options.limits, model_class, afinfo3_present,
-                    afinfo3_context_known, &alternate_off)) {
+                    afinfo3_context_known, &alternate_off, status_out)) {
                 fields_complete = false;
                 decoded = decode_canon_afinfo2(cfg, tiff_bytes, alternate_off,
                                                value.size(), sub_ifd,
@@ -4721,11 +4826,30 @@ decode_canon_makernote_value(const TiffConfig& cfg,
                              ExifDecodeResult* status_out,
                              const SourceIfdValueContext& context) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
+    }
     bool afinfo2_recognized = false;
+    char model_buffer[128] {};
+    std::string_view model;
+    if (context.exif_context) {
+        std::string_view cached_model;
+        if (!context.exif_context->find_first_ascii("ifd0", 0x0110U,
+                                                    &cached_model)
+            || cached_model.empty()) {
+            (void)context.exif_context->find_first_ascii("mk_canon0", 0x0006U,
+                                                         &cached_model);
+        }
+        model = canon_copy_string_view(cached_model,
+                                       std::span<char>(model_buffer));
+    } else {
+        model = canon_find_model_text(store, std::span<char>(model_buffer));
+    }
     const SourceIfdValueExpansionStatus expansion
         = expand_canon_makernote_value(cfg, entry, have_value, value, ifd_name,
                                        store, options, status_out, nullptr,
-                                       &afinfo2_recognized,
+                                       model, &afinfo2_recognized,
                                        context.canon_afinfo2_model,
                                        context.canon_afinfo3_present,
                                        context.canon_afinfo3_context_known);
@@ -4735,6 +4859,10 @@ decode_canon_makernote_value(const TiffConfig& cfg,
         if (!classic_ifd_entry_value_bytes(entry, &value_bytes)
             || value_bytes < 16U
             || value_bytes > options.limits.max_value_bytes) {
+            return expansion;
+        }
+        if (context.exif_context
+            && !context.exif_context->begin_canon_afinfo2_fallback_scan()) {
             return expansion;
         }
         char sub_ifd_buffer[96];
@@ -4842,6 +4970,10 @@ decode_canon_makernote(const TiffConfig& cfg,
                        CanonAfInfo2ModelClass afinfo2_model,
                        const int64_t* selected_value_base) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
+    }
     if (mk_ifd0.empty()) {
         return false;
     }
@@ -4852,51 +4984,23 @@ decode_canon_makernote(const TiffConfig& cfg,
         return false;
     }
 
-    TiffConfig mk_cfg = cfg;
-
-    uint16_t entry_count = 0;
-    if (!read_tiff_u16(mk_cfg, tiff_bytes, maker_note_off, &entry_count)) {
+    if (tiff_bytes.size() - maker_note_off < 2U) {
         return false;
     }
 
-    uint64_t needed        = 0;
-    bool ok_needed         = canon_dir_bytes(entry_count, &needed);
-    uint64_t max_dir_bytes = maker_note_bytes;
-    if (max_dir_bytes != 0) {
-        // Treat declared MakerNote byte count as a soft bound (some files
-        // declare too small), but reject obviously-wrong endianness/layouts.
-        max_dir_bytes = (max_dir_bytes <= (UINT64_MAX / 8ULL))
-                            ? (max_dir_bytes * 8ULL)
-                            : UINT64_MAX;
-    }
-    bool plausible = ok_needed && entry_count != 0
-                     && entry_count <= options.limits.max_entries_per_ifd
-                     && needed <= (tiff_bytes.size() - maker_note_off)
-                     && (max_dir_bytes == 0 || needed <= max_dir_bytes);
-
-    if (!plausible) {
-        // Some Canon MakerNotes are little-endian even when the outer EXIF
-        // stream is big-endian. Prefer the endianness whose directory fits in
-        // the MakerNote payload.
-        mk_cfg.le = !mk_cfg.le;
-        if (!read_tiff_u16(mk_cfg, tiff_bytes, maker_note_off, &entry_count)) {
-            return false;
-        }
-
-        ok_needed     = canon_dir_bytes(entry_count, &needed);
-        max_dir_bytes = maker_note_bytes;
-        if (max_dir_bytes != 0) {
-            max_dir_bytes = (max_dir_bytes <= (UINT64_MAX / 8ULL))
-                                ? (max_dir_bytes * 8ULL)
-                                : UINT64_MAX;
-        }
-        plausible = ok_needed && entry_count != 0
-                    && entry_count <= options.limits.max_entries_per_ifd
-                    && needed <= (tiff_bytes.size() - maker_note_off)
-                    && (max_dir_bytes == 0 || needed <= max_dir_bytes);
-    }
-    if (!plausible) {
+    const std::span<const std::byte> count_header
+        = tiff_bytes.subspan(static_cast<size_t>(maker_note_off), 2U);
+    TiffConfig mk_cfg;
+    uint16_t entry_count = 0U;
+    uint64_t needed      = 0U;
+    if (!select_canon_makernote_directory(cfg, count_header, maker_note_bytes,
+                                          tiff_bytes.size() - maker_note_off,
+                                          &mk_cfg, &entry_count, &needed)) {
         return false;
+    }
+    if (canon_enforce_makernote_entry_limit(entry_count, options, status_out,
+                                            maker_note_off)) {
+        return true;
     }
 
     const std::span<const std::byte> maker_note
@@ -4909,6 +5013,10 @@ decode_canon_makernote(const TiffConfig& cfg,
                                  &effective_ifd_bytes)) {
         entry_count = effective_entry_count;
         needed      = effective_ifd_bytes;
+    }
+    if (canon_enforce_makernote_entry_limit(entry_count, options, status_out,
+                                            maker_note_off)) {
+        return true;
     }
 
     const uint64_t entries_off = maker_note_off + 2ULL;
@@ -4963,6 +5071,10 @@ decode_canon_makernote(const TiffConfig& cfg,
                                  && maker_note_bytes >= needed - 4U;
     if (afinfo3_context_known) {
         for (uint32_t i = 0U; i < entry_count; ++i) {
+            if (!charge_decode_work(options.limits, status_out, 12U,
+                                    maker_note_off, 0x003cU)) {
+                return true;
+            }
             const uint64_t entry_off = entries_off + uint64_t(i) * 12U;
             ClassicIfdEntry entry;
             if (!read_classic_ifd_entry(mk_cfg, tiff_bytes, entry_off, &entry)) {
@@ -4979,7 +5091,15 @@ decode_canon_makernote(const TiffConfig& cfg,
         return true;
     }
 
-    for (uint32_t i = 0; i < entry_count; ++i) {
+    bool afinfo2_fallback_scanned = false;
+    for (uint32_t i = 0;
+         i < entry_count
+         && status_out->status != ExifDecodeStatus::LimitExceeded;
+         ++i) {
+        if (!charge_decode_work(options.limits, status_out, 12U, maker_note_off,
+                                0U)) {
+            return true;
+        }
         const uint64_t eoff = entries_off + uint64_t(i) * 12ULL;
 
         ClassicIfdEntry ifd_entry;
@@ -5054,6 +5174,9 @@ decode_canon_makernote(const TiffConfig& cfg,
                                         abs_value_off, value_bytes,
                                         store.arena(), options.limits,
                                         status_out);
+        if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
         if (tag == 0x0038u && type == 7 && count <= 8U
             && entry.value.kind == MetaValueKind::Bytes) {
             entry.flags |= EntryFlags::ContextualName;
@@ -5062,10 +5185,11 @@ decode_canon_makernote(const TiffConfig& cfg,
         }
         canon_maybe_mark_contextual_name(model, mk_ifd0, tag, &entry);
 
-        (void)store.add_entry(entry);
-        if (status_out) {
-            status_out->entries_decoded += 1;
+        if (store.add_entry(entry) == kInvalidEntryId) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            return true;
         }
+        status_out->entries_decoded += 1U;
 
         if (tag == 0x0006 && model.empty()) {
             model = canon_find_model_text(store, std::span<char>(model_buf));
@@ -5077,12 +5201,12 @@ decode_canon_makernote(const TiffConfig& cfg,
         const CanonMakerNoteValueContext value_context {
             tiff_bytes,      abs_value_off,         maker_note_off,
             needed,          maker_note_span_bytes, ifd_entry.value_or_off32,
-            auto_value_base, schema_value_base
+            auto_value_base, schema_value_base,     &afinfo2_fallback_scanned
         };
         const SourceIfdValueExpansionStatus expansion
             = expand_canon_makernote_value(mk_cfg, ifd_entry, true, value_raw,
                                            mk_ifd0, store, options, status_out,
-                                           &value_context, nullptr,
+                                           &value_context, model, nullptr,
                                            afinfo2_model, afinfo3_present,
                                            afinfo3_context_known);
         if (expansion == SourceIfdValueExpansionStatus::Incomplete && residuals) {
@@ -5161,12 +5285,22 @@ decode_canon_ciff_binary_table(std::span<const std::byte> raw, bool le,
                                const ExifDecodeLimits& limits,
                                ExifDecodeResult* result) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!result) {
+        result = &local_result;
+    }
     if (raw.empty() || raw.size() % 2U != 0U)
         return;
     const size_t count = raw.size() / 2U;
     if (count > limits.max_entries_per_ifd
         || raw.size() > limits.max_value_bytes) {
         update_status(result, ExifDecodeStatus::LimitExceeded);
+        return;
+    }
+    if (model.size() > (UINT64_MAX - static_cast<uint64_t>(raw.size())) / 8U
+        || !charge_decode_work(limits, result,
+                               static_cast<uint64_t>(raw.size())
+                                   + static_cast<uint64_t>(model.size()) * 8U)) {
         return;
     }
     store.constrain_resources(limits.max_total_entries, limits.max_arena_bytes);

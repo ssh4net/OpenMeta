@@ -972,9 +972,26 @@ namespace {
     }
 
 
-    static void maybe_mark_contextual_name(std::string_view ifd_name,
-                                           uint16_t tag, const MetaStore& store,
-                                           Entry* entry) noexcept
+    static std::string_view find_first_exif_ascii_value(const MetaStore& store,
+                                                        std::string_view ifd,
+                                                        uint16_t tag) noexcept;
+
+    static std::string_view
+    find_cached_exif_ascii_value(const MetaStore& store,
+                                 exif_internal::ExifContext* context,
+                                 std::string_view ifd, uint16_t tag) noexcept
+    {
+        if (context) {
+            std::string_view value;
+            (void)context->find_first_ascii(ifd, tag, &value);
+            return value;
+        }
+        return find_first_exif_ascii_value(store, ifd, tag);
+    }
+
+    static void maybe_mark_contextual_name(
+        std::string_view ifd_name, uint16_t tag, const MetaStore& store,
+        Entry* entry, exif_internal::ExifContext* context = nullptr) noexcept
     {
         if (!entry) {
             return;
@@ -1001,8 +1018,8 @@ namespace {
         }
         if (ifd_name == "mk_minolta0" && tag == 0x0103U) {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (minolta_main_0103_prefers_placeholder(model)) {
                 entry->flags |= EntryFlags::ContextualName;
                 entry->origin.name_context_kind
@@ -1029,8 +1046,8 @@ namespace {
         }
         if (ifd_name.starts_with("mk_canon")) {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (ifd_name == "mk_canon0" && tag == 0x0000U
                 && entry->origin.wire_type.family == WireFamily::Tiff
                 && entry->origin.wire_type.code == 3U
@@ -1142,8 +1159,8 @@ namespace {
                 || tag == 0x001DU || tag == 0x001EU || tag == 0x0E00U
                 || tag == 0x2023U)) {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (casio_type2_prefers_legacy_main_names(model)) {
                 entry->flags |= EntryFlags::ContextualName;
                 entry->origin.name_context_kind
@@ -1154,7 +1171,8 @@ namespace {
         }
         if (ifd_name == "mk_fuji0") {
             const std::string_view make
-                = find_first_exif_ascii_value(store, "ifd0", 0x010F /* Make */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x010F /* Make */);
             if (fujifilm_main_prefers_placeholder(tag, make)) {
                 entry->flags |= EntryFlags::ContextualName;
                 entry->origin.name_context_kind
@@ -1165,8 +1183,8 @@ namespace {
         }
         if (ifd_name == "mk_motorola0" && tag == 0x6420u) {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (motorola_main_6420_prefers_placeholder(model)) {
                 entry->flags |= EntryFlags::ContextualName;
                 entry->origin.name_context_kind
@@ -1177,8 +1195,8 @@ namespace {
         }
         if (ifd_name == "mk_sigma0") {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             bool prefer_placeholder = false;
             if (tag == 0x0033U && sigma_main_0033_prefers_placeholder(model)) {
                 prefer_placeholder = true;
@@ -1203,8 +1221,8 @@ namespace {
         }
         if (ifd_name == "mk_sony0") {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             bool prefer_placeholder = false;
             switch (tag) {
             case 0x201BU:
@@ -1248,8 +1266,8 @@ namespace {
         }
         if (ifd_name == "mk_sony_tag9406_0" && tag == 0x0005U) {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (sony_tag9406_0005_prefers_battery_level_name(model)) {
                 entry->flags |= EntryFlags::ContextualName;
                 entry->origin.name_context_kind
@@ -1279,8 +1297,8 @@ namespace {
         }
         if (ifd_name.starts_with("mk_nikonsettings_main_")) {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (tag == 0x010BU && nikonsettings_model_is_zfc(model)
                 && entry->value.kind == MetaValueKind::Scalar
                 && entry->value.elem_type == MetaElementType::U32
@@ -1299,8 +1317,8 @@ namespace {
         }
         if (ifd_name == "mk_nikon0") {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (nikon_main_model_is_legacy_compact_type2(model)
                 && (tag == 0x0002U || tag == 0x0003U || tag == 0x0004U
                     || tag == 0x0005U || tag == 0x0006U || tag == 0x0007U
@@ -1323,8 +1341,8 @@ namespace {
         }
         if (ifd_name == "mk_nikon_shotinfo_0") {
             const std::string_view model
-                = find_first_exif_ascii_value(store, "ifd0",
-                                              0x0110 /* Model */);
+                = find_cached_exif_ascii_value(store, context, "ifd0",
+                                               0x0110 /* Model */);
             if (nikon_model_is_d800(model) || nikon_model_is_d800e(model)) {
                 entry->flags |= EntryFlags::ContextualName;
                 entry->origin.name_context_kind
@@ -1976,13 +1994,12 @@ namespace {
                                     ExifLimitReason reason, uint64_t ifd_offset,
                                     uint16_t tag) noexcept;
 
-    static MetaValue decode_tiff_value(const TiffConfig& cfg,
-                                       std::span<const std::byte> bytes,
-                                       uint16_t type, uint64_t count,
-                                       uint64_t value_off, uint64_t value_bytes,
-                                       ByteArena& arena,
-                                       const ExifDecodeLimits& limits,
-                                       ExifDecodeResult* result) noexcept;
+    static MetaValue
+    decode_tiff_value(const TiffConfig& cfg, std::span<const std::byte> bytes,
+                      uint16_t type, uint64_t count, uint64_t value_off,
+                      uint64_t value_bytes, ByteArena& arena,
+                      const ExifDecodeLimits& limits, ExifDecodeResult* result,
+                      bool charge_work = true) noexcept;
 
     static bool score_classic_ifd_candidate(const TiffConfig& cfg,
                                             std::span<const std::byte> bytes,
@@ -2160,6 +2177,10 @@ namespace {
         const ExifDecodeOptions& options, ExifDecodeResult* status_out,
         EntryFlags extra_flags) noexcept
     {
+        ExifDecodeResult local_status;
+        if (!status_out) {
+            status_out = &local_status;
+        }
         if (ifd_name.empty()) {
             return;
         }
@@ -2180,8 +2201,17 @@ namespace {
         if (block == kInvalidBlockId) {
             return;
         }
+        exif_internal::ExifContext name_context(store);
 
-        for (uint32_t i = 0; i < entry_count; ++i) {
+        for (uint32_t i = 0;
+             i < entry_count
+             && (!status_out
+                 || status_out->status != ExifDecodeStatus::LimitExceeded);
+             ++i) {
+            if (!exif_internal::charge_decode_work(options.limits, status_out,
+                                                   12U, ifd_off)) {
+                return;
+            }
             uint64_t entry_delta = 0;
             uint64_t eoff        = 0;
             if (!checked_mul_u64(uint64_t(i), 12ULL, &entry_delta)
@@ -2256,10 +2286,15 @@ namespace {
                                                 value_off, value_bytes,
                                                 store.arena(), options.limits,
                                                 status_out);
+                if (status_out
+                    && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                    return;
+                }
             }
 
             entry.flags |= extra_flags;
-            maybe_mark_contextual_name(ifd_name, tag, store, &entry);
+            maybe_mark_contextual_name(ifd_name, tag, store, &entry,
+                                       &name_context);
 
             (void)store.add_entry(entry);
             if (status_out) {
@@ -2362,6 +2397,7 @@ namespace {
         if (block == kInvalidBlockId) {
             return;
         }
+        exif_internal::ExifContext name_context(store);
 
         for (uint32_t i = 0; i < tags.size(); ++i) {
             if (status_out
@@ -2379,7 +2415,8 @@ namespace {
             entry.origin.wire_count     = values[i].count;
             entry.value                 = values[i];
             entry.flags |= EntryFlags::Derived;
-            maybe_mark_contextual_name(ifd_name, tags[i], store, &entry);
+            maybe_mark_contextual_name(ifd_name, tags[i], store, &entry,
+                                       &name_context);
 
             (void)store.add_entry(entry);
             if (status_out) {
@@ -2530,6 +2567,7 @@ namespace {
         if (block == kInvalidBlockId) {
             return false;
         }
+        exif_internal::ExifContext name_context(store);
 
         for (uint32_t i = 0; i < entry_count; ++i) {
             uint64_t entry_off = 0;
@@ -2604,7 +2642,8 @@ namespace {
                                                     format_size, store.arena());
             }
 
-            maybe_mark_contextual_name(ifd_name, tag, store, &entry);
+            maybe_mark_contextual_name(ifd_name, tag, store, &entry,
+                                       &name_context);
             (void)store.add_entry(entry);
             if (status_out) {
                 status_out->entries_decoded += 1U;
@@ -3026,12 +3065,8 @@ namespace {
 
     static bool contains_nul(std::span<const std::byte> bytes) noexcept
     {
-        for (size_t i = 0; i < bytes.size(); ++i) {
-            if (bytes[i] == std::byte { 0 }) {
-                return true;
-            }
-        }
-        return false;
+        return !bytes.empty()
+               && std::memchr(bytes.data(), 0, bytes.size()) != nullptr;
     }
 
 
@@ -3262,6 +3297,92 @@ namespace {
     }
 
 
+    static bool prepare_nested_decode_options(const ExifDecodeOptions& options,
+                                              const ExifDecodeResult& parent,
+                                              ExifDecodeOptions* nested,
+                                              ExifDecodeResult* parent_out,
+                                              uint64_t ifd_offset,
+                                              uint16_t tag) noexcept
+    {
+        if (!nested || !parent_out
+            || parent.status == ExifDecodeStatus::LimitExceeded) {
+            return false;
+        }
+        const uint64_t work_limit
+            = options.limits.max_total_decode_work_bytes == 0U
+                  ? exif_internal::kDefaultMaxTotalDecodeWorkBytes
+                  : options.limits.max_total_decode_work_bytes;
+        if (parent.decode_work_bytes >= work_limit) {
+            mark_limit_exceeded(parent_out,
+                                ExifLimitReason::MaxTotalDecodeWorkBytes,
+                                ifd_offset, tag);
+            return false;
+        }
+
+        *nested                                    = options;
+        nested->limits.max_total_decode_work_bytes = work_limit
+                                                     - parent.decode_work_bytes;
+        nested->limits.max_total_entries
+            = parent.entries_decoded < options.limits.max_total_entries
+                  ? options.limits.max_total_entries - parent.entries_decoded
+                  : 0U;
+        nested->limits.max_ifds = parent.ifds_written < options.limits.max_ifds
+                                      ? options.limits.max_ifds
+                                            - parent.ifds_written
+                                      : 0U;
+        return true;
+    }
+
+
+    static void merge_nested_decode_result(ExifDecodeResult* parent,
+                                           const ExifDecodeResult& nested,
+                                           const ExifDecodeLimits& limits,
+                                           uint64_t ifd_offset,
+                                           uint16_t tag) noexcept
+    {
+        if (!parent) {
+            return;
+        }
+        const uint64_t work_limit
+            = limits.max_total_decode_work_bytes == 0U
+                  ? exif_internal::kDefaultMaxTotalDecodeWorkBytes
+                  : limits.max_total_decode_work_bytes;
+        if (parent->decode_work_bytes > work_limit
+            || nested.decode_work_bytes
+                   > work_limit - parent->decode_work_bytes) {
+            mark_limit_exceeded(parent,
+                                ExifLimitReason::MaxTotalDecodeWorkBytes,
+                                ifd_offset, tag);
+        } else {
+            parent->decode_work_bytes += nested.decode_work_bytes;
+        }
+        if (nested.entries_decoded > UINT32_MAX - parent->entries_decoded) {
+            mark_limit_exceeded(parent, ExifLimitReason::MaxTotalEntries,
+                                ifd_offset, tag);
+        } else {
+            parent->entries_decoded += nested.entries_decoded;
+        }
+        if (nested.ifds_written > UINT32_MAX - parent->ifds_written) {
+            mark_limit_exceeded(parent, ExifLimitReason::MaxIfds, ifd_offset,
+                                tag);
+        } else {
+            parent->ifds_written += nested.ifds_written;
+        }
+        if (nested.ifds_needed > UINT32_MAX - parent->ifds_needed) {
+            parent->ifds_needed = UINT32_MAX;
+        } else {
+            parent->ifds_needed += nested.ifds_needed;
+        }
+        if (nested.status == ExifDecodeStatus::LimitExceeded
+            && parent->status != ExifDecodeStatus::LimitExceeded) {
+            parent->status           = nested.status;
+            parent->limit_reason     = nested.limit_reason;
+            parent->limit_ifd_offset = nested.limit_ifd_offset;
+            parent->limit_tag        = nested.limit_tag;
+        }
+    }
+
+
     static bool decode_u32_or_u64_offset(const TiffConfig& cfg,
                                          std::span<const std::byte> bytes,
                                          uint16_t type, uint64_t value_off,
@@ -3335,15 +3456,22 @@ namespace {
     }
 
 
-    static MetaValue decode_tiff_value(const TiffConfig& cfg,
-                                       std::span<const std::byte> bytes,
-                                       uint16_t type, uint64_t count,
-                                       uint64_t value_off, uint64_t value_bytes,
-                                       ByteArena& arena,
-                                       const ExifDecodeLimits& limits,
-                                       ExifDecodeResult* result) noexcept
+    static MetaValue
+    decode_tiff_value(const TiffConfig& cfg, std::span<const std::byte> bytes,
+                      uint16_t type, uint64_t count, uint64_t value_off,
+                      uint64_t value_bytes, ByteArena& arena,
+                      const ExifDecodeLimits& limits, ExifDecodeResult* result,
+                      bool charge_work) noexcept
     {
+        ExifDecodeResult local_result;
+        if (!result) {
+            result = &local_result;
+        }
         if (value_bytes > limits.max_value_bytes) {
+            return MetaValue {};
+        }
+        if (charge_work
+            && !exif_internal::charge_decode_work(limits, result, value_bytes)) {
             return MetaValue {};
         }
 
@@ -3899,20 +4027,44 @@ namespace exif_internal {
         for (uint32_t i = 0; i < sizeof(slots_) / sizeof(slots_[0]); ++i) {
             slots_[i].entry = kInvalidEntryId;
             slots_[i].tag   = 0;
-            slots_[i].ifd   = std::string_view();
+            slots_[i].ifd[0]      = '\0';
+            slots_[i].entry_count = 0U;
+            slots_[i].ifd_size    = 0U;
+            slots_[i].valid       = false;
+        }
+        next_ascii_ = 0U;
+        for (uint32_t i = 0U;
+             i < sizeof(ascii_slots_) / sizeof(ascii_slots_[0]); ++i) {
+            ascii_slots_[i].ifd[0]       = '\0';
+            ascii_slots_[i].tag          = 0U;
+            ascii_slots_[i].value_span   = ByteSpan {};
+            ascii_slots_[i].value_length = 0U;
+            ascii_slots_[i].entry_count  = 0U;
+            ascii_slots_[i].ifd_size     = 0U;
+            ascii_slots_[i].found        = false;
+            ascii_slots_[i].valid        = false;
         }
     }
 
 
-    void ExifContext::cache_hit(std::string_view ifd, uint16_t tag,
-                                EntryId entry) noexcept
+    void ExifContext::cache_result(std::string_view ifd, uint16_t tag,
+                                   EntryId entry) noexcept
     {
+        if (ifd.size() >= sizeof(slots_[0].ifd)) {
+            return;
+        }
         const uint32_t cap = static_cast<uint32_t>(sizeof(slots_)
                                                    / sizeof(slots_[0]));
         const uint32_t idx = next_;
-        slots_[idx].ifd    = ifd;
+        for (size_t i = 0U; i < ifd.size(); ++i) {
+            slots_[idx].ifd[i] = ifd[i];
+        }
+        slots_[idx].ifd[ifd.size()] = '\0';
+        slots_[idx].ifd_size        = static_cast<uint8_t>(ifd.size());
         slots_[idx].tag    = tag;
         slots_[idx].entry  = entry;
+        slots_[idx].entry_count     = store_ ? store_->entries().size() : 0U;
+        slots_[idx].valid           = true;
         next_              = (idx + 1U) % cap;
     }
 
@@ -3927,12 +4079,26 @@ namespace exif_internal {
             return false;
         }
 
+        const std::span<const Entry> entries = store_->entries();
+        size_t start_index                   = 0U;
         for (uint32_t i = 0; i < sizeof(slots_) / sizeof(slots_[0]); ++i) {
-            const Slot& s = slots_[i];
-            if (s.entry == kInvalidEntryId) {
+            Slot& s = slots_[i];
+            if (!s.valid) {
                 continue;
             }
-            if (s.tag == tag && s.ifd == ifd) {
+            if (s.tag != tag || s.ifd_size != ifd.size()
+                || std::string_view(s.ifd, s.ifd_size) != ifd) {
+                continue;
+            }
+            if (s.entry == kInvalidEntryId) {
+                if (s.entry_count == entries.size()) {
+                    return false;
+                }
+                start_index = s.entry_count;
+                s.valid     = false;
+                break;
+            }
+            if (s.entry != kInvalidEntryId) {
                 if (out) {
                     *out = s.entry;
                 }
@@ -3940,9 +4106,8 @@ namespace exif_internal {
             }
         }
 
-        const ByteArena& arena               = store_->arena();
-        const std::span<const Entry> entries = store_->entries();
-        for (size_t i = 0; i < entries.size(); ++i) {
+        const ByteArena& arena = store_->arena();
+        for (size_t i = start_index; i < entries.size(); ++i) {
             const Entry& e = entries[i];
             if (e.key.kind != MetaKeyKind::ExifTag) {
                 continue;
@@ -3954,13 +4119,14 @@ namespace exif_internal {
                 continue;
             }
             const EntryId id = static_cast<EntryId>(i);
-            cache_hit(ifd, tag, id);
+            cache_result(ifd, tag, id);
             if (out) {
                 *out = id;
             }
             return true;
         }
 
+        cache_result(ifd, tag, kInvalidEntryId);
         return false;
     }
 
@@ -4004,6 +4170,142 @@ namespace exif_internal {
         if (out) {
             *out = arena_string(store_->arena(), e.value.data.span);
         }
+        return true;
+    }
+
+
+    bool ExifContext::find_first_ascii(std::string_view ifd, uint16_t tag,
+                                       std::string_view* out) noexcept
+    {
+        if (out) {
+            *out = std::string_view();
+        }
+        if (!store_ || ifd.empty()) {
+            return false;
+        }
+
+        const std::span<const Entry> entries = store_->entries();
+        const bool cacheable      = ifd == "ifd0" || ifd == "mk_canon0";
+        size_t start_index        = 0U;
+        AsciiSlot* stale_negative = nullptr;
+        if (cacheable) {
+            for (uint32_t i = 0U;
+                 i < sizeof(ascii_slots_) / sizeof(ascii_slots_[0]); ++i) {
+                AsciiSlot& slot = ascii_slots_[i];
+                if (!slot.valid || slot.tag != tag
+                    || slot.ifd_size != ifd.size()
+                    || std::string_view(slot.ifd, slot.ifd_size) != ifd) {
+                    continue;
+                }
+                if (slot.found) {
+                    const std::span<const std::byte> raw = store_->arena().span(
+                        slot.value_span);
+                    const uint32_t length = slot.value_length < raw.size()
+                                                ? slot.value_length
+                                                : static_cast<uint32_t>(
+                                                      raw.size());
+                    if (out && length != 0U) {
+                        *out = std::string_view(reinterpret_cast<const char*>(
+                                                    raw.data()),
+                                                length);
+                    }
+                    return true;
+                }
+                if (slot.entry_count == entries.size()) {
+                    return false;
+                }
+                start_index    = slot.entry_count;
+                stale_negative = &slot;
+                break;
+            }
+        }
+
+        ByteSpan value_span;
+        uint32_t value_length  = 0U;
+        bool found             = false;
+        const ByteArena& arena = store_->arena();
+        for (size_t i = start_index; i < entries.size(); ++i) {
+            const Entry& entry = entries[i];
+            if (entry.key.kind != MetaKeyKind::ExifTag
+                || entry.key.data.exif_tag.tag != tag
+                || arena_string(arena, entry.key.data.exif_tag.ifd) != ifd) {
+                continue;
+            }
+            if (entry.value.kind == MetaValueKind::Text) {
+                value_span   = entry.value.data.span;
+                value_length = entry.value.data.span.size;
+                found        = true;
+                break;
+            }
+            if (entry.value.kind != MetaValueKind::Bytes) {
+                continue;
+            }
+
+            const std::span<const std::byte> raw = arena.span(
+                entry.value.data.span);
+            const void* const terminator
+                = raw.empty() ? nullptr
+                              : std::memchr(raw.data(), 0, raw.size());
+            size_t length = terminator
+                                ? static_cast<size_t>(
+                                      static_cast<const std::byte*>(terminator)
+                                      - raw.data())
+                                : raw.size();
+            while (length > 0U && raw[length - 1U] == std::byte { ' ' }) {
+                --length;
+            }
+            if (length == 0U) {
+                continue;
+            }
+            value_span   = entry.value.data.span;
+            value_length = static_cast<uint32_t>(length);
+            found        = true;
+            break;
+        }
+
+        if (cacheable) {
+            AsciiSlot* destination = stale_negative;
+            if (!destination) {
+                const uint32_t cap = static_cast<uint32_t>(
+                    sizeof(ascii_slots_) / sizeof(ascii_slots_[0]));
+                const uint32_t index = next_ascii_;
+                destination          = &ascii_slots_[index];
+                next_ascii_          = (index + 1U) % cap;
+            }
+            for (size_t i = 0U; i < ifd.size(); ++i) {
+                destination->ifd[i] = ifd[i];
+            }
+            destination->ifd[ifd.size()] = '\0';
+            destination->tag             = tag;
+            destination->value_span      = value_span;
+            destination->value_length    = value_length;
+            destination->entry_count     = entries.size();
+            destination->ifd_size        = static_cast<uint8_t>(ifd.size());
+            destination->found           = found;
+            destination->valid           = true;
+        }
+        if (found && out) {
+            const std::span<const std::byte> raw = store_->arena().span(
+                value_span);
+            const uint32_t length = value_length < raw.size()
+                                        ? value_length
+                                        : static_cast<uint32_t>(raw.size());
+            if (length != 0U) {
+                *out = std::string_view(reinterpret_cast<const char*>(
+                                            raw.data()),
+                                        length);
+            }
+        }
+        return found;
+    }
+
+
+    bool ExifContext::begin_canon_afinfo2_fallback_scan() noexcept
+    {
+        if (canon_afinfo2_fallback_scanned_) {
+            return false;
+        }
+        canon_afinfo2_fallback_scanned_ = true;
         return true;
     }
 
@@ -4302,6 +4604,17 @@ namespace exif_internal {
         return ::openmeta::decode_tiff_value(cfg, bytes, type, count, value_off,
                                              value_bytes, arena, limits,
                                              result);
+    }
+
+    MetaValue decode_tiff_value_unaccounted(
+        const TiffConfig& cfg, std::span<const std::byte> bytes, uint16_t type,
+        uint64_t count, uint64_t value_off, uint64_t value_bytes,
+        ByteArena& arena, const ExifDecodeLimits& limits,
+        ExifDecodeResult* result) noexcept
+    {
+        return ::openmeta::decode_tiff_value(cfg, bytes, type, count, value_off,
+                                             value_bytes, arena, limits, result,
+                                             false);
     }
 
     bool score_classic_ifd_candidate(const TiffConfig& cfg,
@@ -4850,8 +5163,10 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
     exif_internal::SourceTiffReader private_source;
     private_source.range = &probe_range;
     private_source.result = &probe_result;
+    private_source.decode_limits = options.limits;
 
-    while (stack_size > 0) {
+    while (stack_size > 0
+           && sink.result.status != ExifDecodeStatus::LimitExceeded) {
         const uint32_t next_index
             = select_next_task_index(std::span<const IfdTask>(stack_buf),
                                      stack_size);
@@ -5028,8 +5343,17 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
         exif_internal::GeoTiffTagRef geotiff_dir;
         exif_internal::GeoTiffTagRef geotiff_double;
         exif_internal::GeoTiffTagRef geotiff_ascii;
+        exif_internal::ExifContext name_context(store);
+        bool maker_note_dispatched = false;
 
-        for (uint64_t i = 0; i < entry_count; ++i) {
+        for (uint64_t i = 0;
+             i < entry_count
+             && sink.result.status != ExifDecodeStatus::LimitExceeded;
+             ++i) {
+            if (!exif_internal::charge_decode_work(options.limits, &sink.result,
+                                                   entry_size, task.offset)) {
+                break;
+            }
             uint64_t entry_delta = 0;
             uint64_t eoff        = 0;
             if (!checked_mul_u64(i, entry_size, &entry_delta)
@@ -5154,6 +5478,9 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                                                 value_off, value_bytes,
                                                 store.arena(), options.limits,
                                                 &sink.result);
+                if (sink.result.status == ExifDecodeStatus::LimitExceeded) {
+                    break;
+                }
             }
 
             if (!options.include_pointer_tags
@@ -5167,7 +5494,8 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                     || detail::structured_capture_tag(tag))
                 && type == 7U && !cfg.le)
                 entry.flags |= EntryFlags::ValueBigEndian;
-            maybe_mark_contextual_name(ifd_name, tag, store, &entry);
+            maybe_mark_contextual_name(ifd_name, tag, store, &entry,
+                                       &name_context);
             if (store.add_entry(entry) == kInvalidEntryId) {
                 mark_limit_exceeded(&sink.result,
                                     store.arena().limit_exceeded()
@@ -5241,8 +5569,9 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
             // MakerNote (0x927C) is vendor-defined. As a minimal starting point,
             // attempt to decode embedded TIFF headers found inside the blob
             // (covers common cases like Nikon).
-            if (options.decode_makernote && tag == 0x927C
-                && value_bytes != 0U) {
+            if (options.decode_makernote && tag == 0x927C && value_bytes != 0U
+                && !maker_note_dispatched) {
+                maker_note_dispatched = true;
                 const MakerNoteVendor hinted_vendor
                     = detect_makernote_vendor(std::span<const std::byte> {},
                                               store);
@@ -5475,10 +5804,23 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                         = tiff_bytes.subspan(static_cast<size_t>(hdr_abs));
 
                     std::array<ExifIfdRef, 128> mn_ifds;
-                    (void)decode_exif_tiff(hdr_bytes, store,
-                                           std::span<ExifIfdRef>(mn_ifds.data(),
-                                                                 mn_ifds.size()),
-                                           mn_opts);
+                    ExifDecodeOptions embedded_options;
+                    if (!prepare_nested_decode_options(mn_opts, sink.result,
+                                                       &embedded_options,
+                                                       &sink.result, hdr_abs,
+                                                       0x927CU)) {
+                        break;
+                    }
+                    const ExifDecodeResult nested = decode_exif_tiff(
+                        hdr_bytes, store,
+                        std::span<ExifIfdRef>(mn_ifds.data(), mn_ifds.size()),
+                        embedded_options);
+                    merge_nested_decode_result(&sink.result, nested,
+                                               options.limits, hdr_abs,
+                                               0x927CU);
+                    if (sink.result.status == ExifDecodeStatus::LimitExceeded) {
+                        break;
+                    }
 
                     if (vendor == MakerNoteVendor::Nikon
                         && hdr_bytes.size() >= 8U) {
@@ -5750,20 +6092,31 @@ namespace exif_internal {
         }
     }
 
-    bool source_tiff_value(SourceTiffReader* source, uint64_t offset,
-                           uint64_t size,
-                           std::span<const std::byte>* out) noexcept
+    static bool source_tiff_value_impl(SourceTiffReader* source,
+                                       uint64_t offset, uint64_t size,
+                                       std::span<const std::byte>* out,
+                                       bool charge_work) noexcept
     {
         if (!source || !source->range || !source->result || !out) {
             return false;
         }
         if (source->range->source.contiguous_data) {
+            if (charge_work
+                && !charge_decode_work(source->decode_limits,
+                                       &source->result->decode, size, offset)) {
+                return false;
+            }
             return source_tiff_view(source, offset, size, out);
         }
         if (size > static_cast<uint64_t>(source->value_scratch.size())) {
             record_source_value_scratch_needed(source, size);
             update_status(&source->result->decode,
                           ExifDecodeStatus::OutputTruncated);
+            return false;
+        }
+        if (charge_work
+            && !charge_decode_work(source->decode_limits,
+                                   &source->result->decode, size, offset)) {
             return false;
         }
 
@@ -5779,6 +6132,22 @@ namespace exif_internal {
         *out = std::span<const std::byte>(destination.data(),
                                           destination.size());
         return true;
+    }
+
+
+    bool source_tiff_value(SourceTiffReader* source, uint64_t offset,
+                           uint64_t size,
+                           std::span<const std::byte>* out) noexcept
+    {
+        return source_tiff_value_impl(source, offset, size, out, true);
+    }
+
+
+    bool source_tiff_value_unaccounted(SourceTiffReader* source,
+                                       uint64_t offset, uint64_t size,
+                                       std::span<const std::byte>* out) noexcept
+    {
+        return source_tiff_value_impl(source, offset, size, out, false);
     }
 
 
@@ -5807,6 +6176,9 @@ namespace exif_internal {
         if (!source || !source->range || !source->result || cfg.bigtiff
             || ifd_name.empty()) {
             return false;
+        }
+        if (!status_out) {
+            status_out = &source->result->decode;
         }
 
         uint16_t entry_count = forced_entry_count;
@@ -5838,9 +6210,16 @@ namespace exif_internal {
         if (block == kInvalidBlockId) {
             return true;
         }
+        ExifContext name_context(store);
 
-        for (uint32_t i = 0U; i < entry_count && source->result->input.ok();
+        for (uint32_t i = 0U;
+             i < entry_count && source->result->input.ok()
+             && (!status_out
+                 || status_out->status != ExifDecodeStatus::LimitExceeded);
              ++i) {
+            if (!charge_decode_work(options.limits, status_out, 12U, ifd_off)) {
+                return true;
+            }
             uint64_t entry_delta = 0U;
             uint64_t entry_off   = 0U;
             if (!checked_mul_u64(i, 12U, &entry_delta)
@@ -5882,18 +6261,32 @@ namespace exif_internal {
                   && canon_value_overlaps_ifd(ref.value_off, ref.value_bytes,
                                               offsets.out_of_line_excluded_begin,
                                               offsets.out_of_line_excluded_size);
-            if (ref.inline_value) {
-                value_raw  = entry_raw.subspan(8U, static_cast<size_t>(
-                                                      ref.value_bytes));
-                have_value = true;
-            } else if (structural_overlap
-                       || !source_tiff_contains(*source, ref.value_off,
-                                                ref.value_bytes)) {
+            if (structural_overlap
+                || (!ref.inline_value
+                    && !source_tiff_contains(*source, ref.value_off,
+                                             ref.value_bytes))) {
                 update_status(status_out, ExifDecodeStatus::Malformed);
                 unreadable_value = true;
             } else if (ref.value_bytes <= options.limits.max_value_bytes) {
-                have_value = source_tiff_value(source, ref.value_off,
-                                               ref.value_bytes, &value_raw);
+                if (!charge_decode_work(options.limits, status_out,
+                                        ref.value_bytes, ifd_off,
+                                        ifd_entry.tag)) {
+                    return true;
+                }
+                if (ref.inline_value) {
+                    value_raw  = entry_raw.subspan(8U, static_cast<size_t>(
+                                                          ref.value_bytes));
+                    have_value = true;
+                } else {
+                    have_value = source_tiff_value_unaccounted(source,
+                                                               ref.value_off,
+                                                               ref.value_bytes,
+                                                               &value_raw);
+                }
+            }
+            if (source->result->decode.status
+                == ExifDecodeStatus::LimitExceeded) {
+                return true;
             }
 
             if (status_out
@@ -5924,11 +6317,13 @@ namespace exif_internal {
                                                && out_of_line_value_cfg)
                                                   ? *out_of_line_value_cfg
                                                   : cfg;
-                entry.value = decode_tiff_value(value_cfg, value_raw,
-                                                ifd_entry.type,
-                                                ifd_entry.count32, 0U,
-                                                ref.value_bytes, store.arena(),
-                                                options.limits, status_out);
+                entry.value                 = decode_tiff_value_unaccounted(
+                    value_cfg, value_raw, ifd_entry.type, ifd_entry.count32, 0U,
+                    ref.value_bytes, store.arena(), options.limits, status_out);
+                if (status_out
+                    && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                    return true;
+                }
                 if (ifd_name == "exififd"
                     && (ifd_entry.tag == 0xa462U || ifd_entry.tag == 0x9286U
                         || ifd_entry.tag == 0x9287U
@@ -5938,7 +6333,7 @@ namespace exif_internal {
             }
             if (mark_contextual_names) {
                 maybe_mark_contextual_name(ifd_name, ifd_entry.tag, store,
-                                           &entry);
+                                           &entry, &name_context);
             }
             if (store.add_entry(entry) == kInvalidEntryId) {
                 mark_limit_exceeded(status_out,
@@ -5961,7 +6356,8 @@ namespace exif_internal {
                     canon_afinfo3_present,
                     canon_afinfo3_context_known,
                     { offsets.out_of_line_excluded_begin,
-                      offsets.out_of_line_excluded_size }
+                      offsets.out_of_line_excluded_size },
+                    &name_context
                 };
                 const SourceIfdValueExpansionStatus expansion
                     = value_hook(cfg, ifd_entry, have_value, value_raw,
@@ -6082,6 +6478,11 @@ namespace {
         bool all_in[4] { true, true, true, true };
         bool saw_value = false;
         for (uint32_t i = 0U; i < entry_count; ++i) {
+            if (!exif_internal::charge_decode_work(limits,
+                                                   &source->result->decode, 12U,
+                                                   maker_note_off, 0x927CU)) {
+                return false;
+            }
             uint64_t entries_off = 0U;
             uint64_t entry_delta = 0U;
             uint64_t entry_off   = 0U;
@@ -6172,15 +6573,22 @@ namespace {
                                                           model_evidence);
         uint16_t entry_count = 0U;
         uint64_t needed      = 0U;
-        if (!source_classic_ifd_plausible(source, choice.cfg, maker_note_off,
-                                          options.limits, &entry_count,
-                                          &needed)) {
-            choice.cfg.le = !choice.cfg.le;
-            if (!source_classic_ifd_plausible(source, choice.cfg,
-                                              maker_note_off, options.limits,
-                                              &entry_count, &needed)) {
-                return choice;
-            }
+        std::span<const std::byte> count_header;
+        if (!source || !source->result || !source->range || parent_cfg.bigtiff
+            || maker_note_off > source->range->size
+            || !exif_internal::source_tiff_view(source, maker_note_off, 2U,
+                                                &count_header)
+            || !exif_internal::select_canon_makernote_directory(
+                parent_cfg, count_header, maker_note_bytes,
+                source->range->size - maker_note_off, &choice.cfg, &entry_count,
+                &needed)) {
+            return choice;
+        }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            mark_limit_exceeded(&source->result->decode,
+                                ExifLimitReason::MaxEntriesPerIfd,
+                                maker_note_off, 0x927CU);
+            return choice;
         }
         if (maker_note.size() == maker_note_bytes) {
             choice.recovered_ifd_extent
@@ -6188,12 +6596,23 @@ namespace {
                     choice.cfg, maker_note, maker_note_off, entry_count,
                     &entry_count, &needed);
         }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            mark_limit_exceeded(&source->result->decode,
+                                ExifLimitReason::MaxEntriesPerIfd,
+                                maker_note_off, 0x927CU);
+            return choice;
+        }
         choice.effective_entry_count = entry_count;
         choice.afinfo3_context_known = needed >= 4U
                                        && maker_note_bytes >= needed - 4U;
 
         uint64_t min_offset = UINT64_MAX;
         for (uint32_t i = 0U; i < entry_count; ++i) {
+            if (!exif_internal::charge_decode_work(options.limits,
+                                                   &source->result->decode, 12U,
+                                                   maker_note_off, 0x927CU)) {
+                return choice;
+            }
             uint64_t entries_off = 0U;
             uint64_t entry_delta = 0U;
             uint64_t entry_off   = 0U;
@@ -6421,10 +6840,18 @@ namespace {
         nested_scratch.value          = source->value_scratch;
         nested_scratch.window_options = source->window_options;
         std::array<ExifIfdRef, 128> nested_ifds {};
+        ExifDecodeOptions nested_options;
+        if (!prepare_nested_decode_options(options, result->decode,
+                                           &nested_options, &result->decode,
+                                           header_offset, 0x927CU)) {
+            return false;
+        }
         const ExifRandomAccessDecodeResult nested
             = decode_exif_tiff_random_access(nested_range, store, nested_ifds,
-                                             nested_scratch, options,
+                                             nested_scratch, nested_options,
                                              nested_limits);
+        merge_nested_decode_result(&result->decode, nested.decode,
+                                   options.limits, header_offset, 0x927CU);
         (void)merge_nested_source_input(source, header_offset, nested);
         return nested.input.ok()
                && nested.decode.status != ExifDecodeStatus::Unsupported;
@@ -6455,6 +6882,9 @@ namespace {
                 = select_source_canon_layout(source, cfg, maker_note_off,
                                              maker_note_bytes, maker_note,
                                              store, options);
+            if (result->decode.status == ExifDecodeStatus::LimitExceeded) {
+                return;
+            }
             exif_internal::CanonMakerNoteResiduals residuals;
             int64_t local_value_base = 0;
             bool local_base_valid    = false;
@@ -6964,6 +7394,7 @@ decode_exif_tiff_random_access(
     source.window.storage = scratch.read_window;
     source.value_scratch  = scratch.value;
     source.limits         = read_limits;
+    source.decode_limits      = options.limits;
     source.window_options = scratch.window_options;
     source.result         = &result;
     source.decode_entry_start = decode_entry_start;
@@ -7043,7 +7474,8 @@ decode_exif_tiff_random_access(
         task_count = 1U;
     }
 
-    while (task_count > 0U && result.input.ok()) {
+    while (task_count > 0U && result.input.ok()
+           && result.decode.status != ExifDecodeStatus::LimitExceeded) {
         const uint32_t selected
             = select_next_task_index(std::span<const IfdTask>(tasks),
                                      task_count);
@@ -7152,9 +7584,18 @@ decode_exif_tiff_random_access(
         exif_internal::GeoTiffTagRef geotiff_directory;
         exif_internal::GeoTiffTagRef geotiff_double;
         exif_internal::GeoTiffTagRef geotiff_ascii;
+        exif_internal::ExifContext name_context(store);
+        bool maker_note_dispatched = false;
 
-        for (uint64_t index = 0U; index < entry_count && result.input.ok();
+        for (uint64_t index = 0U;
+             index < entry_count && result.input.ok()
+             && result.decode.status != ExifDecodeStatus::LimitExceeded;
              ++index) {
+            if (!exif_internal::charge_decode_work(options.limits,
+                                                   &result.decode, entry_bytes,
+                                                   task.offset)) {
+                break;
+            }
             uint64_t entry_delta  = 0U;
             uint64_t entry_offset = 0U;
             if (!checked_mul_u64(index, entry_bytes, &entry_delta)
@@ -7214,23 +7655,35 @@ decode_exif_tiff_random_access(
             std::array<std::byte, 8> inline_storage {};
             std::span<const std::byte> value_raw;
             bool have_value = false;
-            if (inline_value) {
-                value_offset = entry_offset + value_field_local;
-                const auto inline_bytes = entry_raw.subspan(
-                    static_cast<size_t>(value_field_local),
-                    static_cast<size_t>(value_bytes));
-                std::memcpy(inline_storage.data(), inline_bytes.data(),
-                            inline_bytes.size());
-                value_raw = std::span<const std::byte>(inline_storage).first(
-                    static_cast<size_t>(value_bytes));
-                have_value = true;
-            } else if (!range_contains_bytes(tiff, value_offset, value_bytes)) {
+            if (!inline_value
+                && !range_contains_bytes(tiff, value_offset, value_bytes)) {
                 update_status(&result.decode, ExifDecodeStatus::Malformed);
                 continue;
-            } else if (value_bytes <= options.limits.max_value_bytes) {
-                have_value
-                    = exif_internal::source_tiff_value(&source, value_offset,
-                                                       value_bytes, &value_raw);
+            }
+            if (value_bytes <= options.limits.max_value_bytes) {
+                if (!exif_internal::charge_decode_work(options.limits,
+                                                       &result.decode,
+                                                       value_bytes, task.offset,
+                                                       tag)) {
+                    break;
+                }
+                if (inline_value) {
+                    value_offset            = entry_offset + value_field_local;
+                    const auto inline_bytes = entry_raw.subspan(
+                        static_cast<size_t>(value_field_local),
+                        static_cast<size_t>(value_bytes));
+                    std::memcpy(inline_storage.data(), inline_bytes.data(),
+                                inline_bytes.size());
+                    value_raw = std::span<const std::byte>(inline_storage)
+                                    .first(static_cast<size_t>(value_bytes));
+                    have_value = true;
+                } else {
+                    have_value = exif_internal::source_tiff_value_unaccounted(
+                        &source, value_offset, value_bytes, &value_raw);
+                }
+            }
+            if (result.decode.status == ExifDecodeStatus::LimitExceeded) {
+                break;
             }
 
             if (options.decode_geotiff && count <= UINT32_MAX) {
@@ -7260,6 +7713,9 @@ decode_exif_tiff_random_access(
             // The probe can replace the callback's current read-window view.
             if (have_value && a100_pixel_offset != 0U) {
                 if (!exif_internal::source_tiff_value(&source, value_offset, value_bytes, &value_raw)) break;
+                if (result.decode.status == ExifDecodeStatus::LimitExceeded) {
+                    break;
+                }
             }
             if (have_value && !a100_raw) {
                 follow_source_ifd_pointers(cfg, value_raw, tag, type, count,
@@ -7284,9 +7740,12 @@ decode_exif_tiff_random_access(
             if (value_bytes > options.limits.max_value_bytes || !have_value) {
                 entry.flags |= EntryFlags::Truncated;
             } else {
-                entry.value = decode_tiff_value(cfg, value_raw, type, count, 0U,
-                                                value_bytes, store.arena(),
-                                                options.limits, &result.decode);
+                entry.value = exif_internal::decode_tiff_value_unaccounted(
+                    cfg, value_raw, type, count, 0U, value_bytes, store.arena(),
+                    options.limits, &result.decode);
+                if (result.decode.status == ExifDecodeStatus::LimitExceeded) {
+                    break;
+                }
             }
 
             if (!options.include_pointer_tags
@@ -7299,7 +7758,8 @@ decode_exif_tiff_random_access(
                     || detail::structured_capture_tag(tag))
                 && type == 7U && !cfg.le)
                 entry.flags |= EntryFlags::ValueBigEndian;
-            maybe_mark_contextual_name(ifd_name, tag, store, &entry);
+            maybe_mark_contextual_name(ifd_name, tag, store, &entry,
+                                       &name_context);
             if (store.add_entry(entry) == kInvalidEntryId) {
                 mark_limit_exceeded(&result.decode,
                                     store.arena().limit_exceeded()
@@ -7356,7 +7816,8 @@ decode_exif_tiff_random_access(
             }
 
             if (have_value && options.decode_makernote && tag == 0x927CU
-                && value_bytes != 0U) {
+                && value_bytes != 0U && !maker_note_dispatched) {
+                maker_note_dispatched = true;
                 // Keep the MakerNote stable while nested decoders use value
                 // scratch for their own reads. Inline values are stack-backed.
                 const auto original_scratch = source.value_scratch;

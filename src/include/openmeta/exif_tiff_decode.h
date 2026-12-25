@@ -37,6 +37,7 @@ enum class ExifLimitReason : uint8_t {
     MaxTotalEntries,
     ValueCountTooLarge,
     MaxArenaBytes,
+    MaxTotalDecodeWorkBytes,
 };
 
 /// Logical IFD kinds exposed by decode_exif_tiff().
@@ -65,6 +66,9 @@ struct ExifDecodeLimits final {
     /// Cumulative bytes copied into the destination store by this decode and
     /// all nested decoders (0 = unlimited).
     uint64_t max_arena_bytes = 64ULL * 1024ULL * 1024ULL;
+    /// Cumulative bytes examined by this decode and all nested decoders.
+    /// Zero selects the safe default decode-work budget.
+    uint64_t max_total_decode_work_bytes = 0U;
 };
 
 /// Token strings used to label decoded IFD blocks.
@@ -109,6 +113,8 @@ struct ExifDecodeResult final {
     ExifLimitReason limit_reason = ExifLimitReason::None;
     uint64_t limit_ifd_offset    = 0;
     uint16_t limit_tag           = 0;
+    /// Cumulative input bytes charged against max_total_decode_work_bytes.
+    uint64_t decode_work_bytes = 0U;
 };
 
 /// Caller-owned buffers for callback-backed TIFF/DNG decoding.

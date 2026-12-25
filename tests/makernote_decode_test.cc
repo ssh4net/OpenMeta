@@ -155,17 +155,15 @@ namespace {
     }
 
 
-    static ExifRandomAccessDecodeResult
-    decode_makernote_callback(std::span<const std::byte> tiff, MetaStore& store,
-                              const RandomAccessReadLimits& limits
-                              = RandomAccessReadLimits {},
-                              size_t value_capacity = 4096U,
-                              size_t read_window_capacity = 64U,
-                              uint64_t minimum_read_bytes = 64U,
-                              uint64_t forbidden_begin = UINT64_MAX,
-                              bool* touched_forbidden_out = nullptr,
-                              std::byte scratch_initial_value
-                              = std::byte { 0 }) noexcept
+    static ExifRandomAccessDecodeResult decode_makernote_callback(
+        std::span<const std::byte> tiff, MetaStore& store,
+        const RandomAccessReadLimits& limits = RandomAccessReadLimits {},
+        size_t value_capacity = 4096U, size_t read_window_capacity = 64U,
+        uint64_t minimum_read_bytes             = 64U,
+        uint64_t forbidden_begin                = UINT64_MAX,
+        bool* touched_forbidden_out             = nullptr,
+        std::byte scratch_initial_value         = std::byte { 0 },
+        const ExifDecodeOptions* decode_options = nullptr) noexcept
     {
         MakerNoteCallbackState state;
         state.bytes = tiff;
@@ -182,7 +180,8 @@ namespace {
             read_window_capacity);
         scratch.value = std::span<std::byte>(value_scratch).first(value_capacity);
         scratch.window_options.minimum_read_bytes = minimum_read_bytes;
-        ExifDecodeOptions options;
+        ExifDecodeOptions options = decode_options ? *decode_options
+                                                   : ExifDecodeOptions {};
         options.decode_makernote = true;
         std::array<ExifIfdRef, 16> ifds {};
         const ExifRandomAccessDecodeResult result
@@ -490,17 +489,17 @@ namespace {
 
     static std::vector<std::byte>
     make_test_tiff_with_makernote(std::string_view make,
-                                  std::span<const std::byte> maker_note)
+                                  std::span<const std::byte> maker_note,
+                                  bool repeat_note = false)
     {
-        // TIFF header (8 bytes) + IFD0 (2 entries) + Make string + ExifIFD (1 entry)
-        // + MakerNote bytes.
+        // The optional second MakerNote entry shares the original value.
         const uint32_t ifd0_off       = 8;
         const uint32_t ifd0_entry_cnt = 2;
         const uint32_t ifd0_size      = 2U + ifd0_entry_cnt * 12U + 4U;
         const uint32_t make_off       = ifd0_off + ifd0_size;
         const uint32_t make_count     = static_cast<uint32_t>(make.size() + 1U);
         const uint32_t exif_ifd_off   = make_off + make_count;
-        const uint32_t exif_entry_cnt = 1;
+        const uint32_t exif_entry_cnt   = repeat_note ? 2U : 1U;
         const uint32_t exif_ifd_size  = 2U + exif_entry_cnt * 12U + 4U;
         const uint32_t maker_note_off = exif_ifd_off + exif_ifd_size;
         const uint32_t maker_note_count = (maker_note.size() > UINT32_MAX)
@@ -540,16 +539,63 @@ namespace {
         append_u16le(&tiff, static_cast<uint16_t>(exif_entry_cnt));
 
         // MakerNote (0x927C) UNDEFINED bytes at maker_note_off.
-        append_u16le(&tiff, 0x927C);
-        append_u16le(&tiff, 7);
-        append_u32le(&tiff, maker_note_count);
-        append_u32le(&tiff, maker_note_off);
+        for (uint32_t i = 0; i < exif_entry_cnt; ++i) {
+            append_u16le(&tiff, 0x927C);
+            append_u16le(&tiff, 7);
+            append_u32le(&tiff, maker_note_count);
+            append_u32le(&tiff, maker_note_off);
+        }
 
         append_u32le(&tiff, 0);  // next IFD
 
         EXPECT_EQ(tiff.size(), maker_note_off);
         tiff.insert(tiff.end(), maker_note.begin(), maker_note.end());
 
+        return tiff;
+    }
+
+
+    static std::vector<std::byte>
+    make_big_endian_tiff_with_little_endian_canon_makernote(
+        std::span<const std::byte> maker_note)
+    {
+        const uint32_t ifd0_off         = 8U;
+        const uint32_t ifd0_entry_cnt   = 2U;
+        const uint32_t ifd0_size        = 2U + ifd0_entry_cnt * 12U + 4U;
+        const uint32_t make_off         = ifd0_off + ifd0_size;
+        constexpr std::string_view make = "Canon";
+        const uint32_t make_count     = static_cast<uint32_t>(make.size() + 1U);
+        const uint32_t exif_ifd_off   = make_off + make_count;
+        const uint32_t maker_note_off = exif_ifd_off + 2U + 12U + 4U;
+
+        std::vector<std::byte> tiff;
+        append_bytes(&tiff, "MM");
+        append_u16be(&tiff, 42U);
+        append_u32be(&tiff, ifd0_off);
+
+        append_u16be(&tiff, static_cast<uint16_t>(ifd0_entry_cnt));
+        append_u16be(&tiff, 0x010FU);
+        append_u16be(&tiff, 2U);
+        append_u32be(&tiff, make_count);
+        append_u32be(&tiff, make_off);
+        append_u16be(&tiff, 0x8769U);
+        append_u16be(&tiff, 4U);
+        append_u32be(&tiff, 1U);
+        append_u32be(&tiff, exif_ifd_off);
+        append_u32be(&tiff, 0U);
+
+        append_bytes(&tiff, make);
+        tiff.push_back(std::byte { 0U });
+        EXPECT_EQ(tiff.size(), exif_ifd_off);
+
+        append_u16be(&tiff, 1U);
+        append_u16be(&tiff, 0x927CU);
+        append_u16be(&tiff, 7U);
+        append_u32be(&tiff, static_cast<uint32_t>(maker_note.size()));
+        append_u32be(&tiff, maker_note_off);
+        append_u32be(&tiff, 0U);
+        EXPECT_EQ(tiff.size(), maker_note_off);
+        tiff.insert(tiff.end(), maker_note.begin(), maker_note.end());
         return tiff;
     }
 
@@ -5820,6 +5866,27 @@ namespace {
 
 }  // namespace
 
+TEST(MakerNoteDecode, KeepsBothEntriesAndExpandsOneNotePerExifDirectory)
+{
+    const auto mn   = make_canon_makernote();
+    const auto tiff = make_test_tiff_with_makernote("Canon", mn, true);
+    MetaStore memory;
+    ExifDecodeOptions options;
+    options.decode_makernote = true;
+    const auto decoded       = decode_exif_tiff(tiff, memory, {}, options);
+    ASSERT_EQ(decoded.status, ExifDecodeStatus::Ok);
+    MetaStore positional;
+    const auto streamed = decode_makernote_callback(tiff, positional);
+    ASSERT_TRUE(streamed.complete());
+    ASSERT_EQ(streamed.decode.status, ExifDecodeStatus::Ok);
+    for (MetaStore* store : { &memory, &positional }) {
+        store->finalize();
+        EXPECT_EQ(store->find_all(exif_key("exififd", 0x927CU)).size(), 2U);
+        EXPECT_EQ(store->find_all(exif_key("mk_canon0", 0x0001U)).size(), 1U);
+    }
+}
+
+
 TEST(MakerNoteDecode, DecodesCanonStyleMakerNoteIfdAtOffset0)
 {
     const std::vector<std::byte> mn   = make_canon_makernote();
@@ -5841,6 +5908,79 @@ TEST(MakerNoteDecode, DecodesCanonStyleMakerNoteIfdAtOffset0)
     EXPECT_EQ(e.value.kind, MetaValueKind::Scalar);
     EXPECT_EQ(e.value.elem_type, MetaElementType::U32);
     EXPECT_EQ(e.value.data.u64, 0x12345678U);
+}
+
+
+TEST(MakerNoteDecode, PreservesLittleEndianCanonDirectoryWithBigEndianExif)
+{
+    std::vector<std::byte> maker_note;
+    append_u16le(&maker_note, 3U);
+    append_classic_ifd_entry_le(&maker_note, 0x7FFEU, 7U, 1U, 0x11U);
+    append_classic_ifd_entry_le(&maker_note, 0x7FFFU, 7U, 1U, 0x22U);
+    append_classic_ifd_entry_le(&maker_note, 0x7FFDU, 7U, 1U, 0x33U);
+    append_u32le(&maker_note, 0U);
+    const std::vector<std::byte> tiff
+        = make_big_endian_tiff_with_little_endian_canon_makernote(maker_note);
+
+    ExifDecodeOptions normal_options;
+    normal_options.decode_makernote           = true;
+    normal_options.limits.max_entries_per_ifd = 3U;
+
+    MetaStore memory_store;
+    std::array<ExifIfdRef, 8> memory_ifds {};
+    const ExifDecodeResult memory_result
+        = decode_exif_tiff(tiff, memory_store, memory_ifds, normal_options);
+    ASSERT_EQ(memory_result.status, ExifDecodeStatus::Ok);
+    memory_store.finalize();
+    for (const uint16_t tag : { 0x7FFEU, 0x7FFFU, 0x7FFDU }) {
+        EXPECT_EQ(memory_store.find_all(exif_key("mk_canon0", tag)).size(), 1U);
+    }
+
+    MetaStore positional_store;
+    const ExifRandomAccessDecodeResult positional_result
+        = decode_makernote_callback(tiff, positional_store,
+                                    RandomAccessReadLimits {}, 4096U, 64U, 64U,
+                                    UINT64_MAX, nullptr, std::byte { 0 },
+                                    &normal_options);
+    ASSERT_TRUE(positional_result.complete());
+    ASSERT_EQ(positional_result.decode.status, ExifDecodeStatus::Ok);
+    positional_store.finalize();
+    for (const uint16_t tag : { 0x7FFEU, 0x7FFFU, 0x7FFDU }) {
+        EXPECT_EQ(positional_store.find_all(exif_key("mk_canon0", tag)).size(),
+                  1U);
+    }
+
+    ExifDecodeOptions limited_options          = normal_options;
+    limited_options.limits.max_entries_per_ifd = 2U;
+    MetaStore memory_limited_store;
+    std::array<ExifIfdRef, 8> memory_limited_ifds {};
+    const ExifDecodeResult memory_limited
+        = decode_exif_tiff(tiff, memory_limited_store, memory_limited_ifds,
+                           limited_options);
+    EXPECT_EQ(memory_limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(memory_limited.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
+    EXPECT_EQ(memory_limited.limit_ifd_offset, 62U);
+    EXPECT_EQ(memory_limited.limit_tag, 0x927CU);
+    memory_limited_store.finalize();
+    EXPECT_TRUE(
+        memory_limited_store.find_all(exif_key("mk_canon0", 0x7FFEU)).empty());
+
+    MetaStore positional_limited_store;
+    const ExifRandomAccessDecodeResult positional_limited
+        = decode_makernote_callback(tiff, positional_limited_store,
+                                    RandomAccessReadLimits {}, 4096U, 64U, 64U,
+                                    UINT64_MAX, nullptr, std::byte { 0 },
+                                    &limited_options);
+    EXPECT_EQ(positional_limited.decode.status,
+              ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(positional_limited.decode.limit_reason,
+              ExifLimitReason::MaxEntriesPerIfd);
+    EXPECT_EQ(positional_limited.decode.limit_ifd_offset, 62U);
+    EXPECT_EQ(positional_limited.decode.limit_tag, 0x927CU);
+    positional_limited_store.finalize();
+    EXPECT_TRUE(
+        positional_limited_store.find_all(exif_key("mk_canon0", 0x7FFEU))
+            .empty());
 }
 
 TEST(MakerNoteDecode, NamesUnknownCanonMainTagWithStablePlaceholder)
@@ -10959,6 +11099,14 @@ TEST(MakerNoteDecode, DecodesCanonAfInfo2FromScannedFallback)
     const ExifDecodeResult res = decode_exif_tiff(tiff, store, ifds, options);
     EXPECT_EQ(res.status, ExifDecodeStatus::Ok);
 
+    ASSERT_GT(res.decode_work_bytes, 1U);
+    options.limits.max_total_decode_work_bytes = res.decode_work_bytes - 1U;
+    MetaStore capped;
+    const auto limited = decode_exif_tiff(tiff, capped, ifds, options);
+    EXPECT_EQ(limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_LE(limited.decode_work_bytes,
+              options.limits.max_total_decode_work_bytes);
+
     store.finalize();
     const std::span<const EntryId> ids = store.find_all(
         exif_key("mk_canon_afinfo2_0", 0x000d));
@@ -12731,6 +12879,26 @@ TEST(MakerNoteDecode, RandomAccessDecodesKodakOuterTiffValue)
     EXPECT_EQ(callback_result.decode.status, span_result.status);
     EXPECT_EQ(callback_result.decode.entries_decoded,
               span_result.entries_decoded);
+
+    // The outer camera directory has three entries. Only the nested
+    // Kodak directory reaches four, so this exercises its own limit.
+    options.limits.max_entries_per_ifd = 3U;
+    MetaStore capped;
+    const auto limited = decode_exif_tiff(tiff, capped, {}, options);
+    EXPECT_EQ(limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
+    std::array<std::byte, 256U> read_buffer {};
+    std::array<std::byte, 256U> value_buffer {};
+    ExifRandomAccessScratch scratch;
+    scratch.read_window = read_buffer;
+    scratch.value       = value_buffer;
+    MetaStore capped_source;
+    const auto source_limit = decode_exif_tiff_random_access(
+        make_random_access_source_range(make_memory_random_access_source(tiff)),
+        capped_source, {}, scratch, options);
+    EXPECT_EQ(source_limit.decode.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(source_limit.decode.limit_reason,
+              ExifLimitReason::MaxEntriesPerIfd);
 
     callback_store.finalize();
     const std::span<const EntryId> ids = callback_store.find_all(
@@ -15521,6 +15689,34 @@ TEST(MakerNoteDecode, RandomAccessDecodesOlympusOmSystemNestedSubIfds)
               1U);
 }
 
+
+TEST(MakerNoteDecode, OlympusNestedWalkHonorsCallerWorkBudget)
+{
+    const std::vector<std::byte> mn
+        = make_olympus_makernote_omsystem_nested_subifds();
+    const std::vector<std::byte> tiff = make_test_tiff_with_makernote("OMDS",
+                                                                      mn);
+
+    MetaStore control_store;
+    ExifDecodeOptions control_options;
+    control_options.decode_makernote = true;
+    const ExifDecodeResult control   = decode_exif_tiff(tiff, control_store, {},
+                                                        control_options);
+    ASSERT_EQ(control.status, ExifDecodeStatus::Ok);
+    ASSERT_GT(control.decode_work_bytes, 1U);
+
+    ExifDecodeOptions limited_options = control_options;
+    limited_options.limits.max_total_decode_work_bytes
+        = control.decode_work_bytes - 1U;
+    MetaStore limited_store;
+    const ExifDecodeResult limited = decode_exif_tiff(tiff, limited_store, {},
+                                                      limited_options);
+    EXPECT_EQ(limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.limit_reason, ExifLimitReason::MaxTotalDecodeWorkBytes);
+    EXPECT_LE(limited.decode_work_bytes,
+              limited_options.limits.max_total_decode_work_bytes);
+}
+
 TEST(MakerNoteDecode, DecodesOlympusOldStyleMakerNoteNestedSubIfds)
 {
     const std::string_view make   = "OLYMPUS";
@@ -16430,6 +16626,54 @@ TEST(MakerNoteDecode, RandomAccessMatchesRicohClassicOffsetBase)
         exif_key("mk_ricoh_imageinfo_0", 0x0005));
     ASSERT_EQ(derived_ids.size(), 1U);
     EXPECT_EQ(callback_store.entry(derived_ids[0]).value.data.u64, 6U);
+}
+
+
+TEST(MakerNoteDecode, RicohPointerSubdirUsesSharedWorkBudget)
+{
+    std::vector<std::byte> maker_note(8U, std::byte { 0 });
+    append_u16le(&maker_note, 1U);
+    append_classic_ifd_entry_le(&maker_note, 0x2001U, 4U, 1U, 0U);
+    append_u32le(&maker_note, 0U);
+
+    const std::string_view make   = "RICOH";
+    std::vector<std::byte> tiff   = make_test_tiff_with_makernote(make,
+                                                                  maker_note);
+    const uint32_t maker_note_off = 57U + static_cast<uint32_t>(make.size());
+    const uint32_t subdir_off     = static_cast<uint32_t>(tiff.size());
+    append_bytes(&tiff, "[Ricoh Camera Info]");
+    tiff.push_back(std::byte { 0 });
+    append_u16be(&tiff, 1U);
+    append_u16be(&tiff, 0x0100U);
+    append_u16be(&tiff, 3U);
+    append_u32be(&tiff, 1U);
+    append_u16be(&tiff, 42U);
+    append_u16be(&tiff, 0U);
+    append_u32be(&tiff, 0U);
+    write_u32le_at(&tiff, maker_note_off + 18U, subdir_off);
+
+    ExifDecodeOptions options;
+    options.decode_makernote = true;
+    MetaStore store;
+    const ExifDecodeResult control = decode_exif_tiff(tiff, store, {}, options);
+    ASSERT_EQ(control.status, ExifDecodeStatus::Ok);
+    ASSERT_GT(control.decode_work_bytes, 1U);
+    store.finalize();
+    const std::span<const EntryId> ids = store.find_all(
+        exif_key("mk_ricoh_subdir_0", 0x0100U));
+    ASSERT_EQ(ids.size(), 1U);
+    EXPECT_EQ(store.entry(ids[0]).value.data.u64, 42U);
+
+    ExifDecodeOptions limited_options = options;
+    limited_options.limits.max_total_decode_work_bytes
+        = control.decode_work_bytes - 1U;
+    MetaStore limited_store;
+    const ExifDecodeResult limited = decode_exif_tiff(tiff, limited_store, {},
+                                                      limited_options);
+    EXPECT_EQ(limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.limit_reason, ExifLimitReason::MaxTotalDecodeWorkBytes);
+    EXPECT_LE(limited.decode_work_bytes,
+              limited_options.limits.max_total_decode_work_bytes);
 }
 
 TEST(MakerNoteDecode, DecodesRicohPaddedType2MakerNoteUnderType2Ifd)

@@ -811,11 +811,14 @@ namespace {
             return false;
         }
 
-        // `raw` may point into store.arena(); decode against a stable local copy
-        // because decoding may append to the arena (invalidating spans).
-        std::vector<std::byte> stable_storage(raw.begin(), raw.end());
-        const std::span<const std::byte> stable(stable_storage.data(),
-                                                stable_storage.size());
+        // All callers pass a MakerNote input span or an owned pending-value
+        // buffer. Keep that storage by reference: pointer-form values can be a
+        // large suffix of the file and copying it once per tag is unbounded.
+        if (!charge_decode_work(options.limits, status_out,
+                                static_cast<uint64_t>(raw.size()))) {
+            return false;
+        }
+        const std::span<const std::byte> stable = raw;
 
         // ExifTool: Start => $valuePtr + 20 (skip "[Ricoh Camera Info]\0" header),
         // ByteOrder => BigEndian.
@@ -859,12 +862,19 @@ namespace {
         }
         if (entry_count == 0
             || entry_count > options.limits.max_entries_per_ifd) {
+            if (entry_count > options.limits.max_entries_per_ifd) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            }
             return false;
         }
 
         const uint64_t entries_off = hdr + 2;
         const uint64_t table_bytes = uint64_t(entry_count) * 12ULL;
         if (entries_off + table_bytes + 4ULL > stable.size()) {
+            return false;
+        }
+        if (!charge_decode_work(options.limits, status_out, 2U + table_bytes,
+                                hdr)) {
             return false;
         }
 
@@ -904,10 +914,8 @@ namespace {
             if (!have_ref) {
                 entry.flags |= EntryFlags::Unreadable;
             } else if (ref_abs.value_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
-                entry.flags |= EntryFlags::Truncated;
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return added;
             } else {
                 bool decoded = false;
 
@@ -1039,10 +1047,14 @@ namespace {
                 }
             }
 
-            (void)store.add_entry(entry);
+            if (store.add_entry(entry) == kInvalidEntryId) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return added;
+            }
             added = true;
-            if (status_out) {
-                status_out->entries_decoded += 1;
+            ++status_out->entries_decoded;
+            if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return added;
             }
         }
 
@@ -1059,6 +1071,10 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
                        const ExifDecodeOptions& options,
                        ExifDecodeResult* status_out) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = &local_result;
+    }
     if (mk_ifd0.empty()) {
         return false;
     }
@@ -1136,6 +1152,9 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
     decode_ricoh_main_ifd_with_fallback_offsets(cfg, tiff_bytes, mn,
                                                 best.offset, base, mk_ifd0,
                                                 store, options, status_out);
+    if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+        return true;
+    }
 
     const std::span<const std::byte> mn_body = mn.subspan(
         static_cast<size_t>(base));
@@ -1156,6 +1175,12 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
     std::vector<uint64_t> theta_abs_offsets;
 
     const std::span<const Entry> entries = store.entries();
+    if (entries.size() > UINT64_MAX / sizeof(Entry)
+        || !charge_decode_work(options.limits, status_out,
+                               static_cast<uint64_t>(entries.size())
+                                   * sizeof(Entry))) {
+        return true;
+    }
     for (size_t i = 0; i < entries.size(); ++i) {
         const Entry& e = entries[i];
         if (e.key.kind != MetaKeyKind::ExifTag) {
@@ -1171,12 +1196,20 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
                 || e.value.kind == MetaValueKind::Array) {
                 const std::span<const std::byte> raw = arena.span(
                     e.value.data.span);
+                if (!charge_decode_work(options.limits, status_out,
+                                        static_cast<uint64_t>(raw.size()))) {
+                    return true;
+                }
                 imageinfo_blobs.emplace_back(raw.begin(), raw.end());
             }
         } else if (tag == 0x2001) {
             if (e.value.kind == MetaValueKind::Bytes) {
                 const std::span<const std::byte> raw = arena.span(
                     e.value.data.span);
+                if (!charge_decode_work(options.limits, status_out,
+                                        static_cast<uint64_t>(raw.size()))) {
+                    return true;
+                }
                 PendingSubdir item;
                 item.bytes.assign(raw.begin(), raw.end());
                 item.pointer_form = false;
@@ -1204,21 +1237,20 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
     // Many real-world Ricoh MakerNotes contain an embedded RicohSubdir block
     // starting with the ASCII marker "[Ricoh Camera Info]". Prefer decoding
     // this block directly instead of guessing bases from other blobs.
-    static constexpr char kSubdirHdr[]      = "[Ricoh Camera Info]";
-    static constexpr uint32_t kSubdirHdrLen = sizeof(kSubdirHdr) - 1;
-    uint64_t embedded                       = UINT64_MAX;
-    for (uint64_t i = 0; i + kSubdirHdrLen <= mn_body.size(); ++i) {
-        if (match_bytes(mn_body, i, kSubdirHdr, kSubdirHdrLen)) {
-            embedded = i;
-            break;
-        }
+    uint64_t embedded = UINT64_MAX;
+    if (!charge_decode_work(options.limits, status_out,
+                            static_cast<uint64_t>(mn_body.size()))) {
+        return true;
     }
-    if (embedded != UINT64_MAX) {
+    if (find_ricoh_header_marker(mn_body, &embedded)) {
         have_subdir = decode_ricoh_subdir(mk_prefix, tiff_bytes,
                                           mn_body.subspan(
                                               static_cast<size_t>(embedded)),
                                           store, options, status_out)
                       || have_subdir;
+        if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
     }
 
     for (const std::vector<std::byte>& blob : imageinfo_blobs) {
@@ -1226,6 +1258,9 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
                                         std::span<const std::byte>(blob.data(),
                                                                    blob.size()),
                                         store, options, status_out);
+        if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
     }
 
     for (const PendingSubdir& item : subdir_items) {
@@ -1236,6 +1271,9 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
                                                          item.bytes.size()),
                               store, options, status_out)
                           || have_subdir;
+            if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return true;
+            }
             continue;
         }
 
@@ -1246,6 +1284,9 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
                                           static_cast<size_t>(item.abs_off)),
                                       store, options, status_out)
                   || have_subdir;
+            if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return true;
+            }
         }
     }
 
@@ -1264,6 +1305,9 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
         decode_classic_ifd_no_header(parent_cfg, tiff_bytes, off_abs, ifd_name,
                                      store, options, status_out,
                                      EntryFlags::None);
+        if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
     }
 
     // If tag-based extraction didn't work, scan for a BigEndian IFD candidate
@@ -1668,6 +1712,10 @@ namespace {
     {
         static constexpr char kMarker[]        = "[Ricoh Camera Info]";
         static constexpr uint64_t kHeaderBytes = sizeof(kMarker);
+        if (!charge_decode_work(options.limits, status_out, kHeaderBytes + 2U,
+                                subdir_off)) {
+            return false;
+        }
         std::span<const std::byte> header;
         if (!source || mk_prefix.empty()
             || !source_tiff_view(source, subdir_off, kHeaderBytes + 2U, &header)
@@ -1681,14 +1729,22 @@ namespace {
         cfg.bigtiff          = false;
         uint16_t entry_count = 0U;
         if (!read_tiff_u16(cfg, header, kHeaderBytes, &entry_count)
-            || entry_count == 0U
-            || entry_count > options.limits.max_entries_per_ifd) {
+            || entry_count == 0U) {
+            return false;
+        }
+        if (entry_count > options.limits.max_entries_per_ifd) {
+            update_status(status_out, ExifDecodeStatus::LimitExceeded);
             return false;
         }
         uint64_t entries_off = 0U;
         if (!ricoh_checked_add(subdir_off, kHeaderBytes + 2U, &entries_off)
             || !source_tiff_contains(*source, entries_off,
                                      uint64_t(entry_count) * 12U + 4U)) {
+            return false;
+        }
+        if (!charge_decode_work(options.limits, status_out,
+                                uint64_t(entry_count) * 12U + 4U,
+                                entries_off)) {
             return false;
         }
 
@@ -1705,6 +1761,10 @@ namespace {
         }
 
         for (uint32_t i = 0U; i < entry_count; ++i) {
+            if (status_out
+                && status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return true;
+            }
             const uint64_t entry_off = entries_off + uint64_t(i) * 12U;
             std::span<const std::byte> entry_raw;
             if (!source_tiff_view(source, entry_off, 12U, &entry_raw)) {
@@ -1734,7 +1794,7 @@ namespace {
                 entry.flags |= EntryFlags::Unreadable;
             } else if (value_bytes > options.limits.max_value_bytes) {
                 update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                entry.flags |= EntryFlags::Truncated;
+                return true;
             } else if (value_bytes <= 4U) {
                 value_raw  = entry_raw.subspan(8U,
                                                static_cast<size_t>(value_bytes));
@@ -1806,9 +1866,15 @@ namespace {
                 entry.flags |= EntryFlags::Unreadable;
             }
 
-            (void)store.add_entry(entry);
+            if (store.add_entry(entry) == kInvalidEntryId) {
+                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                return true;
+            }
             if (status_out) {
                 status_out->entries_decoded += 1U;
+                if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+                    return true;
+                }
             }
         }
         return true;
@@ -1818,6 +1884,8 @@ namespace {
     static bool find_source_ricoh_marker(SourceTiffReader* source,
                                          uint64_t range_off,
                                          uint64_t range_bytes,
+                                         const ExifDecodeLimits& limits,
+                                         ExifDecodeResult* status_out,
                                          uint64_t* marker_off) noexcept
     {
         if (!source || !marker_off) {
@@ -1826,6 +1894,9 @@ namespace {
         static constexpr char kMarker[]        = "[Ricoh Camera Info]";
         static constexpr uint64_t kMarkerBytes = sizeof(kMarker) - 1U;
         if (range_bytes < kMarkerBytes) {
+            return false;
+        }
+        if (!charge_decode_work(limits, status_out, range_bytes, range_off)) {
             return false;
         }
 
@@ -1857,7 +1928,8 @@ namespace {
             std::span<const std::byte> raw;
             const bool read_ok
                 = use_value_scratch
-                      ? source_tiff_value(source, source_off, request, &raw)
+                      ? source_tiff_value_unaccounted(source, source_off,
+                                                      request, &raw)
                       : source_tiff_view(source, source_off, request, &raw);
             if (!read_ok) {
                 return false;
@@ -1882,7 +1954,8 @@ namespace {
         SourceTiffReader* source, const TiffConfig& cfg,
         uint64_t maker_note_off, uint64_t maker_note_bytes,
         uint64_t local_ifd_off, uint16_t wanted_tag,
-        const ExifDecodeLimits& limits, uint64_t* marker_off) noexcept
+        const ExifDecodeLimits& limits, ExifDecodeResult* status_out,
+        uint64_t* marker_off) noexcept
     {
         uint64_t ifd_off = 0U;
         std::span<const std::byte> count_raw;
@@ -1891,6 +1964,10 @@ namespace {
             || !source_tiff_view(source, ifd_off, 2U, &count_raw)
             || !read_tiff_u16(cfg, count_raw, 0U, &entry_count)
             || entry_count == 0U || entry_count > limits.max_entries_per_ifd) {
+            return false;
+        }
+        if (!charge_decode_work(limits, status_out,
+                                2U + uint64_t(entry_count) * 12U, ifd_off)) {
             return false;
         }
         for (uint32_t i = 0U; i < entry_count; ++i) {
@@ -1921,7 +1998,7 @@ namespace {
                 }
             }
             return find_source_ricoh_marker(source, selected, value_bytes,
-                                            marker_off);
+                                            limits, status_out, marker_off);
         }
         return false;
     }
@@ -1938,6 +2015,11 @@ decode_ricoh_makernote_from_source(SourceTiffReader* source,
                                    const ExifDecodeOptions& options,
                                    ExifDecodeResult* status_out) noexcept
 {
+    ExifDecodeResult local_result;
+    if (!status_out) {
+        status_out = source && source->result ? &source->result->decode
+                                              : &local_result;
+    }
     if (!source || !source->result || mk_ifd0.empty()
         || !source_tiff_contains(*source, maker_note_off, maker_note.size())) {
         return false;
@@ -2006,12 +2088,21 @@ decode_ricoh_makernote_from_source(SourceTiffReader* source,
                                       status_out)) {
         return false;
     }
+    if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+        return true;
+    }
 
     std::vector<std::vector<std::byte>> imageinfo_blobs;
     std::vector<uint64_t> subdir_pointers;
     std::vector<uint64_t> theta_pointers;
     const ByteArena& arena               = store.arena();
     const std::span<const Entry> entries = store.entries();
+    if (entries.size() > UINT64_MAX / sizeof(Entry)
+        || !charge_decode_work(options.limits, status_out,
+                               static_cast<uint64_t>(entries.size())
+                                   * sizeof(Entry))) {
+        return true;
+    }
     for (const Entry& entry : entries) {
         if (entry.key.kind != MetaKeyKind::ExifTag
             || arena_string(arena, entry.key.data.exif_tag.ifd) != mk_ifd0) {
@@ -2024,6 +2115,10 @@ decode_ricoh_makernote_from_source(SourceTiffReader* source,
                 || entry.value.kind == MetaValueKind::Array)) {
             const std::span<const std::byte> raw = arena.span(
                 entry.value.data.span);
+            if (!charge_decode_work(options.limits, status_out,
+                                    static_cast<uint64_t>(raw.size()))) {
+                return true;
+            }
             imageinfo_blobs.emplace_back(raw.begin(), raw.end());
         } else if (tag == 0x2001U && entry.value.kind == MetaValueKind::Scalar
                    && entry.value.elem_type == MetaElementType::U32) {
@@ -2038,10 +2133,18 @@ decode_ricoh_makernote_from_source(SourceTiffReader* source,
 
     bool have_subdir = false;
     uint64_t marker  = UINT64_MAX;
-    if (find_source_ricoh_marker(source, maker_note_off, maker_note.size(),
-                                 &marker)) {
+    const bool have_marker
+        = find_source_ricoh_marker(source, maker_note_off, maker_note.size(),
+                                   options.limits, status_out, &marker);
+    if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+        return true;
+    }
+    if (have_marker) {
         have_subdir = decode_source_ricoh_subdir(source, marker, mk_prefix,
                                                  store, options, status_out);
+    }
+    if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+        return true;
     }
 
     for (const std::vector<std::byte>& blob : imageinfo_blobs) {
@@ -2049,22 +2152,34 @@ decode_ricoh_makernote_from_source(SourceTiffReader* source,
                                         std::span<const std::byte>(blob.data(),
                                                                    blob.size()),
                                         store, options, status_out);
+        if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
     }
 
     uint64_t value_marker = UINT64_MAX;
-    if (find_source_ricoh_tag_value_marker(source, cfg, maker_note_off,
-                                           maker_note.size(), best.offset,
-                                           0x2001U, options.limits,
-                                           &value_marker)) {
+    const bool have_value_marker = find_source_ricoh_tag_value_marker(
+        source, cfg, maker_note_off, maker_note.size(), best.offset, 0x2001U,
+        options.limits, status_out, &value_marker);
+    if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+        return true;
+    }
+    if (have_value_marker) {
         have_subdir = decode_source_ricoh_subdir(source, value_marker,
                                                  mk_prefix, store, options,
                                                  status_out)
                       || have_subdir;
     }
+    if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+        return true;
+    }
     for (uint64_t pointer : subdir_pointers) {
         have_subdir = decode_source_ricoh_subdir(source, pointer, mk_prefix,
                                                  store, options, status_out)
                       || have_subdir;
+        if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
     }
 
     uint32_t theta_index = 0U;
@@ -2078,6 +2193,9 @@ decode_ricoh_makernote_from_source(SourceTiffReader* source,
                                                  offsets, ifd_name, store,
                                                  options, status_out,
                                                  EntryFlags::None);
+            if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+                return true;
+            }
         }
     }
 

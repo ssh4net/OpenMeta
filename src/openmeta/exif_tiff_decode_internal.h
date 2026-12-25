@@ -29,6 +29,37 @@ struct ClassicIfdCandidate final {
 
 namespace exif_internal {
 
+    inline constexpr uint64_t kDefaultMaxTotalDecodeWorkBytes = 256ULL * 1024ULL
+                                                                * 1024ULL;
+
+    inline bool charge_decode_work(const ExifDecodeLimits& limits,
+                                   ExifDecodeResult* result, uint64_t bytes,
+                                   uint64_t ifd_offset = 0U,
+                                   uint16_t tag        = 0U) noexcept
+    {
+        if (!result) {
+            return true;
+        }
+        if (result->status == ExifDecodeStatus::LimitExceeded) {
+            return false;
+        }
+        const uint64_t maximum = limits.max_total_decode_work_bytes == 0U
+                                     ? kDefaultMaxTotalDecodeWorkBytes
+                                     : limits.max_total_decode_work_bytes;
+        if (result->decode_work_bytes > maximum
+            || bytes > maximum - result->decode_work_bytes) {
+            result->status = ExifDecodeStatus::LimitExceeded;
+            if (result->limit_reason == ExifLimitReason::None) {
+                result->limit_reason = ExifLimitReason::MaxTotalDecodeWorkBytes;
+                result->limit_ifd_offset = ifd_offset;
+                result->limit_tag        = tag;
+            }
+            return false;
+        }
+        result->decode_work_bytes += bytes;
+        return true;
+    }
+
     constexpr uint8_t u8(std::byte b) noexcept
     {
         return static_cast<uint8_t>(b);
@@ -53,6 +84,14 @@ namespace exif_internal {
                        ? value_off - maker_note_off < ifd_bytes
                        : maker_note_off - value_off < value_bytes);
     }
+
+    // Select the byte order from the directory extent before applying the
+    // caller's entry limit. Both the span and positional readers use this.
+    bool select_canon_makernote_directory(
+        const TiffConfig& outer_cfg, std::span<const std::byte> count_header,
+        uint64_t maker_note_bytes, uint64_t available_tiff_bytes,
+        TiffConfig* selected_cfg, uint16_t* selected_entry_count,
+        uint64_t* selected_ifd_bytes) noexcept;
 
     bool canon_recover_ifd_extent(const TiffConfig& cfg,
                                   std::span<const std::byte> maker_note,
@@ -100,6 +139,7 @@ namespace exif_internal {
         // Bytes of the caller's value scratch retained by outer decoders.
         uint64_t value_scratch_reserved = 0U;
         RandomAccessReadLimits limits;
+        ExifDecodeLimits decode_limits;
         RandomAccessReadWindowOptions window_options;
         ExifRandomAccessDecodeResult* result = nullptr;
         // Entry offset separating the current top-level TIFF's metadata from
@@ -118,6 +158,8 @@ namespace exif_internal {
         Expanded,
         Incomplete,
     };
+
+    struct ExifContext;
 
     struct SourceTiffMetadataSpan final {
         // Both coordinates are relative to SourceTiffReader::range. A value
@@ -145,6 +187,7 @@ namespace exif_internal {
         bool canon_afinfo3_present       = false;
         bool canon_afinfo3_context_known = false;
         SourceTiffMetadataSpan excluded_value_span;
+        ExifContext* exif_context = nullptr;
     };
 
     using SourceIfdValueExpansionHook = SourceIfdValueExpansionStatus (*)(
@@ -161,6 +204,9 @@ namespace exif_internal {
                               MetaValue* out) noexcept;
         bool find_first_text(std::string_view ifd, uint16_t tag,
                              std::string_view* out) noexcept;
+        bool find_first_ascii(std::string_view ifd, uint16_t tag,
+                              std::string_view* out) noexcept;
+        bool begin_canon_afinfo2_fallback_scan() noexcept;
         bool find_first_u32(std::string_view ifd, uint16_t tag,
                             uint32_t* out) noexcept;
         bool find_first_i32(std::string_view ifd, uint16_t tag,
@@ -168,19 +214,36 @@ namespace exif_internal {
 
     private:
         struct Slot final {
-            std::string_view ifd;
+            char ifd[96] {};
             uint16_t tag  = 0;
-            EntryId entry = kInvalidEntryId;  // Cache only hits.
+            EntryId entry      = kInvalidEntryId;
+            size_t entry_count = 0U;
+            uint8_t ifd_size   = 0U;
+            bool valid         = false;
+        };
+
+        struct AsciiSlot final {
+            char ifd[16] {};
+            uint16_t tag = 0U;
+            ByteSpan value_span;
+            uint32_t value_length = 0U;
+            size_t entry_count    = 0U;
+            uint8_t ifd_size      = 0U;
+            bool found            = false;
+            bool valid            = false;
         };
 
         const MetaStore* store_ = nullptr;
         Slot slots_[32] {};
         uint32_t next_ = 0;
+        AsciiSlot ascii_slots_[8] {};
+        uint32_t next_ascii_                 = 0U;
+        bool canon_afinfo2_fallback_scanned_ = false;
 
         bool find_first_entry(std::string_view ifd, uint16_t tag,
                               EntryId* out) noexcept;
-        void cache_hit(std::string_view ifd, uint16_t tag,
-                       EntryId entry) noexcept;
+        void cache_result(std::string_view ifd, uint16_t tag,
+                          EntryId entry) noexcept;
     };
 
     bool read_classic_ifd_entry(const TiffConfig& cfg,
@@ -210,6 +273,9 @@ namespace exif_internal {
     bool source_tiff_value(SourceTiffReader* source, uint64_t offset,
                            uint64_t size,
                            std::span<const std::byte>* out) noexcept;
+    bool source_tiff_value_unaccounted(SourceTiffReader* source,
+                                       uint64_t offset, uint64_t size,
+                                       std::span<const std::byte>* out) noexcept;
 
     bool source_tiff_contains(const SourceTiffReader& source, uint64_t offset,
                               uint64_t size) noexcept;
@@ -287,6 +353,11 @@ namespace exif_internal {
                                 uint64_t value_bytes, ByteArena& arena,
                                 const ExifDecodeLimits& limits,
                                 ExifDecodeResult* result) noexcept;
+    MetaValue decode_tiff_value_unaccounted(
+        const TiffConfig& cfg, std::span<const std::byte> bytes, uint16_t type,
+        uint64_t count, uint64_t value_off, uint64_t value_bytes,
+        ByteArena& arena, const ExifDecodeLimits& limits,
+        ExifDecodeResult* result) noexcept;
 
     bool score_classic_ifd_candidate(const TiffConfig& cfg,
                                      std::span<const std::byte> bytes,
