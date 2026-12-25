@@ -5913,11 +5913,12 @@ TEST(MakerNoteDecode, DecodesCanonStyleMakerNoteIfdAtOffset0)
 
 TEST(MakerNoteDecode, PreservesLittleEndianCanonDirectoryWithBigEndianExif)
 {
+    constexpr std::array<uint16_t, 3> tags { 0x7FFEU, 0x7FFFU, 0x7FFDU };
     std::vector<std::byte> maker_note;
     append_u16le(&maker_note, 3U);
-    append_classic_ifd_entry_le(&maker_note, 0x7FFEU, 7U, 1U, 0x11U);
-    append_classic_ifd_entry_le(&maker_note, 0x7FFFU, 7U, 1U, 0x22U);
-    append_classic_ifd_entry_le(&maker_note, 0x7FFDU, 7U, 1U, 0x33U);
+    append_classic_ifd_entry_le(&maker_note, tags[0], 7U, 1U, 0x11U);
+    append_classic_ifd_entry_le(&maker_note, tags[1], 7U, 1U, 0x22U);
+    append_classic_ifd_entry_le(&maker_note, tags[2], 7U, 1U, 0x33U);
     append_u32le(&maker_note, 0U);
     const std::vector<std::byte> tiff
         = make_big_endian_tiff_with_little_endian_canon_makernote(maker_note);
@@ -5932,7 +5933,7 @@ TEST(MakerNoteDecode, PreservesLittleEndianCanonDirectoryWithBigEndianExif)
         = decode_exif_tiff(tiff, memory_store, memory_ifds, normal_options);
     ASSERT_EQ(memory_result.status, ExifDecodeStatus::Ok);
     memory_store.finalize();
-    for (const uint16_t tag : { 0x7FFEU, 0x7FFFU, 0x7FFDU }) {
+    for (const uint16_t tag : tags) {
         EXPECT_EQ(memory_store.find_all(exif_key("mk_canon0", tag)).size(), 1U);
     }
 
@@ -5945,7 +5946,7 @@ TEST(MakerNoteDecode, PreservesLittleEndianCanonDirectoryWithBigEndianExif)
     ASSERT_TRUE(positional_result.complete());
     ASSERT_EQ(positional_result.decode.status, ExifDecodeStatus::Ok);
     positional_store.finalize();
-    for (const uint16_t tag : { 0x7FFEU, 0x7FFFU, 0x7FFDU }) {
+    for (const uint16_t tag : tags) {
         EXPECT_EQ(positional_store.find_all(exif_key("mk_canon0", tag)).size(),
                   1U);
     }
