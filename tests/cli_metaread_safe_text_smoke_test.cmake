@@ -64,4 +64,31 @@ if(NOT WIN32)
   endif()
 endif()
 
+if(DEFINED THUMDUMP_BIN AND NOT THUMDUMP_BIN STREQUAL "")
+  set(_thumdump_bin "${THUMDUMP_BIN}")
+else()
+  get_filename_component(_cli_bin_dir "${METADUMP_BIN}" DIRECTORY)
+  if(WIN32)
+    set(_thumdump_bin "${_cli_bin_dir}/thumdump.exe")
+  else()
+    set(_thumdump_bin "${_cli_bin_dir}/thumdump")
+  endif()
+endif()
+if(NOT EXISTS "${_thumdump_bin}")
+  message(FATAL_ERROR "thumdump binary not found beside metadump: ${_thumdump_bin}")
+endif()
+execute_process(
+  COMMAND "${_openmeta_test_python}"
+    "${CMAKE_CURRENT_LIST_DIR}/cli_dump_paths_test.py"
+    --metadump-bin "${METADUMP_BIN}"
+    --thumdump-bin "${_thumdump_bin}"
+  RESULT_VARIABLE _rv_dump_paths
+  OUTPUT_VARIABLE _out_dump_paths
+  ERROR_VARIABLE _err_dump_paths
+)
+if(NOT _rv_dump_paths EQUAL 0)
+  message(FATAL_ERROR
+    "CLI dump path protection failed (${_rv_dump_paths})\nstdout:\n${_out_dump_paths}\nstderr:\n${_err_dump_paths}")
+endif()
+
 message(STATUS "CLI safe-text smoke gate passed")

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "cli_output_safety.h"
 #include "cli_parse.h"
-#include "../openmeta/crt_file_compat.h"
 
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
@@ -41,6 +41,8 @@ namespace {
             "Writes OpenMeta sidecar outputs.\n"
             "Default mode: XMP sidecar dump.\n"
             "Preview mode: --extract-preview.\n"
+            "Existing positional paths are always inputs, even with --force.\n"
+            "A new .xmp path (or preview .jpg/.jpeg/.bin) may be the output.\n"
             "\n"
             "Options:\n"
             "  --help                 Show this help\n"
@@ -167,33 +169,6 @@ namespace {
             return true;
         }
         return false;
-    }
-
-
-    static bool file_exists(const std::string& path)
-    {
-        std::FILE* f = detail::open_binary_file(path.c_str(), "rb");
-        if (!f) {
-            return false;
-        }
-        std::fclose(f);
-        return true;
-    }
-
-
-    static bool write_file_bytes(const std::string& path,
-                                 std::span<const std::byte> bytes)
-    {
-        std::FILE* f = detail::open_binary_file(path.c_str(), "wb");
-        if (!f) {
-            return false;
-        }
-        size_t written = 0;
-        if (!bytes.empty()) {
-            written = std::fwrite(bytes.data(), 1, bytes.size(), f);
-        }
-        std::fclose(f);
-        return written == bytes.size();
     }
 
 
@@ -357,52 +332,6 @@ namespace {
         return join_path(out_dir, out);
     }
 
-    static std::string with_index_suffix(const std::string& path,
-                                         uint32_t one_based_index)
-    {
-        const size_t sep   = path.find_last_of("/\\");
-        const size_t dot   = path.find_last_of('.');
-        const bool has_ext = (dot != std::string::npos)
-                             && (sep == std::string::npos || dot > sep);
-
-        const std::string suffix = "_" + std::to_string(one_based_index);
-        if (!has_ext) {
-            return path + suffix;
-        }
-
-        std::string out;
-        out.reserve(path.size() + suffix.size());
-        out.append(path.data(), dot);
-        out.append(suffix);
-        out.append(path.data() + dot, path.size() - dot);
-        return out;
-    }
-
-    static bool looks_like_output_path(std::string_view path) noexcept
-    {
-        if (path.size() >= 4
-            && (path.substr(path.size() - 4) == ".xmp"
-                || path.substr(path.size() - 4) == ".jpg"
-                || path.substr(path.size() - 4) == ".bin")) {
-            return true;
-        }
-        if (path.find('/') != std::string_view::npos
-            || path.find('\\') != std::string_view::npos) {
-            return true;
-        }
-        return false;
-    }
-
-    static bool has_known_output_extension(std::string_view path) noexcept
-    {
-        if (path.size() < 4) {
-            return false;
-        }
-        const auto tail = path.substr(path.size() - 4);
-        return tail == ".xmp" || tail == ".XMP" || tail == ".jpg"
-               || tail == ".JPG" || tail == ".bin" || tail == ".BIN";
-    }
-
     static void print_build_info_header()
     {
         std::string line1;
@@ -424,6 +353,7 @@ main(int argc, char** argv)
     bool xmp_sidecar                         = false;
     bool force_overwrite                     = false;
     bool extract_preview                     = false;
+    bool inferred_output_path                = false;
     bool first_only                          = false;
     bool require_jpeg_soi                    = false;
     XmpSidecarFormat format                  = XmpSidecarFormat::Lossless;
@@ -778,15 +708,11 @@ main(int argc, char** argv)
     }
 
     if (input_paths.size() == 2U && out_path.empty() && out_dir.empty()
-        && explicit_inputs.empty()) {
-        const bool second_is_output_hint
-            = has_known_output_extension(input_paths[1])
-              || (!file_exists(input_paths[1])
-                  && looks_like_output_path(input_paths[1]));
-        if (second_is_output_hint) {
-            out_path = input_paths[1];
-            input_paths.resize(1U);
-        }
+        && explicit_inputs.empty() && !tool_cli::file_exists(input_paths[1])
+        && tool_cli::has_output_extension(input_paths[1], extract_preview)) {
+        out_path             = input_paths[1];
+        inferred_output_path = true;
+        input_paths.resize(1U);
     }
 
     const int file_count = static_cast<int>(input_paths.size());
@@ -801,6 +727,7 @@ main(int argc, char** argv)
     }
 
     int exit_code = 0;
+    tool_cli::InputIdentityIndex input_identities;
     for (int argi = 0; argi < static_cast<int>(input_paths.size()); ++argi) {
         const char* path = input_paths[static_cast<size_t>(argi)].c_str();
         if (!path || !*path) {
@@ -894,10 +821,16 @@ main(int argc, char** argv)
                                              path, out_dir, pi,
                                              candidate.has_jpeg_soi_signature)
                       : (avail > 1U && !first_only)
-                          ? with_index_suffix(out_path, pi + 1U)
+                          ? tool_cli::with_index_suffix(out_path, pi + 1U)
                           : out_path;
 
-                if (!force_overwrite && file_exists(out_preview_path)) {
+                const tool_cli::OutputPrepareStatus output_status
+                    = input_identities.prepare_output(out_preview_path,
+                                                      force_overwrite,
+                                                      inferred_output_path,
+                                                      input_paths);
+                if (output_status
+                    == tool_cli::OutputPrepareStatus::ExistingWithoutForce) {
                     const std::string display_out = console_path(
                         out_preview_path);
                     std::fprintf(
@@ -907,12 +840,29 @@ main(int argc, char** argv)
                     exit_code = 1;
                     continue;
                 }
+                if (output_status == tool_cli::OutputPrepareStatus::AliasesInput
+                    || output_status
+                           == tool_cli::OutputPrepareStatus::IdentityUnavailable) {
+                    const std::string display_out = console_path(
+                        out_preview_path);
+                    const char* reason
+                        = output_status
+                                  == tool_cli::OutputPrepareStatus::AliasesInput
+                              ? "because it aliases an input"
+                              : "because file identity could not be verified";
+                    std::fprintf(stderr, "metadump: refusing output `%s` %s\n",
+                                 display_out.c_str(), reason);
+                    exit_code = 1;
+                    continue;
+                }
 
-                if (!write_file_bytes(
+                if (!tool_cli::write_output_bytes(
                         out_preview_path,
                         std::span<const std::byte>(out_preview.data(),
                                                    static_cast<size_t>(
-                                                       extracted.written)))) {
+                                                       extracted.written)),
+                        output_status
+                            == tool_cli::OutputPrepareStatus::CreateExclusive)) {
                     const std::string display_out = console_path(
                         out_preview_path);
                     std::fprintf(stderr, "metadump: failed to write `%s`\n",
@@ -935,15 +885,32 @@ main(int argc, char** argv)
             continue;
         }
 
-        const std::string out = out_path.empty()
-                                    ? default_out_path_for(path, out_dir)
-                                    : out_path;
+        const std::string out         = out_path.empty()
+                                            ? default_out_path_for(path, out_dir)
+                                            : out_path;
         const std::string display_out = console_path(out);
 
-        if (!force_overwrite && file_exists(out)) {
+        const tool_cli::OutputPrepareStatus output_status
+            = input_identities.prepare_output(out, force_overwrite,
+                                              inferred_output_path,
+                                              input_paths);
+        if (output_status
+            == tool_cli::OutputPrepareStatus::ExistingWithoutForce) {
             std::fprintf(stderr,
                          "metadump: refusing to overwrite `%s` (use --force)\n",
                          display_out.c_str());
+            exit_code = 1;
+            continue;
+        }
+        if (output_status == tool_cli::OutputPrepareStatus::AliasesInput
+            || output_status
+                   == tool_cli::OutputPrepareStatus::IdentityUnavailable) {
+            const char* reason
+                = output_status == tool_cli::OutputPrepareStatus::AliasesInput
+                      ? "because it aliases an input"
+                      : "because file identity could not be verified";
+            std::fprintf(stderr, "metadump: refusing output `%s` %s\n",
+                         display_out.c_str(), reason);
             exit_code = 1;
             continue;
         }
@@ -1025,8 +992,10 @@ main(int argc, char** argv)
             continue;
         }
 
-        if (!write_file_bytes(out, std::span<const std::byte>(out_buf.data(),
-                                                              out_buf.size()))) {
+        if (!tool_cli::write_output_bytes(
+                out, std::span<const std::byte>(out_buf.data(), out_buf.size()),
+                output_status
+                    == tool_cli::OutputPrepareStatus::CreateExclusive)) {
             std::fprintf(stderr, "metadump: failed to write `%s`\n",
                          display_out.c_str());
             exit_code = 1;

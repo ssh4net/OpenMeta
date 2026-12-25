@@ -10,7 +10,9 @@ try:
     import openmeta
 except ModuleNotFoundError:
     sys.stderr.write("error: Python module 'openmeta' was not found.\n")
-    sys.stderr.write("Run this script with the same Python environment where the OpenMeta wheel is installed.\n")
+    sys.stderr.write(
+        "Run this script with the same Python environment where the OpenMeta wheel is installed.\n"
+    )
     sys.stderr.write("\n")
     sys.stderr.write("Examples:\n")
     sys.stderr.write("  uv run python -m openmeta.python.metadump <file>\n")
@@ -26,23 +28,89 @@ def _default_out_path(path: str, out_dir: str) -> str:
 
 
 def _has_known_output_extension(path: str) -> bool:
-    lower = path.lower()
-    return lower.endswith(".xmp") or lower.endswith(".jpg") or lower.endswith(".bin")
+    return path.lower().endswith(".xmp")
 
 
-def _looks_like_output_path(path: str) -> bool:
-    if _has_known_output_extension(path):
-        return True
-    return "/" in path or "\\" in path
+class _InputIdentityIndex:
+    def __init__(self, input_paths: list[str]) -> None:
+        self._input_paths = input_paths
+        self._identities: set[tuple[int, int]] | None = None
+        self._identity_unavailable = False
+
+    def aliases_input(self, path: str) -> bool | None:
+        if self._identities is None and not self._identity_unavailable:
+            identities: set[tuple[int, int]] = set()
+            try:
+                for input_path in self._input_paths:
+                    try:
+                        stat_result = os.stat(input_path)
+                    except FileNotFoundError:
+                        continue
+                    identities.add((stat_result.st_dev, stat_result.st_ino))
+            except OSError:
+                self._identity_unavailable = True
+                return None
+            self._identities = identities
+        if self._identity_unavailable:
+            return None
+
+        try:
+            stat_result = os.stat(path)
+        except OSError:
+            return None
+        return (stat_result.st_dev, stat_result.st_ino) in self._identities
+
+
+def _prepare_output(
+    path: str,
+    force: bool,
+    inferred_output_path: bool,
+    input_identities: _InputIdentityIndex,
+) -> tuple[bool, bool, str]:
+    if inferred_output_path or not os.path.exists(path):
+        return True, True, ""
+    if not force:
+        return False, False, "exists"
+    aliases_input = input_identities.aliases_input(path)
+    if aliases_input is None:
+        return False, False, "identity could not be verified"
+    if aliases_input:
+        return False, False, "aliases an input"
+    return True, False, ""
+
+
+def _write_output(path: str, data: bytes, exclusive_create: bool) -> None:
+    mode = "xb" if exclusive_create else "wb"
+    with open(path, mode) as output:
+        output.write(data)
 
 
 def main(argv: list[str]) -> int:
-    ap = argparse.ArgumentParser(prog="metadump.py")
+    ap = argparse.ArgumentParser(
+        prog="metadump.py",
+        description=(
+            "Existing positional paths are always inputs, even with --force. "
+            "A new .xmp path may be used as the second positional output."
+        ),
+    )
     ap.add_argument("files", nargs="+")
-    ap.add_argument("--no-build-info", action="store_true", help="hide OpenMeta build info header")
-    ap.add_argument("--format", choices=["lossless", "portable"], default="lossless", help="XMP output format")
-    ap.add_argument("--portable", action="store_true", help="alias for --format portable")
-    ap.add_argument("--portable-no-exif", action="store_true", help="portable mode: skip EXIF/TIFF/GPS mapped fields")
+    ap.add_argument(
+        "--no-build-info", action="store_true", help="hide OpenMeta build info header"
+    )
+    ap.add_argument(
+        "--format",
+        choices=["lossless", "portable"],
+        default="lossless",
+        help="XMP output format",
+    )
+    ap.add_argument(
+        "--portable", action="store_true", help="alias for --format portable"
+    )
+    ap.add_argument(
+        "--portable-no-exif",
+        action="store_true",
+        help="portable mode: skip EXIF/TIFF/GPS mapped fields",
+    )
     ap.add_argument(
         "--portable-include-existing-xmp",
         action="store_true",
@@ -53,11 +121,25 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="portable mode: emit exif:GPSDateTime alias for GPS time",
     )
-    ap.add_argument("--out", type=str, default="", help="output path (single input only)")
-    ap.add_argument("--out-dir", type=str, default="", help="output directory (multiple inputs)")
-    ap.add_argument("--force", action="store_true", help="overwrite existing output files")
-    ap.add_argument("--xmp-sidecar", action="store_true", help="also read sidecar XMP (<file>.xmp, <basename>.xmp)")
-    ap.add_argument("--c2pa-verify", action="store_true", help="request draft C2PA verify scaffold evaluation")
+    ap.add_argument(
+        "--out", type=str, default="", help="output path (single input only)"
+    )
+    ap.add_argument(
+        "--out-dir", type=str, default="", help="output directory (multiple inputs)"
+    )
+    ap.add_argument(
+        "--force", action="store_true", help="overwrite existing output files"
+    )
+    ap.add_argument(
+        "--xmp-sidecar",
+        action="store_true",
+        help="also read sidecar XMP (<file>.xmp, <basename>.xmp)",
+    )
+    ap.add_argument(
+        "--c2pa-verify",
+        action="store_true",
+        help="request draft C2PA verify scaffold evaluation",
+    )
     ap.add_argument(
         "--c2pa-verify-backend",
         choices=["none", "auto", "native", "openssl"],
@@ -74,25 +156,48 @@ def main(argv: list[str]) -> int:
         action="store_true",
         help="fail C2PA verify when explicit references are unresolved or ambiguous",
     )
-    ap.add_argument("--no-pointer-tags", action="store_true", help="do not store pointer tags")
-    ap.add_argument("--makernotes", action="store_true", help="attempt MakerNote decode (best-effort)")
-    ap.add_argument("--no-decompress", action="store_true", help="do not decompress payloads")
-    ap.add_argument("--max-file-bytes", type=int, default=0, help="optional file mapping cap in bytes (0=unlimited)")
-    ap.add_argument("--max-output-bytes", type=int, default=0, help="refuse to generate dumps larger than N bytes (0=unlimited)")
-    ap.add_argument("--max-entries", type=int, default=0, help="refuse to emit more than N entries (0=unlimited)")
+    ap.add_argument(
+        "--no-pointer-tags", action="store_true", help="do not store pointer tags"
+    )
+    ap.add_argument(
+        "--makernotes",
+        action="store_true",
+        help="attempt MakerNote decode (best-effort)",
+    )
+    ap.add_argument(
+        "--no-decompress", action="store_true", help="do not decompress payloads"
+    )
+    ap.add_argument(
+        "--max-file-bytes",
+        type=int,
+        default=0,
+        help="optional file mapping cap in bytes (0=unlimited)",
+    )
+    ap.add_argument(
+        "--max-output-bytes",
+        type=int,
+        default=0,
+        help="refuse to generate dumps larger than N bytes (0=unlimited)",
+    )
+    ap.add_argument(
+        "--max-entries",
+        type=int,
+        default=0,
+        help="refuse to emit more than N entries (0=unlimited)",
+    )
     args = ap.parse_args(argv)
 
     if args.portable:
         args.format = "portable"
 
     input_paths = list(args.files)
+    input_identities = _InputIdentityIndex(input_paths)
+    inferred_output_path = False
     if len(input_paths) == 2 and not args.out and not args.out_dir:
         candidate = input_paths[1]
-        second_is_output_hint = _has_known_output_extension(candidate) or (
-            not os.path.exists(candidate) and _looks_like_output_path(candidate)
-        )
-        if second_is_output_hint:
+        if not os.path.exists(candidate) and _has_known_output_extension(candidate):
             args.out = candidate
+            inferred_output_path = True
             input_paths = [input_paths[0]]
 
     if args.out and len(input_paths) != 1:
@@ -122,8 +227,7 @@ def main(argv: list[str]) -> int:
         openmeta.C2paVerifyStatus.VerificationFailed: "verification_failed",
         openmeta.C2paVerifyStatus.Verified: "verified",
         openmeta.C2paVerifyStatus.NotImplemented: "not_implemented",
-        openmeta.C2paVerifyStatus.SignatureVerifiedOnly:
-            "signature_verified_only",
+        openmeta.C2paVerifyStatus.SignatureVerifiedOnly: "signature_verified_only",
     }
     backend_name_map = {
         c2pa_backend_none: "none",
@@ -133,9 +237,18 @@ def main(argv: list[str]) -> int:
     }
     for path in input_paths:
         out_path = args.out if args.out else _default_out_path(path, args.out_dir)
-
-        if os.path.exists(out_path) and not args.force:
-            sys.stderr.write(f"metadump: refusing to overwrite '{out_path}' (use --force)\n")
+        can_write, exclusive_create, refusal = _prepare_output(
+            out_path, args.force, inferred_output_path, input_identities
+        )
+        if not can_write:
+            if refusal == "exists":
+                sys.stderr.write(
+                    f"metadump: refusing to overwrite '{out_path}' (use --force)\n"
+                )
+            else:
+                sys.stderr.write(
+                    f"metadump: refusing output '{out_path}' because it {refusal}\n"
+                )
             rc = 1
             continue
 
@@ -147,9 +260,7 @@ def main(argv: list[str]) -> int:
             include_xmp_sidecar=bool(args.xmp_sidecar),
             verify_c2pa=bool(args.c2pa_verify),
             verify_backend=backend_map[args.c2pa_verify_backend],
-            verify_require_trusted_chain=bool(
-                args.c2pa_verify_require_trusted_chain
-            ),
+            verify_require_trusted_chain=bool(args.c2pa_verify_require_trusted_chain),
             verify_require_resolved_references=bool(
                 args.c2pa_verify_require_resolved_references
             ),
@@ -174,8 +285,11 @@ def main(argv: list[str]) -> int:
 
         try:
             os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
-            with open(out_path, "wb") as f:
-                f.write(data)
+            _write_output(
+                out_path,
+                data,
+                exclusive_create=exclusive_create,
+            )
         except OSError as e:
             sys.stderr.write(f"metadump: failed to write '{out_path}': {e}\n")
             rc = 1

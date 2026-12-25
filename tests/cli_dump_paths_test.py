@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def _jpeg() -> bytes:
+    return bytes((0xFF, 0xD8, 0xFF, 0xD9))
+
+
+def _tiff_with_preview(preview: bytes) -> bytes:
+    data = bytearray(b"II")
+    data.extend((42, 0))
+    data.extend((8, 0, 0, 0))
+    data.extend((0, 0))
+    data.extend((14, 0, 0, 0))
+    data.extend((2, 0))
+    data.extend((1, 2, 4, 0))
+    data.extend((1, 0, 0, 0))
+    data.extend((44, 0, 0, 0))
+    data.extend((2, 2, 4, 0))
+    data.extend((1, 0, 0, 0))
+    data.extend((len(preview), 0, 0, 0))
+    data.extend((0, 0, 0, 0))
+    data.extend(preview)
+    return bytes(data)
+
+
+def _run(
+    label: str,
+    command: list[str],
+    cwd: Path,
+    expect_success: bool = True,
+) -> subprocess.CompletedProcess[bytes]:
+    result = subprocess.run(command, check=False, cwd=cwd, capture_output=True)
+    if (result.returncode == 0) != expect_success:
+        print(
+            f"{label} failed: exit={result.returncode}\n"
+            f"stdout:\n{result.stdout.decode(errors='replace')}\n"
+            f"stderr:\n{result.stderr.decode(errors='replace')}",
+            file=sys.stderr,
+        )
+    return result
+
+
+def _require(condition: bool, message: str) -> None:
+    if not condition:
+        raise AssertionError(message)
+
+
+def _test_metadump(command: list[str], root: Path, label: str) -> None:
+    case = root / f"{label}-two-inputs"
+    case.mkdir()
+    first = case / "first.jpg"
+    second = case / "second.JPG"
+    first.write_bytes(_jpeg())
+    second_bytes = _jpeg() + b"second-input-marker"
+    second.write_bytes(second_bytes)
+    result = _run(
+        f"{label}: existing positional inputs with --force",
+        [*command, "--no-build-info", "--force", str(first), str(second)],
+        case,
+    )
+    _require(result.returncode == 0, f"{label}: two input command failed")
+    _require(second.read_bytes() == second_bytes, f"{label}: second input changed")
+    _require(first.read_bytes() == _jpeg(), f"{label}: first input changed")
+    _require(Path(str(first) + ".xmp").exists(), f"{label}: first sidecar missing")
+    _require(Path(str(second) + ".xmp").exists(), f"{label}: second sidecar missing")
+
+    case = root / f"{label}-existing-xmp-positional"
+    case.mkdir()
+    first = case / "first.jpg"
+    second = case / "second.XMP"
+    first.write_bytes(_jpeg())
+    second_bytes = b"existing positional XMP input"
+    second.write_bytes(second_bytes)
+    result = _run(
+        f"{label}: existing XMP positional input with --force",
+        [*command, "--no-build-info", "--force", str(first), str(second)],
+        case,
+    )
+    _require(result.returncode == 0, f"{label}: existing XMP input command failed")
+    _require(
+        second.read_bytes() == second_bytes,
+        f"{label}: existing XMP positional input changed",
+    )
+    _require(
+        Path(str(second) + ".xmp").exists(),
+        f"{label}: existing XMP input sidecar missing",
+    )
+
+    case = root / f"{label}-fresh-uppercase"
+    case.mkdir()
+    source = case / "source.jpg"
+    destination = case / "fresh.XMP"
+    source.write_bytes(_jpeg())
+    result = _run(
+        f"{label}: fresh uppercase XMP shorthand",
+        [*command, "--no-build-info", "--force", str(source), str(destination)],
+        case,
+    )
+    _require(result.returncode == 0, f"{label}: fresh uppercase XMP failed")
+    _require(
+        destination.exists() and destination.stat().st_size > 0,
+        f"{label}: fresh uppercase XMP was not created",
+    )
+
+    case = root / f"{label}-missing-photo"
+    case.mkdir()
+    source = case / "source.jpg"
+    missing = case / "missing" / "photo.jpg"
+    (case / "missing").mkdir()
+    source.write_bytes(_jpeg())
+    result = _run(
+        f"{label}: missing photo remains an input",
+        [*command, "--no-build-info", "--force", str(source), str(missing)],
+        case,
+        expect_success=False,
+    )
+    _require(result.returncode != 0, f"{label}: missing photo unexpectedly succeeded")
+    _require(not missing.exists(), f"{label}: missing photo path was created as output")
+
+    case = root / f"{label}-explicit-output"
+    case.mkdir()
+    source = case / "source.jpg"
+    destination = case / "existing.xmp"
+    source.write_bytes(_jpeg())
+    original = b"keep-existing-output"
+    destination.write_bytes(original)
+    result = _run(
+        f"{label}: explicit output refusal",
+        [*command, "--no-build-info", "--out", str(destination), str(source)],
+        case,
+        expect_success=False,
+    )
+    _require(result.returncode != 0, f"{label}: existing explicit output was accepted")
+    _require(
+        destination.read_bytes() == original,
+        f"{label}: refused explicit output changed",
+    )
+    result = _run(
+        f"{label}: explicit output with --force",
+        [
+            *command,
+            "--no-build-info",
+            "--force",
+            "--out",
+            str(destination),
+            str(source),
+        ],
+        case,
+    )
+    _require(result.returncode == 0, f"{label}: forced explicit output failed")
+    _require(
+        destination.read_bytes() != original,
+        f"{label}: forced explicit output was not written",
+    )
+
+    case = root / f"{label}-alias-current-input"
+    case.mkdir()
+    source = case / "source.jpg"
+    source_bytes = _jpeg() + b"preserve-source"
+    source.write_bytes(source_bytes)
+    result = _run(
+        f"{label}: explicit output aliases input",
+        [*command, "--no-build-info", "--force", "--out", str(source), str(source)],
+        case,
+        expect_success=False,
+    )
+    _require(result.returncode != 0, f"{label}: output alias was accepted")
+    _require(source.read_bytes() == source_bytes, f"{label}: aliased input changed")
+
+    case = root / f"{label}-alias-another-input"
+    case.mkdir()
+    first = case / "first.jpg"
+    second = case / "second.jpg"
+    sidecar_alias = Path(str(first) + ".xmp")
+    first.write_bytes(_jpeg())
+    second_bytes = _jpeg() + b"other-input-preserved"
+    second.write_bytes(second_bytes)
+    try:
+        os.link(second, sidecar_alias)
+    except OSError:
+        return
+    result = _run(
+        f"{label}: default sidecar aliases another input",
+        [*command, "--no-build-info", "--force", str(first), str(second)],
+        case,
+        expect_success=False,
+    )
+    _require(result.returncode != 0, f"{label}: sidecar hardlink alias was accepted")
+    _require(
+        second.read_bytes() == second_bytes,
+        f"{label}: another input changed through sidecar hardlink",
+    )
+
+
+def _test_preview_tool(command: list[str], root: Path, label: str) -> None:
+    case = root / f"{label}-two-inputs"
+    case.mkdir()
+    first = case / "first.jpg"
+    second = case / "second.JPG"
+    first.write_bytes(_tiff_with_preview(_jpeg()))
+    second_bytes = _tiff_with_preview(bytes((0xFF, 0xD8, 0xFF, 0xDA)))
+    second.write_bytes(second_bytes)
+    result = _run(
+        f"{label}: existing positional inputs with --force",
+        [*command, "--no-build-info", "--force", str(first), str(second)],
+        case,
+    )
+    _require(result.returncode == 0, f"{label}: two preview inputs failed")
+    _require(second.read_bytes() == second_bytes, f"{label}: second input changed")
+    _require(
+        Path(str(first) + ".thumb.000.jpg").exists(),
+        f"{label}: first preview output missing",
+    )
+    _require(
+        Path(str(second) + ".thumb.000.jpg").exists(),
+        f"{label}: second preview output missing",
+    )
+
+    for index, (extension, preview) in enumerate(
+        ((".JPG", _jpeg()), (".JPEG", _jpeg()), (".BIN", bytes((0, 1, 2, 3))))
+    ):
+        case = root / f"{label}-fresh-{index}"
+        case.mkdir()
+        source = case / "source.tif"
+        destination = case / f"fresh{extension}"
+        source.write_bytes(_tiff_with_preview(preview))
+        result = _run(
+            f"{label}: fresh uppercase {extension} shorthand",
+            [*command, "--no-build-info", "--force", str(source), str(destination)],
+            case,
+        )
+        _require(result.returncode == 0, f"{label}: fresh {extension} shorthand failed")
+        _require(
+            destination.read_bytes() == preview,
+            f"{label}: fresh {extension} output content mismatch",
+        )
+
+    preview = _jpeg()
+
+    case = root / f"{label}-explicit-output"
+    case.mkdir()
+    source = case / "source.tif"
+    destination = case / "existing.jpg"
+    source.write_bytes(_tiff_with_preview(preview))
+    original = b"keep-existing-preview-output"
+    destination.write_bytes(original)
+    result = _run(
+        f"{label}: explicit output refusal",
+        [*command, "--no-build-info", "--out", str(destination), str(source)],
+        case,
+        expect_success=False,
+    )
+    _require(result.returncode != 0, f"{label}: existing output was accepted")
+    _require(destination.read_bytes() == original, f"{label}: refused output changed")
+    result = _run(
+        f"{label}: explicit output with --force",
+        [
+            *command,
+            "--no-build-info",
+            "--force",
+            "--out",
+            str(destination),
+            str(source),
+        ],
+        case,
+    )
+    _require(result.returncode == 0, f"{label}: forced output failed")
+    _require(
+        destination.read_bytes() == preview, f"{label}: forced output content mismatch"
+    )
+
+    case = root / f"{label}-alias-current-input"
+    case.mkdir()
+    source = case / "source.jpg"
+    source_bytes = _tiff_with_preview(preview)
+    source.write_bytes(source_bytes)
+    result = _run(
+        f"{label}: explicit output aliases input",
+        [*command, "--no-build-info", "--force", "--out", str(source), str(source)],
+        case,
+        expect_success=False,
+    )
+    _require(result.returncode != 0, f"{label}: input alias was accepted")
+    _require(source.read_bytes() == source_bytes, f"{label}: aliased input changed")
+
+    case = root / f"{label}-alias-another-input"
+    case.mkdir()
+    first = case / "first.tif"
+    second = case / "second.jpg"
+    output_alias = Path(str(first) + ".thumb.000.jpg")
+    first.write_bytes(_tiff_with_preview(preview))
+    second_bytes = _tiff_with_preview(bytes((0xFF, 0xD8, 0xFF, 0xDA)))
+    second.write_bytes(second_bytes)
+    try:
+        os.link(second, output_alias)
+    except OSError:
+        return
+    result = _run(
+        f"{label}: default preview output aliases another input",
+        [*command, "--no-build-info", "--force", str(first), str(second)],
+        case,
+        expect_success=False,
+    )
+    _require(result.returncode != 0, f"{label}: preview hardlink alias was accepted")
+    _require(
+        second.read_bytes() == second_bytes,
+        f"{label}: preview hardlink changed another input",
+    )
+
+
+def _source_metadump_command() -> list[str]:
+    command = [sys.executable]
+    if sys.flags.isolated:
+        command.append("-I")
+    command.extend(("-B", "-m", "openmeta.python.metadump"))
+    return command
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--metadump-bin")
+    parser.add_argument("--thumdump-bin")
+    options = parser.parse_args()
+
+    if bool(options.metadump_bin) != bool(options.thumdump_bin):
+        parser.error("--metadump-bin and --thumdump-bin must be provided together")
+
+    with tempfile.TemporaryDirectory(prefix="openmeta-cli-dump-paths-") as temp:
+        root = Path(temp)
+        if options.metadump_bin:
+            metadump = [options.metadump_bin]
+            thumdump = [options.thumdump_bin]
+            _test_metadump(metadump, root, "cpp-metadump")
+            _test_preview_tool(
+                [*metadump, "--extract-preview"], root, "cpp-metadump-preview"
+            )
+            _test_preview_tool(thumdump, root, "cpp-thumdump")
+        else:
+            _test_metadump(_source_metadump_command(), root, "python-metadump")
+
+    print("CLI dump path protection tests passed")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except AssertionError as error:
+        print(f"FAIL: {error}", file=sys.stderr)
+        raise SystemExit(1)
