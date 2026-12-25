@@ -1,0 +1,322 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check logical editing, custom namespace selection and repeat transfers."""
+
+import struct
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+import openmeta as om
+
+K = om.MetadataCreationFieldKind
+CUSTOM = om.XmpExistingNamespacePolicy.PreserveCustom
+URI = "urn:studio:render"
+SOURCE = "http://cv.iptc.org/newscodes/digitalsourcetype/digitalCreation"
+TEXT = om.metadata_creation_text
+RATIO = om.metadata_creation_urational
+JPEG = bytes.fromhex(
+    "ffd8 fffe 0006 6b656570 "
+    "ffc0 0011 08 0002 0003 03 01 2200 02 1101 03 1101 "
+    "ffda 000c 03 0100 0211 0311 00 3f00 12 ff00 34 ffd9"
+)
+TIFF = b"II*\0" + struct.pack("<IHHHIII", 8, 1, 0x0100, 4, 1, 3, 0)
+
+
+def expect_invalid(function, *args, **kwargs):
+    try:
+        function(*args, **kwargs)
+    except (ValueError, TypeError):
+        return
+    raise AssertionError(f"Expected rejection by {function.__name__}")
+
+
+def custom_entry():
+    return om.metadata_typed_entry(
+        om.metadata_typed_xmp_key(URI, "Samples"), om.metadata_typed_text("256")
+    )
+
+
+def camera():
+    logical = om.create_metadata(
+        [
+            TEXT(K.LensMake, "Studio"),
+            TEXT(K.LensModel, "Studio 35"),
+            RATIO(K.SubjectDistance, 7, 2),
+            TEXT(K.DigitalSourceType, SOURCE),
+            TEXT(K.CreateDate, "2026-12-25T11:02:03.0410+05:30"),
+            TEXT(K.DateTimeOriginal, "2026-12-24T21:04:05.000123456-04:30"),
+            TEXT(K.ModifyDate, "2026-12-25T18:19:20.07Z"),
+        ]
+    )
+    return logical.edit_metadata_typed([om.metadata_typed_add(custom_entry())])
+
+
+def translated(document):
+    # IPTC-IIM creation time has no subsecond field.
+    return (
+        document.translate_creation_dates(create_date_to_iptc_digital_creation=False)
+        .translate_technical_metadata()
+        .translate_camera_text_metadata()
+        .translate_capture_rational_metadata()
+    )
+
+
+def native_values(document):
+    return {entry.tag: entry.value() for entry in document if entry.tag is not None}
+
+
+def test_logical_fields():
+    assert om.METADATA_CREATION_CONTRACT_VERSION == 3
+    assert om.METADATA_EDITING_CONTRACT_VERSION == 3
+    original = camera()
+    values = native_values(translated(original))
+    expected = {
+        0xA433: b"Studio",
+        0xA434: b"Studio 35",
+        0x9206: (7, 2),
+        0x9004: b"2026:12:25 11:02:03",
+        0x9012: b"+05:30",
+        0x9292: b"0410",
+        0x9003: b"2026:12:24 21:04:05",
+        0x9011: b"-04:30",
+        0x9291: b"000123456",
+        0x0132: b"2026:12:25 18:19:20",
+        0x9010: b"+00:00",
+        0x9290: b"07",
+    }
+    assert values == expected, values
+    edited = original.edit_metadata(
+        [
+            om.metadata_edit_set(TEXT(K.LensModel, "Studio 50")),
+            om.metadata_edit_set(RATIO(K.SubjectDistance, 3, 2)),
+            om.metadata_edit_remove(K.LensMake),
+            om.metadata_edit_remove(K.DigitalSourceType),
+        ]
+    )
+    packet, _ = edited.dump_xmp_portable(include_existing_xmp=True)
+    assert b"Studio 50" in packet and b"Studio 35" not in packet
+    assert b"LensMake" not in packet and b"DigitalSourceType" not in packet
+    assert b"3/2" in packet
+    bad = [
+        TEXT(K.DigitalSourceType, "digitalCreation"),
+        TEXT(K.DigitalSourceType, SOURCE + "/wrong"),
+        TEXT(K.CreateDate, "2025-02-29"),
+        TEXT(K.ModifyDate, "2026-12-25T09:08:07.1234567890Z"),
+        TEXT(K.DateTimeOriginal, "2026-12-25T09:08:07+09:60"),
+        RATIO(K.SubjectDistance, 0, 1),
+        RATIO(K.SubjectDistance, 0xFFFFFFFF, 2),
+    ]
+    for field in bad:
+        expect_invalid(om.create_metadata, [field])
+        expect_invalid(
+            original.edit_metadata,
+            [
+                om.metadata_edit_set(TEXT(K.LensMake, "Changed")),
+                om.metadata_edit_set(field),
+            ],
+        )
+    assert native_values(translated(original)) == expected
+
+
+def test_prefixes():
+    doc = camera()
+    options = {"include_existing_xmp": True, "existing_namespace_policy": CUSTOM}
+    default, _ = doc.dump_xmp_portable(**options)
+    assert b"omns1:Samples" in default
+    mapping = {URI: "studio"}
+    packet, _ = doc.dump_xmp_portable(preferred_prefixes=mapping, **options)
+    other, _ = doc.dump_xmp_sidecar(
+        om.XmpSidecarFormat.Portable, preferred_prefixes=mapping, **options
+    )
+    assert packet == other
+    assert b"<studio:Samples>256</studio:Samples>" in packet
+    xml = ET.fromstring(packet)
+    assert xml.findtext(f".//{{{URI}}}Samples") == "256"
+    assert (
+        xml.findtext(
+            ".//{http://iptc.org/std/Iptc4xmpExt/2008-02-29/}DigitalSourceType"
+        )
+        == SOURCE
+    )
+    assert doc.dump_xmp_portable(**options)[0] == default
+    filtered, _ = doc.dump_xmp_portable(
+        include_existing_xmp=True, preferred_prefixes=mapping
+    )
+    assert URI.encode() not in filtered and b"Samples" not in filtered
+
+    projection = om.TransferProjectionOptions()
+    projection.xmp_preferred_prefixes = mapping
+    mapping[URI] = "edited"
+    projection.xmp_preferred_prefixes[URI] = "modified"
+    assert projection.xmp_preferred_prefixes == {URI: "studio"}
+    for invalid in (
+        {URI: 1},
+        {1: "prefix"},
+        {URI: "p" * 65},
+        {"a" * 4097: "p"},
+        {f"urn:test:{n}": f"p{n}" for n in range(65)},
+        [(URI, "studio")],
+    ):
+        expect_invalid(setattr, projection, "xmp_preferred_prefixes", invalid)
+        assert projection.xmp_preferred_prefixes == {URI: "studio"}
+        expect_invalid(doc.dump_xmp_portable, preferred_prefixes=invalid, **options)
+    for invalid in (
+        {URI: "xMlData"},
+        {URI: "rdf"},
+        {URI: "bad:prefix"},
+        {URI: "p", "urn:b": "p"},
+    ):
+        expect_invalid(doc.dump_xmp_portable, preferred_prefixes=invalid, **options)
+
+
+def transfer(directory, doc, target, fmt, projection, suffix, **options):
+    dest = directory / suffix
+    result = om.transfer_snapshot_file(
+        doc.build_transfer_source_snapshot(),
+        target_format=fmt,
+        target_bytes=target,
+        edit_target_path="input" + dest.suffix,
+        output_path=str(dest),
+        projection=projection,
+        xmp_include_existing=True,
+        xmp_existing_namespace_policy=CUSTOM,
+        **options,
+    )
+    assert result["overall_status"] == om.TransferStatus.Ok, result
+    return dest.read_bytes()
+
+
+def test_transfer(directory):
+    empty = om.create_metadata([])
+    projection = om.TransferProjectionOptions()
+    jpeg = om.TransferTargetFormat.Jpeg
+    tiff = om.TransferTargetFormat.Tiff
+    assert transfer(directory, empty, JPEG, jpeg, projection, "unchanged.jpg") == JPEG
+    assert transfer(directory, empty, TIFF, tiff, projection, "unchanged.tif") == TIFF
+    projection.emit_empty_xmp = True
+    seeded = transfer(directory, empty, JPEG, jpeg, projection, "packet.jpg")
+    assert len(seeded) > len(JPEG) and b"xmpmeta" in seeded
+    projection.emit_empty_xmp = False
+    assert (
+        transfer(directory, empty, seeded, jpeg, projection, "retained.jpg") == seeded
+    )
+    projection.xmp_portable_profile = om.XmpPortableProfile.Standard
+    projection.xmp_preferred_prefixes = {URI: "studio"}
+    doc = translated(camera())
+    first = transfer(directory, doc, TIFF, tiff, projection, "first.tif")
+    assert b"<studio:Samples>256</studio:Samples>" in first
+    assert b"2026-12-25T11:02:03.0410+05:30" in first
+    assert len(first) > len(TIFF)
+    second = transfer(directory, doc, first, tiff, projection, "second.tif")
+    third = transfer(directory, doc, second, tiff, projection, "third.tif")
+    assert first == second == third
+    assert native_values(om.read_bytes(third))[0x9206] == (7, 2)
+    # Replacing a complete time with local seconds must remove stale
+    # offset and fraction companions from all three native groups.
+    local = doc.edit_metadata(
+        [
+            om.metadata_edit_set(TEXT(field, "2026-12-25T19:20:21"))
+            for field in (K.DateTimeOriginal, K.CreateDate, K.ModifyDate)
+        ]
+    )
+    local = local.translate_creation_dates(
+        create_date_to_iptc_digital_creation=False,
+        conflict_policy=om.MetadataDateTranslationConflictPolicy.ReplaceExisting,
+    ).translate_technical_metadata(
+        conflict_policy=om.MetadataTechnicalTranslationConflictPolicy.ReplaceExisting,
+    )
+    seconds = transfer(directory, local, third, tiff, projection, "seconds.tif")
+    native = native_values(om.read_bytes(seconds))
+    for tag in (0x9003, 0x9004, 0x0132):
+        assert native[tag] == b"2026:12:25 19:20:21"
+    assert set(native).isdisjoint({0x9010, 0x9011, 0x9012, 0x9290, 0x9291, 0x9292})
+    assert b".0410+05:30" not in native[700] and b".000123456-04:30" not in native[700]
+    assert (
+        transfer(directory, local, seconds, tiff, projection, "repeated.tif") == seconds
+    )
+
+    projection.xmp_preferred_prefixes = {URI: "render"}
+    changed = transfer(directory, doc, third, tiff, projection, "changed.tif")
+    assert b"<render:Samples>256</render:Samples>" in changed
+    assert b"<studio:Samples>" not in changed
+    assert transfer(directory, doc, changed, tiff, projection, "final.tif") == changed
+
+    projection.xmp_preferred_prefixes = {URI: "rdf"}
+    destination = directory / "unchanged.jpg"
+    failed = om.transfer_snapshot_file(
+        doc.build_transfer_source_snapshot(),
+        target_format=jpeg,
+        target_bytes=JPEG,
+        output_path=str(destination),
+        overwrite_output=True,
+        xmp_include_existing=True,
+        xmp_existing_namespace_policy=CUSTOM,
+        projection=projection,
+    )
+    assert failed["prepare_status"] == om.TransferStatus.InvalidArgument
+    assert "prefix" in failed["prepare_message"]
+    assert destination.read_bytes() == JPEG
+
+
+def test_backing_dng_identity(directory):
+    # A 2 x 2 CFA strip with a native lens model and no native lens make.
+    # The backing DNG owns both the present value and the absent field.
+    fields = [
+        (0x0100, 4, 1, 2),
+        (0x0101, 4, 1, 2),
+        (0x0102, 3, 1, 8),
+        (0x0103, 3, 1, 1),
+        (0x0106, 3, 1, 32803),
+        (0x0111, 4, 1, 0),
+        (0x0115, 3, 1, 1),
+        (0x0116, 4, 1, 2),
+        (0x0117, 4, 1, 4),
+        (0x828D, 3, 2, 0x00020002),
+        (0x828E, 1, 4, 0x02010100),
+        (0x8769, 4, 1, 0),
+        (0xC612, 1, 4, 0x0401),
+    ]
+    exif_offset = 8 + 2 + 12 * len(fields) + 4
+    strip = exif_offset + 2 + 12 + 4
+    offsets = {0x0111: strip, 0x8769: exif_offset}
+    target = b"II*\0" + struct.pack("<IH", 8, len(fields))
+    for tag, kind, count, value in fields:
+        target += struct.pack("<HHII", tag, kind, count, offsets.get(tag, value))
+    target += struct.pack("<IHHHI4sI", 0, 1, 0xA434, 2, 4, b"RAW\0", 0)
+    assert len(target) == strip
+    pixels = bytes([17, 39, 51, 118])
+    target += pixels
+    assert native_values(om.read_bytes(target))[0xA434] == b"RAW"
+    projection = om.TransferProjectionOptions()
+    projection.xmp_portable_profile = om.XmpPortableProfile.Standard
+    projection.xmp_preferred_prefixes = {URI: "studio"}
+    document = translated(camera())
+    for step in range(2):
+        output = transfer(
+            directory,
+            document,
+            target,
+            om.TransferTargetFormat.Dng,
+            projection,
+            f"raw{step}.dng",
+            dng_target_mode=om.DngTargetMode.ExistingTarget,
+        )
+        native = native_values(om.read_bytes(output))
+        assert native[0xA434] == b"RAW" and 0xA433 not in native
+        assert native[0x9206] == (7, 2)
+        assert native[0x9292] == b"0410" and native[0x9012] == b"+05:30"
+        assert output[strip : strip + 4] == pixels
+        assert b"<exifEX:LensModel>Studio 35</exifEX:LensModel>" in output
+        assert b"<studio:Samples>256</studio:Samples>" in output
+        if step:
+            assert output == target
+        target = output
+
+
+if __name__ == "__main__":
+    test_logical_fields()
+    test_prefixes()
+    with tempfile.TemporaryDirectory() as folder:
+        test_transfer(Path(folder))
+        test_backing_dng_identity(Path(folder))
+    print("Logical authoring, custom namespaces and repeat edits passed")

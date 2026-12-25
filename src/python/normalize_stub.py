@@ -33,6 +33,11 @@ def normalize(source: str) -> str:
         # distinguish the translation counters from an unrestricted object.
         line = line.replace(" -> dict:", " -> dict[_Any, _Any]:")
         line = line.replace(" -> list:", " -> list[_Any]:")
+        if line.lstrip().startswith(("def dump_xmp_portable(", "def dump_xmp_sidecar(")):
+            line = line.replace("preferred_prefixes: object", "preferred_prefixes: dict[str, str]")
+        if line.lstrip().startswith("def xmp_preferred_prefixes("):
+            line = line.replace(" -> dict[_Any, _Any]:", " -> dict[str, str]:")
+            line = line.replace(": object", ": dict[str, str]")
         if line.lstrip().startswith("def translation_result("):
             line = line.replace(" -> object:", " -> dict[str, int | str | bool] | None:")
         if line.startswith("def metadata_typed_text("):
@@ -45,10 +50,9 @@ def normalize(source: str) -> str:
                                       "def edit_metadata_typed(")):
             for name, annotation in typed_args.items():
                 line = line.replace(f"{name}: object", f"{name}: {annotation}")
+        if ", *, " not in line and re.match(r"def (?:unsafe_)?transfer_(?:snapshot_)?file\(", line):
+            line = line.replace(", output_path: str,", ", *, output_path: str,")
         lines[i] = line
-        if re.match(r"def (?:unsafe_)?transfer_(?:snapshot_)?file\(", line):
-            if ", *, " not in line:
-                lines[i] = line.replace(", output_path: str,", ", *, output_path: str,")
     result = "".join(lines)
     tree = ast.parse(result)
     # Leave the module docstring and any future imports at the top.

@@ -1,5 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 
+// Shared with typed metadata conversion. Check Python lengths before
+// allocating a C++ string or releasing the GIL.
+static std::string
+python_bounded_utf8(nb::handle value, uint32_t max_bytes,
+                    const char* description);
+
+static std::vector<XmpNamespacePrefix>
+python_xmp_prefixes(nb::handle value)
+{
+    if (value.is_none())
+        return {};
+    if (!PyDict_Check(value.ptr()))
+        throw std::invalid_argument(
+            "preferred prefixes must be a dict of URI to prefix");
+    const Py_ssize_t count = PyDict_Size(value.ptr());
+    if (count < 0)
+        throw nb::python_error();
+    if (static_cast<size_t>(count) > kMaxXmpNamespacePrefixes)
+        throw std::invalid_argument(
+            "too many preferred XMP namespace prefixes");
+    std::vector<XmpNamespacePrefix> result;
+    result.reserve(static_cast<size_t>(count));
+    Py_ssize_t position = 0;
+    PyObject* uri       = nullptr;
+    PyObject* prefix    = nullptr;
+    while (PyDict_Next(value.ptr(), &position, &uri, &prefix)) {
+        result.push_back(
+            { python_bounded_utf8(nb::handle(uri), kMaxXmpNamespaceUriBytes,
+                                  "XMP namespace URI"),
+              python_bounded_utf8(nb::handle(prefix),
+                                  kMaxXmpNamespacePrefixBytes,
+                                  "XMP namespace prefix") });
+    }
+    return result;
+}
+
 // Included from the binding's anonymous namespace. Copy all host options
 // before releasing the GIL. Native preparation never retains a Python object.
 struct PyTransferProjectionOptions final {
@@ -13,6 +49,8 @@ struct PyTransferProjectionOptions final {
     bool omit_gps                           = false;
     bool omit_personal                      = false;
     TransferExifRequirements exif_requirements;
+    std::vector<XmpNamespacePrefix> xmp_preferred_prefixes;
+    bool emit_empty_xmp = false;
 };
 
 static void
@@ -21,11 +59,13 @@ apply_projection(PrepareTransferRequest& request,
 {
     if (!options)
         return;
-    request.xmp_portable_profile = options->xmp_portable_profile;
-    request.loss_policy          = options->loss_policy;
-    request.max_omission_details = options->max_omission_details;
-    request.exr_mode             = options->exr_mode;
-    request.exr_target_part      = options->exr_target_part;
+    request.xmp_portable_profile   = options->xmp_portable_profile;
+    request.xmp_preferred_prefixes = options->xmp_preferred_prefixes;
+    request.emit_empty_xmp         = options->emit_empty_xmp;
+    request.loss_policy            = options->loss_policy;
+    request.max_omission_details   = options->max_omission_details;
+    request.exr_mode               = options->exr_mode;
+    request.exr_target_part        = options->exr_target_part;
     request.exr_subject_distance_is_focus
         = options->exr_subject_distance_is_focus;
     request.exr_focal_length_is_pinhole = options->exr_focal_length_is_pinhole;
@@ -172,6 +212,20 @@ bind_projection_options(nb::module_& m)
         "Per-call XMP and EXR projection, EXIF assembly, privacy and omission policy. Strict rejects unplanned omissions before publication.")
         .def(nb::init<>())
         .def_rw("xmp_portable_profile", &Options::xmp_portable_profile)
+        .def_rw("emit_empty_xmp", &Options::emit_empty_xmp)
+        .def_prop_rw(
+            "xmp_preferred_prefixes",
+            [](const Options& options) {
+                nb::dict result;
+                for (const auto& item : options.xmp_preferred_prefixes)
+                    result[nb::str(item.uri.data(), item.uri.size())]
+                        = nb::str(item.prefix.data(), item.prefix.size());
+                return result;
+            },
+            [](Options& options, nb::object value) {
+                options.xmp_preferred_prefixes = python_xmp_prefixes(value);
+            },
+            "A copy of the custom URI-to-prefix preferences. Assign a dictionary to change them. This does not enable PreserveCustom.")
         .def_rw("loss_policy", &Options::loss_policy)
         .def_rw("max_omission_details", &Options::max_omission_details)
         .def_rw("exr_mode", &Options::exr_mode)

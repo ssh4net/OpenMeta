@@ -180,6 +180,7 @@ jobs:
           "$python_bin" -I tests/python_document_editing_test.py
           "$python_bin" -I tests/python_gps_edit_test.py
           "$python_bin" -I tests/python_transfer_projection_test.py
+          "$python_bin" -I tests/python_transfer_editing_test.py
           "$python_bin" -I tests/python_metadata_numeric_results_test.py
 
   linux-fuzzy-search:

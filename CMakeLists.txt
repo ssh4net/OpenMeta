@@ -1420,7 +1420,7 @@ if(OPENMETA_BUILD_TESTS)
   endif()
 
   if(TARGET openmeta_python)
-    foreach(_openmeta_python_test IN ITEMS metadata_numeric_results document_editing gps_edit transfer_projection)
+    foreach(_openmeta_python_test IN ITEMS metadata_numeric_results document_editing gps_edit transfer_projection transfer_editing)
       add_test(
         NAME openmeta_python_${_openmeta_python_test}
         COMMAND ${CMAKE_COMMAND} -E env

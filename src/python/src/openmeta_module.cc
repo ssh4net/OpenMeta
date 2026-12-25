@@ -182,6 +182,11 @@ namespace {
             res = dump_xmp_sidecar(store, &out, request);
         }
 
+        if (res.status == XmpDumpStatus::InvalidOptions
+            && !request.portable_preferred_prefixes.empty()) {
+            throw std::invalid_argument(
+                "invalid portable XMP namespace preferences (reserved, duplicate or invalid prefix or URI)");
+        }
         if (res.status != XmpDumpStatus::Ok) {
             throw std::runtime_error("XMP dump failed");
         }
@@ -12799,7 +12804,8 @@ NB_MODULE(_openmeta, m)
                XmpExistingNamespacePolicy existing_namespace_policy,
                XmpExistingStandardNamespacePolicy
                    existing_standard_namespace_policy,
-               XmpConflictPolicy conflict_policy, XmpPortableProfile profile) {
+               XmpConflictPolicy conflict_policy, XmpPortableProfile profile,
+               nb::object preferred_prefixes) {
                 XmpSidecarRequest request = make_xmp_sidecar_request(
                     XmpSidecarFormat::Portable, max_output_bytes, max_entries,
                     include_exif, include_iptc, include_existing_xmp,
@@ -12807,6 +12813,7 @@ NB_MODULE(_openmeta, m)
                     existing_standard_namespace_policy, conflict_policy, true,
                     true, true, true);
                 request.portable_profile = profile;
+                request.portable_preferred_prefixes = python_xmp_prefixes(preferred_prefixes);
                 return dump_xmp_sidecar_to_python(d->store, request);
             },
             "max_output_bytes"_a = 0ULL, "max_entries"_a = 0U,
@@ -12817,7 +12824,8 @@ NB_MODULE(_openmeta, m)
             "existing_standard_namespace_policy"_a
             = XmpExistingStandardNamespacePolicy::PreserveAll,
             "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior,
-            "profile"_a         = XmpPortableProfile::Compatibility)
+            "profile"_a         = XmpPortableProfile::Compatibility,
+            "preferred_prefixes"_a = nb::none())
         .def(
             "dump_xmp_sidecar",
             [](std::shared_ptr<PyDocument> d, XmpSidecarFormat format,
@@ -12829,7 +12837,8 @@ NB_MODULE(_openmeta, m)
                XmpExistingNamespacePolicy existing_namespace_policy,
                XmpExistingStandardNamespacePolicy
                    existing_standard_namespace_policy,
-               XmpConflictPolicy conflict_policy, XmpPortableProfile profile) {
+               XmpConflictPolicy conflict_policy, XmpPortableProfile profile,
+               nb::object preferred_prefixes) {
                 XmpSidecarRequest request = make_xmp_sidecar_request(
                     format, max_output_bytes, max_entries, include_exif,
                     include_iptc, include_existing_xmp,
@@ -12838,6 +12847,7 @@ NB_MODULE(_openmeta, m)
                     existing_standard_namespace_policy, conflict_policy,
                     include_origin, include_wire, include_flags, include_names);
                 request.portable_profile = profile;
+                request.portable_preferred_prefixes = python_xmp_prefixes(preferred_prefixes);
                 return dump_xmp_sidecar_to_python(d->store, request);
             },
             "format"_a           = XmpSidecarFormat::Lossless,
@@ -12852,7 +12862,8 @@ NB_MODULE(_openmeta, m)
             "existing_standard_namespace_policy"_a
             = XmpExistingStandardNamespacePolicy::PreserveAll,
             "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior,
-            "profile"_a         = XmpPortableProfile::Compatibility)
+            "profile"_a         = XmpPortableProfile::Compatibility,
+            "preferred_prefixes"_a = nb::none())
         .def(
             "prepare_exr_attributes",
             [](std::shared_ptr<PyDocument> d,
