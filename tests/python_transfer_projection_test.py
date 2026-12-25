@@ -1,0 +1,331 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Exercise projection options on a detached document, snapshot and file."""
+
+import math
+import struct
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+from openmeta.python import get_exr_attribute_batch, probe_exr_attribute_batch
+
+import openmeta as om
+
+entry = om.metadata_typed_entry
+exif = om.metadata_typed_exif_key
+native = om.metadata_typed_exr_key
+scalar = om.metadata_typed_integer
+floating = om.metadata_typed_float
+rational = om.metadata_typed_urational
+element = om.MetaElementType
+standard = om.XmpPortableProfile.Standard
+
+
+def expect_error(function, *args):
+    try:
+        function(*args)
+    except (ValueError, TypeError, OverflowError):
+        return
+    raise AssertionError(f"{function.__name__} accepted invalid input")
+
+
+def ascii_value(text):
+    return om.metadata_typed_text(text, om.TextEncoding.Ascii)
+
+
+def test_native():
+    key = native(2, "aperture")
+    assert key.part_index == 2 and key.name == "aperture"
+    doc = om.create_metadata_store(
+        [
+            entry(key, floating(element.F32, 2.8)),
+            entry(native(2, "rendererScale"), floating(element.F64, 1.25)),
+            entry(native(1, "samples"), scalar(element.I32, 128)),
+            entry(native(1, "pixelRatio"), om.metadata_typed_srational(3, 2)),
+            entry(native(1, "lensModel"), om.metadata_typed_text("prime")),
+        ]
+    )
+    assert doc[0].exr_name == "aperture" and doc[0].exr_part == 2
+    opts = om.TransferProjectionOptions()
+    opts.exr_mode = om.TransferExrMode.Standard
+    opts.loss_policy = om.TransferLossPolicy.Strict
+    summary = doc.prepare_exr_attributes(opts)
+    assert summary["prepare_status"] == om.TransferStatus.Ok, summary
+    assert summary["prepare_property_report"]["omitted"] == 0
+    assert all(a["value"] is None for a in summary["exr_attribute_batch"])
+    update = om.metadata_typed_set(entry(key, floating(element.F32, 8)))
+    edited = doc.edit_metadata_typed([update])
+    assert edited[0].value() == 8.0
+    assert math.isclose(doc[0].value(), 2.8, rel_tol=1e-6)
+    result = edited.prepare_exr_attributes(opts, include_values=True)
+    attributes = result["exr_attribute_batch"]
+    assert [a["part_index"] for a in attributes] == [1, 1, 1, 2, 2]
+    assert {a["name"]: (a["type_name"], a["value"]) for a in attributes} == {
+        "aperture": ("float", struct.pack("<f", 8)),
+        "rendererScale": ("double", struct.pack("<d", 1.25)),
+        "samples": ("int", struct.pack("<i", 128)),
+        "pixelRatio": ("rational", struct.pack("<iI", 3, 2)),
+        "lensModel": ("string", b"prime"),
+    }
+    expect_error(native, -1, "test")
+    expect_error(native, 0, "a" * 256)
+    expect_error(native, True, "test")
+    for bad in (math.inf, math.nan, 1e90, 1e-200, True, "12"):
+        expect_error(floating, element.F32, bad)
+    expect_error(floating, element.I32, 1.0)
+    for name in ("compression", "dataWindow", "channels"):
+        expect_error(
+            om.create_metadata_store, [entry(native(0, name), floating(element.F32, 1))]
+        )
+    expect_error(
+        om.create_metadata_store,
+        [entry(exif("exififd", 0x8827), scalar(element.U32, 100000))],
+    )
+    expect_error(
+        om.create_metadata_store, [entry(exif("exififd", 0x829D), rational(0, 1))]
+    )
+
+
+def camera():
+    return om.create_metadata_store(
+        [
+            entry(exif("exififd", 0x829A), rational(1, 125)),
+            entry(exif("exififd", 0x829D), rational(28, 10)),
+            entry(exif("exififd", 0x8827), scalar(element.U16, 65535)),
+            entry(exif("exififd", 0x8830), scalar(element.U16, 3)),
+            entry(exif("exififd", 0x8833), scalar(element.U32, 100000)),
+            entry(exif("exififd", 0x9003), ascii_value("2026:12:25 11:00:00")),
+            entry(exif("exififd", 0x9011), ascii_value("+09:00")),
+            entry(exif("exififd", 0x9291), ascii_value("0420")),
+            entry(exif("exififd", 0x9206), rational(2, 1)),
+            entry(exif("exififd", 0x920A), rational(50, 1)),
+            entry(exif("exififd", 0xA434), ascii_value("Example")),
+        ]
+    )
+
+
+def test_camera():
+    doc = camera()
+    packet, status = doc.dump_xmp_portable(profile=standard)
+    assert status.status == om.XmpDumpStatus.Ok
+    assert b"2026-12-25T11:00:00.0420+09:00" in packet, packet
+    assert b"<exifEX:PhotographicSensitivity>65535<" in packet
+    assert b"<exifEX:ISOSpeed>100000<" in packet
+    packet2, _ = doc.dump_xmp_sidecar(om.XmpSidecarFormat.Portable, profile=standard)
+    assert packet2 == packet
+    opts = om.TransferProjectionOptions()
+    opts.exr_mode = om.TransferExrMode.Standard
+    opts.exr_target_part = 3
+    opts.exr_focal_length_is_pinhole = True
+    opts.exr_subject_distance_is_focus = True
+    result = doc.prepare_exr_attributes(opts, include_values=True)
+    assert result["prepare_status"] == om.TransferStatus.Ok, result
+    attrs = result["exr_attribute_batch"]
+    assert all(a["part_index"] == 3 for a in attrs)
+    values = {a["name"]: a["value"] for a in attrs}
+    assert values["isoSpeed"] == struct.pack("<f", 100000)
+    assert values["expTime"] == struct.pack("<f", 1 / 125)
+    assert values["utcOffset"] == struct.pack("<f", -32400)
+    assert values["focus"] == struct.pack("<f", 2)
+    assert values["pinholeFocalLength"] == struct.pack("<f", 50)
+    assert values["lensModel"] == b"Example"
+    assert values["capDate"] == b"2026:12:25 11:00:00"
+    assert result["prepare_property_report"]["omitted"] == 1, result  # fraction
+    assert result["prepare_property_report"]["details"][0]["source_entry"] == 7
+    opts.exr_mode = om.TransferExrMode.StandardWithText
+    fallback = doc.prepare_exr_attributes(opts)
+    assert fallback["prepare_property_report"]["omitted"] == 0, fallback
+    assert len(fallback["exr_attribute_batch"]) == len(attrs) + 1
+    assert sum(a["name"] == "aperture" for a in fallback["exr_attribute_batch"]) == 1
+
+
+def test_compatibility_packet():
+    if not om.build_info()["has_expat"]:
+        return
+    fields = [
+        entry(exif("exififd", tag), scalar(element.U16, value))
+        for tag, value in [(0x8827, 500), (0xA001, 1), (0xA405, 21)]
+    ]
+    fields.extend(
+        [
+            entry(exif("ifd0", 0x0132), ascii_value("2026:12:24 15:00:00")),
+            entry(exif("exififd", 0x9010), ascii_value("+09:00")),
+            entry(exif("exififd", 0x9290), ascii_value("120")),
+        ]
+    )
+    doc = om.create_metadata_store(fields)
+    old, result = doc.dump_xmp_portable()
+    assert result.status == om.XmpDumpStatus.Ok
+    assert b"<exif:ISO>500<" in old and b"<exif:ColorSpace>sRGB<" in old
+    # Exercise the actual reader before projecting a compatibility packet.
+    restored = om.read_bytes(old)
+    new, result = restored.dump_xmp_portable(
+        include_existing_xmp=True, profile=standard
+    )
+    assert result.status == om.XmpDumpStatus.Ok
+    xml = ET.fromstring(new)
+    ex = "{http://ns.adobe.com/exif/1.0/}"
+    extended = "{http://cipa.jp/exif/1.0/}"
+    assert xml.findtext(".//" + ex + "ColorSpace") == "1"
+    assert xml.findtext(".//" + ex + "FocalLengthIn35mmFilm") == "21"
+    assert xml.findtext(".//" + extended + "PhotographicSensitivity") == "500"
+    assert xml.find(".//" + ex + "ISO") is None
+    modified = ".//{http://ns.adobe.com/xap/1.0/}ModifyDate"
+    assert xml.findtext(modified) == "2026-12-24T15:00:00.120+09:00"
+    assert xml.find(".//" + ex + "OffsetTime") is None
+    assert xml.find(".//" + ex + "SubSecTime") is None
+
+    # The TIFF timestamp still owns its companions after an independent edit.
+    changed = old.replace(b"<xmp:ModifyDate>2026", b"<xmp:ModifyDate>2025")
+    packet, result = om.read_bytes(changed).dump_xmp_portable(
+        include_existing_xmp=True, profile=standard
+    )
+    assert result.status == om.XmpDumpStatus.Ok
+    xml = ET.fromstring(packet)
+    assert xml.findtext(modified) == "2025-12-24T15:00:00"
+    assert (
+        xml.findtext(".//{http://ns.adobe.com/tiff/1.0/}DateTime")
+        == "2026-12-24T15:00:00.120+09:00"
+    )
+
+
+def jpeg_header():
+    # Metadata-only SOF and scan fixture. No pixel decoding is required.
+    return bytes.fromhex(
+        "ffd8 ffe0 0010 4a46494600 0101 00 0001 0001 0000 "
+        "ffc0 0011 08 0002 0003 03 01 2200 02 1101 03 1101 "
+        "ffda 000c 03 0100 0211 0311 00 3f00 12 ff00 34 ffd9"
+    )
+
+
+def test_profile_and_files(directory):
+    spec = om.TransferTargetImageSpec()
+    spec.has_dimensions, spec.width, spec.height = True, 3, 2
+    spec.has_samples_per_pixel, spec.samples_per_pixel = True, 3
+    spec.bits_per_sample = [8]
+    spec.has_exif_color_space, spec.exif_color_space = True, 1
+    options = om.TransferProjectionOptions()
+    options.xmp_portable_profile = standard
+    facts = options.exif_requirements
+    facts.profile = om.MetadataTargetProfile.ExifJpeg
+    facts.version = 300
+    facts.ycbcr_positioning = 1
+    assert options.exif_requirements.version == 300
+    assert facts.ycbcr_subsampling == (0, 0)
+    dest = directory / "authored.jpg"
+    snap = camera().build_transfer_source_snapshot()
+    result = om.transfer_snapshot_file(
+        snap,
+        target_bytes=jpeg_header(),
+        edit_target_path="memory.jpg",
+        output_path=str(dest),
+        projection=options,
+        target_image_spec=spec,
+    )
+    assert result["overall_status"] == om.TransferStatus.Ok, result
+    assert result["prepare_status"] == om.TransferStatus.Ok
+    assert "prepare_property_report" in result
+    data = dest.read_bytes()
+    assert data.endswith(jpeg_header()[-7:])
+    assert b"2026-12-25T11:00:00.0420+09:00" in data
+    assert b"<exif:PixelXDimension>3<" in data
+    decoded = om.read_bytes(data)
+    tags = {
+        (decoded[i].ifd, decoded[i].tag): decoded[i].value()
+        for i in range(decoded.entry_count)
+        if decoded[i].ifd
+    }
+    assert tags["exififd", 0x9000] == b"0300"
+    assert tags["exififd", 0x9101] == b"\x01\x02\x03\0"
+    assert tags["ifd0", 0x0213] == 1
+    assert tags["exififd", 0x8833] == 100000
+    assert ("ifd0", 0x0102) not in tags
+    options = om.TransferProjectionOptions()
+    options.exr_mode = om.TransferExrMode.Standard
+    options.exr_target_part = 4
+    result = om.build_exr_attribute_batch_from_file(
+        str(dest),
+        include_values=True,
+        projection=options,
+    )
+    assert result["overall_status"] == om.TransferStatus.Ok, result
+    attrs = result["exr_attribute_batch"]
+    assert any(
+        a["part_index"] == 4
+        and a["name"] == "aperture"
+        and a["value"] == struct.pack("<f", 2.8)
+        for a in attrs
+    )
+    assert "prepare_property_report" in result
+    assert (
+        get_exr_attribute_batch(dest, projection=options, include_values=True) == attrs
+    )
+    probe = probe_exr_attribute_batch(dest, projection=options)
+    assert probe["prepare_property_report"] == result["prepare_property_report"]
+    result = om.transfer_probe(
+        str(dest), target_format=om.TransferTargetFormat.Exr, projection=options
+    )
+    assert result["prepare_status"] == om.TransferStatus.Ok
+    assert any(a["part_index"] == 4 for a in result["exr_attribute_summary"])
+
+
+def test_loss(directory):
+    entries = [
+        entry(
+            om.metadata_typed_xmp_key("urn:test:private", name),
+            om.metadata_typed_text("never-log-this"),
+        )
+        for name in ("One", "Two", "Three")
+    ]
+    doc = om.create_metadata_store(entries)
+    options = om.TransferProjectionOptions()
+    options.max_omission_details = 1
+    result = doc.prepare_exr_attributes(options)
+    report = result["prepare_property_report"]
+    assert report["omitted"] == report["affected_entries"] == 3
+    assert report["truncated"] and len(report["details"]) == 1
+    assert result["prepare_warnings"] > 0
+    assert "never-log-this" not in repr(report) + result["prepare_message"]
+    options.loss_policy = om.TransferLossPolicy.Strict
+    options.max_omission_details = 0
+    snap = doc.build_transfer_source_snapshot()
+    failed = om.transfer_snapshot_probe(
+        snap, target_format=om.TransferTargetFormat.Exr, projection=options
+    )
+    assert failed["prepare_code"] == om.PrepareTransferCode.PropertyLoss, failed
+    assert failed["prepare_property_report"]["omitted"] == 3
+
+    # The second custom property loses the scalar claim. Strict preparation
+    # must not publish the prepared EXIF block, sidecar or edited JPEG.
+    conflict = om.create_metadata_store(
+        [
+            entries[0],
+            entry(entries[0].key, om.metadata_typed_text("conflicting value")),
+        ]
+    ).build_transfer_source_snapshot()
+    dest = directory / "unchanged.jpg"
+    dest.write_bytes(b"original")
+    failed = om.transfer_snapshot_file(
+        conflict,
+        target_bytes=jpeg_header(),
+        edit_target_path="memory.jpg",
+        output_path=str(dest),
+        overwrite_output=True,
+        projection=options,
+        xmp_include_existing=True,
+        xmp_existing_namespace_policy=om.XmpExistingNamespacePolicy.PreserveCustom,
+    )
+    assert failed["prepare_code"] == om.PrepareTransferCode.PropertyLoss, failed
+    assert failed["overall_status"] != om.TransferStatus.Ok
+    assert dest.read_bytes() == b"original"
+    assert not dest.with_suffix(".xmp").exists()
+    expect_error(om.metadata_typed_exr_key, 0, "a\0b")
+
+
+if __name__ == "__main__":
+    test_native()
+    test_camera()
+    test_compatibility_packet()
+    with tempfile.TemporaryDirectory() as temp:
+        test_profile_and_files(Path(temp))
+        test_loss(Path(temp))

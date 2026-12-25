@@ -17,7 +17,7 @@ def normalize(source: str) -> str:
     # C++ signatures deliberately receive unconverted Python handles.
     typed_args = {
         "ifd": "str", "tag": "int", "schema_ns": "str", "property_path": "str",
-        "numer": "int", "denom": "int",
+        "numer": "int", "denom": "int", "part_index": "int", "name": "str",
         "values": "list[_Any] | tuple[_Any, ...]",
         "entries": "list[MetadataTypedEntry] | tuple[MetadataTypedEntry, ...]",
         "operations": "list[MetadataTypedEditOperation] | tuple[MetadataTypedEditOperation, ...]",
@@ -37,6 +37,8 @@ def normalize(source: str) -> str:
             line = line.replace(" -> object:", " -> dict[str, int | str | bool] | None:")
         if line.startswith("def metadata_typed_text("):
             line = line.replace("value: object", "value: str")
+        if line.startswith("def metadata_typed_float("):
+            line = line.replace("value: object", "value: float")
         if line.startswith("def metadata_typed_integer("):
             line = line.replace("value: object", "value: int")
         if line.lstrip().startswith(("def metadata_typed_", "def create_metadata_store(",

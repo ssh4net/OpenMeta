@@ -303,6 +303,7 @@ def probe_exr_attribute_batch(
     max_file_bytes: int = 0,
     policy: object | None = None,
     include_values: bool = False,
+    projection: openmeta.TransferProjectionOptions | None = None,
 ) -> dict[object, object]:
     return openmeta.build_exr_attribute_batch_from_file(
         os.fspath(path),
@@ -325,6 +326,7 @@ def probe_exr_attribute_batch(
         jumbf_policy=jumbf_policy,
         c2pa_policy=c2pa_policy,
         max_file_bytes=max_file_bytes,
+        projection=projection,
         policy=policy,
         include_values=include_values,
     )
@@ -426,6 +428,7 @@ def update_dng_sdk_file(
     apply_iptc: bool = True,
     synchronize_metadata: bool = True,
     cleanup_for_update: bool = True,
+    projection: openmeta.TransferProjectionOptions | None = None,
 ) -> dict[object, object]:
     return openmeta.update_dng_sdk_file_from_file(
         os.fspath(path),
@@ -450,6 +453,7 @@ def update_dng_sdk_file(
         jumbf_policy=jumbf_policy,
         c2pa_policy=c2pa_policy,
         max_file_bytes=max_file_bytes,
+        projection=projection,
         policy=policy,
         apply_exif=apply_exif,
         apply_xmp=apply_xmp,

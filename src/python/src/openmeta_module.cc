@@ -45,9 +45,11 @@
 #include <algorithm>
 #include <bit>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -2512,6 +2514,8 @@ namespace {
         return nb::cast<TransferTargetImageSpec>(obj);
     }
 
+#include "transfer_projection_bindings.inc"
+
     static nb::dict metadata_capability_to_python(const MetadataCapability& cap)
     {
         nb::dict out;
@@ -3362,6 +3366,8 @@ namespace {
         out["prepare_code_name"] = nb::str(
             prepare_transfer_code_name(prepared.prepare.code));
         out["prepare_warnings"] = nb::int_(prepared.prepare.warnings);
+        out["prepare_property_report"] = property_report_to_python(
+            prepared.prepare.property_report);
         out["prepare_xmp_text_sanitized"] = nb::bool_(
             prepared.prepare.xmp_text_sanitized);
         out["prepare_errors"]   = nb::int_(prepared.prepare.errors);
@@ -3640,6 +3646,8 @@ namespace {
             one["type_name"]
                 = nb::str(exec.exr_attribute_summary[i].type_name.c_str(),
                           exec.exr_attribute_summary[i].type_name.size());
+            one["part_index"] = nb::int_(
+                exec.exr_attribute_summary[i].part_index);
             one["count"] = nb::int_(exec.exr_attribute_summary[i].count);
             one["bytes"] = nb::int_(exec.exr_attribute_summary[i].bytes);
             exr_attribute_summary.append(std::move(one));
@@ -3889,6 +3897,8 @@ namespace {
         out["prepare_code_name"] = nb::str(
             prepare_transfer_code_name(result.prepare.code));
         out["prepare_warnings"] = nb::int_(result.prepare.warnings);
+        out["prepare_property_report"] = property_report_to_python(
+            result.prepare.property_report);
         out["prepare_errors"]   = nb::int_(result.prepare.errors);
         out["prepare_message"]  = nb::str(result.prepare.message.data(),
                                           result.prepare.message.size());
@@ -4035,9 +4045,11 @@ namespace {
         bool xmp_exiftool_gpsdatetime_alias, bool xmp_project_exif,
         bool xmp_project_iptc, TransferPolicyAction makernote_policy,
         TransferPolicyAction jumbf_policy, TransferPolicyAction c2pa_policy,
-        uint64_t max_file_bytes, nb::object policy_obj, bool include_values)
+        uint64_t max_file_bytes, nb::object policy_obj, bool include_values,
+        const PyTransferProjectionOptions* projection)
     {
         BuildExrAttributeBatchFileOptions options;
+        apply_projection(options.prepare.prepare, projection);
         options.prepare.include_pointer_tags       = include_pointer_tags;
         options.prepare.decode_makernote           = decode_makernote;
         options.prepare.decode_embedded_containers = decode_embedded_containers;
@@ -4094,6 +4106,8 @@ namespace {
         out["prepare_code_name"] = nb::str(
             prepare_transfer_code_name(result.prepared.prepare.code));
         out["prepare_warnings"] = nb::int_(result.prepared.prepare.warnings);
+        out["prepare_property_report"] = property_report_to_python(
+            result.prepared.prepare.property_report);
         out["prepare_xmp_text_sanitized"] = nb::bool_(
             result.prepared.prepare.xmp_text_sanitized);
         out["prepare_errors"]   = nb::int_(result.prepared.prepare.errors);
@@ -4128,28 +4142,9 @@ namespace {
         out["exr_attribute_values_message"] = nb::str(values_message.c_str(),
                                                       values_message.size());
 
-        nb::list exr_attribute_batch;
         if (result.adapter.status == ExrAdapterStatus::Ok) {
-            for (size_t i = 0; i < batch.attributes.size(); ++i) {
-                const ExrAdapterAttribute& attr = batch.attributes[i];
-                nb::dict one;
-                one["part_index"] = nb::int_(attr.part_index);
-                one["name"]      = nb::str(attr.name.c_str(), attr.name.size());
-                one["type_name"] = nb::str(attr.type_name.c_str(),
-                                           attr.type_name.size());
-                one["is_opaque"] = nb::bool_(attr.is_opaque);
-                one["bytes"]     = nb::int_(
-                    static_cast<uint64_t>(attr.value.size()));
-                if (include_values) {
-                    one["value"] = nb::bytes(reinterpret_cast<const char*>(
-                                                 attr.value.data()),
-                                             attr.value.size());
-                } else {
-                    one["value"] = nb::none();
-                }
-                exr_attribute_batch.append(std::move(one));
-            }
-            out["exr_attribute_batch"] = std::move(exr_attribute_batch);
+            out["exr_attribute_batch"]
+                = exr_attributes_to_python(batch, include_values);
         } else {
             out["exr_attribute_batch"] = nb::none();
         }
@@ -4338,9 +4333,10 @@ namespace {
         TransferPolicyAction jumbf_policy, TransferPolicyAction c2pa_policy,
         uint64_t max_file_bytes, nb::object policy_obj, bool apply_exif,
         bool apply_xmp, bool apply_iptc, bool synchronize_metadata,
-        bool cleanup_for_update)
+        bool cleanup_for_update, const PyTransferProjectionOptions* projection)
     {
         ApplyDngSdkMetadataFileOptions options;
+        apply_projection(options.prepare.prepare, projection);
         options.prepare.include_pointer_tags       = include_pointer_tags;
         options.prepare.decode_makernote           = decode_makernote;
         options.prepare.decode_embedded_containers = decode_embedded_containers;
@@ -4407,6 +4403,8 @@ namespace {
         out["prepare_code_name"] = nb::str(
             prepare_transfer_code_name(result.prepared.prepare.code));
         out["prepare_warnings"] = nb::int_(result.prepared.prepare.warnings);
+        out["prepare_property_report"] = property_report_to_python(
+            result.prepared.prepare.property_report);
         out["prepare_xmp_text_sanitized"] = nb::bool_(
             result.prepared.prepare.xmp_text_sanitized);
         out["prepare_errors"]   = nb::int_(result.prepared.prepare.errors);
@@ -4529,9 +4527,11 @@ namespace {
         bool persist_remove_destination_xmp_sidecar,
         nb::object target_image_spec_obj,
         nb::object source_raw_data_descriptor_obj,
-        TransferSafetyMode transfer_safety)
+        TransferSafetyMode transfer_safety,
+        const PyTransferProjectionOptions* projection)
     {
         PrepareTransferFileOptions prepare_options;
+        apply_projection(prepare_options.prepare, projection);
         prepare_options.include_pointer_tags       = include_pointer_tags;
         prepare_options.decode_makernote           = decode_makernote;
         prepare_options.decode_embedded_containers = decode_embedded_containers;
@@ -4737,6 +4737,8 @@ namespace {
         out["prepare_code_name"] = nb::str(
             prepare_transfer_code_name(prepared.prepare.code));
         out["prepare_warnings"] = nb::int_(prepared.prepare.warnings);
+        out["prepare_property_report"] = property_report_to_python(
+            prepared.prepare.property_report);
         out["prepare_xmp_text_sanitized"] = nb::bool_(
             prepared.prepare.xmp_text_sanitized);
         out["prepare_errors"]   = nb::int_(prepared.prepare.errors);
@@ -5586,6 +5588,8 @@ namespace {
             one["type_name"]
                 = nb::str(exec.exr_attribute_summary[i].type_name.c_str(),
                           exec.exr_attribute_summary[i].type_name.size());
+            one["part_index"] = nb::int_(
+                exec.exr_attribute_summary[i].part_index);
             one["count"] = nb::int_(exec.exr_attribute_summary[i].count);
             one["bytes"] = nb::int_(exec.exr_attribute_summary[i].bytes);
             exr_attribute_summary.append(std::move(one));
@@ -5626,33 +5630,12 @@ namespace {
             exr_attribute_values_message = exr_attribute_batch_result.message;
         }
 
-        nb::list exr_attribute_batch;
         if (exr_target
             && exr_attribute_batch_result.status == ExrAdapterStatus::Ok) {
-            const bool include_values = include_exr_attribute_values
-                                        && unsafe_payload_access;
-            for (size_t i = 0; i < exr_attribute_batch_owned.attributes.size();
-                 ++i) {
-                const ExrAdapterAttribute& attr
-                    = exr_attribute_batch_owned.attributes[i];
-                nb::dict one;
-                one["part_index"] = nb::int_(attr.part_index);
-                one["name"]      = nb::str(attr.name.c_str(), attr.name.size());
-                one["type_name"] = nb::str(attr.type_name.c_str(),
-                                           attr.type_name.size());
-                one["is_opaque"] = nb::bool_(attr.is_opaque);
-                one["bytes"]     = nb::int_(
-                    static_cast<uint64_t>(attr.value.size()));
-                if (include_values) {
-                    one["value"] = nb::bytes(reinterpret_cast<const char*>(
-                                                 attr.value.data()),
-                                             attr.value.size());
-                } else {
-                    one["value"] = nb::none();
-                }
-                exr_attribute_batch.append(std::move(one));
-            }
-            out["exr_attribute_batch"] = std::move(exr_attribute_batch);
+            out["exr_attribute_batch"]
+                = exr_attributes_to_python(exr_attribute_batch_owned,
+                                           include_exr_attribute_values
+                                               && unsafe_payload_access);
         } else {
             out["exr_attribute_batch"] = nb::none();
         }
@@ -5972,9 +5955,11 @@ namespace {
         nb::object target_image_spec_obj,
         nb::object source_raw_data_descriptor_obj,
         TransferSafetyMode transfer_safety,
-        TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode)
+        TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
+        const PyTransferProjectionOptions* projection)
     {
         ExecutePreparedTransferSnapshotOptions options;
+        apply_projection(options.prepare, projection);
         options.prepare.target_format   = target_format;
         options.prepare.dng_target_mode = dng_target_mode;
         options.prepare.xmp_portable = (format == XmpSidecarFormat::Portable);
@@ -10242,6 +10227,7 @@ NB_MODULE(_openmeta, m)
         .value("Native", C2paVerifyBackend::Native)
         .value("OpenSsl", C2paVerifyBackend::OpenSsl);
 
+    bind_projection_options(m);
     nb::enum_<XmpSidecarFormat>(m, "XmpSidecarFormat")
         .value("Lossless", XmpSidecarFormat::Lossless)
         .value("Portable", XmpSidecarFormat::Portable);
@@ -12809,13 +12795,14 @@ NB_MODULE(_openmeta, m)
                XmpExistingNamespacePolicy existing_namespace_policy,
                XmpExistingStandardNamespacePolicy
                    existing_standard_namespace_policy,
-               XmpConflictPolicy conflict_policy) {
-                const XmpSidecarRequest request = make_xmp_sidecar_request(
+               XmpConflictPolicy conflict_policy, XmpPortableProfile profile) {
+                XmpSidecarRequest request = make_xmp_sidecar_request(
                     XmpSidecarFormat::Portable, max_output_bytes, max_entries,
                     include_exif, include_iptc, include_existing_xmp,
                     exiftool_gpsdatetime_alias, existing_namespace_policy,
                     existing_standard_namespace_policy, conflict_policy, true,
                     true, true, true);
+                request.portable_profile = profile;
                 return dump_xmp_sidecar_to_python(d->store, request);
             },
             "max_output_bytes"_a = 0ULL, "max_entries"_a = 0U,
@@ -12825,7 +12812,8 @@ NB_MODULE(_openmeta, m)
             = XmpExistingNamespacePolicy::KnownPortableOnly,
             "existing_standard_namespace_policy"_a
             = XmpExistingStandardNamespacePolicy::PreserveAll,
-            "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior)
+            "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior,
+            "profile"_a         = XmpPortableProfile::Compatibility)
         .def(
             "dump_xmp_sidecar",
             [](std::shared_ptr<PyDocument> d, XmpSidecarFormat format,
@@ -12837,14 +12825,15 @@ NB_MODULE(_openmeta, m)
                XmpExistingNamespacePolicy existing_namespace_policy,
                XmpExistingStandardNamespacePolicy
                    existing_standard_namespace_policy,
-               XmpConflictPolicy conflict_policy) {
-                const XmpSidecarRequest request = make_xmp_sidecar_request(
+               XmpConflictPolicy conflict_policy, XmpPortableProfile profile) {
+                XmpSidecarRequest request = make_xmp_sidecar_request(
                     format, max_output_bytes, max_entries, include_exif,
                     include_iptc, include_existing_xmp,
                     portable_exiftool_gpsdatetime_alias,
                     existing_namespace_policy,
                     existing_standard_namespace_policy, conflict_policy,
                     include_origin, include_wire, include_flags, include_names);
+                request.portable_profile = profile;
                 return dump_xmp_sidecar_to_python(d->store, request);
             },
             "format"_a           = XmpSidecarFormat::Lossless,
@@ -12858,7 +12847,18 @@ NB_MODULE(_openmeta, m)
             = XmpExistingNamespacePolicy::KnownPortableOnly,
             "existing_standard_namespace_policy"_a
             = XmpExistingStandardNamespacePolicy::PreserveAll,
-            "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior)
+            "conflict_policy"_a = XmpConflictPolicy::CurrentBehavior,
+            "profile"_a         = XmpPortableProfile::Compatibility)
+        .def(
+            "prepare_exr_attributes",
+            [](std::shared_ptr<PyDocument> d,
+               const PyTransferProjectionOptions* projection,
+               bool include_values) {
+                return prepare_exr_attributes_to_python(d->store, projection,
+                                                        include_values);
+            },
+            "projection"_a = nb::none(), "include_values"_a = false,
+            "Prepare EXR header metadata from this document. Set include_values=True to copy the canonical little-endian attribute payloads.")
         .def("build_transfer_source_snapshot",
              [](std::shared_ptr<PyDocument> d) {
                  return build_transfer_source_snapshot(d->store);
@@ -13541,7 +13541,8 @@ NB_MODULE(_openmeta, m)
            XmpDestinationSidecarMode xmp_destination_sidecar_mode,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
-           bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13573,7 +13574,7 @@ NB_MODULE(_openmeta, m)
                 xmp_conflict_policy, xmp_writeback_mode,
                 xmp_destination_embedded_mode, xmp_destination_sidecar_mode,
                 nb::none(), false, false, true, target_image_spec,
-                source_raw_data_descriptor, transfer_safety);
+                source_raw_data_descriptor, transfer_safety, projection);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -13633,7 +13634,7 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a  = nb::none(),
         "transfer_safety"_a             = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a   = false);
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
 
     m.def(
         "unsafe_transfer_probe",
@@ -13684,7 +13685,8 @@ NB_MODULE(_openmeta, m)
            XmpDestinationSidecarMode xmp_destination_sidecar_mode,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
-           bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13715,7 +13717,8 @@ NB_MODULE(_openmeta, m)
                 include_transfer_package_batch_bytes, true, xmp_conflict_policy,
                 xmp_writeback_mode, xmp_destination_embedded_mode,
                 xmp_destination_sidecar_mode, nb::none(), false, false, true,
-                target_image_spec, source_raw_data_descriptor, transfer_safety);
+                target_image_spec, source_raw_data_descriptor, transfer_safety,
+                projection);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -13775,7 +13778,7 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a  = nb::none(),
         "transfer_safety"_a             = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a   = false);
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
 
     m.def(
         "transfer_file",
@@ -13828,7 +13831,8 @@ NB_MODULE(_openmeta, m)
            bool overwrite_xmp_sidecar, bool remove_destination_xmp_sidecar,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
-           bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13862,7 +13866,7 @@ NB_MODULE(_openmeta, m)
                 nb::str(output_path.c_str(), output_path.size()),
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
-                source_raw_data_descriptor, transfer_safety);
+                source_raw_data_descriptor, transfer_safety, projection);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -13925,7 +13929,7 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a     = nb::none(),
         "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a    = false,
-        "xmp_merge_custom_lang_alt"_a      = false,
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
         "Transfer metadata from a source file into output_path. "
         "XMP-to-EXIF GPS translation uses DirtyOnly by default. "
         "Some target writers replace the whole EXIF carrier, including JPEG APP1 and PNG eXIf. "
@@ -13982,7 +13986,8 @@ NB_MODULE(_openmeta, m)
            bool overwrite_xmp_sidecar, bool remove_destination_xmp_sidecar,
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
-           bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -14016,7 +14021,7 @@ NB_MODULE(_openmeta, m)
                 nb::str(output_path.c_str(), output_path.size()),
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
-                source_raw_data_descriptor, transfer_safety);
+                source_raw_data_descriptor, transfer_safety, projection);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -14079,7 +14084,7 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a     = nb::none(),
         "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a    = false,
-        "xmp_merge_custom_lang_alt"_a      = false);
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
 
     m.def(
         "transfer_snapshot_probe",
@@ -14119,7 +14124,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
-           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14143,7 +14149,7 @@ NB_MODULE(_openmeta, m)
                 xmp_destination_embedded_mode, xmp_destination_sidecar_mode,
                 nb::none(), false, false, true, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode);
+                raw_carrier_passthrough_mode, projection);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14190,7 +14196,7 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a   = false);
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
 
     m.def(
         "unsafe_transfer_snapshot_probe",
@@ -14230,7 +14236,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
-           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14254,7 +14261,7 @@ NB_MODULE(_openmeta, m)
                 xmp_destination_embedded_mode, xmp_destination_sidecar_mode,
                 nb::none(), false, false, true, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode);
+                raw_carrier_passthrough_mode, projection);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14301,7 +14308,7 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a   = false);
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
 
     m.def(
         "transfer_snapshot_file",
@@ -14343,7 +14350,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
-           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14369,7 +14377,7 @@ NB_MODULE(_openmeta, m)
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode);
+                raw_carrier_passthrough_mode, projection);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14419,7 +14427,7 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a   = false,
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
         "Transfer a metadata snapshot into output_path. "
         "XMP-to-EXIF GPS translation uses DirtyOnly by default. "
         "Some target writers replace the whole EXIF carrier, including JPEG APP1 and PNG eXIf. "
@@ -14465,7 +14473,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
-           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt) {
+           bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
+           const PyTransferProjectionOptions* projection) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14491,7 +14500,7 @@ NB_MODULE(_openmeta, m)
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode);
+                raw_carrier_passthrough_mode, projection);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14541,7 +14550,7 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a   = false);
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
 
     m.def("dng_sdk_adapter_available",
           []() { return dng_sdk_adapter_available(); });
@@ -14559,8 +14568,8 @@ NB_MODULE(_openmeta, m)
            bool xmp_exiftool_gpsdatetime_alias, bool xmp_project_exif,
            bool xmp_project_iptc, TransferPolicyAction makernote_policy,
            TransferPolicyAction jumbf_policy, TransferPolicyAction c2pa_policy,
-           uint64_t max_file_bytes, nb::object policy_obj,
-           bool include_values) {
+           uint64_t max_file_bytes, nb::object policy_obj, bool include_values,
+           const PyTransferProjectionOptions* projection) {
             return build_exr_attribute_batch_from_file_to_python(
                 path, format, include_pointer_tags, decode_makernote,
                 decode_embedded_containers, decompress, include_exif_app1,
@@ -14569,7 +14578,7 @@ NB_MODULE(_openmeta, m)
                 xmp_existing_standard_namespace_policy,
                 xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
                 xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
-                max_file_bytes, policy_obj, include_values);
+                max_file_bytes, policy_obj, include_values, projection);
         },
         "path"_a, "format"_a = XmpSidecarFormat::Portable,
         "include_pointer_tags"_a = true, "decode_makernote"_a = false,
@@ -14586,7 +14595,8 @@ NB_MODULE(_openmeta, m)
         "makernote_policy"_a = TransferPolicyAction::Keep,
         "jumbf_policy"_a     = TransferPolicyAction::Keep,
         "c2pa_policy"_a = TransferPolicyAction::Keep, "max_file_bytes"_a = 0ULL,
-        "policy"_a = nb::none(), "include_values"_a = false);
+        "policy"_a = nb::none(), "include_values"_a = false,
+        "projection"_a = nb::none());
 
     m.def("exif_orientation_is_valid", &exif_orientation_is_valid,
           "orientation"_a);
@@ -14642,7 +14652,8 @@ NB_MODULE(_openmeta, m)
            TransferPolicyAction jumbf_policy, TransferPolicyAction c2pa_policy,
            uint64_t max_file_bytes, nb::object policy_obj, bool apply_exif,
            bool apply_xmp, bool apply_iptc, bool synchronize_metadata,
-           bool cleanup_for_update) {
+           bool cleanup_for_update,
+           const PyTransferProjectionOptions* projection) {
             return update_dng_sdk_file_from_file_to_python(
                 source_path, target_path, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -14653,7 +14664,7 @@ NB_MODULE(_openmeta, m)
                 xmp_exiftool_gpsdatetime_alias, xmp_project_exif,
                 xmp_project_iptc, makernote_policy, jumbf_policy, c2pa_policy,
                 max_file_bytes, policy_obj, apply_exif, apply_xmp, apply_iptc,
-                synchronize_metadata, cleanup_for_update);
+                synchronize_metadata, cleanup_for_update, projection);
         },
         "source_path"_a, "target_path"_a,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -14674,7 +14685,7 @@ NB_MODULE(_openmeta, m)
         "c2pa_policy"_a = TransferPolicyAction::Keep, "max_file_bytes"_a = 0ULL,
         "policy"_a = nb::none(), "apply_exif"_a = true, "apply_xmp"_a = true,
         "apply_iptc"_a = true, "synchronize_metadata"_a = true,
-        "cleanup_for_update"_a = true);
+        "cleanup_for_update"_a = true, "projection"_a = nb::none());
 
     m.def(
         "inspect_transfer_payload_batch",

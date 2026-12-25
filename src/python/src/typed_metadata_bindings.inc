@@ -10,6 +10,8 @@ struct PyMetadataTypedKey final {
     MetaKeyKind kind = MetaKeyKind::ExifTag;
     std::string ifd;
     uint16_t tag = 0U;
+    uint32_t part_index = 0U;
+    std::string name;
     std::string schema_ns;
     std::string property_path;
 };
@@ -158,6 +160,52 @@ metadata_typed_exif_key(nb::handle ifd, nb::handle tag, uint32_t max_key_bytes)
         throw std::invalid_argument("IFD name must not be empty");
     }
     return key;
+}
+
+static std::shared_ptr<PyMetadataTypedKey>
+metadata_typed_exr_key(nb::handle part, nb::handle name, uint32_t max_key_bytes)
+{
+    if (max_key_bytes > kPyMetadataTypedMaxKeyBytes)
+        throw std::invalid_argument("max_key_bytes exceeds the Python limit");
+    auto key        = std::make_shared<PyMetadataTypedKey>();
+    key->kind       = MetaKeyKind::ExrAttribute;
+    key->part_index = static_cast<uint32_t>(
+        python_unsigned_integer(part, UINT32_MAX, "EXR part index"));
+    key->name = python_bounded_utf8(name, std::min(max_key_bytes, 255U),
+                                    "EXR name");
+    if (key->name.empty() || key->name.find('\0') != std::string::npos)
+        throw std::invalid_argument("invalid EXR name");
+    return key;
+}
+
+static std::shared_ptr<PyMetadataTypedValue>
+metadata_typed_float(MetaElementType element_type, nb::handle value)
+{
+    if ((!PyFloat_Check(value.ptr()) && !PyLong_Check(value.ptr()))
+        || PyBool_Check(value.ptr()))
+        throw std::invalid_argument("expected a floating point number");
+    const double number = PyFloat_AsDouble(value.ptr());
+    if (PyErr_Occurred())
+        throw nb::python_error();
+    if (!std::isfinite(number))
+        throw std::invalid_argument("value must be finite");
+    auto typed       = std::make_shared<PyMetadataTypedValue>();
+    typed->kind      = MetaValueKind::Scalar;
+    typed->elem_type = element_type;
+    typed->count     = 1U;
+    if (element_type == MetaElementType::F32) {
+        if (std::abs(number) > std::numeric_limits<float>::max())
+            throw std::invalid_argument("value exceeds the F32 range");
+        const float narrowed = static_cast<float>(number);
+        if (number != 0.0 && narrowed == 0.0F)
+            throw std::invalid_argument("value underflows F32");
+        typed->unsigned_value = std::bit_cast<uint32_t>(narrowed);
+    } else if (element_type == MetaElementType::F64) {
+        typed->unsigned_value = std::bit_cast<uint64_t>(number);
+    } else {
+        throw std::invalid_argument("expected F32 or F64");
+    }
+    return typed;
 }
 
 static std::shared_ptr<PyMetadataTypedKey>
@@ -423,6 +471,8 @@ metadata_typed_key_view(const PyMetadataTypedKey& key)
     if (key.kind == MetaKeyKind::ExifTag) {
         return make_exif_tag_key_view(key.ifd, key.tag);
     }
+    if (key.kind == MetaKeyKind::ExrAttribute)
+        return make_exr_attribute_key_view(key.part_index, key.name);
     return make_xmp_property_key_view(key.schema_ns, key.property_path);
 }
 
@@ -454,6 +504,11 @@ metadata_typed_value_view(const PyMetadataTypedValue& value)
         return make_value_view_i32(static_cast<int32_t>(value.signed_value));
     case MetaElementType::U64: return make_value_view_u64(value.unsigned_value);
     case MetaElementType::I64: return make_value_view_i64(value.signed_value);
+    case MetaElementType::F32:
+        return make_value_view_f32_bits(
+            static_cast<uint32_t>(value.unsigned_value));
+    case MetaElementType::F64:
+        return make_value_view_f64_bits(value.unsigned_value);
     case MetaElementType::URational:
         return make_value_view_urational(value.urational.numer,
                                          value.urational.denom);
@@ -710,6 +765,18 @@ bind_typed_metadata(nb::module_& module)
                          }
                          return nb::int_(key.tag);
                      })
+        .def_prop_ro("part_index",
+                     [](const PyMetadataTypedKey& key) -> nb::object {
+                         if (key.kind != MetaKeyKind::ExrAttribute)
+                             return nb::none();
+                         return nb::int_(key.part_index);
+                     })
+        .def_prop_ro("name",
+                     [](const PyMetadataTypedKey& key) -> nb::object {
+                         if (key.kind != MetaKeyKind::ExrAttribute)
+                             return nb::none();
+                         return nb::str(key.name.c_str(), key.name.size());
+                     })
         .def_prop_ro("schema_ns",
                      [](const PyMetadataTypedKey& key) -> nb::object {
                          if (key.kind != MetaKeyKind::XmpProperty) {
@@ -777,6 +844,11 @@ bind_typed_metadata(nb::module_& module)
     module.def("metadata_typed_exif_key", &metadata_typed_exif_key, "ifd"_a,
                "tag"_a, "max_key_bytes"_a = kPyMetadataTypedMaxKeyBytes,
                "Create an exact EXIF/TIFF IFD and tag key.");
+    module.def("metadata_typed_exr_key", &metadata_typed_exr_key,
+               "part_index"_a, "name"_a, "max_key_bytes"_a = 255U,
+               "Create a part-specific EXR attribute key.");
+    module.def("metadata_typed_float", &metadata_typed_float, "element_type"_a,
+               "value"_a, "Create a finite F32 or F64 scalar.");
     module.def("metadata_typed_xmp_key", &metadata_typed_xmp_key, "schema_ns"_a,
                "property_path"_a,
                "max_key_bytes"_a = kPyMetadataTypedMaxKeyBytes,
