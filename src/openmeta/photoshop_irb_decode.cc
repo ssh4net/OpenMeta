@@ -2,6 +2,7 @@
 
 #include "openmeta/photoshop_irb_decode.h"
 
+#include "decoder_store_limits_internal.h"
 #include "photoshop_irb_internal.h"
 
 #include <cstdio>
@@ -265,12 +266,30 @@ namespace {
     }
 
 
+    static bool can_emit_derived_field(MetaStore& store,
+                                       PhotoshopIrbDecodeResult* result) noexcept
+    {
+        if (!result) {
+            return false;
+        }
+        if (result->status == PhotoshopIrbDecodeStatus::LimitExceeded
+            || !store.check_entry_capacity()) {
+            result->status = PhotoshopIrbDecodeStatus::LimitExceeded;
+            return false;
+        }
+        return true;
+    }
+
+
     static void emit_derived_field(MetaStore& store, BlockId block,
                                    uint32_t order, uint16_t resource_id,
                                    std::string_view field,
                                    const MetaValue& value,
                                    PhotoshopIrbDecodeResult* result) noexcept
     {
+        if (!can_emit_derived_field(store, result)) {
+            return;
+        }
         Entry entry;
         entry.key   = make_photoshop_irb_field_key(store.arena(), resource_id,
                                                    field);
@@ -280,9 +299,25 @@ namespace {
         entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
         entry.origin.wire_count     = 1;
         entry.flags                 = EntryFlags::Derived;
-        (void)store.add_entry(entry);
-        if (result) {
-            result->entries_decoded += 1U;
+        if (store.add_entry(entry) == kInvalidEntryId) {
+            result->status = PhotoshopIrbDecodeStatus::LimitExceeded;
+            return;
+        }
+        result->entries_decoded += 1U;
+    }
+
+
+    static void emit_derived_text(MetaStore& store, BlockId block,
+                                  uint32_t order, uint16_t resource_id,
+                                  std::string_view field, std::string_view text,
+                                  TextEncoding encoding,
+                                  PhotoshopIrbDecodeResult* result) noexcept
+    {
+        // Gate the copy as well as the subsequent field and key insertion.
+        if (can_emit_derived_field(store, result)) {
+            emit_derived_field(store, block, order, resource_id, field,
+                               make_text(store.arena(), text, encoding),
+                               result);
         }
     }
 
@@ -321,11 +356,13 @@ namespace {
                                    uint32_t order,
                                    PhotoshopIrbDecodeResult* result)
     {
+        if (!can_emit_derived_field(store, result)) {
+            return;
+        }
         std::string hex;
         append_hex_lower(payload, &hex);
-        emit_derived_field(store, block, order, 0x0425U, "IPTCDigest",
-                           make_text(store.arena(), hex, TextEncoding::Ascii),
-                           result);
+        emit_derived_text(store, block, order, 0x0425U, "IPTCDigest", hex,
+                          TextEncoding::Ascii, result);
     }
 
 
@@ -420,7 +457,10 @@ namespace {
         const size_t emit_count  = (payload.size() < field_count)
                                        ? payload.size()
                                        : field_count;
-        for (size_t i = 0U; i < emit_count; ++i) {
+        for (size_t i = 0U;
+             i < emit_count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             emit_derived_field(store, block, order, 0x03F3U, kFlagNames[i],
                                make_u8(u8(payload[i])), result);
         }
@@ -573,7 +613,10 @@ namespace {
                            result);
         emit_derived_field(store, block, order, resource_id, "PathRecordCount",
                            make_u32(count), result);
-        for (uint32_t i = 0U; i < count; ++i) {
+        for (uint32_t i = 0U;
+             i < count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             uint16_t selector            = 0;
             const uint64_t record_offset = static_cast<uint64_t>(i)
                                            * kPathRecordBytes;
@@ -617,7 +660,10 @@ namespace {
         }
         emit_derived_field(store, block, order, resource_id, count_field,
                            make_u32(count), result);
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0;
+             i < count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             uint16_t value = 0;
             if (!read_u16be(payload, static_cast<uint64_t>(i) * 2U, &value)) {
                 return;
@@ -757,9 +803,8 @@ namespace {
         const std::string_view text(reinterpret_cast<const char*>(
                                         trimmed.data()),
                                     trimmed.size());
-        emit_derived_field(store, block, order, resource_id, field,
-                           make_text(store.arena(), text, TextEncoding::Ascii),
-                           result);
+        emit_derived_text(store, block, order, resource_id, field, text,
+                          TextEncoding::Ascii, result);
     }
 
 
@@ -775,9 +820,8 @@ namespace {
         if (!read_var_ustr32_utf8(payload, &offset, &text)) {
             return;
         }
-        emit_derived_field(store, block, order, resource_id, field,
-                           make_text(store.arena(), text, TextEncoding::Utf8),
-                           result);
+        emit_derived_text(store, block, order, resource_id, field, text,
+                          TextEncoding::Utf8, result);
     }
 
 
@@ -794,8 +838,8 @@ namespace {
                                        &encoding)) {
             return;
         }
-        emit_derived_field(store, block, order, resource_id, field,
-                           make_text(store.arena(), text, encoding), result);
+        emit_derived_text(store, block, order, resource_id, field, text,
+                          encoding, result);
     }
 
     static void decode_pascal_text_list_resource(
@@ -838,9 +882,8 @@ namespace {
                                            &encoding)) {
                 return;
             }
-            emit_derived_field(store, block, order, resource_id, item_field,
-                               make_text(store.arena(), text, encoding),
-                               result);
+            emit_derived_text(store, block, order, resource_id, item_field,
+                              text, encoding, result);
             offset += photoshop_irb_internal::pad2(
                 static_cast<uint64_t>(u8(remaining[0])) + 1U);
         }
@@ -878,10 +921,8 @@ namespace {
             if (text.empty()) {
                 continue;
             }
-            emit_derived_field(store, block, order, resource_id, item_field,
-                               make_text(store.arena(), text,
-                                         TextEncoding::Utf8),
-                               result);
+            emit_derived_text(store, block, order, resource_id, item_field,
+                              text, TextEncoding::Utf8, result);
         }
     }
 
@@ -901,7 +942,10 @@ namespace {
         }
         emit_derived_field(store, block, order, resource_id, count_field,
                            make_u32(count), result);
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0;
+             i < count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             uint32_t value = 0;
             if (!read_u32be(payload, static_cast<uint64_t>(i) * 4U, &value)) {
                 return;
@@ -1003,7 +1047,10 @@ namespace {
         }
         emit_derived_field(store, block, order, 0x03EFU, "DisplayInfoCount",
                            make_u32(count), result);
-        for (uint32_t i = 0U; i < count; ++i) {
+        for (uint32_t i = 0U;
+             i < count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             const uint64_t offset = static_cast<uint64_t>(i) * 14U;
             uint16_t color_space  = 0;
             uint16_t color_0      = 0;
@@ -1067,7 +1114,10 @@ namespace {
                            make_u32(vertical_cycle), result);
         emit_derived_field(store, block, order, 0x0408U, "GuideCount",
                            make_u32(declared_count), result);
-        for (uint32_t i = 0U; i < emit_count; ++i) {
+        for (uint32_t i = 0U;
+             i < emit_count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             const uint64_t offset = 16U + static_cast<uint64_t>(i) * 5U;
             uint32_t location     = 0;
             if (!read_u32be(payload, offset, &location)) {
@@ -1126,7 +1176,10 @@ namespace {
         emit_derived_field(store, block, order, resource_id,
                            "ColorSamplerCount", make_u32(declared_count),
                            result);
-        for (uint32_t i = 0U; i < emit_count; ++i) {
+        for (uint32_t i = 0U;
+             i < emit_count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             uint64_t offset = 8U + static_cast<uint64_t>(i) * record_size;
             if (has_record_version) {
                 uint32_t record_version = 0;
@@ -1195,7 +1248,10 @@ namespace {
         }
         emit_derived_field(store, block, order, 0x0435U, "ChannelOptionsCount",
                            make_u32(count), result);
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = 0;
+             i < count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             const uint64_t offset = static_cast<uint64_t>(i) * 13U;
             uint16_t color_space  = 0;
             uint16_t color_data_0 = 0;
@@ -1605,18 +1661,14 @@ namespace {
         }
         MetaStore& store = *state->store;
         if (!key.empty()) {
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorItemKey",
-                               make_text(store.arena(), key,
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorItemKey", key,
+                              TextEncoding::Ascii, state->result);
         }
         if (!path.empty()) {
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorItemPath",
-                               make_text(store.arena(), path,
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorItemPath", path,
+                              TextEncoding::Ascii, state->result);
         }
         emit_derived_field(store, state->block, state->order,
                            state->resource_id, "DescriptorItemDepth",
@@ -1631,19 +1683,15 @@ namespace {
                            make_u32(item_type), state->result);
         char item_type_text[4] = {};
         if (descriptor_fourcc_ascii(item_type, item_type_text)) {
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorItemTypeCode",
-                               make_text(store.arena(),
-                                         std::string_view(item_type_text, 4U),
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorItemTypeCode",
+                              std::string_view(item_type_text, 4U),
+                              TextEncoding::Ascii, state->result);
         }
-        emit_derived_field(store, state->block, state->order,
-                           state->resource_id, "DescriptorItemTypeName",
-                           make_text(store.arena(),
-                                     descriptor_type_name(item_type),
-                                     TextEncoding::Ascii),
-                           state->result);
+        emit_derived_text(store, state->block, state->order, state->resource_id,
+                          "DescriptorItemTypeName",
+                          descriptor_type_name(item_type), TextEncoding::Ascii,
+                          state->result);
     }
 
 
@@ -1805,10 +1853,9 @@ namespace {
         MetaStore& store = *state->store;
         std::string path;
         descriptor_make_reference_path(parent_path, reference_index, &path);
-        emit_derived_field(store, state->block, state->order,
-                           state->resource_id, "DescriptorReferencePath",
-                           make_text(store.arena(), path, TextEncoding::Ascii),
-                           state->result);
+        emit_derived_text(store, state->block, state->order, state->resource_id,
+                          "DescriptorReferencePath", path, TextEncoding::Ascii,
+                          state->result);
         emit_derived_field(store, state->block, state->order,
                            state->resource_id, "DescriptorReferenceDepth",
                            make_u32(depth), state->result);
@@ -1820,58 +1867,44 @@ namespace {
                            make_u32(item.type), state->result);
         char type_text[4] = {};
         if (descriptor_fourcc_ascii(item.type, type_text)) {
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id,
-                               "DescriptorReferenceTypeCode",
-                               make_text(store.arena(),
-                                         std::string_view(type_text, 4U),
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorReferenceTypeCode",
+                              std::string_view(type_text, 4U),
+                              TextEncoding::Ascii, state->result);
         }
-        emit_derived_field(store, state->block, state->order,
-                           state->resource_id, "DescriptorReferenceTypeName",
-                           make_text(store.arena(),
-                                     descriptor_reference_type_name(item.type),
-                                     TextEncoding::Ascii),
-                           state->result);
+        emit_derived_text(store, state->block, state->order, state->resource_id,
+                          "DescriptorReferenceTypeName",
+                          descriptor_reference_type_name(item.type),
+                          TextEncoding::Ascii, state->result);
         if (!item.class_name.empty()) {
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id,
-                               "DescriptorReferenceClassName",
-                               make_text(store.arena(), item.class_name,
-                                         TextEncoding::Utf8),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id,
+                              "DescriptorReferenceClassName", item.class_name,
+                              TextEncoding::Utf8, state->result);
         }
         if (!item.class_id.empty()) {
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorReferenceClassID",
-                               make_text(store.arena(), item.class_id,
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorReferenceClassID",
+                              item.class_id, TextEncoding::Ascii,
+                              state->result);
         }
 
         switch (item.type) {
         case descriptor_fourcc('p', 'r', 'o', 'p'):
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id,
-                               "DescriptorReferencePropertyID",
-                               make_text(store.arena(), item.property_id,
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id,
+                              "DescriptorReferencePropertyID", item.property_id,
+                              TextEncoding::Ascii, state->result);
             break;
         case descriptor_fourcc('E', 'n', 'm', 'r'):
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id,
-                               "DescriptorReferenceEnumType",
-                               make_text(store.arena(), item.enum_type,
-                                         TextEncoding::Ascii),
-                               state->result);
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id,
-                               "DescriptorReferenceEnumValue",
-                               make_text(store.arena(), item.enum_value,
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorReferenceEnumType",
+                              item.enum_type, TextEncoding::Ascii,
+                              state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id,
+                              "DescriptorReferenceEnumValue", item.enum_value,
+                              TextEncoding::Ascii, state->result);
             break;
         case descriptor_fourcc('r', 'e', 'l', 'e'):
             emit_derived_field(store, state->block, state->order,
@@ -1891,11 +1924,9 @@ namespace {
                                make_i32(item.index), state->result);
             break;
         case descriptor_fourcc('n', 'a', 'm', 'e'):
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorReferenceName",
-                               make_text(store.arena(), item.name,
-                                         TextEncoding::Utf8),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorReferenceName",
+                              item.name, TextEncoding::Utf8, state->result);
             break;
         default: break;
         }
@@ -1910,13 +1941,19 @@ namespace {
         if (!io_offset || !state) {
             return false;
         }
+        if (state->result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return false;
+        }
         if (reference_count > kMaxDescriptorReferenceItems
             || state->reference_item_count
                    > kMaxDescriptorReferenceValues - reference_count) {
             state->parse_truncated = true;
             return false;
         }
-        for (uint32_t i = 0U; i < reference_count; ++i) {
+        for (uint32_t i = 0U; i < reference_count
+                              && state->result->status
+                                     != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             DescriptorReferenceItem item;
             if (!read_descriptor_reference_item(payload, io_offset, &item)) {
                 state->parse_truncated = true;
@@ -1938,6 +1975,9 @@ namespace {
                                             uint32_t depth) noexcept
     {
         if (!io_offset || !state) {
+            return false;
+        }
+        if (state->result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
             return false;
         }
         std::string item_key;
@@ -1967,6 +2007,9 @@ namespace {
         if (!io_offset || !state) {
             return false;
         }
+        if (state->result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return false;
+        }
         if (item_count == 0U) {
             return true;
         }
@@ -1980,7 +2023,10 @@ namespace {
         if (item_count > kMaxDescriptorItems) {
             state->parse_truncated = true;
         }
-        for (uint32_t i = 0U; i < item_limit; ++i) {
+        for (uint32_t i = 0U; i < item_limit
+                              && state->result->status
+                                     != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             if (!parse_descriptor_keyed_item(payload, io_offset, state,
                                              parent_path, depth + 1U)) {
                 state->parse_truncated = true;
@@ -2001,6 +2047,9 @@ namespace {
         if (!io_offset || !state) {
             return false;
         }
+        if (state->result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return false;
+        }
         if (item_count == 0U) {
             return true;
         }
@@ -2014,7 +2063,10 @@ namespace {
         if (item_count > kMaxDescriptorItems) {
             state->parse_truncated = true;
         }
-        for (uint32_t i = 0U; i < item_limit; ++i) {
+        for (uint32_t i = 0U; i < item_limit
+                              && state->result->status
+                                     != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             uint32_t item_type = 0U;
             if (!read_u32be(payload, *io_offset, &item_type)) {
                 state->parse_truncated = true;
@@ -2042,6 +2094,11 @@ namespace {
         bool have_list_index, uint32_t list_index) noexcept
     {
         if (!io_offset || !state || !state->store) {
+            return false;
+        }
+        if (!state->result
+            || state->result->status
+                   == PhotoshopIrbDecodeStatus::LimitExceeded) {
             return false;
         }
         if (state->parsed_values >= kMaxDescriptorValues) {
@@ -2191,12 +2248,10 @@ namespace {
         case descriptor_fourcc('U', 'n', 't', 'F'): {
             char unit_text[4] = {};
             if (descriptor_fourcc_ascii(unit_code, unit_text)) {
-                emit_derived_field(store, state->block, state->order,
-                                   state->resource_id, "DescriptorItemUnit",
-                                   make_text(store.arena(),
-                                             std::string_view(unit_text, 4U),
-                                             TextEncoding::Ascii),
-                                   state->result);
+                emit_derived_text(store, state->block, state->order,
+                                  state->resource_id, "DescriptorItemUnit",
+                                  std::string_view(unit_text, 4U),
+                                  TextEncoding::Ascii, state->result);
             }
             emit_derived_field(store, state->block, state->order,
                                state->resource_id, "DescriptorItemUnitFloat",
@@ -2204,23 +2259,17 @@ namespace {
             break;
         }
         case descriptor_fourcc('T', 'E', 'X', 'T'):
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorItemText",
-                               make_text(store.arena(), text_value,
-                                         TextEncoding::Utf8),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorItemText",
+                              text_value, TextEncoding::Utf8, state->result);
             break;
         case descriptor_fourcc('e', 'n', 'u', 'm'):
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorItemEnumType",
-                               make_text(store.arena(), enum_type,
-                                         TextEncoding::Ascii),
-                               state->result);
-            emit_derived_field(store, state->block, state->order,
-                               state->resource_id, "DescriptorItemEnumValue",
-                               make_text(store.arena(), enum_value,
-                                         TextEncoding::Ascii),
-                               state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorItemEnumType",
+                              enum_type, TextEncoding::Ascii, state->result);
+            emit_derived_text(store, state->block, state->order,
+                              state->resource_id, "DescriptorItemEnumValue",
+                              enum_value, TextEncoding::Ascii, state->result);
             break;
         case descriptor_fourcc('c', 'o', 'm', 'p'):
             emit_derived_field(store, state->block, state->order,
@@ -2230,19 +2279,15 @@ namespace {
         case descriptor_fourcc('t', 'y', 'p', 'e'):
         case descriptor_fourcc('G', 'l', 'b', 'C'):
             if (!class_name.empty()) {
-                emit_derived_field(store, state->block, state->order,
-                                   state->resource_id,
-                                   "DescriptorItemClassName",
-                                   make_text(store.arena(), class_name,
-                                             TextEncoding::Utf8),
-                                   state->result);
+                emit_derived_text(store, state->block, state->order,
+                                  state->resource_id, "DescriptorItemClassName",
+                                  class_name, TextEncoding::Utf8,
+                                  state->result);
             }
             if (!class_id.empty()) {
-                emit_derived_field(store, state->block, state->order,
-                                   state->resource_id, "DescriptorItemClassID",
-                                   make_text(store.arena(), class_id,
-                                             TextEncoding::Ascii),
-                                   state->result);
+                emit_derived_text(store, state->block, state->order,
+                                  state->resource_id, "DescriptorItemClassID",
+                                  class_id, TextEncoding::Ascii, state->result);
             }
             break;
         case descriptor_fourcc('a', 'l', 'i', 's'):
@@ -2259,20 +2304,18 @@ namespace {
         case descriptor_fourcc('O', 'b', 'j', 'c'):
         case descriptor_fourcc('G', 'l', 'b', 'O'):
             if (!object_class_name.empty()) {
-                emit_derived_field(store, state->block, state->order,
-                                   state->resource_id,
-                                   "DescriptorItemObjectClassName",
-                                   make_text(store.arena(), object_class_name,
-                                             TextEncoding::Utf8),
-                                   state->result);
+                emit_derived_text(store, state->block, state->order,
+                                  state->resource_id,
+                                  "DescriptorItemObjectClassName",
+                                  object_class_name, TextEncoding::Utf8,
+                                  state->result);
             }
             if (!object_class_id.empty()) {
-                emit_derived_field(store, state->block, state->order,
-                                   state->resource_id,
-                                   "DescriptorItemObjectClassID",
-                                   make_text(store.arena(), object_class_id,
-                                             TextEncoding::Ascii),
-                                   state->result);
+                emit_derived_text(store, state->block, state->order,
+                                  state->resource_id,
+                                  "DescriptorItemObjectClassID",
+                                  object_class_id, TextEncoding::Ascii,
+                                  state->result);
             }
             emit_derived_field(store, state->block, state->order,
                                state->resource_id,
@@ -2290,6 +2333,10 @@ namespace {
                                make_u32(raw_data_bytes), state->result);
             break;
         default: break;
+        }
+
+        if (state->result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return false;
         }
 
         state->parsed_values += 1U;
@@ -2333,6 +2380,9 @@ namespace {
                            result);
         emit_derived_field(store, block, order, resource_id, "DescriptorBytes",
                            make_u32(clamped_bytes), result);
+        if (result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return;
+        }
 
         uint64_t offset = 4U;
         std::string class_name;
@@ -2352,18 +2402,14 @@ namespace {
         offset += 4U;
 
         if (!class_name.empty()) {
-            emit_derived_field(store, block, order, resource_id,
-                               "DescriptorClassName",
-                               make_text(store.arena(), class_name,
-                                         TextEncoding::Utf8),
-                               result);
+            emit_derived_text(store, block, order, resource_id,
+                              "DescriptorClassName", class_name,
+                              TextEncoding::Utf8, result);
         }
         if (!class_id.empty()) {
-            emit_derived_field(store, block, order, resource_id,
-                               "DescriptorClassID",
-                               make_text(store.arena(), class_id,
-                                         TextEncoding::Ascii),
-                               result);
+            emit_derived_text(store, block, order, resource_id,
+                              "DescriptorClassID", class_id,
+                              TextEncoding::Ascii, result);
         }
         emit_derived_field(store, block, order, resource_id,
                            "DescriptorItemCount", make_u32(item_count), result);
@@ -2379,7 +2425,10 @@ namespace {
         parse_state.resource_id     = resource_id;
         parse_state.result          = result;
         parse_state.parse_truncated = item_count > kMaxDescriptorItems;
-        for (uint32_t item_index = 0U; item_index < item_limit; ++item_index) {
+        for (uint32_t item_index = 0U;
+             item_index < item_limit
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++item_index) {
             if (!parse_descriptor_keyed_item(payload, &offset, &parse_state,
                                              std::string_view(), 0U)) {
                 parse_state.parse_truncated = true;
@@ -2388,6 +2437,9 @@ namespace {
             parsed_items += 1U;
         }
 
+        if (result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return;
+        }
         if (item_count != 0U) {
             emit_derived_field(store, block, order, resource_id,
                                "DescriptorParsedItemCount",
@@ -2512,14 +2564,10 @@ namespace {
         }
         emit_derived_field(store, block, order, 0x0421U, "HasRealMergedData",
                            make_u8(u8(payload[4])), result);
-        emit_derived_field(store, block, order, 0x0421U, "WriterName",
-                           make_text(store.arena(), writer_name,
-                                     TextEncoding::Utf8),
-                           result);
-        emit_derived_field(store, block, order, 0x0421U, "ReaderName",
-                           make_text(store.arena(), reader_name,
-                                     TextEncoding::Utf8),
-                           result);
+        emit_derived_text(store, block, order, 0x0421U, "WriterName",
+                          writer_name, TextEncoding::Utf8, result);
+        emit_derived_text(store, block, order, 0x0421U, "ReaderName",
+                          reader_name, TextEncoding::Utf8, result);
     }
 
 
@@ -2541,7 +2589,10 @@ namespace {
         emit_derived_field(store, block, order, 0x042DU,
                            "LayerSelectionIDCount", make_u32(emit_count),
                            result);
-        for (uint32_t i = 0; i < emit_count; ++i) {
+        for (uint32_t i = 0;
+             i < emit_count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             uint32_t item_id = 0;
             if (!read_u32be(payload, 2U + static_cast<uint64_t>(i) * 4U,
                             &item_id)) {
@@ -2563,7 +2614,10 @@ namespace {
         }
         uint64_t offset        = 4U;
         uint32_t emitted_count = 0;
-        for (uint32_t i = 0; i < declared_count; ++i) {
+        for (uint32_t i = 0;
+             i < declared_count
+             && result->status != PhotoshopIrbDecodeStatus::LimitExceeded;
+             ++i) {
             if (offset + 8U > payload.size()) {
                 break;
             }
@@ -2572,9 +2626,8 @@ namespace {
             if (!read_var_ustr32_utf8(payload, &offset, &url)) {
                 break;
             }
-            emit_derived_field(store, block, order, 0x041EU, "URL",
-                               make_text(store.arena(), url, TextEncoding::Utf8),
-                               result);
+            emit_derived_text(store, block, order, 0x041EU, "URL", url,
+                              TextEncoding::Utf8, result);
             emitted_count += 1U;
         }
         emit_derived_field(store, block, order, 0x041EU, "URLListCount",
@@ -2599,10 +2652,8 @@ namespace {
         if (!read_u32be(payload, offset, &num_slices)) {
             return;
         }
-        emit_derived_field(store, block, order, 0x041AU, "SlicesGroupName",
-                           make_text(store.arena(), group_name,
-                                     TextEncoding::Utf8),
-                           result);
+        emit_derived_text(store, block, order, 0x041AU, "SlicesGroupName",
+                          group_name, TextEncoding::Utf8, result);
         emit_derived_field(store, block, order, 0x041AU, "NumSlices",
                            make_u32(num_slices), result);
     }
@@ -2613,6 +2664,10 @@ namespace {
         const PhotoshopIrbDecodeOptions& options, MetaStore& store,
         BlockId block, uint32_t order, PhotoshopIrbDecodeResult* result)
     {
+        if (!result
+            || result->status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return;
+        }
         if (resource_id == 0x0401U
             || (resource_id >= 0x07D0U && resource_id <= 0x0BB6U)) {
             decode_path_resource(payload, resource_id, store, block, order,
@@ -2931,6 +2986,7 @@ namespace {
         }
     }
 
+
 }  // namespace
 
 std::string_view
@@ -3044,7 +3100,17 @@ decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
         return result;
     }
 
+    if (!decoder_store_limits_internal::constrain_store(
+            store, options.limits.max_total_entries,
+            options.limits.max_arena_bytes)) {
+        result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+        return result;
+    }
     const BlockId block              = store.add_block(BlockInfo {});
+    if (block == kInvalidBlockId || store.resource_limit_exceeded()) {
+        result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+        return result;
+    }
     const size_t trailing_zero_start = find_trailing_zero_padding_start(
         irb_bytes);
 
@@ -3118,6 +3184,10 @@ decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
             = irb_bytes.subspan(static_cast<size_t>(data_off),
                                 static_cast<size_t>(data_len));
 
+        if (!store.check_entry_capacity()) {
+            result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+            return result;
+        }
         Entry entry;
         entry.key                   = make_photoshop_irb_key(resource_id);
         entry.value                 = make_bytes(store.arena(), payload);
@@ -3126,36 +3196,100 @@ decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
         entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
         entry.origin.wire_count     = static_cast<uint32_t>(data_len);
 
-        (void)store.add_entry(entry);
+        if (store.add_entry(entry) == kInvalidEntryId) {
+            result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+            return result;
+        }
         result.resources_decoded += 1;
         result.entries_decoded += 1;
 
         decode_known_resource_fields(payload, resource_id, options, store,
                                      block, order, &result);
+        if (result.status == PhotoshopIrbDecodeStatus::LimitExceeded) {
+            return result;
+        }
 
         if (options.decode_iptc_iim && resource_id == 0x0404U) {
+            IptcIimDecodeOptions nested_options = options.iptc;
+            nested_options.limits.max_total_entries
+                = decoder_store_limits_internal::min_max_total_entries(
+                    nested_options.limits.max_total_entries,
+                    options.limits.max_total_entries);
+            nested_options.limits.max_arena_bytes
+                = decoder_store_limits_internal::min_max_arena_bytes(
+                    nested_options.limits.max_arena_bytes,
+                    options.limits.max_arena_bytes);
             const IptcIimDecodeResult iptc
                 = decode_iptc_iim(payload, store, EntryFlags::Derived,
-                                  options.iptc);
-            if (iptc.status == IptcIimDecodeStatus::Ok) {
-                result.iptc_entries_decoded += iptc.entries_decoded;
+                                  nested_options);
+            result.iptc_entries_decoded += iptc.entries_decoded;
+            if (iptc.status == IptcIimDecodeStatus::LimitExceeded) {
+                result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+                return result;
             }
         }
         if (options.decode_xmp_packet && resource_id == 0x0424U) {
+            constexpr uint64_t kDefaultXmpWorkLimit = 256ULL * 1024ULL
+                                                      * 1024ULL;
+            const uint64_t xmp_work_limit
+                = options.xmp.limits.max_total_decode_work_bytes == 0U
+                      ? kDefaultXmpWorkLimit
+                      : options.xmp.limits.max_total_decode_work_bytes;
+            if (result.xmp_decode_work_bytes >= xmp_work_limit) {
+                result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+                return result;
+            }
+            XmpDecodeOptions nested_options   = options.xmp;
+            const uint64_t remaining_xmp_work = xmp_work_limit
+                                                - result.xmp_decode_work_bytes;
+            nested_options.limits.max_total_decode_work_bytes
+                = remaining_xmp_work;
+            const uint32_t nested_entry_limit
+                = decoder_store_limits_internal::effective_max_total_entries(
+                    options.limits.max_total_entries);
+            if (nested_options.limits.max_properties == 0U
+                || nested_options.limits.max_properties > nested_entry_limit) {
+                nested_options.limits.max_properties = nested_entry_limit;
+            }
+            const uint64_t nested_arena_limit
+                = decoder_store_limits_internal::effective_max_arena_bytes(
+                    options.limits.max_arena_bytes);
+            if (nested_options.limits.max_arena_bytes == 0U
+                || nested_options.limits.max_arena_bytes > nested_arena_limit) {
+                nested_options.limits.max_arena_bytes = nested_arena_limit;
+            }
             const XmpDecodeResult xmp = decode_xmp_packet(payload, store,
                                                           EntryFlags::Derived,
-                                                          options.xmp);
-            if (xmp.status == XmpDecodeStatus::Ok
-                || xmp.status == XmpDecodeStatus::OutputTruncated) {
-                result.xmp_entries_decoded += xmp.entries_decoded;
+                                                          nested_options);
+            result.xmp_entries_decoded += xmp.entries_decoded;
+            if (xmp.decode_work_bytes
+                > UINT64_MAX - result.xmp_decode_work_bytes) {
+                result.xmp_decode_work_bytes = UINT64_MAX;
+                result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+                return result;
+            }
+            result.xmp_decode_work_bytes += xmp.decode_work_bytes;
+            if (xmp.status == XmpDecodeStatus::LimitExceeded) {
+                result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+                return result;
             }
         }
         if (options.decode_icc_profile && resource_id == 0x040FU) {
+            IccDecodeOptions nested_options = options.icc;
+            nested_options.limits.max_total_entries
+                = decoder_store_limits_internal::min_max_total_entries(
+                    nested_options.limits.max_total_entries,
+                    options.limits.max_total_entries);
+            nested_options.limits.max_arena_bytes
+                = decoder_store_limits_internal::min_max_arena_bytes(
+                    nested_options.limits.max_arena_bytes,
+                    options.limits.max_arena_bytes);
             const IccDecodeResult icc = decode_icc_profile(payload, store,
-                                                           options.icc);
-            if (icc.status == IccDecodeStatus::Ok
-                || icc.status == IccDecodeStatus::Malformed) {
-                result.icc_entries_decoded += icc.entries_decoded;
+                                                           nested_options);
+            result.icc_entries_decoded += icc.entries_decoded;
+            if (icc.status == IccDecodeStatus::LimitExceeded) {
+                result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+                return result;
             }
         }
 

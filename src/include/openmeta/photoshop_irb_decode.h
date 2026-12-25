@@ -44,6 +44,11 @@ struct PhotoshopIrbDecodeLimits final {
     uint32_t max_resources    = 1U << 16;
     uint64_t max_total_bytes  = 64ULL * 1024ULL * 1024ULL;
     uint32_t max_resource_len = 32U * 1024U * 1024U;
+    /// Cumulative entries stored by this decode and nested decoders.
+    /// Zero selects the safe default entry ceiling.
+    uint32_t max_total_entries = 200000U;
+    /// Cumulative destination arena bytes. Zero selects the safe default.
+    uint64_t max_arena_bytes = 64ULL * 1024ULL * 1024ULL;
 };
 
 /// Decoder options for \ref decode_photoshop_irb.
@@ -65,6 +70,8 @@ struct PhotoshopIrbDecodeResult final {
     uint32_t iptc_entries_decoded   = 0;
     uint32_t xmp_entries_decoded    = 0;
     uint32_t icc_entries_decoded    = 0;
+    /// Aggregate decode work reported by nested XMP packets.
+    uint64_t xmp_decode_work_bytes = 0U;
 };
 
 /**

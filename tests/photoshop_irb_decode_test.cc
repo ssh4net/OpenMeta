@@ -496,6 +496,66 @@ TEST(PhotoshopIrbDecodeTest, DecodesResourcesAndOptionalIptc)
     EXPECT_EQ(irb_field_entries, 1U);
 }
 
+
+TEST(PhotoshopIrbDecodeTest, StopsBeforeCopyingDerivedTextAtEntryLimit)
+{
+    constexpr std::array<std::byte, 16> digest {};
+    std::vector<std::byte> irb;
+    append_irb_resource(0x0425U, digest, &irb);
+
+    PhotoshopIrbDecodeOptions options;
+    options.limits.max_total_entries = 0U;
+    options.limits.max_arena_bytes   = 0U;
+    MetaStore normal;
+    const auto complete = decode_photoshop_irb(irb, normal, options);
+    ASSERT_EQ(complete.status, PhotoshopIrbDecodeStatus::Ok);
+    ASSERT_EQ(complete.entries_decoded, 2U);
+    ASSERT_GT(normal.arena().bytes().size(), digest.size());
+
+    MetaStore limited;
+    limited.constrain_resources(1U, digest.size());
+    const auto partial = decode_photoshop_irb(irb, limited, options);
+    EXPECT_EQ(partial.status, PhotoshopIrbDecodeStatus::LimitExceeded);
+    EXPECT_EQ(partial.resources_decoded, 1U);
+    EXPECT_EQ(partial.entries_decoded, 1U);
+    EXPECT_EQ(limited.entries().size(), 1U);
+    EXPECT_EQ(limited.arena().bytes().size(), digest.size());
+    EXPECT_FALSE(limited.arena().limit_exceeded());
+}
+
+
+TEST(PhotoshopIrbDecodeTest, NestedIptcHonorsOuterStoreEntryLimit)
+{
+    const std::array<std::byte, 12> iptc = {
+        std::byte { 0x1C }, std::byte { 0x02 }, std::byte { 0x19 },
+        std::byte { 0x00 }, std::byte { 0x01 }, std::byte { 'a' },
+        std::byte { 0x1C }, std::byte { 0x02 }, std::byte { 0x1A },
+        std::byte { 0x00 }, std::byte { 0x01 }, std::byte { 'b' },
+    };
+    std::vector<std::byte> irb;
+    append_irb_resource(0x0404U, iptc, &irb);
+
+    MetaStore control_store;
+    const PhotoshopIrbDecodeResult control
+        = decode_photoshop_irb(irb, control_store);
+    ASSERT_EQ(control.status, PhotoshopIrbDecodeStatus::Ok);
+    EXPECT_EQ(control.resources_decoded, 1U);
+    EXPECT_EQ(control.entries_decoded, 2U);
+    EXPECT_EQ(control.iptc_entries_decoded, 2U);
+    ASSERT_EQ(control_store.entries().size(), 4U);
+
+    PhotoshopIrbDecodeOptions options;
+    options.limits.max_total_entries = 3U;
+    MetaStore limited_store;
+    const PhotoshopIrbDecodeResult limited
+        = decode_photoshop_irb(irb, limited_store, options);
+    EXPECT_EQ(limited.status, PhotoshopIrbDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.resources_decoded, 1U);
+    EXPECT_EQ(limited.entries_decoded, 2U);
+    EXPECT_EQ(limited.iptc_entries_decoded, 1U);
+    EXPECT_EQ(limited_store.entries().size(), 3U);
+}
+
 TEST(PhotoshopIrbDecodeTest, DecodesEmbeddedXmpAndIccResources)
 {
     const std::string xmp
@@ -555,6 +615,77 @@ TEST(PhotoshopIrbDecodeTest, DecodesEmbeddedXmpAndIccResources)
     EXPECT_EQ(r.xmp_entries_decoded, 0U);
 #endif
 }
+
+
+TEST(PhotoshopIrbDecodeTest, NestedIccHonorsOuterStoreEntryLimit)
+{
+    const std::vector<std::byte> icc = make_minimal_icc_profile();
+    std::vector<std::byte> irb;
+    append_irb_resource(0x040FU, icc, &irb);
+
+    MetaStore control_store;
+    const PhotoshopIrbDecodeResult control
+        = decode_photoshop_irb(irb, control_store);
+    ASSERT_EQ(control.status, PhotoshopIrbDecodeStatus::Ok);
+    ASSERT_GT(control.icc_entries_decoded, 1U);
+
+    PhotoshopIrbDecodeOptions options;
+    options.limits.max_total_entries = 3U;
+    MetaStore limited_store;
+    const PhotoshopIrbDecodeResult limited
+        = decode_photoshop_irb(irb, limited_store, options);
+    EXPECT_EQ(limited.status, PhotoshopIrbDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.resources_decoded, 1U);
+    EXPECT_EQ(limited.icc_entries_decoded, 1U);
+    EXPECT_EQ(limited_store.entries().size(), 3U);
+}
+
+
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+TEST(PhotoshopIrbDecodeTest, NestedXmpWorkLimitIsCumulative)
+{
+    std::string xmp
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+          "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:xmp='http://ns.adobe.com/xap/1.0/' "
+          "xmp:CreatorTool='OpenMeta'/>"
+          "</rdf:RDF>"
+          "</x:xmpmeta>";
+    // Pad the packet so a single packet's measured work also covers the
+    // parser's independent live allocation requirement.
+    xmp.resize(128U * 1024U, ' ');
+    const std::span<const std::byte> xmp_bytes(
+        reinterpret_cast<const std::byte*>(xmp.data()), xmp.size());
+
+    std::vector<std::byte> one_resource;
+    append_irb_resource(0x0424U, xmp_bytes, &one_resource);
+    MetaStore control_store;
+    const PhotoshopIrbDecodeResult control
+        = decode_photoshop_irb(one_resource, control_store);
+    ASSERT_EQ(control.status, PhotoshopIrbDecodeStatus::Ok);
+    ASSERT_GT(control.xmp_decode_work_bytes, 0U);
+
+    std::vector<std::byte> two_resources;
+    append_irb_resource(0x0424U, xmp_bytes, &two_resources);
+    append_irb_resource(0x0424U, xmp_bytes, &two_resources);
+    PhotoshopIrbDecodeOptions options;
+    options.xmp.limits.max_total_decode_work_bytes
+        = control.xmp_decode_work_bytes;
+    MetaStore exact_store;
+    const auto exact = decode_photoshop_irb(one_resource, exact_store, options);
+    ASSERT_EQ(exact.status, PhotoshopIrbDecodeStatus::Ok);
+    ASSERT_EQ(exact.xmp_entries_decoded, 1U);
+    ASSERT_EQ(exact.xmp_decode_work_bytes, control.xmp_decode_work_bytes);
+
+    MetaStore limited_store;
+    const PhotoshopIrbDecodeResult limited
+        = decode_photoshop_irb(two_resources, limited_store, options);
+    EXPECT_EQ(limited.status, PhotoshopIrbDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.resources_decoded, 2U);
+    EXPECT_EQ(limited.xmp_decode_work_bytes, control.xmp_decode_work_bytes);
+    EXPECT_EQ(limited.xmp_entries_decoded, control.xmp_entries_decoded);
+}
+#endif
 
 TEST(PhotoshopIrbDecodeTest, DecodesEmbeddedExifResourceByteCounts)
 {
