@@ -38317,8 +38317,25 @@ TEST(MetadataTransferApi, PlanJpegEditAutoSelectsInPlaceWhenPossible)
         std::span<const std::byte>(input.data(), input.size()), bundle);
     EXPECT_EQ(plan.status, openmeta::TransferStatus::Ok);
     EXPECT_EQ(plan.selected_mode, openmeta::JpegEditMode::InPlace);
+    EXPECT_EQ(plan.replaced_exif_carriers, 1U);
+    EXPECT_EQ(plan.replaced_xmp_carriers, 0U);
+    EXPECT_NE(plan.message.find("whole EXIF carrier"), std::string::npos);
     EXPECT_TRUE(plan.in_place_possible);
     EXPECT_EQ(plan.output_size, input.size());
+
+    // An in-place update consumes one occurrence. A metadata rewrite
+    // replaces every matching APP1 segment, including duplicates.
+    auto duplicate = input;
+    duplicate.insert(duplicate.begin() + 2, input.begin() + 2, input.end() - 2);
+    auto repeated = openmeta::plan_prepared_bundle_jpeg_edit(duplicate, bundle);
+    ASSERT_EQ(repeated.selected_mode, openmeta::JpegEditMode::InPlace);
+    EXPECT_EQ(repeated.replaced_exif_carriers, 1U);
+    openmeta::PlanJpegEditOptions rewrite;
+    rewrite.mode = openmeta::JpegEditMode::MetadataRewrite;
+    repeated     = openmeta::plan_prepared_bundle_jpeg_edit(duplicate, bundle,
+                                                            rewrite);
+    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok);
+    EXPECT_EQ(repeated.replaced_exif_carriers, 2U);
 
     std::vector<std::byte> out;
     const openmeta::EmitTransferResult applied
@@ -55965,6 +55982,30 @@ TEST(MetadataTransferApi, ExecutePreparedTransferWebpEditRewritesMetadataChunks)
         openmeta::prepare_metadata_for_target(source, request, &bundle).status,
         openmeta::TransferStatus::Ok);
 
+    const auto simple
+        = make_test_webp_with_frame(openmeta::fourcc('V', 'P', '8', ' '), 12U,
+                                    8U, false, 12U, 8U);
+    openmeta::ExecutePreparedTransferOptions check;
+    check.edit_requested = true;
+    for (bool apply : { false, true }) {
+        check.edit_apply   = apply;
+        const auto refused = openmeta::execute_prepared_transfer(&bundle,
+                                                                 simple, check);
+        EXPECT_EQ(refused.edit_plan_status,
+                  openmeta::TransferStatus::Unsupported);
+        EXPECT_NE(refused.edit_plan_message.find("vp8x"), std::string::npos);
+        if (apply) {
+            EXPECT_NE(refused.edit_apply.message.find("planning failed"),
+                      std::string::npos);
+            EXPECT_NE(refused.edit_apply.message.find(refused.edit_plan_message),
+                      std::string::npos);
+        } else {
+            EXPECT_EQ(refused.edit_apply.message,
+                      "webp edit apply not requested");
+        }
+        EXPECT_TRUE(refused.edited_output.empty());
+    }
+
     std::vector<std::byte> webp = {
         std::byte { 'R' },  std::byte { 'I' },  std::byte { 'F' },
         std::byte { 'F' },  std::byte { 0x00 }, std::byte { 0x00 },
@@ -57011,6 +57052,10 @@ TEST(MetadataTransferApi, ExecutePreparedTransferPngEditRewritesMetadataChunks)
 
     ASSERT_EQ(applied.edit_plan_status, openmeta::TransferStatus::Ok);
     ASSERT_EQ(applied.edit_apply.status, openmeta::TransferStatus::Ok);
+    EXPECT_EQ(applied.replaced_exif_carriers, 1U);
+    EXPECT_EQ(applied.replaced_xmp_carriers, 1U);
+    EXPECT_NE(applied.edit_plan_message.find("whole EXIF carrier"), std::string::npos);
+    EXPECT_NE(applied.edit_plan_message.find("whole XMP carrier"), std::string::npos);
     ASSERT_FALSE(applied.edited_output.empty());
     openmeta::PreparedTransferPackageBatch batch;
     const openmeta::EmitTransferResult batch_result

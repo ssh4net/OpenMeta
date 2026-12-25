@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/container_scan.h"
+#include "container_edit_scan_internal.h"
 #include "image_quick_info_internal.h"
 #include "jp2_metadata_internal.h"
 #include "photoshop_irb_internal.h"
@@ -702,9 +703,9 @@ namespace {
 
 }  // namespace
 
-ScanResult
-scan_jpeg(std::span<const std::byte> bytes,
-          std::span<ContainerBlockRef> out) noexcept
+static ScanResult
+scan_jpeg_impl(std::span<const std::byte> bytes,
+               std::span<ContainerBlockRef> out, bool editing) noexcept
 {
     BlockSink sink;
     sink.out = out.data();
@@ -719,8 +720,19 @@ scan_jpeg(std::span<const std::byte> bytes,
         return sink.result;
     }
 
+    bool saw_eoi    = false;
+    bool in_scan    = false;
     uint64_t offset = 2;
     while (offset + 2 <= bytes.size()) {
+        if (in_scan) {
+            // Find the next marker, skipping byte stuffing and restart codes.
+            const auto* next = static_cast<const std::byte*>(
+                std::memchr(bytes.data() + offset, 0xFF, bytes.size() - offset));
+            if (!next) {
+                break;
+            }
+            offset = static_cast<uint64_t>(next - bytes.data());
+        }
         if (u8(bytes[offset]) != 0xFF) {
             sink.result.status = ScanStatus::Malformed;
             return sink.result;
@@ -744,9 +756,14 @@ scan_jpeg(std::span<const std::byte> bytes,
             0xFF00U | static_cast<uint16_t>(marker_lo));
 
         if (marker == 0xFFD9) {
+            saw_eoi = offset == bytes.size();
             break;
         }
-        if (marker == 0xFFDA) {
+        if (in_scan
+            && (marker == 0xFF00U || (marker >= 0xFFD0U && marker <= 0xFFD7U))) {
+            continue;
+        }
+        if (marker == 0xFFDA && !editing) {
             // Start of Scan: metadata lives before the compressed scan stream.
             break;
         }
@@ -773,6 +790,23 @@ scan_jpeg(std::span<const std::byte> bytes,
             return sink.result;
         }
 
+        in_scan = marker == 0xFFDA;
+        if (editing && marker == 0xFFE1
+            && match_segment_payload(bytes, seg_payload_off, seg_payload_size,
+                                     "Exif", 4)
+            && (seg_payload_size < 14
+                || !match_segment_payload(bytes, seg_payload_off,
+                                          seg_payload_size, "Exif\0\0", 6))) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
+        if (editing && marker == 0xFFE1
+            && match_segment_payload(bytes, seg_payload_off, seg_payload_size,
+                                     "http://ns.adobe.com/xmp/extension/\0", 35)
+            && seg_payload_size < 35 + 32 + 8) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
         if (marker == 0xFFE1) {
             if (seg_payload_size >= 10
                 && match_segment_payload(bytes, seg_payload_off,
@@ -789,6 +823,9 @@ scan_jpeg(std::span<const std::byte> bytes,
                 skip_exif_preamble(&block, bytes);
                 if (block.data_offset != seg_payload_off) {
                     sink_emit(&sink, block);
+                } else if (editing) {
+                    sink.result.status = ScanStatus::Malformed;
+                    return sink.result;
                 }
             } else if (match_segment_payload(
                            bytes, seg_payload_off, seg_payload_size,
@@ -1015,6 +1052,11 @@ scan_jpeg(std::span<const std::byte> bytes,
         offset = seg_payload_off + seg_payload_size;
     }
 
+    if (editing && !saw_eoi) {
+        sink.result.status = ScanStatus::Malformed;
+        return sink.result;
+    }
+
     // Normalize APP11 JUMBF stream parts:
     // - decide whether sequence starts at 0 or 1 (best-effort)
     // - assign part_count and 0-based part_index
@@ -1197,6 +1239,13 @@ scan_jpeg(std::span<const std::byte> bytes,
     return sink.result;
 }
 
+
+ScanResult
+scan_jpeg(std::span<const std::byte> bytes,
+          std::span<ContainerBlockRef> out) noexcept
+{
+    return scan_jpeg_impl(bytes, out, false);
+}
 
 namespace {
 
@@ -2353,7 +2402,8 @@ namespace {
 
     template<class Bytes>
     static ScanResult scan_png_reader(const Bytes& bytes,
-                                      std::span<ContainerBlockRef> out) noexcept
+                                      std::span<ContainerBlockRef> out,
+                                      bool editing = false) noexcept
     {
         BlockSink sink;
         sink.out = out.data();
@@ -2368,6 +2418,8 @@ namespace {
             return sink.result;
         }
 
+        bool saw_end    = false;
+        bool saw_image  = false;
         uint64_t offset = kPngSignatureSize;
         while (checked_range(offset, 12U, bytes.size())) {
             const uint64_t chunk_off = offset;
@@ -2388,6 +2440,18 @@ namespace {
                 return sink.result;
             }
 
+            if (editing) {
+                const bool header = type == fourcc('I', 'H', 'D', 'R');
+                if (header != (offset == kPngSignatureSize)
+                    || (header && len != 13U) || len > 0x7FFFFFFFU) {
+                    sink.result.status = ScanStatus::Malformed;
+                    return sink.result;
+                }
+                saw_image |= type == fourcc('I', 'D', 'A', 'T');
+                if (type == fourcc('I', 'E', 'N', 'D')) {
+                    saw_end = len == 0U && offset + chunk_size == bytes.size();
+                }
+            }
             if (type == fourcc('e', 'X', 'I', 'f')) {
                 ContainerBlockRef block;
                 block.format       = ContainerFormat::Png;
@@ -2438,23 +2502,30 @@ namespace {
                     p += 1;
                 }
                 const uint64_t keyword_end = p;
+                const bool is_xmp          = keyword_end - data_off == 17U
+                                    && match(bytes, data_off,
+                                             "XML:com.adobe.xmp", 17U);
+                if (editing && is_xmp
+                    && (keyword_end + 3 > end
+                        || u8(bytes[keyword_end + 2]) != 0U
+                        || u8(bytes[keyword_end + 1]) > 1U)) {
+                    sink.result.status = ScanStatus::Malformed;
+                    return sink.result;
+                }
                 if (keyword_end + 3 <= end) {
                     const uint64_t comp_flag_off = keyword_end + 1;
                     const uint8_t comp_flag      = u8(bytes[comp_flag_off]);
                     (void)u8(bytes[comp_flag_off + 1]);  // comp method
-
-                    const uint32_t kXmpKeywordLen = 17;
-                    bool is_xmp                   = false;
-                    if (keyword_end - data_off == kXmpKeywordLen) {
-                        is_xmp = match(bytes, data_off, "XML:com.adobe.xmp",
-                                       kXmpKeywordLen);
-                    }
 
                     uint64_t lang = comp_flag_off + 2;
                     while (lang < end && u8(bytes[lang]) != 0) {
                         lang += 1;
                     }
                     if (lang >= end) {
+                        if (editing && is_xmp) {
+                            sink.result.status = ScanStatus::Malformed;
+                            return sink.result;
+                        }
                         goto next_chunk;
                     }
                     uint64_t trans = lang + 1;
@@ -2462,6 +2533,10 @@ namespace {
                         trans += 1;
                     }
                     if (trans >= end) {
+                        if (editing && is_xmp) {
+                            sink.result.status = ScanStatus::Malformed;
+                            return sink.result;
+                        }
                         goto next_chunk;
                     }
                     const uint64_t text_off = trans + 1;
@@ -2531,6 +2606,10 @@ namespace {
             }
         }
 
+        if (editing && (!saw_end || !saw_image)) {
+            sink.result.status = ScanStatus::Malformed;
+            return sink.result;
+        }
         normalize_split_jumbf_blocks(&sink, bytes, ContainerFormat::Png,
                                      fourcc('c', 'a', 'B', 'X'));
 
@@ -2683,6 +2762,21 @@ namespace {
     }
 
 }  // namespace
+
+
+ScanResult
+detail::scan_editable_metadata(ContainerFormat format,
+                               std::span<const std::byte> input,
+                               std::span<ContainerBlockRef> blocks) noexcept
+{
+    if (format == ContainerFormat::Jpeg) {
+        return scan_jpeg_impl(input, blocks, true);
+    }
+    if (format == ContainerFormat::Png) {
+        return scan_png_reader(input, blocks, true);
+    }
+    return { ScanStatus::Unsupported };
+}
 
 
 ScanResult

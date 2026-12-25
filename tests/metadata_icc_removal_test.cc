@@ -1080,6 +1080,7 @@ TEST(MetadataIccRemoval, TiffRemovalChangesOnlyPrimaryCarrierAndNoCarrierIsNoop)
     ASSERT_EQ(apply_prepared_bundle_tiff_edit(alias, remove, remove_plan, &alias)
                   .status,
               TransferStatus::Ok);
+    EXPECT_EQ(alias, without_icc);
     EXPECT_FALSE(has_classic_little_endian_ifd0_tag(alias, 34675U));
     EXPECT_TRUE(has_classic_little_endian_ifd0_tag(with_icc, 34675U));
 

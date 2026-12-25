@@ -407,6 +407,8 @@ set(OPENMETA_SOURCES
   src/openmeta/sony_sr2_decode.cc
   src/openmeta/geotiff_decode.cc
   src/openmeta/geotiff_key_names.cc
+  src/openmeta/gps_edit.cc
+  src/openmeta/gps_xmp.cc
   src/openmeta/host_adoption.cc
   src/openmeta/icc_decode.cc
   src/openmeta/icc_interpret.cc
@@ -1074,6 +1076,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_concepts_test.cc
     tests/metadata_authoring_serialize_test.cc
     tests/metadata_standard_validation_test.cc
+    tests/gps_edit_test.cc
     tests/metadata_creation_test.cc
     tests/metadata_editing_test.cc
     tests/metadata_editing_transfer_test.cc

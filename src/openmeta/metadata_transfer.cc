@@ -5,6 +5,7 @@
 #include "bmp_edit_internal.h"
 #include "crt_file_compat.h"
 #include "exr_capture_transfer_internal.h"
+#include "gps_edit_internal.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
@@ -183,12 +184,18 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
                                        uint32_t* out_removed_boxes,
                                        bool allow_unchanged = false) noexcept;
 
+struct PngEditCounts final {
+    uint32_t removed       = 0U;
+    uint32_t replaced_exif = 0U;
+    uint32_t replaced_xmp  = 0U;
+};
+
 static EmitTransferResult
 build_prepared_bundle_png_package(std::span<const std::byte> input_png,
                                   const PreparedTransferBundle& bundle,
                                   bool strip_existing_xmp,
                                   PreparedTransferPackagePlan* out_plan,
-                                  uint32_t* out_removed_chunks) noexcept;
+                                  PngEditCounts* counts) noexcept;
 
 static EmitTransferResult
 build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
@@ -1688,6 +1695,22 @@ namespace {
         return false;
     }
 
+    static void describe_carrier_replacement(uint32_t exif, uint32_t xmp,
+                                             std::string* message)
+    {
+        if (exif != 0U) {
+            *message
+                += "replacing whole EXIF carrier. Unspecified fields may be lost";
+        }
+        if (xmp != 0U) {
+            if (!message->empty()) {
+                *message += ". ";
+            }
+            *message
+                += "replacing whole XMP carrier. Unspecified properties may be lost";
+        }
+    }
+
     static JpegEditPlan describe_jpeg_edit(
         uint64_t input_size, const PreparedTransferBundle& bundle,
         const std::vector<PlannedJpegSegment>& desired,
@@ -1778,6 +1801,16 @@ namespace {
 
         plan.selected_mode = selected;
         if (selected == JpegEditMode::InPlace) {
+            for (const auto& segment : desired) {
+                if (segment.route == "jpeg:app1-exif") {
+                    ++plan.replaced_exif_carriers;
+                } else if (segment.route == "jpeg:app1-xmp") {
+                    ++plan.replaced_xmp_carriers;
+                }
+            }
+            describe_carrier_replacement(plan.replaced_exif_carriers,
+                                         plan.replaced_xmp_carriers,
+                                         &plan.message);
             plan.replaced_segments = in_place_count;
             plan.appended_segments = 0U;
             plan.output_size       = plan.input_size;
@@ -1785,6 +1818,7 @@ namespace {
             return plan;
         }
 
+        const bool replace_xmp = route_in_desired("jpeg:app1-xmp", desired);
         uint32_t residual_segments      = 0U;
         uint64_t residual_bytes         = 0U;
         uint32_t replaced_segments      = 0;
@@ -1797,7 +1831,11 @@ namespace {
                 continue;
             }
             replaced_segments += 1U;
-            if (e.route == "jpeg:app11-jumbf") {
+            if (e.route == "jpeg:app1-exif") {
+                ++plan.replaced_exif_carriers;
+            } else if (e.route == "jpeg:app1-xmp" && replace_xmp) {
+                ++plan.replaced_xmp_carriers;
+            } else if (e.route == "jpeg:app11-jumbf") {
                 removed_jumbf_segments += 1U;
             } else if (e.route == "jpeg:app11-c2pa") {
                 removed_c2pa_segments += 1U;
@@ -1834,6 +1872,8 @@ namespace {
             plan.message = "jpeg output size exceeds addressable limit";
             return plan;
         }
+        describe_carrier_replacement(plan.replaced_exif_carriers,
+                                     plan.replaced_xmp_carriers, &plan.message);
         plan.output_size = plan.input_size - replaced_bytes + added_bytes;
         plan.status      = TransferStatus::Ok;
         return plan;
@@ -1856,6 +1896,8 @@ namespace {
                && current.leading_scan_end == plan.leading_scan_end
                && current.emitted_segments == plan.emitted_segments
                && current.replaced_segments == plan.replaced_segments
+               && current.replaced_exif_carriers == plan.replaced_exif_carriers
+               && current.replaced_xmp_carriers == plan.replaced_xmp_carriers
                && current.appended_segments == plan.appended_segments
                && current.removed_existing_segments
                       == plan.removed_existing_segments
@@ -11676,7 +11718,9 @@ namespace {
     static bool parse_target_tiff_ifd(
         std::span<const std::byte> input, uint64_t ifd_off_u64,
         TiffEndian endian, const TiffLayout& layout, ParsedTiffIfd* out,
-        std::string* err, bool preserve_external_values = false) noexcept
+        std::string* err, bool preserve_external_values = false,
+        uint64_t max_entries    = UINT64_MAX,
+        uint64_t payload_budget = UINT64_MAX) noexcept
     {
         if (!out) {
             return false;
@@ -11705,7 +11749,8 @@ namespace {
             count_u64 = read_u64_tiff(input, static_cast<size_t>(ifd_off_u64),
                                       endian);
         }
-        if (count_u64 > static_cast<uint64_t>(SIZE_MAX)) {
+        if (count_u64 > static_cast<uint64_t>(SIZE_MAX)
+            || count_u64 > max_entries) {
             if (err) {
                 *err = "too many target TIFF IFD entries";
             }
@@ -11767,6 +11812,13 @@ namespace {
                 return false;
             }
 
+            if (payload_n > payload_budget) {
+                if (err) {
+                    *err = "tiff output exceeds IFD payload budget";
+                }
+                return false;
+            }
+            payload_budget -= payload_n;
             ParsedTiffIfdEntry e;
             e.tag   = tag;
             e.type  = type;
@@ -15724,12 +15776,12 @@ namespace {
         std::span<const std::byte> exif_app1_payload,
         const std::vector<uint16_t>& exif_removals, bool merge_existing_exif,
         const std::vector<uint16_t>& gps_removals, bool merge_existing_gps,
-        std::vector<std::byte>* out, std::string* err) noexcept
+        std::vector<std::byte>* out, std::string* err,
+        bool scrub_old_xmp = true, uint64_t max_size = UINT64_MAX) noexcept
     {
         if (!out) {
             return false;
         }
-        out->clear();
 
         TiffRewriteTail rewrite;
         if (!build_tiff_rewrite_tail(input, target, updates, exif_app1_payload,
@@ -15739,21 +15791,36 @@ namespace {
             return false;
         }
 
-        out->assign(input.begin(), input.end());
-        if (has_update_for_tag(updates, 700U)) {
+        if (input.size() > max_size
+            || rewrite.tail_bytes.size() > max_size - input.size()
+            || input.size() > out->max_size()
+            || rewrite.tail_bytes.size() > out->max_size() - input.size()) {
+            if (err) {
+                *err = "tiff output exceeds edit size limit";
+            }
+            return false;
+        }
+        // The input may be a view of the output vector. Finish all reads
+        // before replacing its storage, including the XMP range traversal.
+        std::vector<std::byte> staged;
+        staged.reserve(input.size() + rewrite.tail_bytes.size());
+        staged.insert(staged.end(), input.begin(), input.end());
+        if (scrub_old_xmp && has_update_for_tag(updates, 700U)) {
             std::vector<TiffPayloadRange> ranges;
             if (collect_reachable_tiff_xmp_payload_ranges(input, &ranges)) {
-                scrub_tiff_payload_ranges(out, ranges);
+                scrub_tiff_payload_ranges(&staged, ranges);
             }
         }
         if (!rewrite.layout.bigtiff) {
-            write_u32_tiff(out, 4U, static_cast<uint32_t>(rewrite.new_ifd0_off),
+            write_u32_tiff(&staged, 4U,
+                           static_cast<uint32_t>(rewrite.new_ifd0_off),
                            rewrite.endian);
         } else {
-            write_u64_tiff(out, 8U, rewrite.new_ifd0_off, rewrite.endian);
+            write_u64_tiff(&staged, 8U, rewrite.new_ifd0_off, rewrite.endian);
         }
-        out->insert(out->end(), rewrite.tail_bytes.begin(),
-                    rewrite.tail_bytes.end());
+        staged.insert(staged.end(), rewrite.tail_bytes.begin(),
+                      rewrite.tail_bytes.end());
+        out->swap(staged);
         return true;
     }
 
@@ -15804,6 +15871,368 @@ namespace {
 
 
 }  // namespace
+
+namespace gps_edit_internal {
+
+    static bool tiff_failure(GpsPositionEditResult* result,
+                             std::string_view message)
+    {
+        GpsEditStatus status = GpsEditStatus::Malformed;
+        if (tiff_edit_status_from_error(message)
+            == TransferStatus::Unsupported) {
+            status = GpsEditStatus::Unsupported;
+        } else if (tiff_edit_status_from_error(message)
+                       == TransferStatus::LimitExceeded
+                   || starts_with(message, "too many target TIFF")) {
+            status = GpsEditStatus::LimitExceeded;
+        }
+        return fail(result, status, message);
+    }
+
+    static constexpr uint64_t kMaxEditEntries = 4096U;
+    static constexpr uint64_t kMaxEditPayload = 16U * 1024U * 1024U;
+
+    // Only IFD0 and its primary GPS directory are selected. All external
+    // payloads, previews and private directories retain their original offsets.
+    struct Target final {
+        TiffEndian endian = TiffEndian::Little;
+        ParsedTiffIfd gps;
+        std::span<const std::byte> version;
+        bool fixed_offset = false;
+        uint16_t xmp_type = 0U;
+        std::vector<std::byte> xmp;
+    };
+
+    static bool inspect_target(std::span<const std::byte> tiff,
+                               ContainerFormat format, Target* target,
+                               GpsPositionEditResult* result)
+    {
+        TiffLayout layout;
+        uint64_t root_offset = 0U;
+        std::string error;
+        if (!parse_tiff_layout(tiff, &target->endian, &layout, &root_offset,
+                               &error)) {
+            return tiff_failure(result, error);
+        }
+        if (layout.bigtiff && format != ContainerFormat::Tiff) {
+            return fail(result, GpsEditStatus::Unsupported,
+                        "embedded EXIF requires classic TIFF");
+        }
+        ParsedTiffIfd root;
+        if (root_offset < layout.header_size
+            || !parse_target_tiff_ifd(tiff, root_offset, target->endian, layout,
+                                      &root, &error, true, kMaxEditEntries,
+                                      kMaxEditPayload)) {
+            return tiff_failure(result,
+                                error.empty() ? "invalid TIFF root" : error);
+        }
+        uint64_t gps_offset  = 0U;
+        uint64_t exif_offset = 0U;
+        target->fixed_offset = root.next_ifd_off != 0U;
+        for (ParsedTiffIfdEntry& entry : root.entries) {
+            if (entry.tag == 0x8825U) {
+                if (gps_offset != 0U
+                    || !payload_to_tiff_offset(entry, target->endian, layout,
+                                               &gps_offset)
+                    || gps_offset < layout.header_size
+                    || gps_offset == root_offset
+                    || gps_offset == root.next_ifd_off) {
+                    return fail(result, GpsEditStatus::Malformed,
+                                "invalid or duplicate primary GPS directory");
+                }
+            } else if (entry.tag == 0x8769U) {
+                if (exif_offset != 0U
+                    || !payload_to_tiff_offset(entry, target->endian, layout,
+                                               &exif_offset)
+                    || exif_offset < layout.header_size
+                    || exif_offset == root_offset
+                    || exif_offset == root.next_ifd_off) {
+                    return fail(result, GpsEditStatus::Malformed,
+                                "invalid or duplicate primary EXIF directory");
+                }
+            } else if (entry.tag == 0x927CU || entry.tag == 0x014AU) {
+                target->fixed_offset = true;
+            } else if (entry.tag == 700U) {
+                if (target->xmp_type || (entry.type != 1U && entry.type != 7U)
+                    || entry.payload.empty()) {
+                    return fail(result, GpsEditStatus::Malformed,
+                                "invalid or duplicate TIFF XMP");
+                }
+                target->xmp_type = entry.type;
+                target->xmp      = std::move(entry.payload);
+            } else if (entry.tag == 0xC612U || entry.tag == 0x828EU
+                       || entry.tag == 0xCD41U
+                       || (entry.tag == 262U && entry.type == 3U
+                           && entry.count == 1U
+                           && (read_u16_tiff(entry.payload, 0U, target->endian)
+                                   == 32803U
+                               || read_u16_tiff(entry.payload, 0U,
+                                                target->endian)
+                                      == 34892U))) {
+                return fail(
+                    result, GpsEditStatus::Unsupported,
+                    "GPS edits do not support RAW or JUMBF-bearing TIFF targets");
+            }
+        }
+        if (exif_offset != 0U) {
+            ParsedTiffIfd exif;
+            if (exif_offset == gps_offset) {
+                return fail(result, GpsEditStatus::Malformed,
+                            "aliased EXIF and GPS directory");
+            }
+            if (!parse_target_tiff_ifd(tiff, exif_offset, target->endian,
+                                       layout, &exif, &error, true,
+                                       kMaxEditEntries, kMaxEditPayload)) {
+                return tiff_failure(result, error);
+            }
+            if (has_ifd_entry_tag(exif, 700U)
+                || has_ifd_entry_tag(exif, 0xCD41U)) {
+                return fail(result, GpsEditStatus::Unsupported,
+                            "nested XMP or JUMBF in EXIF directory");
+            }
+            target->fixed_offset |= exif.next_ifd_off != 0U
+                                    || has_ifd_entry_tag(exif, 0x927CU);
+        }
+        if (!gps_offset) {
+            return true;
+        }
+        if (!parse_target_tiff_ifd(tiff, gps_offset, target->endian, layout,
+                                   &target->gps, &error, true, kMaxEditEntries,
+                                   kMaxEditPayload)) {
+            return tiff_failure(result, error);
+        }
+        if (target->gps.next_ifd_off != 0U) {
+            return fail(result, GpsEditStatus::Unsupported,
+                        "chained GPS directories");
+        }
+        std::array<bool, 7> seen {};
+        for (const ParsedTiffIfdEntry& entry : target->gps.entries) {
+            if (entry.tag >= seen.size()) {
+                if (entry.tag == 700U || entry.tag == 0xCD41U) {
+                    return fail(result, GpsEditStatus::Unsupported,
+                                "nested XMP or JUMBF in GPS directory");
+                }
+                target->fixed_offset |= entry.tag > 31U;
+                continue;
+            }
+            if (seen[entry.tag]) {
+                return fail(result, GpsEditStatus::Malformed,
+                            "duplicate GPS tag");
+            }
+            seen[entry.tag] = true;
+            if (entry.tag == 0U) {
+                if (!gps_version_entry_is_valid(entry)) {
+                    return fail(result, GpsEditStatus::Malformed,
+                                "invalid GPSVersionID");
+                }
+                // A position-only update and a removal must also reject an
+                // unknown version. Neither necessarily translates altitude.
+                if (entry.payload[0] != std::byte { 2 }
+                    || entry.payload[1] > std::byte { 4 }
+                    || entry.payload[2] != std::byte { 0 }
+                    || entry.payload[3] != std::byte { 0 }) {
+                    return fail(result, GpsEditStatus::Unsupported,
+                                "unsupported GPSVersionID");
+                }
+                target->version = entry.payload;
+            }
+        }
+        return true;
+    }
+
+    static void count_changes(const Target& target,
+                              const ParsedTiffIfd& incoming,
+                              const std::vector<uint16_t>& removals,
+                              GpsPositionEditResult* result)
+    {
+        for (const auto& update : incoming.entries) {
+            ParsedTiffIfdEntry previous;
+            if (!find_ifd_entry(target.gps, update.tag, &previous)) {
+                ++result->native_added;
+            } else if (previous.type == update.type
+                       && previous.count == update.count
+                       && previous.payload == update.payload) {
+                ++result->native_unchanged;
+            } else {
+                ++result->native_updated;
+            }
+        }
+        for (uint16_t tag : removals) {
+            if (has_ifd_entry_tag(target.gps, tag)) {
+                ++result->native_removed;
+            } else {
+                ++result->native_unchanged;
+            }
+        }
+        if (result->native_removed && !target.version.empty()
+            && incoming.entries.empty()
+            && result->native_removed + 1U == target.gps.entries.size()) {
+            ++result->native_removed;  // the last group also removes its version
+        }
+    }
+
+    bool rewrite_tiff(std::span<const std::byte> tiff, ContainerFormat format,
+                      std::span<const std::byte> outer_xmp,
+                      const GpsPositionEdit& edit, CarrierChanges* replacement,
+                      GpsPositionEditResult* result)
+    {
+        Target target;
+        if (!tiff.empty() && !inspect_target(tiff, format, &target, result)) {
+            return false;
+        }
+        if (!target.xmp.empty() && !outer_xmp.empty()
+            && edit.xmp_policy != GpsXmpPolicy::PreserveExisting) {
+            return fail(result, GpsEditStatus::Unsupported,
+                        "multiple primary XMP carriers");
+        }
+        Values values;
+        if (!prepare_values(edit, target.version, &values, result)
+            || !update_xmp(target.xmp.empty()
+                               ? outer_xmp
+                               : std::span<const std::byte>(target.xmp),
+                           edit, values, &replacement->xmp, result)) {
+            return false;
+        }
+
+        replacement->fixed_exif_offset = target.fixed_offset;
+        std::vector<std::byte> donor;
+        ParsedTransferExif parsed;
+        std::string error;
+        if (!values.tiff.empty()) {
+            append_exif_app1_payload_from_tiff(values.tiff, &donor);
+            if (!parse_exif_app1_for_tiff_transfer(donor, &parsed, &error)
+                || !convert_transfer_exif_endian(&parsed, target.endian)
+                || !parsed.gps_ifd.present || !parsed.ifd0_updates.empty()
+                || parsed.exif_ifd.present) {
+                return fail(result, GpsEditStatus::InternalError,
+                            "invalid GPS-only EXIF donor");
+            }
+        }
+        count_changes(target, parsed.gps_ifd, values.removals, result);
+        if (tiff.empty()) {
+            replacement->tiff = std::move(values.tiff);
+            return true;
+        }
+        std::vector<TiffTagUpdate> updates;
+        if (target.xmp_type && !replacement->xmp.empty()) {
+            auto& update = updates.emplace_back();
+            update.tag   = 700U;
+            update.type  = target.xmp_type;
+            update.count = static_cast<uint32_t>(replacement->xmp.size());
+            update.payload.swap(replacement->xmp);
+        }
+        const bool native_change = result->native_added
+                                   || result->native_updated
+                                   || result->native_removed;
+        if (!native_change && updates.empty()) {
+            return true;
+        }
+        if (!native_change) {
+            donor.clear();
+            values.removals.clear();
+        }
+        uint64_t limit = edit.max_output_bytes ? edit.max_output_bytes
+                                               : UINT64_MAX;
+        if (format == ContainerFormat::Jpeg) {
+            limit = std::min<uint64_t>(limit, kMaxJpegExifTiffBytes);
+        } else if (format == ContainerFormat::Png) {
+            limit = std::min(limit, kMaxEditPayload);
+        }
+        // Leave unreachable bytes intact. Old ranges can alias other fields.
+        if (!rewrite_tiff_ifd0_tags(tiff, TransferTargetFormat::Tiff, updates,
+                                    donor, {}, false, values.removals,
+                                    native_change, &replacement->tiff, &error,
+                                    false, limit)) {
+            return tiff_failure(result, error);
+        }
+        return true;
+    }
+
+    bool valid_png_crc(std::span<const std::byte> chunk) noexcept
+    {
+        if (chunk.size() < 12U) {
+            return false;
+        }
+        uint32_t expected = 0U;
+        const uint32_t actual
+            = png_crc32_update(0xFFFFFFFFU,
+                               chunk.subspan(4U, chunk.size() - 8U))
+              ^ 0xFFFFFFFFU;
+        return read_u32be(chunk, chunk.size() - 4U, &expected)
+               && expected == actual;
+    }
+
+    bool serialize_carrier(ContainerFormat format, ContainerBlockKind kind,
+                           std::span<const std::byte> prefix,
+                           std::span<const std::byte> payload,
+                           std::vector<std::byte>* frame)
+    {
+        std::vector<std::byte> bytes;
+        const bool exif = kind == ContainerBlockKind::Exif;
+        if (format == ContainerFormat::Jpeg && exif) {
+            append_exif_app1_payload_from_tiff(payload, &bytes);
+            payload = bytes;
+        } else if (!prefix.empty()) {
+            bytes.reserve(prefix.size() + payload.size());
+            bytes.insert(bytes.end(), prefix.begin(), prefix.end());
+            bytes.insert(bytes.end(), payload.begin(), payload.end());
+            payload = bytes;
+        }
+        if (format == ContainerFormat::Jpeg) {
+            return append_jpeg_segment(frame, 0xE1U, payload);
+        }
+        constexpr std::array<char, 4> exif_type { 'e', 'X', 'I', 'f' };
+        constexpr std::array<char, 4> xmp_type { 'i', 'T', 'X', 't' };
+        return serialize_png_chunk(exif ? exif_type : xmp_type, payload, frame,
+                                   nullptr);
+    }
+
+}  // namespace gps_edit_internal
+
+GpsPositionEditResult
+edit_gps_position_file(const char* input_path, const char* output_path,
+                       const GpsPositionEdit& edit, bool overwrite_output)
+{
+    GpsPositionEditResult result;
+    if (!input_path || !*input_path || !output_path || !*output_path) {
+        result.status  = GpsEditStatus::InvalidArgument;
+        result.message = "GPS input and output paths are required";
+        return result;
+    }
+    MappedFile file;
+    const MappedFileStatus opened = file.open(input_path, edit.max_file_bytes);
+    if (opened != MappedFileStatus::Ok) {
+        result.status  = opened == MappedFileStatus::TooLarge
+                             ? GpsEditStatus::LimitExceeded
+                             : GpsEditStatus::OpenFailed;
+        result.message = "could not map GPS edit input within the file limit";
+        return result;
+    }
+    std::vector<std::byte> staged;
+    result = edit_gps_position(file.bytes(), edit, &staged);
+    file.close();
+    if (!result.ok()
+        || (!result.changed && overwrite_output
+            && std::strcmp(input_path, output_path) == 0)) {
+        return result;
+    }
+    switch (atomic_write_file_bytes(output_path, staged, overwrite_output)) {
+    case AtomicWriteStatus::Ok: return result;
+    case AtomicWriteStatus::Exists:
+        result.status = GpsEditStatus::OutputExists;
+        break;
+    case AtomicWriteStatus::UnsafeTarget:
+        result.status = GpsEditStatus::UnsafeTarget;
+        break;
+    case AtomicWriteStatus::IoError:
+        result.status = GpsEditStatus::WriteFailed;
+        break;
+    }
+    result.changed     = false;
+    result.output_size = 0U;
+    result.message     = "could not publish GPS edit output";
+    return result;
+}
 
 ExifTiffSerializeResult
 serialize_exif_tiff(const MetaStore& store, std::span<std::byte> output,
@@ -43368,6 +43797,17 @@ namespace {
         }
     }
 
+    static void record_package_plan(const EmitTransferResult& plan,
+                                    const PreparedTransferPackagePlan& package,
+                                    ExecutePreparedTransferResult* out)
+    {
+        out->edit_plan_status  = plan.status;
+        out->edit_plan_message = plan.message;
+        out->edit_output_size  = plan.status == TransferStatus::Ok
+                                     ? package.output_size
+                                     : 0U;
+    }
+
     static ExecutePreparedTransferResult execute_prepared_transfer_impl(
         PreparedTransferBundle* bundle,
         const PreparedTransferExecutionPlan* compiled_plan,
@@ -44013,6 +44453,9 @@ namespace {
                                                                    jpeg_edit);
             out.edit_plan_status  = out.jpeg_edit_plan.status;
             out.edit_plan_message = out.jpeg_edit_plan.message;
+            out.replaced_exif_carriers
+                = out.jpeg_edit_plan.replaced_exif_carriers;
+            out.replaced_xmp_carriers = out.jpeg_edit_plan.replaced_xmp_carriers;
             out.edit_output_size  = out.jpeg_edit_plan.output_size;
             if (out.jpeg_edit_plan.status == TransferStatus::Ok
                 && options.edit_apply) {
@@ -44070,11 +44513,7 @@ namespace {
                 = build_prepared_bundle_jxl_package(edit_input, *bundle,
                                                     options.strip_existing_xmp,
                                                     &package, &removed_boxes);
-            out.edit_plan_status  = plan_result.status;
-            out.edit_plan_message = plan_result.message;
-            out.edit_output_size  = plan_result.status == TransferStatus::Ok
-                                        ? package.output_size
-                                        : 0U;
+            record_package_plan(plan_result, package, &out);
 
             if (plan_result.status == TransferStatus::Ok
                 && out.edit_plan_message.empty()) {
@@ -44132,11 +44571,7 @@ namespace {
                 = build_prepared_bundle_webp_package(edit_input, *bundle,
                                                      options.strip_existing_xmp,
                                                      &package, &removed_chunks);
-            out.edit_plan_status  = plan_result.status;
-            out.edit_plan_message = plan_result.message;
-            out.edit_output_size  = plan_result.status == TransferStatus::Ok
-                                        ? package.output_size
-                                        : 0U;
+            record_package_plan(plan_result, package, &out);
 
             if (plan_result.status == TransferStatus::Ok
                 && out.edit_plan_message.empty()) {
@@ -44185,7 +44620,7 @@ namespace {
             }
         } else if (bundle->target_format == TransferTargetFormat::Png) {
             PreparedTransferPackagePlan package;
-            uint32_t removed_chunks = 0U;
+            PngEditCounts counts;
             out.edit_apply.status   = TransferStatus::Unsupported;
             out.edit_apply.code     = EmitTransferCode::InvalidArgument;
             out.edit_apply.message  = "png edit apply not requested";
@@ -44193,17 +44628,15 @@ namespace {
             const EmitTransferResult plan_result
                 = build_prepared_bundle_png_package(edit_input, *bundle,
                                                     options.strip_existing_xmp,
-                                                    &package, &removed_chunks);
-            out.edit_plan_status  = plan_result.status;
-            out.edit_plan_message = plan_result.message;
-            out.edit_output_size  = plan_result.status == TransferStatus::Ok
-                                        ? package.output_size
-                                        : 0U;
+                                                    &package, &counts);
+            record_package_plan(plan_result, package, &out);
+            out.replaced_exif_carriers = counts.replaced_exif;
+            out.replaced_xmp_carriers  = counts.replaced_xmp;
 
             if (plan_result.status == TransferStatus::Ok
                 && out.edit_plan_message.empty()) {
                 out.edit_plan_message
-                    = removed_chunks == 0U
+                    = counts.removed == 0U
                           ? "png metadata rewrite planned after ihdr"
                           : "png metadata rewrite planned after removing prior matching metadata chunks";
             }
@@ -44256,11 +44689,7 @@ namespace {
                 = build_prepared_bundle_jp2_package(edit_input, *bundle,
                                                     options.strip_existing_xmp,
                                                     &package, &removed_boxes);
-            out.edit_plan_status  = plan_result.status;
-            out.edit_plan_message = plan_result.message;
-            out.edit_output_size  = plan_result.status == TransferStatus::Ok
-                                        ? package.output_size
-                                        : 0U;
+            record_package_plan(plan_result, package, &out);
 
             if (plan_result.status == TransferStatus::Ok
                 && out.edit_plan_message.empty()) {
@@ -44319,12 +44748,7 @@ namespace {
                                                      options.strip_existing_xmp,
                                                      &package,
                                                      &removed_meta_boxes);
-            out.edit_plan_status  = plan_result.status;
-            out.edit_plan_message = plan_result.message;
-            out.edit_output_size  = plan_result.status == TransferStatus::Ok
-                                        ? package.output_size
-                                        : 0U;
-
+            record_package_plan(plan_result, package, &out);
             if (options.edit_apply
                 && plan_result.status != TransferStatus::Ok) {
                 out.edit_apply = plan_result;
@@ -44382,6 +44806,17 @@ namespace {
             out.edit_apply.code    = EmitTransferCode::InvalidArgument;
             out.edit_apply.errors  = 1U;
             out.edit_apply.message = "unsupported target format for edit";
+        }
+        // A failed plan did not run apply. Preserve its skipped status and
+        // report the reason. BMFF already returns the detailed planning result.
+        if (options.edit_apply && out.edit_plan_status != TransferStatus::Ok
+            && !transfer_target_is_bmff(bundle->target_format)) {
+            out.edit_apply.message
+                = "edit apply skipped because planning failed";
+            if (!out.edit_plan_message.empty()) {
+                out.edit_apply.message += ". ";
+                out.edit_apply.message += out.edit_plan_message;
+            }
         }
 
         return out;
@@ -44690,7 +45125,7 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
                                   const PreparedTransferBundle& bundle,
                                   bool strip_existing_xmp,
                                   PreparedTransferPackagePlan* out_plan,
-                                  uint32_t* out_removed_chunks) noexcept
+                                  PngEditCounts* counts) noexcept
 {
     EmitTransferResult out;
     if (!out_plan) {
@@ -44749,6 +45184,7 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
     }
 
     append_package_source_chunk(&plan, 0U, ihdr.offset + ihdr.size);
+    bool emits_xmp = false;
     uint32_t appended_chunks = 0U;
     for (uint32_t i = 0U; i < bundle.blocks.size(); ++i) {
         const PreparedTransferBlock& block = bundle.blocks[i];
@@ -44766,9 +45202,12 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
         }
         append_package_prepared_block_chunk(
             &plan, i, 12U + static_cast<uint64_t>(block.payload.size()));
+        emits_xmp |= block.route == "png:chunk-xmp";
         appended_chunks += 1U;
     }
 
+    uint32_t replaced_exif  = 0U;
+    uint32_t replaced_xmp   = 0U;
     uint32_t removed_chunks = 0U;
     bool saw_iend           = false;
     uint64_t offset         = ihdr.offset + ihdr.size;
@@ -44784,6 +45223,11 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
 
         if (png_source_chunk_matches_rewrite_policy(input_png, chunk, policy)) {
             removed_chunks += 1U;
+            if (chunk.type == fourcc('e', 'X', 'I', 'f')) {
+                ++replaced_exif;
+            } else if (emits_xmp && chunk.type == fourcc('i', 'T', 'X', 't')) {
+                ++replaced_xmp;
+            }
         } else {
             const uint64_t keep_size
                 = chunk.type == fourcc('I', 'E', 'N', 'D')
@@ -44820,8 +45264,8 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
 
     plan.output_size = package_plan_next_output_offset(plan);
     *out_plan        = std::move(plan);
-    if (out_removed_chunks) {
-        *out_removed_chunks = removed_chunks;
+    if (counts) {
+        *counts = { removed_chunks, replaced_exif, replaced_xmp };
     }
 
     out.status  = TransferStatus::Ok;
@@ -44832,7 +45276,10 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
     } else if (removed_chunks == 0U) {
         out.message = "inserted prepared png metadata chunks after ihdr";
     } else {
-        out.message = "replaced prior matching png metadata chunks";
+        describe_carrier_replacement(replaced_exif, replaced_xmp, &out.message);
+        if (out.message.empty()) {
+            out.message = "replaced prior matching png metadata chunks";
+        }
     }
     return out;
 }

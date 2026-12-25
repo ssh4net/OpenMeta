@@ -20,8 +20,13 @@
 namespace openmeta {
 namespace {
 
+    struct LogicalFieldOccurrence final {
+        EntryId primary   = kInvalidEntryId;
+        EntryId companion = kInvalidEntryId;
+    };
+
     using LogicalFieldEntries
-        = std::array<std::vector<EntryId>,
+        = std::array<std::vector<LogicalFieldOccurrence>,
                      detail::kMetadataLogicalFieldKindCount>;
 
     static MetadataEditingResult
@@ -94,9 +99,9 @@ namespace {
     static bool entry_matches_descriptor(
         const MetaStore& store, const Entry& entry,
         const detail::MetadataLogicalFieldDescriptor& descriptor,
-        uint32_t* repeated_index) noexcept
+        uint32_t* repeated_index, uint8_t* member) noexcept
     {
-        if (entry.key.kind != MetaKeyKind::XmpProperty) {
+        if (entry.key.kind != MetaKeyKind::XmpProperty || !member) {
             return false;
         }
         const std::string_view schema
@@ -108,8 +113,20 @@ namespace {
             = arena_text(store.arena(),
                          entry.key.data.xmp_property.property_path);
         if (!descriptor.repeated) {
-            return path == descriptor.property_path;
+            if (path == descriptor.property_path
+                || (!descriptor.alias_property_path.empty()
+                    && path == descriptor.alias_property_path)) {
+                *member = 0U;
+                return true;
+            }
+            if (!descriptor.companion_property_path.empty()
+                && path == descriptor.companion_property_path) {
+                *member = 1U;
+                return true;
+            }
+            return false;
         }
+        *member = 0U;
         return repeated_property_path_matches(path, descriptor.property_path,
                                               repeated_index);
     }
@@ -137,8 +154,9 @@ namespace {
                     continue;
                 }
                 uint32_t repeated_index = 0U;
+                uint8_t member         = 0U;
                 if (!entry_matches_descriptor(base, entry, descriptor,
-                                              &repeated_index)) {
+                                              &repeated_index, &member)) {
                     continue;
                 }
                 if (descriptor.repeated
@@ -146,7 +164,31 @@ namespace {
                     (*repeated_max)[k] = repeated_index;
                 }
                 if (!any(entry.flags, EntryFlags::Deleted)) {
-                    (*active)[k].push_back(id);
+                    std::vector<LogicalFieldOccurrence>& occurrences
+                        = (*active)[k];
+                    // Only singletons have companion properties. They can
+                    // form one unambiguous pair in the same source block.
+                    // Keep duplicates separately for an explicit RemoveAll.
+                    if (!descriptor.companion_property_path.empty()
+                        && occurrences.size() == 1U) {
+                        LogicalFieldOccurrence& first = occurrences.front();
+                        EntryId& slot       = member == 0U ? first.primary
+                                                           : first.companion;
+                        const EntryId other = member == 0U ? first.companion
+                                                           : first.primary;
+                        if (slot == kInvalidEntryId && other != kInvalidEntryId
+                            && entries[other].origin.block
+                                   == entry.origin.block) {
+                            slot = id;
+                            break;
+                        }
+                    }
+                    auto& occurrence = occurrences.emplace_back();
+                    if (member == 0U) {
+                        occurrence.primary = id;
+                    } else {
+                        occurrence.companion = id;
+                    }
                 }
                 break;
             }
@@ -187,30 +229,6 @@ namespace {
         }
     }
 
-    static bool make_edit_value(MetaEdit* edit,
-                                const MetadataCreationField& field,
-                                MetaValue* out) noexcept
-    {
-        if (!edit || !out) {
-            return false;
-        }
-        switch (field.value_kind) {
-        case MetadataCreationValueKind::Text:
-            *out = make_text(edit->arena(), field.text, TextEncoding::Utf8);
-            return out->data.span.size == field.text.size();
-        case MetadataCreationValueKind::UnsignedInteger:
-            *out = make_u32(field.unsigned_value);
-            return true;
-        case MetadataCreationValueKind::SignedInteger:
-            *out = make_i32(field.signed_value);
-            return true;
-        case MetadataCreationValueKind::UnsignedRational:
-            *out = make_urational(field.rational.numer, field.rational.denom);
-            return true;
-        }
-        return false;
-    }
-
     static MetadataEditingStatus validate_value_operation(
         const MetadataEditingOperation& operation,
         const detail::MetadataLogicalFieldDescriptor& descriptor,
@@ -218,41 +236,68 @@ namespace {
         uint64_t* total_text_bytes) noexcept
     {
         const MetadataCreationField& field = operation.field;
-        if (field.value_kind != descriptor.value_kind) {
+        if (!detail::metadata_logical_value_kind_matches(field, descriptor)) {
             return MetadataEditingStatus::WrongValueKind;
         }
-        if (field.value_kind != MetadataCreationValueKind::Text) {
-            return detail::metadata_logical_field_value_is_valid(field)
-                       ? MetadataEditingStatus::Ok
-                       : MetadataEditingStatus::InvalidValue;
+        if (field.value_kind == MetadataCreationValueKind::Text) {
+            if (field.text.empty()) {
+                return MetadataEditingStatus::EmptyText;
+            }
+            if (field.text.size() > limits.max_text_bytes_per_operation
+                || field.text.size()
+                       > kMetadataEditingMaxTextBytesPerOperation) {
+                return MetadataEditingStatus::TextTooLong;
+            }
+            if (!total_text_bytes) {
+                return MetadataEditingStatus::InternalError;
+            }
+            *total_text_bytes += field.text.size();
+            if (*total_text_bytes > limits.max_total_text_bytes
+                || *total_text_bytes > kMetadataEditingMaxTotalTextBytes) {
+                return MetadataEditingStatus::TotalTextTooLong;
+            }
+            if (!detail::metadata_logical_text_is_valid(field.text)) {
+                return MetadataEditingStatus::InvalidText;
+            }
         }
-        if (field.text.empty()) {
-            return MetadataEditingStatus::EmptyText;
-        }
-        if (field.text.size() > limits.max_text_bytes_per_operation
-            || field.text.size() > kMetadataEditingMaxTextBytesPerOperation) {
-            return MetadataEditingStatus::TextTooLong;
-        }
-        if (!total_text_bytes) {
-            return MetadataEditingStatus::InternalError;
-        }
-        *total_text_bytes += field.text.size();
-        if (*total_text_bytes > limits.max_total_text_bytes
-            || *total_text_bytes > kMetadataEditingMaxTotalTextBytes) {
-            return MetadataEditingStatus::TotalTextTooLong;
-        }
-        return detail::metadata_logical_text_is_valid(field.text)
+        return detail::metadata_logical_field_value_is_valid(field)
                    ? MetadataEditingStatus::Ok
-                   : MetadataEditingStatus::InvalidText;
+                   : MetadataEditingStatus::InvalidValue;
+    }
+
+    static bool append_edit_property(
+        MetaEdit* edit,
+        const detail::MetadataLogicalFieldDescriptor& descriptor,
+        std::string_view path, const MetaValue& value, BlockId block,
+        uint32_t order) noexcept
+    {
+        Entry entry;
+        entry.key = make_xmp_property_key(edit->arena(), descriptor.schema_ns,
+                                          path);
+        if (entry.key.data.xmp_property.schema_ns.size
+                != descriptor.schema_ns.size()
+            || entry.key.data.xmp_property.property_path.size != path.size()) {
+            return false;
+        }
+        entry.value                 = value;
+        entry.origin.block          = block;
+        entry.origin.order_in_block = order;
+        entry.flags                 = EntryFlags::Dirty;
+        edit->add_entry(entry);
+        return true;
     }
 
     static bool
-    append_edit_entry(MetaEdit* edit, const MetadataCreationField& field,
+    append_edit_field(MetaEdit* edit, const MetadataCreationField& field,
                       const detail::MetadataLogicalFieldDescriptor& descriptor,
                       uint32_t repeated_index, BlockId block,
                       uint32_t order) noexcept
     {
         if (!edit) {
+            return false;
+        }
+        if (!descriptor.companion_property_path.empty()
+            && order == std::numeric_limits<uint32_t>::max()) {
             return false;
         }
         std::array<char, 48U> indexed_path {};
@@ -264,20 +309,22 @@ namespace {
                 return false;
             }
         }
-
-        Entry entry;
-        entry.key = make_xmp_property_key(edit->arena(), descriptor.schema_ns,
-                                          path);
-        if (entry.key.data.xmp_property.schema_ns.size
-                != descriptor.schema_ns.size()
-            || entry.key.data.xmp_property.property_path.size != path.size()
-            || !make_edit_value(edit, field, &entry.value)) {
+        MetaValue primary;
+        MetaValue companion;
+        if (!detail::metadata_logical_field_values(edit->arena(), field,
+                                                   &primary, &companion)
+            || !append_edit_property(edit, descriptor, path, primary, block,
+                                     order)) {
             return false;
         }
-        entry.origin.block          = block;
-        entry.origin.order_in_block = order;
-        entry.flags                 = EntryFlags::Dirty;
-        edit->add_entry(entry);
+        if (descriptor.companion_property_path.empty()) {
+            return true;
+        }
+        if (!append_edit_property(edit, descriptor,
+                                  descriptor.companion_property_path, companion,
+                                  block, order + 1U)) {
+            return false;
+        }
         return true;
     }
 
@@ -372,7 +419,7 @@ edit_metadata(const MetaStore& base, const MetadataEditingRequest& request,
     select_addition_origin(base, &addition_block, &addition_order);
 
     MetaEdit edit;
-    edit.reserve_ops(request.operations.size());
+    edit.reserve_ops(request.operations.size() * 2U);
     uint64_t total_text_bytes = 0U;
     uint32_t added            = 0U;
     uint32_t updated          = 0U;
@@ -391,7 +438,7 @@ edit_metadata(const MetaStore& base, const MetadataEditingRequest& request,
             return editing_error(MetadataEditingStatus::WrongValueKind,
                                  operation_count, i);
         }
-        std::vector<EntryId>& matches = active[kind_index];
+        std::vector<LogicalFieldOccurrence>& matches = active[kind_index];
 
         if (operation.kind == MetadataEditingOperationKind::Add) {
             if (operation.occurrence != 0U) {
@@ -409,9 +456,16 @@ edit_metadata(const MetaStore& base, const MetadataEditingRequest& request,
                     MetadataEditingStatus::SingletonAlreadyExists,
                     operation_count, i);
             }
+            const uint32_t group_entry_count
+                = descriptor.companion_property_path.empty() ? 1U : 2U;
             const uint64_t predicted_id
                 = static_cast<uint64_t>(base.entries().size()) + added;
-            if (predicted_id >= kInvalidEntryId) {
+            if (predicted_id + group_entry_count > kInvalidEntryId) {
+                return editing_error(MetadataEditingStatus::EntryLimitExceeded,
+                                     operation_count, i);
+            }
+            if (group_entry_count == 2U
+                && addition_order == std::numeric_limits<uint32_t>::max()) {
                 return editing_error(MetadataEditingStatus::EntryLimitExceeded,
                                      operation_count, i);
             }
@@ -428,17 +482,25 @@ edit_metadata(const MetaStore& base, const MetadataEditingRequest& request,
                     repeated_index = ++repeated_max[kind_index];
                 }
             }
-            if (!append_edit_entry(&edit, operation.field, descriptor,
+            LogicalFieldOccurrence occurrence;
+            if (!append_edit_field(&edit, operation.field, descriptor,
                                    repeated_index, addition_block,
                                    addition_order)) {
                 return editing_error(MetadataEditingStatus::InternalError,
                                      operation_count, i);
             }
-            matches.push_back(static_cast<EntryId>(predicted_id));
-            if (addition_order != std::numeric_limits<uint32_t>::max()) {
-                ++addition_order;
+            occurrence.primary = static_cast<EntryId>(predicted_id);
+            if (group_entry_count == 2U) {
+                occurrence.companion = static_cast<EntryId>(predicted_id + 1U);
             }
-            ++added;
+            matches.push_back(occurrence);
+            if (addition_order
+                <= std::numeric_limits<uint32_t>::max() - group_entry_count) {
+                addition_order += group_entry_count;
+            } else {
+                addition_order = std::numeric_limits<uint32_t>::max();
+            }
+            added += group_entry_count;
             continue;
         }
 
@@ -462,13 +524,27 @@ edit_metadata(const MetaStore& base, const MetadataEditingRequest& request,
                 return editing_error(MetadataEditingStatus::TargetNotFound,
                                      operation_count, i);
             }
-            MetaValue value;
-            if (!make_edit_value(&edit, operation.field, &value)) {
+            LogicalFieldOccurrence& occurrence = matches[operation.occurrence];
+            if (occurrence.primary == kInvalidEntryId
+                || (!descriptor.companion_property_path.empty()
+                    && occurrence.companion == kInvalidEntryId)) {
+                return editing_error(MetadataEditingStatus::AmbiguousTarget,
+                                     operation_count, i);
+            }
+            MetaValue primary;
+            MetaValue companion;
+            if (!detail::metadata_logical_field_values(edit.arena(),
+                                                       operation.field,
+                                                       &primary, &companion)) {
                 return editing_error(MetadataEditingStatus::InternalError,
                                      operation_count, i);
             }
-            edit.set_value(matches[operation.occurrence], value);
+            edit.set_value(occurrence.primary, primary);
             ++updated;
+            if (!descriptor.companion_property_path.empty()) {
+                edit.set_value(occurrence.companion, companion);
+                ++updated;
+            }
             continue;
         }
 
@@ -484,8 +560,14 @@ edit_metadata(const MetaStore& base, const MetadataEditingRequest& request,
             }
             if (operation.occurrence == kMetadataEditingAllOccurrences) {
                 for (size_t m = 0U; m < matches.size(); ++m) {
-                    edit.tombstone(matches[m]);
-                    ++removed;
+                    if (matches[m].primary != kInvalidEntryId) {
+                        edit.tombstone(matches[m].primary);
+                        ++removed;
+                    }
+                    if (matches[m].companion != kInvalidEntryId) {
+                        edit.tombstone(matches[m].companion);
+                        ++removed;
+                    }
                 }
                 matches.clear();
                 continue;
@@ -498,9 +580,20 @@ edit_metadata(const MetaStore& base, const MetadataEditingRequest& request,
                 return editing_error(MetadataEditingStatus::TargetNotFound,
                                      operation_count, i);
             }
-            edit.tombstone(matches[operation.occurrence]);
-            matches.erase(matches.begin() + operation.occurrence);
+            LogicalFieldOccurrence& occurrence = matches[operation.occurrence];
+            if (occurrence.primary == kInvalidEntryId
+                || (!descriptor.companion_property_path.empty()
+                    && occurrence.companion == kInvalidEntryId)) {
+                return editing_error(MetadataEditingStatus::AmbiguousTarget,
+                                     operation_count, i);
+            }
+            edit.tombstone(occurrence.primary);
             ++removed;
+            if (occurrence.companion != kInvalidEntryId) {
+                edit.tombstone(occurrence.companion);
+                ++removed;
+            }
+            matches.erase(matches.begin() + operation.occurrence);
             continue;
         }
 

@@ -19,7 +19,7 @@ OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
 /// Stable metadata creation contract version.
-inline constexpr uint32_t kMetadataCreationContractVersion = 1U;
+inline constexpr uint32_t kMetadataCreationContractVersion = 2U;
 
 inline constexpr uint32_t kMetadataCreationMaxFields            = 1024U;
 inline constexpr uint32_t kMetadataCreationMaxTextBytesPerField = 1024U * 1024U;
@@ -53,6 +53,14 @@ enum class MetadataCreationFieldKind : uint8_t {
     FNumber,
     IsoSensitivity,
     FocalLength,
+    GpsLatitude,
+    GpsLongitude,
+    GpsAltitude,
+    GpsTimestamp,
+    GpsImageDirection,
+    GpsHorizontalError,
+    GpsMapDatum,
+    FocalLengthIn35mmFilm,
 };
 
 /// Input value representation for one creation field.
@@ -61,6 +69,32 @@ enum class MetadataCreationValueKind : uint8_t {
     UnsignedInteger,
     SignedInteger,
     UnsignedRational,
+    GpsAngle,
+    GpsAltitude,
+    GpsDirection,
+};
+
+/// Exact normalized DMS angle. `seconds` is reduced and `hemisphere` is N/S/E/W.
+struct MetadataCreationGpsAngle final {
+    uint32_t degrees = 0U;
+    uint32_t minutes = 0U;
+    URational seconds;
+    char hemisphere = '\0';
+    bool valid      = false;
+};
+
+/// Exact nonnegative altitude magnitude and EXIF GPSAltitudeRef (0 or 1).
+struct MetadataCreationGpsAltitude final {
+    URational magnitude;
+    uint8_t reference = 0U;
+    bool valid        = false;
+};
+
+/// Exact image direction and EXIF GPSImgDirectionRef (T or M).
+struct MetadataCreationGpsDirection final {
+    URational degrees;
+    char reference = '\0';
+    bool valid     = false;
 };
 
 /// One logical field supplied by a host application.
@@ -71,6 +105,9 @@ struct MetadataCreationField final {
     uint32_t unsigned_value = 0U;
     int32_t signed_value    = 0;
     URational rational;
+    MetadataCreationGpsAngle gps_angle;
+    MetadataCreationGpsAltitude gps_altitude;
+    MetadataCreationGpsDirection gps_direction;
 };
 
 /// Creates a text-valued field without copying \p value.
@@ -92,6 +129,38 @@ make_metadata_creation_i32(MetadataCreationFieldKind kind,
 MetadataCreationField
 make_metadata_creation_urational(MetadataCreationFieldKind kind, uint32_t numer,
                                  uint32_t denom) noexcept;
+
+/// Converts signed decimal degrees to exact normalized DMS, rounding the
+/// binary64 input once to 0..7 fractional second digits with ties to even.
+/// The returned `gps_angle.valid` is false for unsupported kinds or values.
+MetadataCreationField
+make_metadata_creation_angle(MetadataCreationFieldKind kind, double degrees,
+                             uint32_t second_decimals) noexcept;
+
+/// Creates an exact DMS angle when its seconds rational has a finite decimal
+/// representation accepted by the GPS translator. No approximation is made.
+MetadataCreationField
+make_metadata_creation_angle_dms(MetadataCreationFieldKind kind,
+                                 uint32_t degrees, uint32_t minutes,
+                                 uint32_t seconds_numer, uint32_t seconds_denom,
+                                 char hemisphere) noexcept;
+
+/// Converts signed metres to a nonnegative exact rational magnitude and
+/// sea-level reference, rounded once to 0..7 decimal places with ties to even.
+MetadataCreationField
+make_metadata_creation_altitude(double signed_metres,
+                                uint32_t decimal_digits) noexcept;
+
+/// Creates an exact altitude magnitude plus EXIF reference (0 above, 1 below).
+MetadataCreationField
+make_metadata_creation_altitude_rational(uint32_t magnitude_numer,
+                                         uint32_t magnitude_denom,
+                                         uint8_t reference) noexcept;
+
+/// Creates an exact image direction plus true/magnetic north reference.
+MetadataCreationField
+make_metadata_creation_direction(uint32_t degrees_numer, uint32_t degrees_denom,
+                                 char reference) noexcept;
 
 /// Caller-selected limits, bounded by the public hard maxima above.
 struct MetadataCreationLimits final {

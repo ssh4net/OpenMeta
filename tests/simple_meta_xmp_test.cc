@@ -157,6 +157,34 @@ TEST(SimpleMetaRead, DecodesStandaloneXmpPacket)
     EXPECT_EQ(xmp_props, read.xmp.entries_decoded);
 }
 
+TEST(SimpleMetaRead, StandaloneRdfUsesTheNamespaceOfTheRoot)
+{
+    constexpr std::string_view packet
+        = "<?xml version='1.0'?><!-- header -->"
+          "<r:RDF xmlns:r = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<r:Description r:about='' xmlns:xmp='http://ns.adobe.com/xap/1.0/' "
+          "xmp:CreatorTool='OpenMeta'/></r:RDF>";
+    MetaStore decoded;
+    const SimpleMetaResult read
+        = run_simple_meta(std::as_bytes(std::span(packet)), &decoded);
+    EXPECT_EQ(read.scan.status, ScanStatus::Unsupported);
+    EXPECT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(read.xmp.entries_decoded, 1U);
+
+    constexpr std::string_view unrelated[] = {
+        "<!-- <r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/> --><root/>",
+        "<r:RDF xmlns:r='urn:other' xmlns:t='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>",
+        "<wrapper><r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/></wrapper>"
+    };
+    for (const std::string_view xml : unrelated) {
+        MetaStore ignored;
+        const auto result = run_simple_meta(std::as_bytes(std::span(xml)),
+                                            &ignored);
+        EXPECT_EQ(result.xmp.status, XmpDecodeStatus::Unsupported);
+        EXPECT_EQ(result.xmp.entries_decoded, 0U);
+    }
+}
+
 TEST(SimpleMetaRead, DecodesXmpPacketInsideExifPayload)
 {
     const std::string xml

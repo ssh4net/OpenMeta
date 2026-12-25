@@ -12,8 +12,10 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -166,6 +168,230 @@ namespace {
                   std::string_view::npos);
         EXPECT_EQ(prepared_xmp.find("<tiff:Orientation>"),
                   std::string_view::npos);
+    }
+
+    TEST(MetadataCreation, RoundsBinary64GpsAnglesOnceToEven)
+    {
+        const MetadataCreationField even_tie = make_metadata_creation_angle(
+            MetadataCreationFieldKind::GpsLatitude, 7.03125, 0U);
+        ASSERT_TRUE(even_tie.gps_angle.valid);
+        EXPECT_EQ(even_tie.gps_angle.degrees, 7U);
+        EXPECT_EQ(even_tie.gps_angle.minutes, 1U);
+        EXPECT_EQ(even_tie.gps_angle.seconds.numer, 52U);
+        EXPECT_EQ(even_tie.gps_angle.seconds.denom, 1U);
+        EXPECT_EQ(even_tie.gps_angle.hemisphere, 'N');
+
+        const MetadataCreationField odd_tie = make_metadata_creation_angle(
+            MetadataCreationFieldKind::GpsLatitude, 21.09375, 0U);
+        ASSERT_TRUE(odd_tie.gps_angle.valid);
+        EXPECT_EQ(odd_tie.gps_angle.degrees, 21U);
+        EXPECT_EQ(odd_tie.gps_angle.minutes, 5U);
+        EXPECT_EQ(odd_tie.gps_angle.seconds.numer, 38U);
+        EXPECT_EQ(odd_tie.gps_angle.seconds.denom, 1U);
+
+        const MetadataCreationField carried = make_metadata_creation_angle(
+            MetadataCreationFieldKind::GpsLatitude, std::nextafter(90.0, 0.0),
+            0U);
+        ASSERT_TRUE(carried.gps_angle.valid);
+        EXPECT_EQ(carried.gps_angle.degrees, 90U);
+        EXPECT_EQ(carried.gps_angle.minutes, 0U);
+        EXPECT_EQ(carried.gps_angle.seconds.numer, 0U);
+        EXPECT_EQ(carried.gps_angle.hemisphere, 'N');
+
+        const MetadataCreationField negative_zero = make_metadata_creation_angle(
+            MetadataCreationFieldKind::GpsLongitude, -0.0, 7U);
+        ASSERT_TRUE(negative_zero.gps_angle.valid);
+        EXPECT_EQ(negative_zero.gps_angle.degrees, 0U);
+        EXPECT_EQ(negative_zero.gps_angle.minutes, 0U);
+        EXPECT_EQ(negative_zero.gps_angle.seconds.numer, 0U);
+        EXPECT_EQ(negative_zero.gps_angle.seconds.denom, 1U);
+        EXPECT_EQ(negative_zero.gps_angle.hemisphere, 'W');
+
+        const MetadataCreationField seven_digits = make_metadata_creation_angle(
+            MetadataCreationFieldKind::GpsLatitude, 38.7177288896667, 7U);
+        ASSERT_TRUE(seven_digits.gps_angle.valid);
+        EXPECT_EQ(seven_digits.gps_angle.degrees, 38U);
+        EXPECT_EQ(seven_digits.gps_angle.minutes, 43U);
+        EXPECT_EQ(seven_digits.gps_angle.seconds.numer, 9560007U);
+        EXPECT_EQ(seven_digits.gps_angle.seconds.denom, 2500000U);
+
+        EXPECT_FALSE(make_metadata_creation_angle(
+                         MetadataCreationFieldKind::GpsLatitude,
+                         std::numeric_limits<double>::infinity(), 3U)
+                         .gps_angle.valid);
+        EXPECT_FALSE(
+            make_metadata_creation_angle(MetadataCreationFieldKind::GpsLatitude,
+                                         90.0001, 3U)
+                .gps_angle.valid);
+        EXPECT_FALSE(
+            make_metadata_creation_angle(MetadataCreationFieldKind::GpsLatitude,
+                                         45.0, 8U)
+                .gps_angle.valid);
+    }
+
+    TEST(MetadataCreation, PreservesExactGpsRationalsAndAltitudeReference)
+    {
+        const MetadataCreationField exact_angle
+            = make_metadata_creation_angle_dms(
+                MetadataCreationFieldKind::GpsLatitude, 12U, 34U, 1U, 8U, 'S');
+        ASSERT_TRUE(exact_angle.gps_angle.valid);
+        EXPECT_EQ(exact_angle.gps_angle.seconds.numer, 1U);
+        EXPECT_EQ(exact_angle.gps_angle.seconds.denom, 8U);
+        EXPECT_EQ(exact_angle.gps_angle.hemisphere, 'S');
+        EXPECT_FALSE(
+            make_metadata_creation_angle_dms(
+                MetadataCreationFieldKind::GpsLatitude, 12U, 34U, 1U, 3U, 'S')
+                .gps_angle.valid);
+
+        const MetadataCreationField altitude
+            = make_metadata_creation_altitude(-33.05, 2U);
+        ASSERT_TRUE(altitude.gps_altitude.valid);
+        EXPECT_EQ(altitude.gps_altitude.magnitude.numer, 661U);
+        EXPECT_EQ(altitude.gps_altitude.magnitude.denom, 20U);
+        EXPECT_EQ(altitude.gps_altitude.reference, 1U);
+
+        const MetadataCreationField exact_altitude
+            = make_metadata_creation_altitude_rational(2469U, 20U, 0U);
+        ASSERT_TRUE(exact_altitude.gps_altitude.valid);
+        EXPECT_EQ(exact_altitude.gps_altitude.magnitude.numer, 2469U);
+        EXPECT_EQ(exact_altitude.gps_altitude.magnitude.denom, 20U);
+        EXPECT_EQ(exact_altitude.gps_altitude.reference, 0U);
+        EXPECT_FALSE(make_metadata_creation_altitude_rational(1U, 0U, 0U)
+                         .gps_altitude.valid);
+        EXPECT_FALSE(make_metadata_creation_altitude_rational(1U, 2U, 2U)
+                         .gps_altitude.valid);
+        ASSERT_TRUE(
+            make_metadata_creation_direction(0U, 1U, 'T').gps_direction.valid);
+        EXPECT_FALSE(
+            make_metadata_creation_direction(360U, 1U, 'T').gps_direction.valid);
+        EXPECT_FALSE(
+            make_metadata_creation_direction(720U, 2U, 'M').gps_direction.valid);
+    }
+
+    TEST(MetadataCreation, CreatesGpsFieldsAsCanonicalExpandedProperties)
+    {
+        const std::array fields = {
+            make_metadata_creation_angle(MetadataCreationFieldKind::GpsLatitude,
+                                         38.7177288896667, 7U),
+            make_metadata_creation_text(MetadataCreationFieldKind::GpsLongitude,
+                                        "9,7,27.125W"),
+            make_metadata_creation_altitude(-33.05, 2U),
+            make_metadata_creation_text(MetadataCreationFieldKind::GpsTimestamp,
+                                        "2024-03-01T00:30:12.125+01:00"),
+            make_metadata_creation_direction(91U, 2U, 'M'),
+            make_metadata_creation_urational(
+                MetadataCreationFieldKind::GpsHorizontalError, 5U, 2U),
+            make_metadata_creation_text(MetadataCreationFieldKind::GpsMapDatum,
+                                        "WGS-84"),
+            make_metadata_creation_u32(
+                MetadataCreationFieldKind::FocalLengthIn35mmFilm, 35U),
+        };
+        MetadataCreationRequest request;
+        request.fields = fields;
+        MetaStore store;
+        const MetadataCreationResult result = create_metadata(request, &store);
+        ASSERT_EQ(result.status, MetadataCreationStatus::Ok);
+        EXPECT_EQ(result.field_count, 8U);
+        EXPECT_EQ(result.entries_created, 10U);
+        ASSERT_EQ(store.entries().size(), 10U);
+        const std::string xmp = dump_created_xmp(store);
+        EXPECT_NE(xmp.find(
+                      "<exif:GPSLatitude>38,43,3.8240028N</exif:GPSLatitude>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<exif:GPSAltitude>661/20</exif:GPSAltitude>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<exif:GPSAltitudeRef>1</exif:GPSAltitudeRef>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<exif:GPSImgDirection>91/2</exif:GPSImgDirection>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find(
+                      "<exif:GPSImgDirectionRef>M</exif:GPSImgDirectionRef>"),
+                  std::string::npos);
+        EXPECT_NE(xmp.find("<exif:GPSTimeStamp>"), std::string::npos);
+        EXPECT_NE(
+            xmp.find(
+                "<exif:GPSHPositioningError>5/2</exif:GPSHPositioningError>"),
+            std::string::npos);
+        EXPECT_NE(xmp.find("<exif:GPSMapDatum>WGS-84</exif:GPSMapDatum>"),
+                  std::string::npos);
+        EXPECT_NE(
+            xmp.find(
+                "<exif:FocalLengthIn35mmFormat>35</exif:FocalLengthIn35mmFormat>"),
+            std::string::npos);
+    }
+
+    TEST(MetadataCreation, ExactGpsFormattingAlsoValidatesPublicRationals)
+    {
+        std::array fields = { make_metadata_creation_angle(
+            MetadataCreationFieldKind::GpsLatitude, 45.0, 2U) };
+        MetadataCreationRequest request;
+        request.fields = fields;
+        MetaStore store;
+        fields[0].gps_angle.seconds = { 3U, 6U };
+        ASSERT_EQ(create_metadata(request, &store).status,
+                  MetadataCreationStatus::Ok);
+        const auto xmp = dump_created_xmp(store);
+        EXPECT_NE(xmp.find("<exif:GPSLatitude>45,0,0.5N</exif:GPSLatitude>"),
+                  std::string::npos);
+        fields[0].gps_angle.seconds = { 1U, 3U };
+        EXPECT_EQ(create_metadata(request, &store).status,
+                  MetadataCreationStatus::InvalidValue);
+        EXPECT_EQ(dump_created_xmp(store), xmp);
+    }
+
+    TEST(MetadataCreation, RejectsInvalidPublicGpsPayloadsAndFilmFocalLength)
+    {
+        MetadataCreationField invalid_angle = make_metadata_creation_angle(
+            MetadataCreationFieldKind::GpsLatitude, 45.0, 2U);
+        invalid_angle.gps_angle.valid   = true;
+        invalid_angle.gps_angle.degrees = 91U;
+        MetadataCreationField invalid_altitude
+            = make_metadata_creation_altitude_rational(10U, 1U, 0U);
+        invalid_altitude.gps_altitude.valid           = true;
+        invalid_altitude.gps_altitude.magnitude.denom = 0U;
+        MetadataCreationField invalid_direction
+            = make_metadata_creation_direction(90U, 1U, 'T');
+        invalid_direction.gps_direction.degrees = { 360U, 1U };
+        const std::array invalid_fields         = { invalid_angle };
+        MetadataCreationRequest invalid_request;
+        invalid_request.fields = invalid_fields;
+        MetaStore store;
+        EXPECT_EQ(create_metadata(invalid_request, &store).status,
+                  MetadataCreationStatus::InvalidValue);
+
+        const std::array zero_focal = { make_metadata_creation_u32(
+            MetadataCreationFieldKind::FocalLengthIn35mmFilm, 0U) };
+        MetadataCreationRequest zero_request;
+        zero_request.fields = zero_focal;
+        // EXIF reserves zero for an unknown 35 mm equivalent.
+        EXPECT_EQ(create_metadata(zero_request, &store).status,
+                  MetadataCreationStatus::Ok);
+
+        const std::array large_focal = { make_metadata_creation_u32(
+            MetadataCreationFieldKind::FocalLengthIn35mmFilm, 65536U) };
+        MetadataCreationRequest large_request;
+        large_request.fields = large_focal;
+        EXPECT_EQ(create_metadata(large_request, &store).status,
+                  MetadataCreationStatus::InvalidValue);
+
+        const std::array valid_altitude = { invalid_altitude };
+        MetadataCreationRequest altitude_request;
+        altitude_request.fields = valid_altitude;
+        EXPECT_EQ(create_metadata(altitude_request, &store).status,
+                  MetadataCreationStatus::InvalidValue);
+
+        const std::array invalid_direction_fields = { invalid_direction };
+        MetadataCreationRequest direction_request;
+        direction_request.fields = invalid_direction_fields;
+        EXPECT_EQ(create_metadata(direction_request, &store).status,
+                  MetadataCreationStatus::InvalidValue);
+
+        const std::array long_coordinate_fields = { make_metadata_creation_text(
+            MetadataCreationFieldKind::GpsLongitude, "9,7,27.34186199996W") };
+        MetadataCreationRequest long_coordinate_request;
+        long_coordinate_request.fields = long_coordinate_fields;
+        EXPECT_EQ(create_metadata(long_coordinate_request, &store).status,
+                  MetadataCreationStatus::InvalidValue);
     }
 
     TEST(MetadataCreation, PreservesUnicodeText)

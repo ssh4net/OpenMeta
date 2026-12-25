@@ -33,6 +33,78 @@ namespace {
         return (byte & 0xc0U) == 0x80U;
     }
 
+    static bool append_u64(char* storage, size_t capacity, size_t* written,
+                           uint64_t value) noexcept
+    {
+        if (!storage || !written || *written >= capacity) {
+            return false;
+        }
+        const std::to_chars_result converted
+            = std::to_chars(storage + *written, storage + capacity, value);
+        if (converted.ec != std::errc()) {
+            return false;
+        }
+        *written = static_cast<size_t>(converted.ptr - storage);
+        return true;
+    }
+
+    static bool append_rational(char* storage, size_t capacity, size_t* written,
+                                URational value) noexcept
+    {
+        if (value.denom == 0U
+            || !append_u64(storage, capacity, written, value.numer)) {
+            return false;
+        }
+        if (value.denom == 1U) {
+            return true;
+        }
+        if (*written >= capacity) {
+            return false;
+        }
+        storage[(*written)++] = '/';
+        return append_u64(storage, capacity, written, value.denom);
+    }
+
+    // The translator accepts finite decimals with a uint64_t scale. Long
+    // division handles unreduced public payloads and never rounds a rational.
+    static std::string_view format_angle(const MetadataCreationGpsAngle& angle,
+                                         std::array<char, 64>& buffer) noexcept
+    {
+        size_t written     = 0U;
+        const auto seconds = angle.seconds;
+        if (!seconds.denom) {
+            return {};
+        }
+        for (const uint32_t component : { angle.degrees, angle.minutes }) {
+            if (!append_u64(buffer.data(), buffer.size(), &written, component)
+                || written == buffer.size()) {
+                return {};
+            }
+            buffer[written++] = ',';
+        }
+        if (!append_u64(buffer.data(), buffer.size(), &written,
+                        seconds.numer / seconds.denom)) {
+            return {};
+        }
+        uint64_t remainder = seconds.numer % seconds.denom;
+        if (remainder) {
+            // Three uint32 integers, two commas, decimal point, up to 19
+            // fractional digits and a hemisphere fit in the 64-byte buffer.
+            buffer[written++] = '.';
+            for (unsigned i = 0; i < 19U && remainder; ++i) {
+                remainder *= 10U;
+                buffer[written++] = static_cast<char>(
+                    '0' + remainder / seconds.denom);
+                remainder %= seconds.denom;
+            }
+            if (remainder) {
+                return {};
+            }
+        }
+        buffer[written++] = angle.hemisphere;
+        return { buffer.data(), written };
+    }
+
 }  // namespace
 
 bool
@@ -135,6 +207,44 @@ metadata_logical_field_descriptor(MetadataCreationFieldKind kind,
         *out = { kXmpNsExif, "FocalLength",
                  MetadataCreationValueKind::UnsignedRational, false };
         return true;
+    case MetadataCreationFieldKind::GpsLatitude:
+        *out = { kXmpNsExif, "GPSLatitude", MetadataCreationValueKind::Text,
+                 false };
+        return true;
+    case MetadataCreationFieldKind::GpsLongitude:
+        *out = { kXmpNsExif, "GPSLongitude", MetadataCreationValueKind::Text,
+                 false };
+        return true;
+    case MetadataCreationFieldKind::GpsAltitude:
+        *out = { kXmpNsExif, "GPSAltitude",
+                 MetadataCreationValueKind::GpsAltitude, false,
+                 "GPSAltitudeRef" };
+        return true;
+    case MetadataCreationFieldKind::GpsTimestamp:
+        *out = { kXmpNsExif, "GPSTimeStamp", MetadataCreationValueKind::Text,
+                 false };
+        return true;
+    case MetadataCreationFieldKind::GpsImageDirection:
+        *out = { kXmpNsExif, "GPSImgDirection",
+                 MetadataCreationValueKind::GpsDirection, false,
+                 "GPSImgDirectionRef" };
+        return true;
+    case MetadataCreationFieldKind::GpsHorizontalError:
+        *out = { kXmpNsExif, "GPSHPositioningError",
+                 MetadataCreationValueKind::UnsignedRational, false };
+        return true;
+    case MetadataCreationFieldKind::GpsMapDatum:
+        *out = { kXmpNsExif, "GPSMapDatum", MetadataCreationValueKind::Text,
+                 false };
+        return true;
+    case MetadataCreationFieldKind::FocalLengthIn35mmFilm:
+        *out = { kXmpNsExif,
+                 "FocalLengthIn35mmFilm",
+                 MetadataCreationValueKind::UnsignedInteger,
+                 false,
+                 {},
+                 "FocalLengthIn35mmFormat" };
+        return true;
     }
     return false;
 }
@@ -205,9 +315,76 @@ metadata_logical_text_is_valid(std::string_view text) noexcept
 }
 
 bool
+metadata_logical_value_kind_matches(
+    const MetadataCreationField& field,
+    const MetadataLogicalFieldDescriptor& descriptor) noexcept
+{
+    using Kind  = MetadataCreationFieldKind;
+    using Value = MetadataCreationValueKind;
+    return field.value_kind == descriptor.value_kind
+           || (field.value_kind == Value::GpsAngle
+               && (field.kind == Kind::GpsLatitude
+                   || field.kind == Kind::GpsLongitude))
+           || (field.value_kind == Value::Text
+               && field.kind == Kind::GpsHorizontalError);
+}
+
+bool
+metadata_logical_angle_is_valid(MetadataCreationFieldKind kind,
+                                const MetadataCreationGpsAngle& angle) noexcept
+{
+    std::array<char, 64> buffer {};
+    return metadata_logical_gps_text_is_valid(kind,
+                                              format_angle(angle, buffer));
+}
+
+bool
 metadata_logical_field_value_is_valid(const MetadataCreationField& field) noexcept
 {
     switch (field.kind) {
+    case MetadataCreationFieldKind::GpsLatitude:
+    case MetadataCreationFieldKind::GpsLongitude:
+        if (field.value_kind == MetadataCreationValueKind::Text) {
+            return !field.text.empty()
+                   && metadata_logical_gps_text_is_valid(field.kind,
+                                                         field.text);
+        }
+        return field.value_kind == MetadataCreationValueKind::GpsAngle
+               && field.gps_angle.valid
+               && metadata_logical_angle_is_valid(field.kind, field.gps_angle);
+    case MetadataCreationFieldKind::GpsAltitude:
+        return field.value_kind == MetadataCreationValueKind::GpsAltitude
+               && field.gps_altitude.valid
+               && field.gps_altitude.magnitude.denom != 0U
+               && field.gps_altitude.reference <= 1U;
+    case MetadataCreationFieldKind::GpsTimestamp:
+        return field.value_kind == MetadataCreationValueKind::Text
+               && !field.text.empty()
+               && metadata_logical_gps_text_is_valid(field.kind, field.text);
+    case MetadataCreationFieldKind::GpsImageDirection:
+        return field.value_kind == MetadataCreationValueKind::GpsDirection
+               && field.gps_direction.valid
+               && field.gps_direction.degrees.denom != 0U
+               && static_cast<uint64_t>(field.gps_direction.degrees.numer)
+                      < static_cast<uint64_t>(360U)
+                            * field.gps_direction.degrees.denom
+               && (field.gps_direction.reference == 'T'
+                   || field.gps_direction.reference == 'M');
+    case MetadataCreationFieldKind::GpsHorizontalError:
+        if (field.value_kind == MetadataCreationValueKind::Text) {
+            return !field.text.empty()
+                   && metadata_logical_gps_text_is_valid(field.kind,
+                                                         field.text);
+        }
+        return field.value_kind == MetadataCreationValueKind::UnsignedRational
+               && field.rational.denom != 0U;
+    case MetadataCreationFieldKind::GpsMapDatum:
+        return field.value_kind == MetadataCreationValueKind::Text
+               && !field.text.empty()
+               && metadata_logical_gps_text_is_valid(field.kind, field.text);
+    case MetadataCreationFieldKind::FocalLengthIn35mmFilm:
+        return field.value_kind == MetadataCreationValueKind::UnsignedInteger
+               && field.unsigned_value <= UINT16_MAX;  // zero denotes unknown
     case MetadataCreationFieldKind::Rating:
         return field.signed_value >= -1 && field.signed_value <= 5;
     case MetadataCreationFieldKind::Orientation:
@@ -224,6 +401,55 @@ metadata_logical_field_value_is_valid(const MetadataCreationField& field) noexce
         return field.rational.numer != 0U && field.rational.denom != 0U;
     default: return true;
     }
+}
+
+bool
+metadata_logical_field_values(ByteArena& arena,
+                              const MetadataCreationField& field,
+                              MetaValue* primary, MetaValue* companion) noexcept
+{
+    using Value = MetadataCreationValueKind;
+    std::array<char, 64> buffer {};
+    std::string_view text;
+    *companion = {};
+    switch (field.value_kind) {
+    case Value::UnsignedInteger:
+        *primary = make_u32(field.unsigned_value);
+        return true;
+    case Value::SignedInteger:
+        *primary = make_i32(field.signed_value);
+        return true;
+    case Value::UnsignedRational:
+        *primary = make_urational(field.rational.numer, field.rational.denom);
+        return true;
+    case Value::Text: text = field.text; break;
+    case Value::GpsAngle: text = format_angle(field.gps_angle, buffer); break;
+    case Value::GpsAltitude:
+    case Value::GpsDirection: {
+        const bool altitude   = field.value_kind == Value::GpsAltitude;
+        const URational value = altitude ? field.gps_altitude.magnitude
+                                         : field.gps_direction.degrees;
+        const char reference
+            = altitude ? static_cast<char>('0' + field.gps_altitude.reference)
+                       : field.gps_direction.reference;
+        size_t written = 0U;
+        if (!append_rational(buffer.data(), buffer.size(), &written, value)) {
+            return false;
+        }
+        text       = { buffer.data(), written };
+        *companion = make_text(arena, std::string_view(&reference, 1U),
+                               TextEncoding::Utf8);
+        if (companion->data.span.size != 1U) {
+            return false;
+        }
+        break;
+    }
+    }
+    if (text.empty()) {
+        return false;
+    }
+    *primary = make_text(arena, text, TextEncoding::Utf8);
+    return primary->data.span.size == text.size();
 }
 
 std::string_view

@@ -2,11 +2,13 @@
 
 #include <openmeta/build_info.h>
 #include <openmeta/exif_tiff_serialize.h>
+#include <openmeta/gps_edit.h>
 #include <openmeta/host_adoption.h>
 #include <openmeta/icc_serialize.h>
 #include <openmeta/meta_key.h>
 #include <openmeta/meta_value.h>
 #include <openmeta/metadata_authoring.h>
+#include <openmeta/metadata_creation.h>
 #include <openmeta/metadata_editing.h>
 #include <openmeta/metadata_patch.h>
 #include <openmeta/metadata_reconcile.h>
@@ -23,6 +25,36 @@
 #include <string>
 #include <string_view>
 #include <vector>
+
+static bool
+gps_position_contract_matches()
+{
+    static_assert(openmeta::kGpsPositionEditContractVersion == 1U);
+    static_assert(openmeta::kMetadataCreationContractVersion == 2U);
+    static_assert(openmeta::kMetadataEditingContractVersion == 2U);
+    const auto field = openmeta::make_metadata_creation_angle(
+        openmeta::MetadataCreationFieldKind::GpsLatitude, 38.5, 7U);
+    if (!field.gps_angle.valid || field.gps_angle.minutes != 30U) {
+        return false;
+    }
+    // Little-endian TIFF with an empty primary directory at offset 8.
+    constexpr std::array<uint8_t, 14> input { 0x49U, 0x49U, 42U, 0U, 8U };
+    openmeta::GpsPositionEdit edit;
+    edit.position        = openmeta::GpsEditAction::Set;
+    edit.latitude_deg    = 38.5;
+    edit.longitude_deg   = -9.0;
+    edit.second_decimals = 7U;
+    std::vector<std::byte> output;
+    const auto first = openmeta::edit_gps_position(
+        std::as_bytes(std::span(input)), edit, &output);
+    if (!first.ok() || !first.changed || first.native_added != 5U) {
+        return false;
+    }
+    const auto repeat = openmeta::edit_gps_position(output, edit, &output);
+    return repeat.ok() && !repeat.changed && repeat.native_unchanged == 5U
+           && std::string_view(openmeta::gps_edit_status_name(repeat.status))
+                  == "ok";
+}
 
 static bool
 descriptive_reconciliation_contract_matches()
@@ -1098,6 +1130,7 @@ main()
                    || !capture_sync_contract_matches || !typed_contract_matches
                    || !location_creation_contract_matches
                    || !authoring_contract_matches
+                   || !gps_position_contract_matches()
                    || !descriptive_reconciliation_contract_matches()
                    || !primary_icc_removal_contract_matches()
                    || !native_icc_authoring_contract_matches()

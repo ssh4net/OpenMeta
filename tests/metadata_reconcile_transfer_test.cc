@@ -1732,6 +1732,12 @@ TEST(MetadataReconcileTransfer,
               openmeta::TransferStatus::Malformed);
     EXPECT_EQ(malformed_result.execute.edit_apply.status,
               openmeta::TransferStatus::Unsupported);
+    EXPECT_NE(malformed_result.execute.edit_apply.message.find(
+                  "planning failed"),
+              std::string::npos);
+    EXPECT_NE(malformed_result.execute.edit_apply.message.find(
+                  malformed_result.execute.edit_plan_message),
+              std::string::npos);
     EXPECT_TRUE(malformed_result.execute.edited_output.empty());
     EXPECT_EQ(malformed, malformed_before);
 

@@ -20,6 +20,10 @@
 #include <cstring>
 #include <string_view>
 
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+#    include <expat.h>
+#endif
+
 namespace openmeta {
 namespace {
 
@@ -1111,6 +1115,29 @@ namespace {
     }
 
 
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    struct XmpRootProbe final {
+        XML_Parser parser = nullptr;
+        bool rdf          = false;
+    };
+
+    static void XMLCALL probe_xmp_root(void* user, const XML_Char* name,
+                                       const XML_Char**)
+    {
+        XmpRootProbe* probe = static_cast<XmpRootProbe*>(user);
+        probe->rdf          = std::string_view(name)
+                     == "http://www.w3.org/1999/02/22-rdf-syntax-ns#|RDF";
+        XML_StopParser(probe->parser, XML_FALSE);
+    }
+
+    static void XMLCALL reject_probe_doctype(void* user, const XML_Char*,
+                                             const XML_Char*, const XML_Char*,
+                                             int)
+    {
+        XML_StopParser(static_cast<XmpRootProbe*>(user)->parser, XML_FALSE);
+    }
+#endif
+
     static bool looks_like_xmp_packet(std::span<const std::byte> bytes) noexcept
     {
         if (bytes.empty()) {
@@ -1119,10 +1146,33 @@ namespace {
         const size_t n = (bytes.size() < 8192U) ? bytes.size() : 8192U;
         const std::string_view head(reinterpret_cast<const char*>(bytes.data()),
                                     n);
-        return head.find("<x:xmpmeta") != std::string_view::npos
-               || head.find("<xmp:xmpmeta") != std::string_view::npos
-               || head.find("<rdf:RDF") != std::string_view::npos
-               || head.find("xmlns:rdf=") != std::string_view::npos;
+        if (head.find("<x:xmpmeta") != std::string_view::npos
+            || head.find("<xmp:xmpmeta") != std::string_view::npos
+            || head.find("<rdf:RDF") != std::string_view::npos
+            || head.find("xmlns:rdf=") != std::string_view::npos) {
+            return true;
+        }
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+        // Only probe possible standalone RDF. A URI inside a comment, a
+        // payload or an unrelated root must not turn the file into XMP.
+        if (head.find("RDF") != std::string_view::npos
+            && head.find("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+                   != std::string_view::npos) {
+            XmpRootProbe probe;
+            probe.parser = XML_ParserCreateNS(nullptr, '|');
+            if (!probe.parser) {
+                return false;
+            }
+            XML_SetUserData(probe.parser, &probe);
+            XML_SetStartElementHandler(probe.parser, &probe_xmp_root);
+            XML_SetStartDoctypeDeclHandler(probe.parser, &reject_probe_doctype);
+            (void)XML_Parse(probe.parser, head.data(), static_cast<int>(n),
+                            XML_FALSE);
+            XML_ParserFree(probe.parser);
+            return probe.rdf;
+        }
+#endif
+        return false;
     }
 
 

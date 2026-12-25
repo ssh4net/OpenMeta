@@ -109,6 +109,209 @@ namespace {
         EXPECT_EQ(xmp.find("Alice"), std::string::npos);
     }
 
+    TEST(MetadataEditing, EditsGpsAltitudeAndDirectionAsCompletePairs)
+    {
+        MetaStore base;
+        base.finalize();
+        const std::array add_operations = {
+            make_metadata_edit_add(make_metadata_creation_altitude(-33.05, 2U)),
+            make_metadata_edit_add(
+                make_metadata_creation_direction(91U, 2U, 'M')),
+        };
+        MetadataEditingRequest add_request;
+        add_request.operations = add_operations;
+        MetaStore added;
+        const MetadataEditingResult add_result
+            = edit_metadata(base, add_request, &added);
+        ASSERT_EQ(add_result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(add_result.entries_added, 4U);
+        ASSERT_EQ(added.entries().size(), 4U);
+        const std::string added_xmp = dump_portable_xmp(added);
+        EXPECT_NE(added_xmp.find("<exif:GPSAltitude>661/20</exif:GPSAltitude>"),
+                  std::string::npos);
+        EXPECT_NE(added_xmp.find("<exif:GPSAltitudeRef>1</exif:GPSAltitudeRef>"),
+                  std::string::npos);
+        EXPECT_NE(added_xmp.find(
+                      "<exif:GPSImgDirection>91/2</exif:GPSImgDirection>"),
+                  std::string::npos);
+        EXPECT_NE(added_xmp.find(
+                      "<exif:GPSImgDirectionRef>M</exif:GPSImgDirectionRef>"),
+                  std::string::npos);
+
+        const std::array set_operations = {
+            make_metadata_edit_set(
+                make_metadata_creation_altitude_rational(2469U, 20U, 0U)),
+            make_metadata_edit_set(
+                make_metadata_creation_direction(5U, 1U, 'T')),
+        };
+        MetadataEditingRequest set_request;
+        set_request.operations = set_operations;
+        MetaStore updated_store;
+        const MetadataEditingResult set_result
+            = edit_metadata(added, set_request, &updated_store);
+        ASSERT_EQ(set_result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(set_result.entries_updated, 4U);
+        const std::string updated_xmp = dump_portable_xmp(updated_store);
+        EXPECT_NE(updated_xmp.find(
+                      "<exif:GPSAltitude>2469/20</exif:GPSAltitude>"),
+                  std::string::npos);
+        EXPECT_NE(updated_xmp.find(
+                      "<exif:GPSAltitudeRef>0</exif:GPSAltitudeRef>"),
+                  std::string::npos);
+        EXPECT_NE(updated_xmp.find(
+                      "<exif:GPSImgDirection>5</exif:GPSImgDirection>"),
+                  std::string::npos);
+        EXPECT_NE(updated_xmp.find(
+                      "<exif:GPSImgDirectionRef>T</exif:GPSImgDirectionRef>"),
+                  std::string::npos);
+
+        const std::array remove_operations = {
+            make_metadata_edit_remove_all(
+                MetadataCreationFieldKind::GpsAltitude),
+            make_metadata_edit_remove_all(
+                MetadataCreationFieldKind::GpsImageDirection),
+        };
+        MetadataEditingRequest remove_request;
+        remove_request.operations = remove_operations;
+        MetaStore removed_store;
+        const MetadataEditingResult remove_result
+            = edit_metadata(updated_store, remove_request, &removed_store);
+        ASSERT_EQ(remove_result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(remove_result.entries_removed, 4U);
+        EXPECT_EQ(dump_portable_xmp(removed_store).find("GPSAltitude"),
+                  std::string::npos);
+        EXPECT_EQ(dump_portable_xmp(removed_store).find("GPSImgDirection"),
+                  std::string::npos);
+    }
+
+    TEST(MetadataEditing, AllowsOneCoordinateAndKeepsGpsEditsTransactional)
+    {
+        MetaStore base;
+        base.finalize();
+        const std::array operations = {
+            make_metadata_edit_add(make_metadata_creation_angle(
+                MetadataCreationFieldKind::GpsLatitude, 38.7177288896667, 7U)),
+        };
+        MetadataEditingRequest request;
+        request.operations = operations;
+        MetaStore latitude_only;
+        const MetadataEditingResult result = edit_metadata(base, request,
+                                                           &latitude_only);
+        ASSERT_EQ(result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(result.entries_added, 1U);
+        EXPECT_EQ(latitude_only.entries().size(), 1U);
+        EXPECT_NE(
+            dump_portable_xmp(latitude_only)
+                .find("<exif:GPSLatitude>38,43,3.8240028N</exif:GPSLatitude>"),
+            std::string::npos);
+
+        const std::array invalid_operations = {
+            make_metadata_edit_add(make_metadata_creation_altitude(-10.0, 1U)),
+            make_metadata_edit_add(
+                make_metadata_creation_direction(360U, 1U, 'T')),
+        };
+        MetadataEditingRequest invalid_request;
+        invalid_request.operations      = invalid_operations;
+        const std::array sentinel_field = {
+            make_metadata_creation_text(MetadataCreationFieldKind::Title,
+                                        "Sentinel"),
+        };
+        MetaStore output = create_base(sentinel_field);
+        EXPECT_EQ(edit_metadata(base, invalid_request, &output).status,
+                  MetadataEditingStatus::InvalidValue);
+        ASSERT_EQ(output.entries().size(), 1U);
+        EXPECT_EQ(arena_string(output.arena(), output.entry(0U).value.data.span),
+                  "Sentinel");
+    }
+
+    TEST(MetadataEditing, DoesNotPairIncompleteOrDifferentSourceGpsValues)
+    {
+        constexpr auto altitude = MetadataCreationFieldKind::GpsAltitude;
+        for (const bool split : { false, true }) {
+            MetaStore source;
+            for (const bool ref : { false, true }) {
+                if (ref && !split) {
+                    continue;
+                }
+                Entry entry;
+                entry.key = make_xmp_property_key(
+                    source.arena(), "http://ns.adobe.com/exif/1.0/",
+                    ref ? "GPSAltitudeRef" : "GPSAltitude");
+                entry.value = make_text(source.arena(), ref ? "1" : "5/2",
+                                        TextEncoding::Utf8);
+                entry.origin.block = source.add_block(BlockInfo {});
+                ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            }
+            source.finalize();
+            const std::array replace = { make_metadata_edit_set(
+                make_metadata_creation_altitude(4.5, 1U)) };
+            const std::array remove  = { make_metadata_edit_remove(altitude) };
+            const std::array clear = { make_metadata_edit_remove_all(altitude) };
+            MetadataEditingRequest request;
+            MetaStore output;
+            request.operations = replace;
+            EXPECT_EQ(edit_metadata(source, request, &output).status,
+                      MetadataEditingStatus::AmbiguousTarget);
+            request.operations = remove;
+            EXPECT_EQ(edit_metadata(source, request, &output).status,
+                      MetadataEditingStatus::AmbiguousTarget);
+            request.operations = clear;
+            const auto result  = edit_metadata(source, request, &output);
+            ASSERT_EQ(result.status, MetadataEditingStatus::Ok);
+            EXPECT_EQ(result.entries_removed, split ? 2U : 1U);
+        }
+    }
+
+    TEST(MetadataEditing, EditsFilmFocalLengthCanonicalAndLegacyPaths)
+    {
+        const std::array fields   = { make_metadata_creation_u32(
+            MetadataCreationFieldKind::FocalLengthIn35mmFilm, 35U) };
+        const MetaStore canonical = create_base(fields);
+        EXPECT_EQ(arena_string(
+                      canonical.arena(),
+                      canonical.entry(0U).key.data.xmp_property.property_path),
+                  "FocalLengthIn35mmFilm");
+        const std::array set_canonical
+            = { make_metadata_edit_set(make_metadata_creation_u32(
+                MetadataCreationFieldKind::FocalLengthIn35mmFilm, 50U)) };
+        MetadataEditingRequest request;
+        request.operations = set_canonical;
+        MetaStore canonical_set;
+        const MetadataEditingResult set_result
+            = edit_metadata(canonical, request, &canonical_set);
+        ASSERT_EQ(set_result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(set_result.entries_updated, 1U);
+
+        MetaStore legacy;
+        const BlockId block = legacy.add_block(BlockInfo {});
+        Entry legacy_focal;
+        legacy_focal.key          = make_xmp_property_key(legacy.arena(),
+                                                          "http://ns.adobe.com/exif/1.0/",
+                                                          "FocalLengthIn35mmFormat");
+        legacy_focal.value        = make_u32(35U);
+        legacy_focal.origin.block = block;
+        ASSERT_NE(legacy.add_entry(legacy_focal), kInvalidEntryId);
+        legacy.finalize();
+        MetaStore legacy_set;
+        const MetadataEditingResult legacy_result
+            = edit_metadata(legacy, request, &legacy_set);
+        ASSERT_EQ(legacy_result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(legacy_result.entries_updated, 1U);
+        EXPECT_EQ(arena_string(
+                      legacy_set.arena(),
+                      legacy_set.entry(0U).key.data.xmp_property.property_path),
+                  "FocalLengthIn35mmFormat");
+
+        const std::array remove = { make_metadata_edit_remove_all(
+            MetadataCreationFieldKind::FocalLengthIn35mmFilm) };
+        request.operations      = remove;
+        MetaStore legacy_removed;
+        const MetadataEditingResult remove_result
+            = edit_metadata(legacy_set, request, &legacy_removed);
+        ASSERT_EQ(remove_result.status, MetadataEditingStatus::Ok);
+        EXPECT_EQ(remove_result.entries_removed, 1U);
+    }
+
     TEST(MetadataEditing, SetPreservesOriginAndWireProvenance)
     {
         MetaStore base;

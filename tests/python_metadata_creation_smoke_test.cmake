@@ -24,7 +24,7 @@ fields = [
     openmeta.metadata_creation_urational(K.ExposureTime, 1, 125),
 ]
 doc = openmeta.create_metadata(fields)
-assert openmeta.METADATA_CREATION_CONTRACT_VERSION == 1
+assert openmeta.METADATA_CREATION_CONTRACT_VERSION == 2
 assert doc.path == ''
 assert doc.entry_count == len(fields)
 assert doc.block_count == 1

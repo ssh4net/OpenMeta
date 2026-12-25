@@ -1147,6 +1147,9 @@ struct JpegEditPlan final {
     uint64_t output_size                     = 0;
     uint64_t leading_scan_end                = 0;
     std::string message;
+    /// Whole APP1 carriers selected for replacement, including in-place edits.
+    uint32_t replaced_exif_carriers = 0U;
+    uint32_t replaced_xmp_carriers  = 0U;
 };
 
 /// Options for TIFF edit planning.
@@ -2052,6 +2055,10 @@ struct ExecutePreparedTransferResult final {
     uint64_t edit_input_size  = 0;
     uint64_t edit_output_size = 0;
     std::vector<std::byte> edited_output;
+    /// Whole JPEG APP1 or PNG chunks selected for replacement during planning.
+    /// These counts describe carriers, not the number of lost properties.
+    uint32_t replaced_exif_carriers = 0U;
+    uint32_t replaced_xmp_carriers  = 0U;
 };
 
 /// XMP carrier preference for file-helper transfer execution.

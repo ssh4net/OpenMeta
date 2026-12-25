@@ -2,7 +2,9 @@
 
 #include "openmeta/metadata_translation.h"
 
+#include "gps_edit_internal.h"
 #include "interop_safety_internal.h"
+#include "metadata_logical_field_internal.h"
 
 #include "openmeta/meta_edit.h"
 #include "openmeta/meta_flags.h"
@@ -196,6 +198,20 @@ namespace {
         }
     }
 
+    static Status unsigned_rational_text(std::string_view input,
+                                         Ratio* ratio) noexcept
+    {
+        const size_t slash = input.find('/');
+        if (slash == std::string_view::npos) {
+            return decimal(input, ratio);
+        }
+        const Status status = digits(input.substr(0U, slash),
+                                     &ratio->numerator);
+        return status == Status::Ok
+                   ? digits(input.substr(slash + 1U), &ratio->denominator)
+                   : status;
+    }
+
     static Status unsigned_rational_value(const MetaStore& source,
                                           const MetaValue& value,
                                           URational* out) noexcept
@@ -209,17 +225,7 @@ namespace {
         } else if (value.kind == MetaValueKind::Text) {
             const std::string_view input = text(source.arena(),
                                                 value.data.span);
-            const size_t slash           = input.find('/');
-            Status status;
-            if (slash == std::string_view::npos) {
-                status = decimal(input, &ratio);
-            } else {
-                status = digits(input.substr(0U, slash), &ratio.numerator);
-                if (status == Status::Ok) {
-                    status = digits(input.substr(slash + 1U),
-                                    &ratio.denominator);
-                }
-            }
+            const Status status = unsigned_rational_text(input, &ratio);
             if (status != Status::Ok) {
                 return status;
             }
@@ -229,14 +235,8 @@ namespace {
         return rational32(ratio, out);
     }
 
-    static Status timestamp_value(const MetaStore& source,
-                                  const MetaValue& value,
-                                  GpsGroup* group) noexcept
+    static Status timestamp_text(std::string_view input, GpsGroup* group) noexcept
     {
-        if (value.kind != MetaValueKind::Text) {
-            return Status::InvalidSourceValue;
-        }
-        const std::string_view input = text(source.arena(), value.data.span);
         if (input.size() < 20U || input[4] != '-' || input[7] != '-'
             || input[10] != 'T' || input[13] != ':' || input[16] != ':'
             || input[17] < '0' || input[17] > '9' || input[18] < '0'
@@ -333,6 +333,16 @@ namespace {
             static_cast<char>('0' + static_cast<unsigned>(utc.day()) % 10U)
         };
         return Status::Ok;
+    }
+
+    static Status timestamp_value(const MetaStore& source,
+                                  const MetaValue& value,
+                                  GpsGroup* group) noexcept
+    {
+        if (value.kind != MetaValueKind::Text) {
+            return Status::InvalidSourceValue;
+        }
+        return timestamp_text(text(source.arena(), value.data.span), group);
     }
 
     static Status navigation_reference(const MetaStore& source,
@@ -438,14 +448,9 @@ namespace {
         return Status::Ok;
     }
 
-    static Status coordinate_value(const MetaStore& source,
-                                   const MetaValue& value, bool latitude,
-                                   GpsGroup* group) noexcept
+    static Status coordinate_text(std::string_view input, bool latitude,
+                                  GpsGroup* group) noexcept
     {
-        if (value.kind != MetaValueKind::Text) {
-            return Status::InvalidSourceValue;
-        }
-        std::string_view input = text(source.arena(), value.data.span);
         if (input.empty()) {
             return Status::InvalidSourceValue;
         }
@@ -504,6 +509,17 @@ namespace {
         group->components[0] = { static_cast<uint32_t>(degrees), 1U };
         group->components[1] = { static_cast<uint32_t>(minutes), 1U };
         return rational32(seconds, &group->components[2]);
+    }
+
+    static Status coordinate_value(const MetaStore& source,
+                                   const MetaValue& value, bool latitude,
+                                   GpsGroup* group) noexcept
+    {
+        if (value.kind != MetaValueKind::Text) {
+            return Status::InvalidSourceValue;
+        }
+        return coordinate_text(text(source.arena(), value.data.span), latitude,
+                               group);
     }
 
     static bool gps_tag(const MetaStore& store, const Entry& entry,
@@ -1013,6 +1029,72 @@ namespace {
     }
 
 }  // namespace
+
+bool
+detail::metadata_logical_gps_text_is_valid(MetadataCreationFieldKind kind,
+                                           std::string_view value) noexcept
+{
+    if (kind == MetadataCreationFieldKind::GpsMapDatum) {
+        if (value.size() > kMetadataGpsTextTranslationMaxTextBytesPerProperty) {
+            return false;
+        }
+        for (char ch : value) {
+            const auto byte = static_cast<uint8_t>(ch);
+            if (byte < 0x20U || byte >= 0x7FU) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (value.empty() || value.size() > 128U) {
+        return false;
+    }
+    GpsGroup group;
+    using Kind = MetadataCreationFieldKind;
+    switch (kind) {
+    case Kind::GpsLatitude:
+    case Kind::GpsLongitude:
+        return coordinate_text(value, kind == Kind::GpsLatitude, &group)
+               == Status::Ok;
+    case Kind::GpsTimestamp: return timestamp_text(value, &group) == Status::Ok;
+    case Kind::GpsHorizontalError: {
+        Ratio ratio;
+        return unsigned_rational_text(value, &ratio) == Status::Ok
+               && rational32(ratio, &group.magnitude) == Status::Ok;
+    }
+    default: return false;
+    }
+}
+
+bool
+gps_edit_internal::xmp_value_matches(size_t field, std::string_view existing,
+                                     std::string_view replacement)
+{
+    if (existing == replacement) {
+        return true;
+    }
+    if (field < 2U) {
+        GpsGroup a;
+        GpsGroup b;
+        return coordinate_text(existing, field == 0U, &a) == Status::Ok
+               && coordinate_text(replacement, field == 0U, &b) == Status::Ok
+               && a.reference == b.reference
+               && ratio_matches(a.components[0], b.components[0])
+               && ratio_matches(a.components[1], b.components[1])
+               && ratio_matches(a.components[2], b.components[2]);
+    }
+    if (field == 2U) {
+        Ratio a;
+        Ratio b;
+        URational lhs;
+        URational rhs;
+        return unsigned_rational_text(existing, &a) == Status::Ok
+               && unsigned_rational_text(replacement, &b) == Status::Ok
+               && rational32(a, &lhs) == Status::Ok
+               && rational32(b, &rhs) == Status::Ok && ratio_matches(lhs, rhs);
+    }
+    return false;
+}
 
 MetadataGpsTranslationResult
 translate_xmp_gps_metadata(const MetaStore& source,
