@@ -298,9 +298,8 @@ static bool minolta_a100_preflight(
         return false;
     }
     if (root_entries > options.limits.max_entries_per_ifd) {
-        minolta_a100_mark_limit(status_out,
-                                ExifLimitReason::MaxEntriesPerIfd, ifd_offset,
-                                0U);
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd,
+                          ifd_offset, 0U);
         return false;
     }
     const uint64_t root_extent = 6ULL + uint64_t(root_entries) * 12ULL;
@@ -367,18 +366,16 @@ static bool minolta_a100_preflight(
         if (!fields)
             continue;
         if (value_bytes > options.limits.max_value_bytes) {
-            minolta_a100_mark_limit(status_out,
-                                    ExifLimitReason::ValueCountTooLarge,
-                                    ifd_offset, entry.tag);
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge,
+                              ifd_offset, entry.tag);
             return false;
         }
         const uint32_t table_entries
             = minolta_a100_present_field_count(fields, table_field_count,
                                                value_bytes);
         if (table_entries > options.limits.max_entries_per_ifd) {
-            minolta_a100_mark_limit(status_out,
-                                    ExifLimitReason::MaxEntriesPerIfd,
-                                    ifd_offset, entry.tag);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd,
+                              ifd_offset, entry.tag);
             return false;
         }
         if (child_tables == UINT32_MAX
@@ -473,9 +470,7 @@ static void decode_minolta_u32_table(std::string_view ifd_name,
         return;
     }
     if (raw.size() > options.limits.max_value_bytes) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
         return;
     }
 
@@ -484,9 +479,7 @@ static void decode_minolta_u32_table(std::string_view ifd_name,
     // local buffer first.
     std::array<std::byte, 8192> stable_buf {};
     if (raw.size() > stable_buf.size()) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
         return;
     }
     std::memcpy(stable_buf.data(), raw.data(), raw.size());
@@ -497,9 +490,7 @@ static void decode_minolta_u32_table(std::string_view ifd_name,
         return;
     }
     if (count > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 
@@ -554,17 +545,13 @@ static void decode_minolta_u16_table(std::string_view ifd_name,
         return;
     }
     if (raw.size() > options.limits.max_value_bytes) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
         return;
     }
 
     std::array<std::byte, 8192> stable_buf {};
     if (raw.size() > stable_buf.size()) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
         return;
     }
     std::memcpy(stable_buf.data(), raw.data(), raw.size());
@@ -575,9 +562,7 @@ static void decode_minolta_u16_table(std::string_view ifd_name,
         return;
     }
     if (count > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 

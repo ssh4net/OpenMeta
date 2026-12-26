@@ -116,9 +116,7 @@ namespace {
 
         const uint64_t entry_count = entry_count32;
         if (entry_count > options.limits.max_entries_per_ifd) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return true;
         }
 
@@ -188,9 +186,8 @@ namespace {
             }
 
             if (ref.value_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 entry.flags |= EntryFlags::Truncated;
             } else if (ref.value_off > maker_note_bytes.size()
                        || ref.value_bytes

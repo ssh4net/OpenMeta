@@ -21255,8 +21255,8 @@ namespace {
         out->ifds_needed += in.ifds_needed;
         out->entries_decoded += in.entries_decoded;
         out->decode_work_bytes += in.decode_work_bytes;
-        if (out->limit_reason == ExifLimitReason::None
-            && in.limit_reason != ExifLimitReason::None) {
+        if (in.status == ExifDecodeStatus::LimitExceeded
+            || out->limit_reason == ExifLimitReason::None) {
             out->limit_reason     = in.limit_reason;
             out->limit_ifd_offset = in.limit_ifd_offset;
             out->limit_tag        = in.limit_tag;

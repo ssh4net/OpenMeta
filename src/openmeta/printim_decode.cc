@@ -29,32 +29,27 @@ namespace {
     }
 
 
-    static bool read_u16le(std::span<const std::byte> bytes, uint64_t offset,
-                           uint16_t* out) noexcept
+    static uint16_t read_u16(std::span<const std::byte> bytes, uint64_t offset,
+                             bool le) noexcept
     {
-        if (!out || offset + 2 > bytes.size()) {
-            return false;
-        }
-        const uint16_t v = static_cast<uint16_t>(u8(bytes[offset + 0]) << 0U)
-                           | static_cast<uint16_t>(u8(bytes[offset + 1]) << 8U);
-        *out = v;
-        return true;
+        const uint32_t b0 = u8(bytes[static_cast<size_t>(offset + 0U)]);
+        const uint32_t b1 = u8(bytes[static_cast<size_t>(offset + 1U)]);
+        return static_cast<uint16_t>(le ? (b1 << 8U) | b0 : (b0 << 8U) | b1);
     }
 
 
-    static bool read_u32le(std::span<const std::byte> bytes, uint64_t offset,
-                           uint32_t* out) noexcept
+    static uint32_t read_u32(std::span<const std::byte> bytes, uint64_t offset,
+                             bool le) noexcept
     {
-        if (!out || offset + 4 > bytes.size()) {
-            return false;
-        }
-        const uint32_t v
-            = (static_cast<uint32_t>(u8(bytes[offset + 0])) << 0U)
-              | (static_cast<uint32_t>(u8(bytes[offset + 1])) << 8U)
-              | (static_cast<uint32_t>(u8(bytes[offset + 2])) << 16U)
-              | (static_cast<uint32_t>(u8(bytes[offset + 3])) << 24U);
-        *out = v;
-        return true;
+        const uint32_t first  = read_u16(bytes, offset, le);
+        const uint32_t second = read_u16(bytes, offset + 2U, le);
+        return le ? (second << 16U) | first : (first << 16U) | second;
+    }
+
+
+    static uint64_t printim_bytes(uint16_t entry_count) noexcept
+    {
+        return 16ULL + static_cast<uint64_t>(entry_count) * 6ULL;
     }
 
 }  // namespace
@@ -82,22 +77,25 @@ decode_printim(std::span<const std::byte> bytes, MetaStore& store,
     // Layout:
     //   8  bytes: "PrintIM\0"
     //   4  bytes: version ASCII (e.g. "0300")
-    //   2  bytes: reserved (u16 LE)
-    //   2  bytes: entry count (u16 LE)
-    //   N entries: u16 tag_id (LE) + u32 value (LE)
-    uint16_t entry_count = 0;
-    if (!read_u16le(bytes, 14, &entry_count)) {
-        out.status = PrintImDecodeStatus::Malformed;
-        return out;
+    //   2  bytes: reserved (u16)
+    //   2  bytes: entry count (u16)
+    //   N entries: u16 tag_id + u32 value
+    //
+    // The block does not state its byte order. Cameras that write big-endian
+    // EXIF, such as Pentax and Ricoh models, use it here too. The order in
+    // which the entries fit the block is the right one.
+    bool le              = true;
+    uint16_t entry_count = read_u16(bytes, 14U, le);
+    if (printim_bytes(entry_count) > bytes.size()) {
+        le          = false;
+        entry_count = read_u16(bytes, 14U, le);
+        if (printim_bytes(entry_count) > bytes.size()) {
+            out.status = PrintImDecodeStatus::Malformed;
+            return out;
+        }
     }
     if (entry_count > limits.max_entries) {
         out.status = PrintImDecodeStatus::LimitExceeded;
-        return out;
-    }
-
-    const uint64_t needed = 16ULL + static_cast<uint64_t>(entry_count) * 6ULL;
-    if (needed > bytes.size()) {
-        out.status = PrintImDecodeStatus::Malformed;
         return out;
     }
 
@@ -128,14 +126,9 @@ decode_printim(std::span<const std::byte> bytes, MetaStore& store,
     }
 
     for (uint32_t i = 0; i < entry_count; ++i) {
-        const uint64_t off = 16ULL + static_cast<uint64_t>(i) * 6ULL;
-        uint16_t tag_id    = 0;
-        uint32_t value     = 0;
-        if (!read_u16le(bytes, off, &tag_id)
-            || !read_u32le(bytes, off + 2, &value)) {
-            out.status = PrintImDecodeStatus::Malformed;
-            return out;
-        }
+        const uint64_t off    = 16ULL + static_cast<uint64_t>(i) * 6ULL;
+        const uint16_t tag_id = read_u16(bytes, off, le);
+        const uint32_t value  = read_u32(bytes, off + 2U, le);
 
         char key_buf[16];
         std::snprintf(key_buf, sizeof(key_buf), "0x%04X",

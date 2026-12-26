@@ -112,8 +112,8 @@ void decode_sony_sr2_subifds(SourceTiffReader* source, const TiffConfig& cfg,
         }
         if (uint64_t(entry.count32) * tiff_type_size(entry.type)
             > options.limits.max_value_bytes) {
-            mark_sr2_limit(result, ExifLimitReason::ValueCountTooLarge,
-                            root_offset, entry.tag);
+            mark_part_skipped(result, ExifLimitReason::ValueCountTooLarge,
+                              root_offset, entry.tag);
             return;
         }
         std::span<const std::byte> value;
@@ -145,7 +145,8 @@ void decode_sony_sr2_subifds(SourceTiffReader* source, const TiffConfig& cfg,
         return;
     }
     if (length > options.limits.max_value_bytes) {
-        mark_sr2_limit(result, ExifLimitReason::ValueCountTooLarge, offsets[0], 0x7201U);
+        mark_part_skipped(result, ExifLimitReason::ValueCountTooLarge,
+                          offsets[0], 0x7201U);
         return;
     }
     if (!source->range->source.contiguous_data && source->value_scratch.size() < length) {
@@ -196,7 +197,8 @@ void decode_sony_sr2_subifds(SourceTiffReader* source, const TiffConfig& cfg,
             return;
         }
         if (count > options.limits.max_entries_per_ifd) {
-            mark_sr2_limit(result, ExifLimitReason::MaxEntriesPerIfd, offsets[i], 0x7200U);
+            mark_part_skipped(result, ExifLimitReason::MaxEntriesPerIfd,
+                              offsets[i], 0x7200U);
             return;
         }
         if (uint64_t(result->ifds_needed) + source->private_ifds_visited

@@ -230,6 +230,10 @@ namespace {
         } else if (out->read.exif.status == ExifDecodeStatus::LimitExceeded) {
             add_issue(out, ValidateIssueSeverity::Error, "exif",
                       "limit_exceeded", "limit_exceeded");
+        } else if (out->read.exif.limit_reason != ExifLimitReason::None) {
+            add_issue(out, ValidateIssueSeverity::Warning, "exif",
+                      "part_skipped",
+                      "an oversized directory, table or value was skipped");
         }
 
         if (out->read.xmp.status == XmpDecodeStatus::OutputTruncated) {

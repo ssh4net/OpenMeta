@@ -2965,7 +2965,7 @@ decode_sony_more_info(std::span<const std::byte> raw, std::string_view model,
         return;
     }
     if (count > options.limits.max_entries_per_ifd) {
-        update_status(result, ExifDecodeStatus::LimitExceeded);
+        mark_part_skipped(result, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
     std::array<uint16_t, 50> tags {}, offsets {};

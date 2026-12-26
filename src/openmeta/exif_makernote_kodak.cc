@@ -761,12 +761,8 @@ namespace {
             limited = true;
         }
         if (limited) {
-            update_status(result, ExifDecodeStatus::LimitExceeded);
-            if (result && result->limit_reason == ExifLimitReason::None) {
-                result->limit_reason     = ExifLimitReason::MaxEntriesPerIfd;
-                result->limit_ifd_offset = note_offset + offset;
-                result->limit_tag        = 0x927CU;
-            }
+            mark_part_skipped(result, ExifLimitReason::MaxEntriesPerIfd,
+                              note_offset + offset);
         }
         return limited;
     }
@@ -1090,9 +1086,8 @@ namespace {
             entry.origin.wire_count     = static_cast<uint32_t>(count);
 
             if (value_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 entry.flags |= EntryFlags::Truncated;
             } else if (value_off + value_bytes > mn.size()) {
                 if (status_out) {
@@ -1239,7 +1234,7 @@ namespace {
             return true;
         }
         if (entry_count > options.limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return true;
         }
         const uint64_t entries_off = ifd0_off + 2;
@@ -1507,7 +1502,7 @@ namespace {
             return true;
         }
         if (entry_count > options.limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return true;
         }
         const uint64_t entries_off = ifd0_off + 2;
@@ -1927,7 +1922,7 @@ namespace {
             return false;
         }
         if (entry_count > limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return false;
         }
 
@@ -2287,8 +2282,8 @@ namespace {
                     followed_pointer_tags[slot] = true;
                     const uint64_t value_bytes = entry.count32;
                     if (value_bytes > options.limits.max_value_bytes) {
-                        update_status(status_out,
-                                      ExifDecodeStatus::LimitExceeded);
+                        mark_part_skipped(status_out,
+                                          ExifLimitReason::ValueCountTooLarge);
                         return SourceKodakResult::Incomplete;
                     }
                     if (source_tiff_contains(*source, entry.value_or_off32,

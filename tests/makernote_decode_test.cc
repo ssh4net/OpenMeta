@@ -5958,7 +5958,7 @@ TEST(MakerNoteDecode, PreservesLittleEndianCanonDirectoryWithBigEndianExif)
     const ExifDecodeResult memory_limited
         = decode_exif_tiff(tiff, memory_limited_store, memory_limited_ifds,
                            limited_options);
-    EXPECT_EQ(memory_limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(memory_limited.status, ExifDecodeStatus::Ok);
     EXPECT_EQ(memory_limited.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
     EXPECT_EQ(memory_limited.limit_ifd_offset, 62U);
     EXPECT_EQ(memory_limited.limit_tag, 0x927CU);
@@ -5972,8 +5972,7 @@ TEST(MakerNoteDecode, PreservesLittleEndianCanonDirectoryWithBigEndianExif)
                                     RandomAccessReadLimits {}, 4096U, 64U, 64U,
                                     UINT64_MAX, nullptr, std::byte { 0 },
                                     &limited_options);
-    EXPECT_EQ(positional_limited.decode.status,
-              ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(positional_limited.decode.status, ExifDecodeStatus::Ok);
     EXPECT_EQ(positional_limited.decode.limit_reason,
               ExifLimitReason::MaxEntriesPerIfd);
     EXPECT_EQ(positional_limited.decode.limit_ifd_offset, 62U);
@@ -5982,6 +5981,57 @@ TEST(MakerNoteDecode, PreservesLittleEndianCanonDirectoryWithBigEndianExif)
     EXPECT_TRUE(
         positional_limited_store.find_all(exif_key("mk_canon0", 0x7FFEU))
             .empty());
+}
+
+TEST(MakerNoteDecode, KeepsEntriesAfterAnOversizedCanonTable)
+{
+    // Newer Canon models store more vignetting words than a table may have
+    // entries. The directory and the entries after it stay within the limit.
+    constexpr uint32_t kWords = 9U;
+    std::vector<std::byte> mn;
+    append_u16le(&mn, 2U);
+    append_classic_ifd_entry_le(&mn, 0x4011U, 7U, kWords * 2U, 30U);
+    append_classic_ifd_entry_le(&mn, 0x4010U, 4U, 1U, 7U);
+    append_u32le(&mn, 0U);
+    ASSERT_EQ(mn.size(), 30U);
+    for (uint32_t i = 0U; i < kWords; ++i) {
+        append_u16le(&mn, static_cast<uint16_t>(i));
+    }
+    const std::vector<std::byte> tiff = make_test_tiff_with_makernote("Canon",
+                                                                      mn);
+
+    for (const bool callback : { false, true }) {
+        for (const uint32_t limit : { kWords, kWords - 1U }) {
+            SCOPED_TRACE(testing::Message() << callback << limit);
+            ExifDecodeOptions options;
+            options.decode_makernote           = true;
+            options.limits.max_entries_per_ifd = limit;
+            MetaStore store;
+            const ExifDecodeResult result
+                = callback
+                      ? decode_makernote_callback(tiff, store,
+                                                  RandomAccessReadLimits {},
+                                                  4096U, 64U, 64U, UINT64_MAX,
+                                                  nullptr, std::byte { 0 },
+                                                  &options)
+                            .decode
+                      : decode_exif_tiff(tiff, store, {}, options);
+            EXPECT_EQ(result.status, ExifDecodeStatus::Ok);
+            EXPECT_EQ(result.limit_reason,
+                      limit < kWords ? ExifLimitReason::MaxEntriesPerIfd
+                                     : ExifLimitReason::None);
+            store.finalize();
+            EXPECT_NE(find_entry(store, "mk_canon0", 0x4011U), nullptr);
+            EXPECT_NE(find_entry(store, "mk_canon0", 0x4010U), nullptr);
+            uint32_t words = 0U;
+            for (uint32_t tag = 0U; tag < kWords; ++tag) {
+                words += find_entry(store, "mk_canon_vignettingcorr_0",
+                                    static_cast<uint16_t>(tag))
+                         != nullptr;
+            }
+            EXPECT_EQ(words != 0U, limit == kWords);
+        }
+    }
 }
 
 TEST(MakerNoteDecode, NamesUnknownCanonMainTagWithStablePlaceholder)
@@ -8988,7 +9038,8 @@ TEST(MakerNoteDecode, RandomAccessCanonAfInfo2ScanWorkBudgetIsFinite)
                                     10000U, 64U, 64U);
     EXPECT_TRUE(result.input.ok());
     EXPECT_FALSE(result.complete());
-    EXPECT_EQ(result.decode.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+    EXPECT_EQ(result.decode.limit_reason, ExifLimitReason::ValueCountTooLarge);
     EXPECT_EQ(result.maker_note_paths_skipped, 1U);
 
     store.finalize();
@@ -12886,7 +12937,7 @@ TEST(MakerNoteDecode, RandomAccessDecodesKodakOuterTiffValue)
     options.limits.max_entries_per_ifd = 3U;
     MetaStore capped;
     const auto limited = decode_exif_tiff(tiff, capped, {}, options);
-    EXPECT_EQ(limited.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(limited.status, ExifDecodeStatus::Ok);
     EXPECT_EQ(limited.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
     std::array<std::byte, 256U> read_buffer {};
     std::array<std::byte, 256U> value_buffer {};
@@ -12897,7 +12948,7 @@ TEST(MakerNoteDecode, RandomAccessDecodesKodakOuterTiffValue)
     const auto source_limit = decode_exif_tiff_random_access(
         make_random_access_source_range(make_memory_random_access_source(tiff)),
         capped_source, {}, scratch, options);
-    EXPECT_EQ(source_limit.decode.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(source_limit.decode.status, ExifDecodeStatus::Ok);
     EXPECT_EQ(source_limit.decode.limit_reason,
               ExifLimitReason::MaxEntriesPerIfd);
 

@@ -62,9 +62,7 @@ namespace {
         // Adding derived tags may grow the arena and invalidate cam_src.
         std::array<std::byte, 256> stable {};
         if (cam_src.size() > stable.size()) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             return;
         }
         std::memcpy(stable.data(), cam_src.data(), cam_src.size());

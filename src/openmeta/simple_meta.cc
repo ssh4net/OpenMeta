@@ -1240,7 +1240,9 @@ namespace {
         if (budget.charge(one.decode_work_bytes)) {
             total.decode_work_bytes += one.decode_work_bytes;
         }
-        if (one.status == ExifDecodeStatus::LimitExceeded) {
+        // Without LimitExceeded the reason names a skipped part. Keep the first.
+        if (one.status == ExifDecodeStatus::LimitExceeded
+            || total.limit_reason == ExifLimitReason::None) {
             total.limit_reason     = one.limit_reason;
             total.limit_ifd_offset = one.limit_ifd_offset;
             total.limit_tag        = one.limit_tag;

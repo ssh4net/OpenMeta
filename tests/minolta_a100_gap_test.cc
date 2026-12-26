@@ -376,7 +376,7 @@ namespace {
             const ExifDecodeResult table_result
                 = decode_fixture(fixture, table_store, one_table_entry_short,
                                  callback);
-            EXPECT_EQ(table_result.status, ExifDecodeStatus::LimitExceeded);
+            EXPECT_EQ(table_result.status, ExifDecodeStatus::Ok);
             EXPECT_EQ(table_result.limit_reason,
                       ExifLimitReason::MaxEntriesPerIfd);
             EXPECT_EQ(count_entries(table_store, "mk_minolta0", 0x0010U), 0U);

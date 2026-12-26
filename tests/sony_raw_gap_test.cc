@@ -442,9 +442,11 @@ TEST(SonyRawGaps, C634RequiresRecognizedSr2PrivateIfdBeforeApplyingLimits)
         ExifDecodeLimits limits;
         limits.max_entries_per_ifd = 3U;
         MetaStore limited;
-        EXPECT_EQ(
-            decode(c634_fixture(recognized), limited, callback, limits).status,
-            ExifDecodeStatus::LimitExceeded);
+        const ExifDecodeResult skipped = decode(c634_fixture(recognized),
+                                                limited, callback, limits);
+        EXPECT_EQ(skipped.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(skipped.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
+        EXPECT_EQ(skipped.limit_tag, 0xc634U);
     }
 }
 TEST(SonyRawGaps, MoreInfoRetainsOutOfOrderOpaqueRecords)
@@ -669,8 +671,10 @@ TEST(SonyRawGaps, Sr2PrivateRejectsWrongKeyLengthAndOffsetBase)
                   ExifDecodeStatus::Malformed);
         ExifDecodeLimits limits;
         limits.max_value_bytes = 40U;
-        EXPECT_EQ(decode(encrypted_sr2_fixture(), limited, callback, limits).status,
-                  ExifDecodeStatus::LimitExceeded);
+        const ExifDecodeResult skipped = decode(encrypted_sr2_fixture(),
+                                                limited, callback, limits);
+        EXPECT_EQ(skipped.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(skipped.limit_reason, ExifLimitReason::ValueCountTooLarge);
     }
 }
 

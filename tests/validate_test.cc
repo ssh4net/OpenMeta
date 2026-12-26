@@ -209,6 +209,51 @@ namespace {
     }
 
 
+    static std::vector<std::byte>
+    make_jpeg_with_oversized_printim(uint8_t entry_count)
+    {
+        const uint8_t printim_bytes = static_cast<uint8_t>(16U
+                                                           + entry_count * 6U);
+        const uint8_t header[]      = {
+            0xFF,          0xD8,
+            0xFF,          0xE1,
+            0x00,          static_cast<uint8_t>(2U + 6U + 26U + printim_bytes),
+            'E',           'x',
+            'i',           'f',
+            0x00,          0x00,
+            'I',           'I',
+            0x2A,          0x00,
+            0x08,          0x00,
+            0x00,          0x00,
+            0x01,          0x00,
+            0xA5,          0xC4,
+            0x07,          0x00,
+            printim_bytes, 0x00,
+            0x00,          0x00,
+            0x1A,          0x00,
+            0x00,          0x00,
+            0x00,          0x00,
+            0x00,          0x00,
+            'P',           'r',
+            'i',           'n',
+            't',           'I',
+            'M',           0x00,
+            '0',           '3',
+            '0',           '0',
+            0x00,          0x00,
+            entry_count,   0x00,
+        };
+        std::vector<std::byte> out;
+        for (size_t i = 0; i < sizeof(header); ++i) {
+            out.push_back(std::byte { header[i] });
+        }
+        out.resize(out.size() + entry_count * 6U, std::byte { 0 });
+        out.push_back(std::byte { 0xFF });
+        out.push_back(std::byte { 0xD9 });
+        return out;
+    }
+
+
     static std::vector<std::byte> make_jpeg_with_com_segments(uint32_t count)
     {
         std::vector<std::byte> bytes;
@@ -334,6 +379,27 @@ TEST(ValidateFile, ReportsMalformedExifAsError)
     EXPECT_TRUE(result.failed);
     EXPECT_GE(result.error_count, 1U);
     EXPECT_TRUE(has_issue(result, "exif", "malformed"));
+}
+
+
+TEST(ValidateFile, ReportsSkippedExifPartAsWarning)
+{
+    const std::string path = make_temp_path(".jpg");
+    ASSERT_TRUE(write_bytes_file(path, make_jpeg_with_oversized_printim(9U)));
+    const ScopedFile cleanup(path);
+
+    ValidateOptions options;
+    const ValidateResult whole = validate_file(path.c_str(), options);
+    EXPECT_EQ(whole.read.exif.status, ExifDecodeStatus::Ok);
+    EXPECT_FALSE(has_issue(whole, "exif", "part_skipped"));
+
+    options.policy.exif_limits.max_entries_per_ifd = 8U;
+    const ValidateResult result = validate_file(path.c_str(), options);
+    EXPECT_EQ(result.read.exif.status, ExifDecodeStatus::Ok);
+    EXPECT_EQ(result.read.exif.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
+    EXPECT_FALSE(result.failed);
+    EXPECT_EQ(result.error_count, 0U);
+    EXPECT_TRUE(has_issue(result, "exif", "part_skipped"));
 }
 
 

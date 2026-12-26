@@ -196,9 +196,7 @@ namespace {
             return;
         }
         if (raw.size() > options.limits.max_entries_per_ifd) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return;
         }
 
@@ -207,9 +205,7 @@ namespace {
         // local buffer first.
         std::array<std::byte, 4096> stable_buf {};
         if (raw.size() > stable_buf.size()) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             return;
         }
         std::memcpy(stable_buf.data(), raw.data(), raw.size());
@@ -1070,9 +1066,7 @@ decode_pentax_makernote(std::span<const std::byte> maker_note_bytes,
         entry.origin.wire_count     = static_cast<uint32_t>(count);
 
         if (value_bytes > options.limits.max_value_bytes) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             entry.flags |= EntryFlags::Truncated;
         } else {
             std::span<const std::byte> value_data

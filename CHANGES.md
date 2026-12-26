@@ -9,6 +9,12 @@
 - Limit MakerNote directory walks, reuse camera model lookups and decode
   each EXIF directory's MakerNote once. Bound standalone ICC, IPTC-IIM,
   Photoshop IRB and EXR stores. Report a limit when insertion fails.
+- Keep reading after an EXIF directory, MakerNote table or PrintIM block that
+  exceeds a per-part limit. Report the first skipped part through
+  `ExifDecodeResult::limit_reason` and a validation warning. Reserve
+  `LimitExceeded` for limits on the whole read and on the first directory.
+- Read PrintIM entries in the byte order that fits the block. Pentax and Ricoh
+  files store them in big-endian order.
 - Stream derived HEIF property reads over resolved extents and move large
   BMFF tables off the stack. Read both widths of property associations.
 - Read standard JUMBF description labels and nested XMP properties correctly.

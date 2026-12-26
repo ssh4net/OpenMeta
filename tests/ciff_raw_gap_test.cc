@@ -288,7 +288,6 @@ TEST(CiffRawGaps, SerialAfFieldsRespectBoundsAndKnownCounts)
                 input = words(std::array<uint16_t, 23> { 8U }, le);
             } else {
                 limits.max_entries_per_ifd = 10U;
-                expected                   = ExifDecodeStatus::LimitExceeded;
             }
             MetaStore store;
             ExifDecodeResult result;
@@ -296,6 +295,9 @@ TEST(CiffRawGaps, SerialAfFieldsRespectBoundsAndKnownCounts)
                                                           0U, "EOS 10D", store,
                                                           limits, &result);
             EXPECT_EQ(result.status, expected);
+            EXPECT_EQ(result.limit_reason,
+                      control == 2 ? ExifLimitReason::MaxEntriesPerIfd
+                                   : ExifLimitReason::None);
             EXPECT_TRUE(store.entries().empty());
         }
         MetaStore store;

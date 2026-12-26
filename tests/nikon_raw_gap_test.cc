@@ -568,7 +568,8 @@ namespace {
         MetaStore store;
         const ExifDecodeResult result
             = decode_nikon_fixture(note, "NIKON E5400", store, options);
-        EXPECT_EQ(result.status, ExifDecodeStatus::LimitExceeded);
+        EXPECT_EQ(result.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(result.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
         store.finalize();
         EXPECT_TRUE(
             store.find_all(exif_key("mk_nikon_colorbalancea_0", 0x0270U))

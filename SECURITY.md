@@ -116,6 +116,17 @@ For example, an EXIF limit can stop a read before a later XMP packet is
 visited. An empty XMP result in this case cannot establish that the file
 has no XMP.
 
+EXIF limits on one part do not end the read. The decoder skips a directory
+with more than `max_entries_per_ifd` entries, or a MakerNote or PrintIM table
+that is too large, and continues with the next part. The status is then not
+`LimitExceeded`. `limit_reason`, `limit_ifd_offset` and `limit_tag` describe the
+first skipped part, `metaread` prints them as `exif_limit`, and validation adds
+the warning `exif/part_skipped`. An ordinary entry whose value is longer than
+`max_value_bytes` stays in the store without the value, marked `Truncated`.
+The first directory of a TIFF stream is the exception, because its limit does end
+the read. The limits on directories, total entries, arena bytes and decode work
+always apply to the whole read.
+
 With MakerNote decoding enabled, OpenMeta expands only the first eligible
 MakerNote in each EXIF directory. It keeps subsequent original tags subject
 to the same store limits. This avoids repeated expansion when several tags

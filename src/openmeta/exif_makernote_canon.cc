@@ -1453,12 +1453,8 @@ canon_enforce_makernote_entry_limit(uint16_t entry_count,
         return false;
     }
 
-    update_status(result, ExifDecodeStatus::LimitExceeded);
-    if (result && result->limit_reason == ExifLimitReason::None) {
-        result->limit_reason     = ExifLimitReason::MaxEntriesPerIfd;
-        result->limit_ifd_offset = maker_note_off;
-        result->limit_tag        = 0x927CU;
-    }
+    mark_part_skipped(result, ExifLimitReason::MaxEntriesPerIfd,
+                      maker_note_off);
     return true;
 }
 
@@ -2614,9 +2610,7 @@ decode_canon_custom_word_table(
         return;
     }
     if (count > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 
@@ -2703,9 +2697,7 @@ decode_canon_u16_table(const TiffConfig& cfg, std::span<const std::byte> bytes,
         return;
     }
     if (count > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 
@@ -2818,9 +2810,7 @@ decode_canon_u32_table(const TiffConfig& cfg, std::span<const std::byte> bytes,
         return;
     }
     if (count > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 
@@ -2892,9 +2882,7 @@ decode_canon_i32_table(const TiffConfig& cfg, std::span<const std::byte> bytes,
         return;
     }
     if (count > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 
@@ -3330,7 +3318,7 @@ canon_find_afinfo2_payload(
         }
     }
     if (candidate_count > probe_count) {
-        update_status(status_out, ExifDecodeStatus::LimitExceeded);
+        mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
     }
     return false;
 }
@@ -3581,7 +3569,7 @@ canon_afinfo2_read_source_header(SourceTiffReader* source, uint64_t offset,
 static void
 canon_afinfo2_mark_scan_limited(ExifDecodeResult* status_out) noexcept
 {
-    update_status(status_out, ExifDecodeStatus::LimitExceeded);
+    mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
 }
 
 static SourceIfdValueExpansionStatus
@@ -3804,17 +3792,15 @@ decode_canon_custom_functions2(const TiffConfig& cfg,
                 }
             }
             if (num > options.limits.max_entries_per_ifd) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::MaxEntriesPerIfd);
                 break;
             }
 
             const uint64_t payload_bytes = uint64_t(num) * 4ULL;
             if (payload_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 break;
             }
 
@@ -4032,17 +4018,15 @@ decode_canon_u32_bin_dir(const TiffConfig& cfg,
                 break;
             }
             if (num > options.limits.max_entries_per_ifd) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::MaxEntriesPerIfd);
                 break;
             }
 
             const uint64_t payload_bytes = uint64_t(num) * 4ULL;
             if (payload_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 break;
             }
 
@@ -5120,9 +5104,7 @@ decode_canon_makernote(const TiffConfig& cfg,
 
         const uint64_t value_bytes = ref.value_bytes;
         if (value_bytes > options.limits.max_value_bytes) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             continue;
         }
 
@@ -5294,7 +5276,7 @@ decode_canon_ciff_binary_table(std::span<const std::byte> raw, bool le,
     const size_t count = raw.size() / 2U;
     if (count > limits.max_entries_per_ifd
         || raw.size() > limits.max_value_bytes) {
-        update_status(result, ExifDecodeStatus::LimitExceeded);
+        mark_part_skipped(result, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
     if (model.size() > (UINT64_MAX - static_cast<uint64_t>(raw.size())) / 8U
@@ -5440,7 +5422,7 @@ decode_canon_ciff_binary_table(std::span<const std::byte> raw, bool le,
         for (uint16_t tag = 8U; tag <= 10U; ++tag) {
             const uint32_t elements = tag == 10U ? focus_words : points;
             if (elements * 2U > limits.max_value_bytes) {
-                update_status(result, ExifDecodeStatus::LimitExceeded);
+                mark_part_skipped(result, ExifLimitReason::ValueCountTooLarge);
                 return;
             }
             std::array<int16_t, 53> values {};

@@ -47,9 +47,7 @@ namespace {
             return;
         }
         if (raw.size() > options.limits.max_value_bytes) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             return;
         }
 
@@ -230,9 +228,8 @@ namespace {
             if (!have_ref) {
                 entry.flags |= EntryFlags::Unreadable;
             } else if (ref.value_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 entry.flags |= EntryFlags::Truncated;
             } else if (ref.value_off + ref.value_bytes > mn.size()) {
                 if (status_out) {
@@ -354,9 +351,8 @@ namespace {
             if (!have_ref) {
                 entry.flags |= EntryFlags::Unreadable;
             } else if (ref.value_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 entry.flags |= EntryFlags::Truncated;
             } else if (ref.value_off + ref.value_bytes > mn.size()) {
                 if (status_out) {
@@ -451,9 +447,8 @@ namespace {
             entry.origin.wire_count     = static_cast<uint32_t>(count);
 
             if (value_bytes > options.limits.max_value_bytes) {
-                if (status_out) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                }
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 entry.flags |= EntryFlags::Truncated;
             } else if (ref0.inline_value) {
                 entry.value = decode_tiff_value(cfg, mn, type, count,
@@ -578,9 +573,7 @@ namespace {
             return;
         }
         if (raw.size() > options.limits.max_entries_per_ifd) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return;
         }
 
@@ -589,9 +582,7 @@ namespace {
         // local buffer first.
         std::array<std::byte, 4096> stable_buf {};
         if (raw.size() > stable_buf.size()) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             return;
         }
         std::memcpy(stable_buf.data(), raw.data(), raw.size());
@@ -654,9 +645,7 @@ namespace {
         // The input span may point into store.arena(); copy to keep it stable.
         std::array<std::byte, 4096> stable_buf {};
         if (raw.size() > stable_buf.size()) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             return;
         }
         std::memcpy(stable_buf.data(), raw.data(), raw.size());
@@ -863,7 +852,8 @@ namespace {
         if (entry_count == 0
             || entry_count > options.limits.max_entries_per_ifd) {
             if (entry_count > options.limits.max_entries_per_ifd) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::MaxEntriesPerIfd);
             }
             return false;
         }
@@ -914,7 +904,8 @@ namespace {
             if (!have_ref) {
                 entry.flags |= EntryFlags::Unreadable;
             } else if (ref_abs.value_bytes > options.limits.max_value_bytes) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 return added;
             } else {
                 bool decoded = false;
@@ -1605,7 +1596,8 @@ namespace {
             entry.origin.wire_count     = ifd_entry.count32;
 
             if (value_bytes > options.limits.max_value_bytes) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 entry.flags |= EntryFlags::Truncated;
             } else if (value_bytes <= 4U) {
                 entry.value = decode_tiff_value(cfg, entry_raw, ifd_entry.type,
@@ -1733,7 +1725,7 @@ namespace {
             return false;
         }
         if (entry_count > options.limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return false;
         }
         uint64_t entries_off = 0U;
@@ -1793,7 +1785,8 @@ namespace {
             if (!have_ref) {
                 entry.flags |= EntryFlags::Unreadable;
             } else if (value_bytes > options.limits.max_value_bytes) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 return true;
             } else if (value_bytes <= 4U) {
                 value_raw  = entry_raw.subspan(8U,

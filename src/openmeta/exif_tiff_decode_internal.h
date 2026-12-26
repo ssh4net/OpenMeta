@@ -48,16 +48,30 @@ namespace exif_internal {
                                      : limits.max_total_decode_work_bytes;
         if (result->decode_work_bytes > maximum
             || bytes > maximum - result->decode_work_bytes) {
-            result->status = ExifDecodeStatus::LimitExceeded;
-            if (result->limit_reason == ExifLimitReason::None) {
-                result->limit_reason = ExifLimitReason::MaxTotalDecodeWorkBytes;
-                result->limit_ifd_offset = ifd_offset;
-                result->limit_tag        = tag;
-            }
+            result->status           = ExifDecodeStatus::LimitExceeded;
+            result->limit_reason     = ExifLimitReason::MaxTotalDecodeWorkBytes;
+            result->limit_ifd_offset = ifd_offset;
+            result->limit_tag        = tag;
             return false;
         }
         result->decode_work_bytes += bytes;
         return true;
+    }
+
+    // Records the first directory, table or value that was left out because it
+    // is larger than one part may be. LimitExceeded ends the whole read, so
+    // these limits leave the status alone and decoding goes on after the part.
+    inline void mark_part_skipped(ExifDecodeResult* result,
+                                  ExifLimitReason reason,
+                                  uint64_t ifd_offset = 0U,
+                                  uint16_t tag        = 0x927CU) noexcept
+    {
+        if (!result || result->limit_reason != ExifLimitReason::None) {
+            return;
+        }
+        result->limit_reason     = reason;
+        result->limit_ifd_offset = ifd_offset;
+        result->limit_tag        = tag;
     }
 
     constexpr uint8_t u8(std::byte b) noexcept

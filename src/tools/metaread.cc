@@ -2100,8 +2100,7 @@ main(int argc, char** argv)
             c2pa_verify_status_name(read.jumbf.verify_status),
             c2pa_verify_backend_name(read.jumbf.verify_backend_selected),
             store.entries().size(), static_cast<unsigned>(store.block_count()));
-        if (read.exif.status == ExifDecodeStatus::LimitExceeded
-            && read.exif.limit_reason != ExifLimitReason::None) {
+        if (read.exif.limit_reason != ExifLimitReason::None) {
             std::printf("exif_limit reason=%s ifd_off=%llu tag=0x%04X\n",
                         exif_limit_reason_name(read.exif.limit_reason),
                         static_cast<unsigned long long>(

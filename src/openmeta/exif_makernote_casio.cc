@@ -471,9 +471,7 @@ decode_casio_makernote(const TiffConfig& parent_cfg,
         }
 
         if (value_bytes > options.limits.max_value_bytes) {
-            if (status_out) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-            }
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             entry.flags |= EntryFlags::Truncated;
         } else if (inline_value) {
             if (value_off + value_bytes > mn.size()) {

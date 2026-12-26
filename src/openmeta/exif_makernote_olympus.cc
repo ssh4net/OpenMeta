@@ -143,7 +143,7 @@ namespace {
             return;
         }
         if (entry_count > options.limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return;
         }
         const uint64_t table_bytes = uint64_t(entry_count) * 12U;
@@ -268,7 +268,7 @@ namespace {
             return false;
         }
         if (count > limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return false;
         }
         *out = count;
@@ -441,7 +441,8 @@ namespace {
                 continue;
             }
             if (value_bytes > options.limits.max_value_bytes) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                mark_part_skipped(status_out,
+                                  ExifLimitReason::ValueCountTooLarge);
                 return;
             }
 
@@ -553,7 +554,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
             return true;
         }
         if (entry_count > options.limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return true;
         }
         const uint64_t table_bytes = uint64_t(entry_count) * 12U;
@@ -664,7 +665,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
             return true;
         }
         if (entry_count > options.limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return true;
         }
         const uint64_t entries_off = ifd_off + 2;
@@ -721,7 +722,8 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
                     continue;
                 }
                 if (value_bytes > options.limits.max_value_bytes) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                    mark_part_skipped(status_out,
+                                      ExifLimitReason::ValueCountTooLarge);
                     return true;
                 }
                 sub_ifd_off = value_or_off32;
@@ -785,7 +787,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
             return true;
         }
         if (entry_count > options.limits.max_entries_per_ifd) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
             return true;
         }
         const uint64_t table_bytes = uint64_t(entry_count) * 12U;
@@ -840,7 +842,8 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
                     continue;
                 }
                 if (value_bytes > options.limits.max_value_bytes) {
-                    update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                    mark_part_skipped(status_out,
+                                      ExifLimitReason::ValueCountTooLarge);
                     return true;
                 }
                 sub_ifd_off = value_or_off32;
@@ -922,7 +925,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         return true;
     }
     if (entry_count > options.limits.max_entries_per_ifd) {
-        update_status(status_out, ExifDecodeStatus::LimitExceeded);
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return true;
     }
     const uint64_t table_bytes = uint64_t(entry_count) * 12U;

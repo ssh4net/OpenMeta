@@ -29,7 +29,7 @@ enum class ExifDecodeStatus : uint8_t {
     LimitExceeded,
 };
 
-/// Best-effort reason for \ref ExifDecodeStatus::LimitExceeded.
+/// Best-effort name of the limit that ended a decode or skipped one part.
 enum class ExifLimitReason : uint8_t {
     None,
     MaxIfds,
@@ -110,6 +110,10 @@ struct ExifDecodeResult final {
     uint32_t ifds_written        = 0;
     uint32_t ifds_needed         = 0;
     uint32_t entries_decoded     = 0;
+    /// With \ref ExifDecodeStatus::LimitExceeded, the limit that ended the
+    /// decode. With any other status, the first directory, table or value that
+    /// was skipped because it exceeds a per-part limit. Decoding went on after
+    /// it, and the other entries are valid.
     ExifLimitReason limit_reason = ExifLimitReason::None;
     uint64_t limit_ifd_offset    = 0;
     uint16_t limit_tag           = 0;

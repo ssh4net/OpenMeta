@@ -117,6 +117,45 @@ namespace {
 
 }  // namespace
 
+TEST(SimpleMetaRead, ReadsXmpAfterASkippedExifDirectory)
+{
+    // The next-IFD pointer leads back to the TIFF header, as in some Samsung
+    // files. "II" is not an entry count within the limit.
+    std::vector<std::byte> exif;
+    append_bytes("Exif", &exif);
+    exif.resize(6U + 8U + 2U + 12U + 4U, std::byte { 0 });
+    exif[6U] = std::byte { 'I' };
+    exif[7U] = std::byte { 'I' };
+    put_u16le(42U, 6U + 2U, &exif);
+    put_u32le(8U, 6U + 4U, &exif);
+    put_u16le(1U, 6U + 8U, &exif);
+    put_tiff_entry(0x0112U, 3U, 1U, 1U, 6U + 10U, &exif);
+    put_u32le(1U, 6U + 22U, &exif);
+
+    std::vector<std::byte> xmp;
+    append_bytes("http://ns.adobe.com/xap/1.0/", &xmp);
+    xmp.push_back(std::byte { 0 });
+    append_bytes("<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+                 "<r:Description xmlns:p='http://ns.adobe.com/xap/1.0/' "
+                 "p:Rating='4'/></r:RDF>",
+                 &xmp);
+
+    std::vector<std::byte> jpeg { std::byte { 0xFF }, std::byte { 0xD8 } };
+    append_jpeg_segment(0xE1U, exif, &jpeg);
+    append_jpeg_segment(0xE1U, xmp, &jpeg);
+    jpeg.push_back(std::byte { 0xFF });
+    jpeg.push_back(std::byte { 0xD9 });
+
+    MetaStore store;
+    const SimpleMetaResult read = run_simple_meta(jpeg, &store);
+    EXPECT_EQ(read.exif.status, ExifDecodeStatus::Malformed);
+    EXPECT_EQ(read.exif.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
+    EXPECT_EQ(read.exif.limit_ifd_offset, 1U);
+    EXPECT_EQ(read.exif.entries_decoded, 1U);
+    EXPECT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(read.xmp.entries_decoded, 1U);
+}
+
 TEST(SimpleMetaRead, SharesWorkWithPhotoshopXmpPackets)
 {
     std::string packet

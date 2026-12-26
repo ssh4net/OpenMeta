@@ -1033,9 +1033,7 @@ nikon_derived_ifd_limit_allows(size_t count, const ExifDecodeOptions& options,
     if (count <= options.limits.max_entries_per_ifd) {
         return true;
     }
-    if (status_out) {
-        update_status(status_out, ExifDecodeStatus::LimitExceeded);
-    }
+    mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
     return false;
 }
 
@@ -1342,9 +1340,7 @@ decode_nikoncustom_u8_table(std::string_view ifd_name,
     }
 
     if (values.size() > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 
@@ -1408,9 +1404,7 @@ decode_nikon_settings_dir(std::string_view ifd_name,
         return;
     }
     if (rec_count > options.limits.max_entries_per_ifd) {
-        if (status_out) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
-        }
+        mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
         return;
     }
 
@@ -1599,7 +1593,7 @@ decode_nikon_binary_subdirs(std::string_view mk_ifd0, MetaStore& store, bool le,
         if (tag == 0x0E01U
             && arena.span(e.value.data.span).size()
                    > options.limits.max_value_bytes) {
-            update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            mark_part_skipped(status_out, ExifLimitReason::ValueCountTooLarge);
             continue;
         }
         if (cand_count < sizeof(cands) / sizeof(cands[0])) {

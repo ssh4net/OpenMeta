@@ -1808,6 +1808,93 @@ TEST(ExifTiffDecode, BigTiffReportsLimitReasonForMaxEntriesPerIfd)
     EXPECT_EQ(res.limit_tag, 0U);
 }
 
+TEST(ExifTiffDecode, PointerIntoTextSkipsOnlyThatDirectory)
+{
+    // Some Epson, Kodak and Samsung cameras leave an Interop pointer that leads
+    // into text. Two spaces read as an entry count of 8224.
+    constexpr uint32_t kText = 86U;
+    std::vector<std::byte> tiff;
+    append_bytes(&tiff, "II");
+    append_u16le(&tiff, 42U);
+    append_u32le(&tiff, 8U);
+    append_u16le(&tiff, 2U);
+    append_u16le(&tiff, 0x8769U);
+    append_u16le(&tiff, 4U);
+    append_u32le(&tiff, 1U);
+    append_u32le(&tiff, 38U);
+    append_u16le(&tiff, 0x8825U);
+    append_u16le(&tiff, 4U);
+    append_u32le(&tiff, 1U);
+    append_u32le(&tiff, 68U);
+    append_u32le(&tiff, 0U);
+    append_u16le(&tiff, 2U);
+    append_u16le(&tiff, 0x8827U);
+    append_u16le(&tiff, 3U);
+    append_u32le(&tiff, 1U);
+    append_u32le(&tiff, 100U);
+    append_u16le(&tiff, 0xA005U);
+    append_u16le(&tiff, 4U);
+    append_u32le(&tiff, 1U);
+    append_u32le(&tiff, kText);
+    append_u32le(&tiff, 0U);
+    append_u16le(&tiff, 1U);
+    append_u16le(&tiff, 0x0000U);
+    append_u16le(&tiff, 1U);
+    append_u32le(&tiff, 4U);
+    append_u32le(&tiff, 0x00000302U);
+    append_u32le(&tiff, 0U);
+    ASSERT_EQ(tiff.size(), kText);
+
+    // The table does not fit the short text and fits the long one.
+    for (const size_t text_bytes : { size_t(64), size_t(2 + 8224 * 12) }) {
+        std::vector<std::byte> bytes = tiff;
+        bytes.resize(kText + text_bytes, std::byte { ' ' });
+        const ExifDecodeStatus expected = text_bytes == 64U
+                                              ? ExifDecodeStatus::Malformed
+                                              : ExifDecodeStatus::Ok;
+        for (const bool callback : { false, true }) {
+            SCOPED_TRACE(testing::Message() << text_bytes << callback);
+            TiffCallbackState state { bytes };
+            const RandomAccessSource source
+                = callback
+                      ? make_callback_random_access_source(bytes.size(), &state,
+                                                           tiff_read_at)
+                      : make_memory_random_access_source(bytes);
+            std::array<std::byte, 128> window {};
+            std::array<std::byte, 64> value {};
+            ExifRandomAccessScratch scratch;
+            scratch.read_window = window;
+            scratch.value       = value;
+
+            MetaStore store;
+            const ExifDecodeResult result
+                = decode_exif_tiff_random_access(
+                      make_random_access_source_range(source), store, {},
+                      scratch, ExifDecodeOptions {})
+                      .decode;
+            EXPECT_EQ(result.status, expected);
+            EXPECT_EQ(result.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
+            EXPECT_EQ(result.limit_ifd_offset, kText);
+            EXPECT_EQ(result.entries_decoded, 5U);
+            store.finalize();
+            EXPECT_EQ(store.find_all(exif_key("exififd", 0x8827U)).size(), 1U);
+            EXPECT_EQ(store.find_all(exif_key("gpsifd", 0x0000U)).size(), 1U);
+
+            // A limit on the whole read still ends it, and names itself.
+            ExifDecodeOptions limited;
+            limited.limits.max_total_entries = 4U;
+            MetaStore limited_store;
+            const ExifDecodeResult stopped
+                = decode_exif_tiff_random_access(
+                      make_random_access_source_range(source), limited_store,
+                      {}, scratch, limited)
+                      .decode;
+            EXPECT_EQ(stopped.status, ExifDecodeStatus::LimitExceeded);
+            EXPECT_EQ(stopped.limit_reason, ExifLimitReason::MaxTotalEntries);
+        }
+    }
+}
+
 TEST(ExifTiffDecode, BigTiffOutOfBoundsValueOffsetIsMalformed)
 {
     std::vector<std::byte> tiff;
