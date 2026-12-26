@@ -32,6 +32,22 @@ namespace exif_internal {
     inline constexpr uint64_t kDefaultMaxTotalDecodeWorkBytes = 256ULL * 1024ULL
                                                                 * 1024ULL;
 
+    // All public references share a single output array, including CR3
+    // blocks and embedded images. Size queries still count every slot needed.
+    inline void merge_ifd_counts(ExifDecodeResult& total,
+                                 const ExifDecodeResult& part,
+                                 size_t capacity) noexcept
+    {
+        const uint64_t needed = uint64_t(total.ifds_needed) + part.ifds_needed;
+        total.ifds_needed = needed > UINT32_MAX ? UINT32_MAX
+                                               : static_cast<uint32_t>(needed);
+        const uint64_t written = uint64_t(total.ifds_written) + part.ifds_written;
+        const uint64_t bounded = written < capacity ? written : capacity;
+        total.ifds_written = bounded > UINT32_MAX
+                                 ? UINT32_MAX
+                                 : static_cast<uint32_t>(bounded);
+    }
+
     inline bool charge_decode_work(const ExifDecodeLimits& limits,
                                    ExifDecodeResult* result, uint64_t bytes,
                                    uint64_t ifd_offset = 0U,

@@ -21239,7 +21239,8 @@ namespace {
 
 
     static void merge_exif_decode_result(ExifDecodeResult* out,
-                                         const ExifDecodeResult& in) noexcept
+                                         const ExifDecodeResult& in,
+                                         size_t ifd_capacity) noexcept
     {
         if (!out) {
             return;
@@ -21251,8 +21252,7 @@ namespace {
                    || in.status == ExifDecodeStatus::OutputTruncated) {
             out->status = in.status;
         }
-        out->ifds_written += in.ifds_written;
-        out->ifds_needed += in.ifds_needed;
+        exif_internal::merge_ifd_counts(*out, in, ifd_capacity);
         out->entries_decoded += in.entries_decoded;
         out->decode_work_bytes += in.decode_work_bytes;
         if (in.status == ExifDecodeStatus::LimitExceeded
@@ -21599,8 +21599,8 @@ namespace {
                                                            options.exif,
                                                            &residuals,
                                                            cr3_model);
-                merge_exif_decode_result(&read->exif, one);
-                *io_ifd_write_pos += one.ifds_written;
+                merge_exif_decode_result(&read->exif, one, ifds.size());
+                *io_ifd_write_pos = read->exif.ifds_written;
                 add_snapshot_residual(result, SnapshotResidualReason::MakerNote,
                                       residuals.paths_skipped);
                 if (residuals.location_known && source
@@ -21629,13 +21629,8 @@ namespace {
             }
             const ExifDecodeResult one
                 = decode_exif_tiff(payload, *store, ifd_slice, options.exif);
-            merge_exif_decode_result(&read->exif, one);
-            const uint32_t room = *io_ifd_write_pos < ifds.size()
-                                      ? static_cast<uint32_t>(
-                                            ifds.size() - *io_ifd_write_pos)
-                                      : 0U;
-            *io_ifd_write_pos += one.ifds_written < room ? one.ifds_written
-                                                         : room;
+            merge_exif_decode_result(&read->exif, one, ifds.size());
+            *io_ifd_write_pos = read->exif.ifds_written;
             if (options.exif.decode_embedded_containers) {
                 add_snapshot_residual(
                     result, SnapshotResidualReason::EmbeddedContainer);
@@ -21881,19 +21876,13 @@ namespace {
                 decode_options.exif,
                 remaining_random_access_limits(read_limits, out->input));
         merge_random_access_state(&out->input, decoded.input);
-        merge_exif_decode_result(&out->read.exif, decoded.decode);
+        merge_exif_decode_result(&out->read.exif, decoded.decode,
+                                 scratch.ifds.size());
+        *ifd_write_pos = out->read.exif.ifds_written;
         if (decoded.value_scratch_needed > out->value_scratch_needed) {
             out->value_scratch_needed = decoded.value_scratch_needed;
         }
         add_exif_snapshot_residuals(out, decoded);
-
-        const uint32_t room = *ifd_write_pos < scratch.ifds.size()
-                                  ? static_cast<uint32_t>(scratch.ifds.size()
-                                                          - *ifd_write_pos)
-                                  : 0U;
-        *ifd_write_pos += decoded.decode.ifds_written < room
-                              ? decoded.decode.ifds_written
-                              : room;
 
         if (!out->input.ok()) {
             out->status = map_random_access_failure_status(out->input);

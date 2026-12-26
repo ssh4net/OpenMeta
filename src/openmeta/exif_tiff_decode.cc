@@ -2401,9 +2401,9 @@ namespace {
 
         for (uint32_t i = 0; i < tags.size(); ++i) {
             if (status_out
-                && (status_out->entries_decoded + 1U)
-                       > limits.max_total_entries) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+                && status_out->entries_decoded >= limits.max_total_entries) {
+                mark_limit_exceeded(status_out, ExifLimitReason::MaxTotalEntries,
+                                    0U, tags[i]);
                 return;
             }
 
@@ -2418,7 +2418,14 @@ namespace {
             maybe_mark_contextual_name(ifd_name, tags[i], store, &entry,
                                        &name_context);
 
-            (void)store.add_entry(entry);
+            if (store.add_entry(entry) == kInvalidEntryId) {
+                mark_limit_exceeded(status_out,
+                                    store.arena().limit_exceeded()
+                                        ? ExifLimitReason::MaxArenaBytes
+                                        : ExifLimitReason::MaxTotalEntries,
+                                    0U, tags[i]);
+                return;
+            }
             if (status_out) {
                 status_out->entries_decoded += 1;
             }
@@ -3354,6 +3361,7 @@ namespace {
 
     static bool prepare_nested_decode_options(const ExifDecodeOptions& options,
                                               const ExifDecodeResult& parent,
+                                              uint32_t private_ifds,
                                               ExifDecodeOptions* nested,
                                               ExifDecodeResult* parent_out,
                                               uint64_t ifd_offset,
@@ -3381,15 +3389,20 @@ namespace {
             = parent.entries_decoded < options.limits.max_total_entries
                   ? options.limits.max_total_entries - parent.entries_decoded
                   : 0U;
-        nested->limits.max_ifds = parent.ifds_written < options.limits.max_ifds
-                                      ? options.limits.max_ifds
-                                            - parent.ifds_written
-                                      : 0U;
+        const uint64_t used = uint64_t(parent.ifds_needed) + private_ifds;
+        if (used >= options.limits.max_ifds) {
+            mark_limit_exceeded(parent_out, ExifLimitReason::MaxIfds,
+                                ifd_offset, tag);
+            return false;
+        }
+        nested->limits.max_ifds
+            = options.limits.max_ifds - static_cast<uint32_t>(used);
         return true;
     }
 
 
     static void merge_nested_decode_result(ExifDecodeResult* parent,
+                                           uint32_t& private_ifds,
                                            const ExifDecodeResult& nested,
                                            const ExifDecodeLimits& limits,
                                            uint64_t ifd_offset,
@@ -3417,17 +3430,9 @@ namespace {
         } else {
             parent->entries_decoded += nested.entries_decoded;
         }
-        if (nested.ifds_written > UINT32_MAX - parent->ifds_written) {
-            mark_limit_exceeded(parent, ExifLimitReason::MaxIfds, ifd_offset,
-                                tag);
-        } else {
-            parent->ifds_written += nested.ifds_written;
-        }
-        if (nested.ifds_needed > UINT32_MAX - parent->ifds_needed) {
-            parent->ifds_needed = UINT32_MAX;
-        } else {
-            parent->ifds_needed += nested.ifds_needed;
-        }
+        // Nested references have a different offset origin. They consume the
+        // shared visit allowance, never a slot in the outer TIFF's span.
+        private_ifds += nested.ifds_needed;
         if (nested.limit_reason == ExifLimitReason::MaxEntriesPerIfd
             || nested.limit_reason == ExifLimitReason::ValueCountTooLarge) {
             exif_internal::mark_part_skipped(parent, nested.limit_reason,
@@ -5128,13 +5133,6 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
     sink.cap = static_cast<uint32_t>(out_ifds.size());
     const size_t decode_entry_start = store.entries().size();
 
-    store.constrain_resources(options.limits.max_total_entries,
-                              options.limits.max_arena_bytes);
-    if (store.resource_limit_exceeded()) {
-        mark_limit_exceeded(&sink.result, ExifLimitReason::MaxArenaBytes, 0, 0);
-        return sink.result;
-    }
-
     if (tiff_bytes.size() < 8) {
         sink.result.status = ExifDecodeStatus::Malformed;
         return sink.result;
@@ -5264,7 +5262,8 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
             }
         }
 
-        if (sink.result.ifds_needed >= options.limits.max_ifds) {
+        if (uint64_t(sink.result.ifds_needed) + private_source.private_ifds_visited
+            >= options.limits.max_ifds) {
             mark_limit_exceeded(&sink.result, ExifLimitReason::MaxIfds,
                                 task.offset, 0);
             break;
@@ -5863,21 +5862,18 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                     const std::span<const std::byte> hdr_bytes
                         = tiff_bytes.subspan(static_cast<size_t>(hdr_abs));
 
-                    std::array<ExifIfdRef, 128> mn_ifds;
                     ExifDecodeOptions embedded_options;
-                    if (!prepare_nested_decode_options(mn_opts, sink.result,
-                                                       &embedded_options,
-                                                       &sink.result, hdr_abs,
-                                                       0x927CU)) {
+                    if (!prepare_nested_decode_options(
+                            mn_opts, sink.result,
+                            private_source.private_ifds_visited,
+                            &embedded_options, &sink.result, hdr_abs, 0x927CU)) {
                         break;
                     }
-                    const ExifDecodeResult nested = decode_exif_tiff(
-                        hdr_bytes, store,
-                        std::span<ExifIfdRef>(mn_ifds.data(), mn_ifds.size()),
-                        embedded_options);
-                    merge_nested_decode_result(&sink.result, nested,
-                                               options.limits, hdr_abs,
-                                               0x927CU);
+                    const ExifDecodeResult nested = decode_exif_tiff_contiguous(
+                        hdr_bytes, store, {}, embedded_options);
+                    merge_nested_decode_result(
+                        &sink.result, private_source.private_ifds_visited,
+                        nested, options.limits, hdr_abs, 0x927CU);
                     if (sink.result.status == ExifDecodeStatus::LimitExceeded) {
                         break;
                     }
@@ -6433,6 +6429,13 @@ namespace exif_internal {
 
 }  // namespace exif_internal
 
+static ExifRandomAccessDecodeResult
+decode_exif_tiff_callback(
+    const RandomAccessSourceRange& tiff, MetaStore& store,
+    std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
+    const ExifDecodeOptions& options,
+    const RandomAccessReadLimits& read_limits) noexcept;
+
 namespace {
 
     using exif_internal::SourceTiffReader;
@@ -6816,13 +6819,9 @@ namespace {
             outer.failure_request_bytes = nested.input.failure_request_bytes;
             outer.failure_bytes_read    = nested.input.failure_bytes_read;
         }
-        update_status(&source->result->decode, nested.decode.status);
-        if (nested.decode.limit_reason != ExifLimitReason::None
-            && source->result->decode.limit_reason == ExifLimitReason::None) {
-            source->result->decode.limit_reason = nested.decode.limit_reason;
-            source->result->decode.limit_ifd_offset
-                = nested.decode.limit_ifd_offset;
-            source->result->decode.limit_tag = nested.decode.limit_tag;
+        // The caller already merged the nested limit as local or terminal.
+        if (nested.decode.status != ExifDecodeStatus::LimitExceeded) {
+            update_status(&source->result->decode, nested.decode.status);
         }
         exif_internal::record_source_value_scratch_needed(
             source, nested.value_scratch_needed);
@@ -6902,19 +6901,19 @@ namespace {
         nested_scratch.read_window    = source->window.storage;
         nested_scratch.value          = source->value_scratch;
         nested_scratch.window_options = source->window_options;
-        std::array<ExifIfdRef, 128> nested_ifds {};
         ExifDecodeOptions nested_options;
         if (!prepare_nested_decode_options(options, result->decode,
+                                           source->private_ifds_visited,
                                            &nested_options, &result->decode,
                                            header_offset, 0x927CU)) {
             return false;
         }
         const ExifRandomAccessDecodeResult nested
-            = decode_exif_tiff_random_access(nested_range, store, nested_ifds,
-                                             nested_scratch, nested_options,
-                                             nested_limits);
-        merge_nested_decode_result(&result->decode, nested.decode,
-                                   options.limits, header_offset, 0x927CU);
+            = decode_exif_tiff_callback(nested_range, store, {}, nested_scratch,
+                                        nested_options, nested_limits);
+        merge_nested_decode_result(&result->decode, source->private_ifds_visited,
+                                   nested.decode, options.limits, header_offset,
+                                   0x927CU);
         (void)merge_nested_source_input(source, header_offset, nested);
         return nested.input.ok()
                && nested.decode.status != ExifDecodeStatus::Unsupported;
@@ -7396,58 +7395,19 @@ namespace {
 }  // namespace
 
 
-ExifRandomAccessDecodeResult
-decode_exif_tiff_random_access(
+static ExifRandomAccessDecodeResult
+decode_exif_tiff_callback(
     const RandomAccessSourceRange& tiff, MetaStore& store,
     std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
     const ExifDecodeOptions& options,
     const RandomAccessReadLimits& read_limits) noexcept
 {
     ExifRandomAccessDecodeResult result;
-    if (!random_access_source_range_valid(tiff)) {
-        result.input.code    = RandomAccessReadCode::InvalidArgument;
-        result.decode.status = ExifDecodeStatus::Malformed;
-        return result;
-    }
-
-    if (tiff.source.contiguous_data != nullptr) {
-        const std::span<const std::byte> bytes(tiff.source.contiguous_data
-                                                   + static_cast<size_t>(
-                                                       tiff.source_offset),
-                                               static_cast<size_t>(tiff.size));
-        result.decode = decode_exif_tiff_contiguous(bytes, store, out_ifds,
-                                                    options);
-        return result;
-    }
-
-    if (!scratch.read_window.empty() && !scratch.value.empty()) {
-        const std::uintptr_t window = reinterpret_cast<std::uintptr_t>(
-            scratch.read_window.data());
-        const std::uintptr_t value = reinterpret_cast<std::uintptr_t>(
-            scratch.value.data());
-        const bool overlap = window <= value
-                                 ? value - window < scratch.read_window.size()
-                                 : window - value < scratch.value.size();
-        if (overlap) {
-            result.input.code = RandomAccessReadCode::InvalidArgument;
-            result.decode.status = ExifDecodeStatus::Malformed;
-            return result;
-        }
-    }
-
     IfdSink sink;
     sink.out = out_ifds.data();
     sink.cap = static_cast<uint32_t>(out_ifds.size());
     const size_t decode_entry_start = store.entries().size();
 
-    store.constrain_resources(options.limits.max_total_entries,
-                              options.limits.max_arena_bytes);
-    if (store.resource_limit_exceeded()) {
-        mark_limit_exceeded(&sink.result, ExifLimitReason::MaxArenaBytes, 0U,
-                            0U);
-        result.decode = sink.result;
-        return result;
-    }
     if (tiff.size < 8U) {
         result.decode.status = ExifDecodeStatus::Malformed;
         return result;
@@ -7573,7 +7533,8 @@ decode_exif_tiff_random_access(
             break;
         }
 
-        if (sink.result.ifds_needed >= options.limits.max_ifds) {
+        if (uint64_t(result.decode.ifds_needed) + source.private_ifds_visited
+            >= options.limits.max_ifds) {
             mark_limit_exceeded(&result.decode, ExifLimitReason::MaxIfds,
                                 task.offset, 0U);
             break;
@@ -7964,6 +7925,63 @@ decode_exif_tiff_random_access(
                             0U, 0U);
     }
     return result;
+}
+
+
+ExifRandomAccessDecodeResult
+decode_exif_tiff_random_access(
+    const RandomAccessSourceRange& tiff, MetaStore& store,
+    std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
+    const ExifDecodeOptions& options,
+    const RandomAccessReadLimits& read_limits) noexcept
+{
+    ExifRandomAccessDecodeResult result;
+    if (!random_access_source_range_valid(tiff)) {
+        result.input.code    = RandomAccessReadCode::InvalidArgument;
+        result.decode.status = ExifDecodeStatus::Malformed;
+        return result;
+    }
+
+    if (tiff.source.contiguous_data == nullptr && !scratch.read_window.empty()
+        && !scratch.value.empty()) {
+        const std::uintptr_t window = reinterpret_cast<std::uintptr_t>(
+            scratch.read_window.data());
+        const std::uintptr_t value = reinterpret_cast<std::uintptr_t>(
+            scratch.value.data());
+        const bool overlap = window <= value
+                                 ? value - window < scratch.read_window.size()
+                                 : window - value < scratch.value.size();
+        if (overlap) {
+            result.input.code = RandomAccessReadCode::InvalidArgument;
+            result.decode.status = ExifDecodeStatus::Malformed;
+            return result;
+        }
+    }
+
+    // Only the public entry point owns the store-wide ceilings. Nested
+    // decoders use the remaining counters against this same store.
+    store.constrain_resources(options.limits.max_total_entries,
+                              options.limits.max_arena_bytes);
+    if (store.resource_limit_exceeded()) {
+        mark_limit_exceeded(&result.decode,
+                            store.arena().limit_exceeded()
+                                ? ExifLimitReason::MaxArenaBytes
+                                : ExifLimitReason::MaxTotalEntries,
+                            0U, 0U);
+        return result;
+    }
+    if (tiff.source.contiguous_data != nullptr) {
+        const std::span<const std::byte> bytes(tiff.source.contiguous_data
+                                                   + static_cast<size_t>(
+                                                       tiff.source_offset),
+                                               static_cast<size_t>(tiff.size));
+        result.decode = decode_exif_tiff_contiguous(bytes, store, out_ifds,
+                                                    options);
+        return result;
+    }
+
+    return decode_exif_tiff_callback(tiff, store, out_ifds, scratch, options,
+                                     read_limits);
 }
 
 

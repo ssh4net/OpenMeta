@@ -107,9 +107,12 @@ struct ExifDecodeOptions final {
 /// Aggregated decode statistics.
 struct ExifDecodeResult final {
     ExifDecodeStatus status      = ExifDecodeStatus::Ok;
-    uint32_t ifds_written        = 0;
-    uint32_t ifds_needed         = 0;
-    uint32_t entries_decoded     = 0;
+    /// Outer TIFF references stored in out_ifds, never more than its size.
+    uint32_t ifds_written = 0;
+    /// Slots needed for the outer TIFF. Private MakerNote directories count
+    /// toward max_ifds but do not occupy output slots, even when measuring.
+    uint32_t ifds_needed     = 0;
+    uint32_t entries_decoded = 0;
     /// With \ref ExifDecodeStatus::LimitExceeded, the limit that ended the
     /// decode. With any other status, the first directory, table or value that
     /// was skipped because it exceeds a per-part limit. Decoding went on after

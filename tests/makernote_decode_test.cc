@@ -2,6 +2,7 @@
 
 #include "openmeta/exif_tag_names.h"
 #include "openmeta/exif_tiff_decode.h"
+#include "openmeta/metadata_transfer.h"
 #include "openmeta/simple_meta.h"
 
 #include <gtest/gtest.h>
@@ -13239,6 +13240,194 @@ TEST(MakerNoteDecode, DecodesNikonMakerNoteWithEmbeddedTiffHeader)
     EXPECT_EQ(e.value.elem_type, MetaElementType::U32);
     EXPECT_EQ(e.value.data.u64, 0x01020304U);
 }
+
+static ExifDecodeResult
+decode_with_outer_refs(std::span<const std::byte> tiff, MetaStore& store,
+                       std::span<ExifIfdRef> refs,
+                       const ExifDecodeOptions& options, bool callback)
+{
+    if (!callback) {
+        return decode_exif_tiff(tiff, store, refs, options);
+    }
+    MakerNoteCallbackState state;
+    state.bytes = tiff;
+    const RandomAccessSource source = make_callback_random_access_source(
+        tiff.size(), &state, maker_note_read_at);
+    std::array<std::byte, 32> window {};
+    std::array<std::byte, 512> values {};
+    ExifRandomAccessScratch scratch;
+    scratch.read_window = window;
+    scratch.value       = values;
+    const ExifRandomAccessDecodeResult result = decode_exif_tiff_random_access(
+        make_random_access_source_range(source), store, refs, scratch, options);
+    EXPECT_TRUE(result.complete());
+    return result.decode;
+}
+
+
+TEST(MakerNoteDecode, OuterIfdReferencesExcludePrivateDirectories)
+{
+    const std::vector<std::byte> mn = make_nikon_makernote();
+    std::vector<std::byte> tiff = make_test_tiff_with_makernote("Nikon", mn);
+    // Follow the nested note with an ordinary thumbnail directory.
+    const uint32_t thumbnail = static_cast<uint32_t>(tiff.size());
+    write_u32le_at(&tiff, 34U, thumbnail);
+    append_u16le(&tiff, 1U);
+    append_u16le(&tiff, 0x0100U);
+    append_u16le(&tiff, 4U);
+    append_u32le(&tiff, 1U);
+    append_u32le(&tiff, 160U);
+    append_u32le(&tiff, 0U);
+    ExifDecodeOptions options;
+    options.decode_makernote = true;
+    options.limits.max_ifds  = 4U;
+    const ExifDecodeResult size = measure_exif_tiff(tiff, options);
+    ASSERT_EQ(size.status, ExifDecodeStatus::Ok);
+    EXPECT_EQ(size.ifds_needed, 3U);
+    EXPECT_EQ(size.ifds_written, 0U);
+
+    constexpr size_t sizes[] = { 0U, 1U, 3U, 4U, 64U };
+    for (bool callback : { false, true }) {
+        for (size_t capacity : sizes) {
+            SCOPED_TRACE(capacity);
+            MetaStore store;
+            std::array<ExifIfdRef, 64> refs {};
+            const ExifDecodeResult r = decode_with_outer_refs(
+                tiff, store, std::span<ExifIfdRef>(refs).first(capacity),
+                options, callback);
+            EXPECT_EQ(r.status, capacity == 1U
+                                    ? ExifDecodeStatus::OutputTruncated
+                                    : ExifDecodeStatus::Ok);
+            EXPECT_EQ(r.ifds_needed, 3U);
+            EXPECT_EQ(r.ifds_written, std::min(capacity, size_t { 3 }));
+            if (capacity > 0U) {
+                EXPECT_EQ(refs[0].offset, 8U);
+            }
+            if (capacity >= 3U) {
+                EXPECT_EQ(refs[1].kind, ExifIfdKind::ExifIfd);
+                EXPECT_EQ(refs[1].offset, 44U);
+                EXPECT_EQ(refs[2].kind, ExifIfdKind::Ifd);
+                EXPECT_EQ(refs[2].offset, thumbnail);
+            }
+            EXPECT_EQ(refs[3].block, kInvalidBlockId);
+            store.finalize();
+            EXPECT_NE(find_entry(store, "mk_nikon0", 0x0001U), nullptr);
+            EXPECT_NE(find_entry(store, "ifd1", 0x0100U), nullptr);
+        }
+        // The private directory still consumes one visit at any capacity.
+        ExifDecodeOptions tight = options;
+        tight.limits.max_ifds   = 3U;
+        MetaStore store;
+        const ExifDecodeResult stopped
+            = decode_with_outer_refs(tiff, store, {}, tight, callback);
+        EXPECT_EQ(stopped.status, ExifDecodeStatus::LimitExceeded);
+        EXPECT_EQ(stopped.limit_reason, ExifLimitReason::MaxIfds);
+        EXPECT_EQ(stopped.ifds_written, 0U);
+        EXPECT_EQ(stopped.ifds_needed, 2U);
+    }
+}
+
+
+TEST(MakerNoteDecode, SnapshotReportsOnlyReturnedTiffDirectories)
+{
+    const std::vector<std::byte> mn = make_nikon_makernote();
+    const std::vector<std::byte> tiff
+        = make_test_tiff_with_makernote("Nikon", mn);
+    MakerNoteCallbackState state;
+    state.bytes = tiff;
+    const RandomAccessSource source = make_callback_random_access_source(
+        tiff.size(), &state, maker_note_read_at);
+    std::array<ContainerBlockRef, 8> blocks {};
+    std::array<ExifIfdRef, 2> refs {};
+    std::array<uint32_t, 8> indices {};
+    std::array<std::byte, 64> window {};
+    std::array<std::byte, 512> payload {};
+    std::array<std::byte, 512> value {};
+    ReadTransferSourceSnapshotRandomAccessScratch scratch;
+    scratch.blocks          = blocks;
+    scratch.ifds            = refs;
+    scratch.payload_indices = indices;
+    scratch.read_window     = window;
+    scratch.payload         = payload;
+    scratch.value           = value;
+    ReadTransferSourceSnapshotRandomAccessOptions options;
+    options.decode_makernote = true;
+    const auto result = read_transfer_source_snapshot_random_access(
+        make_random_access_source_range(source), ContainerFormat::Tiff,
+        scratch, options);
+    ASSERT_TRUE(result.complete());
+    EXPECT_EQ(result.read.exif.ifds_written, refs.size());
+    EXPECT_EQ(result.read.exif.ifds_needed, refs.size());
+    EXPECT_EQ(refs[0].kind, ExifIfdKind::Ifd);
+    EXPECT_EQ(refs[1].kind, ExifIfdKind::ExifIfd);
+    EXPECT_NE(find_entry(result.snapshot.store, "mk_nikon0", 0x0001U), nullptr);
+}
+
+
+TEST(MakerNoteDecode, OversizedNestedTiffSkipsOnlyTheNote)
+{
+    const auto mn = make_nikon_makernote_with_binary_subdirs();
+    const auto tiff = make_test_tiff_with_makernote("Nikon", mn);
+    ExifDecodeOptions options;
+    options.decode_makernote = true;
+    options.limits.max_entries_per_ifd = 2U;
+    for (bool callback : { false, true }) {
+        MetaStore store;
+        const auto result
+            = decode_with_outer_refs(tiff, store, {}, options, callback);
+        EXPECT_EQ(result.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(result.limit_reason, ExifLimitReason::MaxEntriesPerIfd);
+        EXPECT_EQ(result.limit_tag, 0x927CU);
+        EXPECT_EQ(result.ifds_needed, 2U);
+        EXPECT_EQ(result.ifds_written, 0U);
+        store.finalize();
+        EXPECT_NE(find_entry(store, "exififd", 0x927CU), nullptr);
+        EXPECT_EQ(find_entry(store, "mk_nikon0", 0x0001U), nullptr);
+    }
+}
+
+
+TEST(MakerNoteDecode, NestedTiffUsesTheOuterStoreLimitOnce)
+{
+    const std::vector<std::byte> mn = make_nikon_makernote();
+    const std::vector<std::byte> tiff
+        = make_test_tiff_with_makernote("Nikon", mn);
+    for (bool callback : { false, true }) {
+        ExifDecodeOptions options;
+        options.decode_makernote = true;
+        MetaStore reference;
+        const ExifDecodeResult count
+            = decode_with_outer_refs(tiff, reference, {}, options, callback);
+        ASSERT_EQ(count.status, ExifDecodeStatus::Ok);
+        const uint32_t n = static_cast<uint32_t>(reference.entries().size());
+        ASSERT_GT(n, 3U);
+
+        options.limits.max_total_entries = n;
+        MetaStore exact;
+        const ExifDecodeResult ok
+            = decode_with_outer_refs(tiff, exact, {}, options, callback);
+        EXPECT_EQ(ok.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(exact.entries().size(), n);
+        EXPECT_FALSE(exact.resource_limit_exceeded());
+
+        options.limits.max_total_entries = n - 1U;
+        MetaStore short_store;
+        const ExifDecodeResult limited = decode_with_outer_refs(
+            tiff, short_store, {}, options, callback);
+        EXPECT_EQ(limited.status, ExifDecodeStatus::LimitExceeded);
+        EXPECT_EQ(limited.limit_reason, ExifLimitReason::MaxTotalEntries);
+        EXPECT_LE(short_store.entries().size(), n - 1U);
+
+        options.limits.max_total_entries = n + 1U;
+        MetaStore spare;
+        const ExifDecodeResult decoded
+            = decode_with_outer_refs(tiff, spare, {}, options, callback);
+        EXPECT_EQ(decoded.status, ExifDecodeStatus::Ok);
+        EXPECT_NE(spare.add_entry(Entry {}), kInvalidEntryId);
+        EXPECT_EQ(spare.add_entry(Entry {}), kInvalidEntryId);
+    }
+}
+
 
 TEST(MakerNoteDecode, RandomAccessDecodesNikonEmbeddedTiff)
 {

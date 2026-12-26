@@ -1478,7 +1478,6 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
     exr.parts_decoded   = 0;
     exr.entries_decoded = 0;
 
-    uint32_t ifd_write_pos    = 0;
     uint32_t casio_qvci_index = 0;
     bool any_exif             = false;
     bool any_xmp              = false;
@@ -1684,8 +1683,8 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                 any_exif = true;
 
                 const std::span<ExifIfdRef> remaining
-                    = ifd_write_pos < out_ifds.size()
-                          ? out_ifds.subspan(ifd_write_pos)
+                    = exif.ifds_written < out_ifds.size()
+                          ? out_ifds.subspan(exif.ifds_written)
                           : std::span<ExifIfdRef> {};
                 const ExifDecodeResult one
                     = exif_internal::decode_canon_cr3_tiff(block_bytes, store,
@@ -1695,17 +1694,15 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                 record_exif_work(budget, exif, one);
                 merge_exif_status(&exif.status, one.status);
                 exif.entries_decoded += one.entries_decoded;
-                exif.ifds_needed += one.ifds_needed;
-                ifd_write_pos += one.ifds_written;
-                exif.ifds_written = ifd_write_pos;
+                exif_internal::merge_ifd_counts(exif, one, out_ifds.size());
                 continue;
             }
 
             any_exif = true;
 
             std::span<ExifIfdRef> ifd_slice;
-            if (ifd_write_pos < out_ifds.size()) {
-                ifd_slice = out_ifds.subspan(ifd_write_pos);
+            if (exif.ifds_written < out_ifds.size()) {
+                ifd_slice = out_ifds.subspan(exif.ifds_written);
             }
 
             const size_t entry_start = store.entries().size();
@@ -1725,18 +1722,8 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
             }
             record_exif_work(budget, exif, one);
             merge_exif_status(&exif.status, one.status);
-            exif.ifds_needed += one.ifds_needed;
+            exif_internal::merge_ifd_counts(exif, one, out_ifds.size());
             exif.entries_decoded += one.entries_decoded;
-
-            const uint32_t room     = (ifd_write_pos < out_ifds.size())
-                                          ? static_cast<uint32_t>(out_ifds.size()
-                                                                  - ifd_write_pos)
-                                          : 0U;
-            const uint32_t advanced = (one.ifds_written < room)
-                                          ? one.ifds_written
-                                          : room;
-            ifd_write_pos += advanced;
-            exif.ifds_written = ifd_write_pos;
 
             if (read_stopped(budget, store, exif, xmp, jumbf))
                 break;
@@ -1871,8 +1858,8 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                             embed_opts.decode_embedded_containers = false;
 
                             std::span<ExifIfdRef> embed_ifds;
-                            if (ifd_write_pos < out_ifds.size()) {
-                                embed_ifds = out_ifds.subspan(ifd_write_pos);
+                            if (exif.ifds_written < out_ifds.size()) {
+                                embed_ifds = out_ifds.subspan(exif.ifds_written);
                             }
 
                             const ExifDecodeResult inner_res
@@ -1880,20 +1867,9 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                                                    embed_opts);
                             record_exif_work(budget, exif, inner_res);
                             merge_exif_status(&exif.status, inner_res.status);
-                            exif.ifds_needed += inner_res.ifds_needed;
+                            exif_internal::merge_ifd_counts(exif, inner_res,
+                                                            out_ifds.size());
                             exif.entries_decoded += inner_res.entries_decoded;
-
-                            const uint32_t inner_room
-                                = (ifd_write_pos < out_ifds.size())
-                                      ? static_cast<uint32_t>(out_ifds.size()
-                                                              - ifd_write_pos)
-                                      : 0U;
-                            const uint32_t inner_advanced
-                                = (inner_res.ifds_written < inner_room)
-                                      ? inner_res.ifds_written
-                                      : inner_room;
-                            ifd_write_pos += inner_advanced;
-                            exif.ifds_written = ifd_write_pos;
                         } else if (b.kind == ContainerBlockKind::Xmp) {
                             any_xmp                  = true;
                             const XmpDecodeResult xr = decode_xmp_packet(
