@@ -1367,6 +1367,43 @@ namespace {
         EXPECT_TRUE(french_title->preferred);
     }
 
+    TEST(MetadataConcepts, PreservesNonAsciiTextWhenComparingTitles)
+    {
+        MetaStore cyrillic;
+        (void)add_xmp_text(&cyrillic, "http://purl.org/dc/elements/1.1/",
+                           "dc:title[@xml:lang=x-default]",
+                           "\xd0\x9c\xd0\xb0\xd1\x80\xd1\x81");
+        (void)add_iptc_wire_text(&cyrillic, 2U, 5U, "\xd0\x9c\xd0\xb8\xd1\x80");
+        cyrillic.finalize();
+        const MetadataConceptResolution cyrillic_result
+            = resolve_metadata_concept(cyrillic,
+                                       MetadataConceptKind::Descriptive);
+        EXPECT_TRUE(cyrillic_result.conflict);
+        const MetadataConceptCandidate* xmp_title
+            = find_role_family_scope_language(cyrillic_result,
+                                              MetadataConceptRole::Title,
+                                              MetadataConceptSourceFamily::Xmp,
+                                              {}, "x-default");
+        const MetadataConceptCandidate* iptc_title
+            = find_role_family_scope_language(cyrillic_result,
+                                              MetadataConceptRole::Title,
+                                              MetadataConceptSourceFamily::Iptc,
+                                              {}, "x-default");
+        ASSERT_NE(xmp_title, nullptr);
+        ASSERT_NE(iptc_title, nullptr);
+        EXPECT_TRUE(xmp_title->conflict);
+        EXPECT_TRUE(iptc_title->conflict);
+
+        MetaStore ascii;
+        (void)add_xmp_text(&ascii, "http://purl.org/dc/elements/1.1/",
+                           "dc:title[@xml:lang=x-default]", "Evening-frame");
+        (void)add_iptc_wire_text(&ascii, 2U, 5U, "evening frame");
+        ascii.finalize();
+        const MetadataConceptResolution ascii_result
+            = resolve_metadata_concept(ascii, MetadataConceptKind::Descriptive);
+        EXPECT_FALSE(ascii_result.conflict);
+    }
+
     TEST(MetadataConcepts, TreatsCreatorsAndKeywordsAsAdditiveCollections)
     {
         MetaStore store;

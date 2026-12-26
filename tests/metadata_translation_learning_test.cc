@@ -295,6 +295,38 @@ namespace {
         EXPECT_TRUE(any(removed->flags, EntryFlags::Dirty));
         EXPECT_TRUE(any(removed->flags, EntryFlags::Deleted));
 
+        MetaStore full_group_remove;
+        native(full_group_remove, old_words);
+        xmp(full_group_remove, "LearningOptOutIn/NumberOfSets", "",
+            EntryFlags::Dirty | EntryFlags::Deleted);
+        for (uint32_t index = 1U; index <= 6U; ++index) {
+            const std::string path = "LearningOptOutIn/Values["
+                                     + std::to_string(index) + "]";
+            xmp(full_group_remove, path, "",
+                EntryFlags::Dirty | EntryFlags::Deleted);
+        }
+        full_group_remove.finalize();
+        const auto full_deleted = translate_xmp_learning_opt_out_in_metadata(
+            full_group_remove, options, &full_group_remove);
+        ASSERT_EQ(full_deleted.status, Status::Ok);
+        EXPECT_EQ(native_count(full_group_remove, false), 0U);
+        EXPECT_EQ(native_count(full_group_remove, true), 1U);
+
+        MetaStore partial_group_remove;
+        native(partial_group_remove, old_words);
+        xmp(partial_group_remove, "LearningOptOutIn/NumberOfSets", "",
+            EntryFlags::Dirty | EntryFlags::Deleted);
+        xmp(partial_group_remove, "LearningOptOutIn/Values[1]", "",
+            EntryFlags::Dirty | EntryFlags::Deleted);
+        xmp(partial_group_remove, "LearningOptOutIn/Values[2]", "0");
+        partial_group_remove.finalize();
+        EXPECT_EQ(translate_xmp_learning_opt_out_in_metadata(
+                      partial_group_remove, options, &partial_group_remove)
+                      .status,
+                  Status::IncompleteSource);
+        EXPECT_EQ(native_count(partial_group_remove, false), 1U);
+        EXPECT_EQ(native_count(partial_group_remove, true), 0U);
+
         MetaStore big_endian;
         Entry entry;
         entry.key = make_exif_tag_key(big_endian.arena(), "exififd", 0x9287U);

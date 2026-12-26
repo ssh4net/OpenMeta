@@ -432,8 +432,21 @@ namespace {
         }
         plan->source_entry = plan->number_of_sets.entry_id;
         if (plan->number_of_sets.deleted) {
-            if (plan->values_root.found || plan->indexed_values != 0U)
-                return Status::IncompleteSource;
+            if (plan->values_root.found) {
+                if (!plan->values_root.deleted || plan->indexed_values != 0U)
+                    return Status::IncompleteSource;
+            } else if (plan->indexed_values != 0U) {
+                if ((plan->indexed_values % 2U) != 0U)
+                    return Status::IncompleteSource;
+                for (uint32_t i = 0U; i < plan->indexed_values; ++i) {
+                    if (!plan->values[i].found || !plan->values[i].deleted)
+                        return Status::IncompleteSource;
+                }
+                for (uint32_t i = plan->indexed_values; i < kMaxValues; ++i) {
+                    if (plan->values[i].found)
+                        return Status::IncompleteSource;
+                }
+            }
             plan->present = false;
             return Status::Ok;
         }
