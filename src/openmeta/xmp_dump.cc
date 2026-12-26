@@ -32,10 +32,13 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace openmeta {
@@ -126,6 +129,115 @@ namespace {
         std::string path;
     };
 
+    enum class PortableExplicitStructuredKind : uint8_t {
+        Scalar,
+        LangAlt,
+        IndexedParent,
+        IndexedItem,
+        NestedScalar,
+        NestedLangAlt,
+        NestedIndexed,
+        IndexedNestedParent,
+        IndexedNestedScalar,
+    };
+
+    struct PortableExplicitStructuredLookup final {
+        PortableExplicitStructuredKind kind
+            = PortableExplicitStructuredKind::Scalar;
+        std::string_view prefix;
+        std::string_view base;
+        uint32_t item_index = 0U;
+        std::string_view child_prefix;
+        std::string_view child;
+        uint32_t child_index = 0U;
+        std::string_view grandchild_prefix;
+        std::string_view grandchild;
+        // Keep this last. Equal shapes must resolve in original entry order.
+        EntryId source_entry = kInvalidEntryId;
+
+        bool operator==(const PortableExplicitStructuredLookup&) const noexcept
+            = default;
+
+        bool
+        operator<(const PortableExplicitStructuredLookup& other) const noexcept
+        {
+            return std::tie(kind, prefix, base, item_index, child_prefix, child,
+                            child_index, grandchild_prefix, grandchild,
+                            source_entry)
+                   < std::tie(other.kind, other.prefix, other.base,
+                              other.item_index, other.child_prefix, other.child,
+                              other.child_index, other.grandchild_prefix,
+                              other.grandchild, other.source_entry);
+        }
+    };
+
+    // The old shape-specific searches ignored different path components.
+    // Use the same key for indexing entries and looking up their aliases.
+    static PortableExplicitStructuredLookup portable_explicit_key(
+        PortableExplicitStructuredKind kind, std::string_view prefix,
+        std::string_view base, uint32_t item_index,
+        std::string_view child_prefix, std::string_view child,
+        uint32_t child_index, std::string_view grandchild_prefix,
+        std::string_view grandchild, EntryId source_entry) noexcept
+    {
+        switch (kind) {
+        case PortableExplicitStructuredKind::Scalar:
+        case PortableExplicitStructuredKind::LangAlt:
+        case PortableExplicitStructuredKind::IndexedParent:
+        case PortableExplicitStructuredKind::IndexedNestedParent:
+            child_index       = 0U;
+            grandchild_prefix = {};
+            grandchild        = {};
+            break;
+        case PortableExplicitStructuredKind::IndexedItem:
+            grandchild_prefix = {};
+            grandchild        = {};
+            break;
+        case PortableExplicitStructuredKind::NestedScalar:
+        case PortableExplicitStructuredKind::IndexedNestedScalar: break;
+        case PortableExplicitStructuredKind::NestedLangAlt:
+        case PortableExplicitStructuredKind::NestedIndexed:
+            child_prefix      = {};
+            child_index       = 0U;
+            grandchild_prefix = {};
+            break;
+        }
+        return { kind,         prefix,      base,        item_index,
+                 child_prefix, child,       child_index, grandchild_prefix,
+                 grandchild,   source_entry };
+    }
+
+    static bool find_portable_explicit_structured_child(
+        std::span<const PortableExplicitStructuredLookup> lookup,
+        PortableExplicitStructuredKind kind, std::string_view prefix,
+        std::string_view base, size_t skip_entry_index, uint32_t item_index,
+        std::string_view child_prefix, std::string_view child,
+        uint32_t child_index, std::string_view grandchild_prefix,
+        std::string_view grandchild, EntryId* out_source_entry) noexcept
+    {
+        if (out_source_entry)
+            *out_source_entry = kInvalidEntryId;
+        if (prefix.empty() || base.empty() || child.empty())
+            return false;
+
+        PortableExplicitStructuredLookup query
+            = portable_explicit_key(kind, prefix, base, item_index,
+                                    child_prefix, child, child_index,
+                                    grandchild_prefix, grandchild, 0U);
+        auto it = std::lower_bound(lookup.begin(), lookup.end(), query);
+        // There is at most one record of a given kind per source entry.
+        if (it != lookup.end() && it->source_entry == skip_entry_index)
+            ++it;
+        if (it == lookup.end())
+            return false;
+        query.source_entry = it->source_entry;
+        if (*it != query)
+            return false;
+        if (out_source_entry)
+            *out_source_entry = it->source_entry;
+        return true;
+    }
+
     struct SpanWriter final {
         std::span<std::byte> out;
         uint64_t max_output      = 0;
@@ -138,6 +250,8 @@ namespace {
         std::span<const XmpNsDecl> patch_namespaces;
         std::span<const EntryId> declared_structure_entries;
         std::span<const PortablePathOverride> path_overrides;
+        std::span<const PortableExplicitStructuredLookup>
+            explicit_structured_children;
         std::span<detail::ProjectionOutcome> projection_outcomes;
         XmpPortableProfile profile = XmpPortableProfile::Compatibility;
 
@@ -3111,6 +3225,198 @@ namespace {
         return true;
     }
 
+    static void append_resolved_portable_explicit_structured_lookup(
+        std::vector<PortableExplicitStructuredLookup>* lookup,
+        PortableExplicitStructuredKind kind, std::string_view prefix,
+        std::string_view raw_base, uint32_t item_index,
+        std::string_view raw_child, uint32_t child_index,
+        std::string_view raw_grandchild, EntryId source_entry)
+    {
+        const std::string_view base
+            = portable_property_name_for_existing_xmp(prefix, raw_base);
+        std::string_view child_prefix;
+        std::string_view child;
+        if (!resolve_existing_xmp_structured_child_to_portable(
+                prefix, base, raw_child, &child_prefix, &child, nullptr)) {
+            return;
+        }
+
+        std::string_view grandchild_prefix;
+        std::string_view grandchild;
+        if (!raw_grandchild.empty()) {
+            if (!resolve_existing_xmp_nested_grandchild_to_portable(
+                    prefix, base, child_prefix, child, raw_grandchild,
+                    &grandchild_prefix, &grandchild, nullptr)) {
+                return;
+            }
+        }
+        lookup->push_back(portable_explicit_key(kind, prefix, base, item_index,
+                                                child_prefix, child,
+                                                child_index, grandchild_prefix,
+                                                grandchild, source_entry));
+    }
+
+    static bool build_portable_explicit_structured_lookup(
+        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
+        std::span<const Entry> entries,
+        std::span<const PortablePathOverride> path_overrides,
+        std::vector<PortableExplicitStructuredLookup>* lookup) noexcept
+    {
+        if (!lookup)
+            return false;
+        lookup->clear();
+        // At most three records are made for one relevant structured entry.
+        // The views reference the store arena, custom declarations, and path
+        // overrides, which remain stable until portable emission finishes.
+        size_t path_override_index = 0U;
+        for (size_t i = 0U; i < entries.size(); ++i) {
+            while (path_override_index < path_overrides.size()
+                   && path_overrides[path_override_index].entry < i) {
+                path_override_index += 1U;
+            }
+            const PortablePathOverride* path_override
+                = path_override_index < path_overrides.size()
+                          && path_overrides[path_override_index].entry == i
+                      ? &path_overrides[path_override_index]
+                      : nullptr;
+            const Entry& entry = entries[i];
+            if (any(entry.flags, EntryFlags::Deleted)
+                || entry.key.kind != MetaKeyKind::XmpProperty) {
+                continue;
+            }
+            const std::string_view path
+                = path_override
+                      ? std::string_view(path_override->path)
+                      : arena_string(arena,
+                                     entry.key.data.xmp_property.property_path);
+            if (path.find('/') == std::string_view::npos)
+                continue;
+            const std::string_view ns
+                = arena_string(arena, entry.key.data.xmp_property.schema_ns);
+            std::string_view prefix;
+            if (!portable_ns_to_prefix(ns, decls, &prefix))
+                continue;
+
+            std::string_view raw_base;
+            std::string_view raw_child;
+            std::string_view raw_grandchild;
+            std::string_view ignored_lang;
+            uint32_t item_index    = 0U;
+            uint32_t child_index   = 0U;
+            uint32_t ignored_index = 0U;
+            PortableExplicitStructuredKind kind
+                = PortableExplicitStructuredKind::Scalar;
+            bool parsed = false;
+
+            if (parse_indexed_structured_indexed_nested_xmp_property_name(
+                    path, &raw_base, &item_index, &raw_child, &child_index,
+                    &raw_grandchild)) {
+                const std::string_view base
+                    = portable_property_name_for_existing_xmp(prefix, raw_base);
+                append_resolved_portable_explicit_structured_lookup(
+                    lookup, PortableExplicitStructuredKind::IndexedParent,
+                    prefix, raw_base, item_index, raw_child, child_index, {},
+                    static_cast<EntryId>(i));
+                std::string_view raw_child_prefix;
+                std::string_view raw_child_name;
+                if (split_qualified_xmp_property_name(raw_child,
+                                                      &raw_child_prefix,
+                                                      &raw_child_name)) {
+                    const std::string_view portable_child_prefix
+                        = raw_child_prefix.empty() ? prefix : raw_child_prefix;
+                    const std::string_view portable_child
+                        = portable_property_name_for_existing_xmp(
+                            portable_child_prefix, raw_child_name);
+                    lookup->push_back(portable_explicit_key(
+                        PortableExplicitStructuredKind::IndexedNestedParent,
+                        prefix, base, item_index, portable_child_prefix,
+                        portable_child, child_index, {}, {},
+                        static_cast<EntryId>(i)));
+                }
+                append_resolved_portable_explicit_structured_lookup(
+                    lookup, PortableExplicitStructuredKind::IndexedNestedScalar,
+                    prefix, raw_base, item_index, raw_child, child_index,
+                    raw_grandchild, static_cast<EntryId>(i));
+                continue;
+            }
+
+            if (parse_nested_structured_lang_alt_xmp_property_name(
+                    path, &raw_base, &raw_child, &raw_grandchild,
+                    &ignored_lang)) {
+                kind   = PortableExplicitStructuredKind::NestedLangAlt;
+                parsed = true;
+            } else if (parse_indexed_nested_structured_lang_alt_xmp_property_name(
+                           path, &raw_base, &item_index, &raw_child,
+                           &raw_grandchild, &ignored_lang)) {
+                kind   = PortableExplicitStructuredKind::NestedLangAlt;
+                parsed = true;
+            } else if (parse_nested_structured_indexed_xmp_property_name(
+                           path, &raw_base, &raw_child, &raw_grandchild,
+                           &ignored_index)) {
+                kind   = PortableExplicitStructuredKind::NestedIndexed;
+                parsed = true;
+            } else if (parse_indexed_nested_structured_indexed_xmp_property_name(
+                           path, &raw_base, &item_index, &raw_child,
+                           &raw_grandchild, &ignored_index)) {
+                kind   = PortableExplicitStructuredKind::NestedIndexed;
+                parsed = true;
+            } else if (parse_nested_structured_xmp_property_name(
+                           path, &raw_base, &raw_child, &raw_grandchild)) {
+                kind   = PortableExplicitStructuredKind::NestedScalar;
+                parsed = true;
+            } else if (parse_indexed_nested_structured_xmp_property_name(
+                           path, &raw_base, &item_index, &raw_child,
+                           &raw_grandchild)) {
+                kind   = PortableExplicitStructuredKind::NestedScalar;
+                parsed = true;
+            } else if (parse_structured_lang_alt_xmp_property_name(
+                           path, &raw_base, &raw_child, &ignored_lang)) {
+                kind   = PortableExplicitStructuredKind::LangAlt;
+                parsed = true;
+            } else if (parse_indexed_structured_lang_alt_xmp_property_name(
+                           path, &raw_base, &item_index, &raw_child,
+                           &ignored_lang)) {
+                kind   = PortableExplicitStructuredKind::LangAlt;
+                parsed = true;
+            } else if (parse_structured_indexed_xmp_property_name(
+                           path, &raw_base, &raw_child, &child_index)) {
+                kind   = PortableExplicitStructuredKind::IndexedParent;
+                parsed = true;
+            } else if (parse_indexed_structured_indexed_xmp_property_name(
+                           path, &raw_base, &item_index, &raw_child,
+                           &child_index)) {
+                kind   = PortableExplicitStructuredKind::IndexedParent;
+                parsed = true;
+            } else if (parse_structured_xmp_property_name(path, &raw_base,
+                                                          &raw_child)) {
+                kind   = PortableExplicitStructuredKind::Scalar;
+                parsed = true;
+            } else if (parse_indexed_structured_xmp_property_name(
+                           path, &raw_base, &item_index, &raw_child)) {
+                kind   = PortableExplicitStructuredKind::Scalar;
+                parsed = true;
+            }
+            if (!parsed)
+                continue;
+            if (kind == PortableExplicitStructuredKind::IndexedParent) {
+                append_resolved_portable_explicit_structured_lookup(
+                    lookup, PortableExplicitStructuredKind::IndexedParent,
+                    prefix, raw_base, item_index, raw_child, 0U, {},
+                    static_cast<EntryId>(i));
+                append_resolved_portable_explicit_structured_lookup(
+                    lookup, PortableExplicitStructuredKind::IndexedItem, prefix,
+                    raw_base, item_index, raw_child, child_index, {},
+                    static_cast<EntryId>(i));
+                continue;
+            }
+            append_resolved_portable_explicit_structured_lookup(
+                lookup, kind, prefix, raw_base, item_index, raw_child,
+                child_index, raw_grandchild, static_cast<EntryId>(i));
+        }
+        std::sort(lookup->begin(), lookup->end());
+        return true;
+    }
+
     static bool bytes_are_ascii_text(std::span<const std::byte> raw) noexcept
     {
         for (size_t i = 0; i < raw.size(); ++i) {
@@ -3927,15 +4233,27 @@ namespace {
           "CreateDate", "SubSecTimeDigitized", "OffsetTimeDigitized" },
     };
 
+    static const PortableDateField*
+    standard_camera_date_field(XmpPortableProfile profile, std::string_view ifd,
+                               uint16_t tag) noexcept
+    {
+        if (profile != XmpPortableProfile::Standard
+            || !((ifd == "ifd0" && tag == 0x0132U)
+                 || (ifd == "exififd" && (tag == 0x9003U || tag == 0x9004U))))
+            return nullptr;
+        for (const auto& field : kPortableDateFields) {
+            if (field.tag == tag)
+                return &field;
+        }
+        return nullptr;
+    }
+
     static bool emit_portable_camera_date(
         SpanWriter* w, std::string_view prefix, std::string_view name,
         const ByteArena& arena, std::span<const Entry> entries,
-        const PortableDateField& field, BlockId scope_block,
-        const MetaValue& value, bool from_xmp) noexcept
+        const PortableDateField& field, BlockId scope_block, std::string& date,
+        bool from_xmp) noexcept
     {
-        std::string date;
-        if (!normalize_portable_exif_date(arena, value, &date))
-            return false;
         PortableDateCompanion fraction, offset;
         const bool track = !w->projection_outcomes.empty();
         const bool alias = from_xmp && prefix == "xmp";
@@ -5167,8 +5485,8 @@ namespace {
     static bool emit_portable_exif_tag_property_override(
         SpanWriter* w, std::string_view prefix, std::string_view ifd,
         uint16_t tag, std::string_view name, const ByteArena& arena,
-        std::span<const Entry> entries, const MetaValue& v, EntryFlags flags,
-        BlockId scope_block) noexcept
+        std::span<const Entry> entries, const MetaValue& v,
+        EntryFlags flags) noexcept
     {
         if (!w || prefix.empty() || name.empty()) {
             return false;
@@ -5176,19 +5494,6 @@ namespace {
 
         if (!portable_capture_scalar_value_valid(arena, ifd, tag, v, flags))
             return true;
-        if (w->profile == XmpPortableProfile::Standard
-            && ((ifd == "ifd0" && tag == 0x0132U)
-                || (ifd == "exififd" && (tag == 0x9003U || tag == 0x9004U)))) {
-            for (const auto& field : kPortableDateFields) {
-                if (tag == field.tag) {
-                    (void)emit_portable_camera_date(w, prefix, name, arena,
-                                                    entries, field, scope_block,
-                                                    v, false);
-                    break;
-                }
-            }
-            return true;
-        }
         if (ifd == "exififd" && tag == detail::kLearningOptOutInTag) {
             const std::span<const std::byte> raw = arena.span(v.data.span);
             const bool little = !any(flags, EntryFlags::ValueBigEndian);
@@ -6348,153 +6653,28 @@ namespace {
     }
 
     static bool existing_xmp_has_explicit_structured_lang_alt_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, uint32_t item_index,
-        std::string_view child_prefix, std::string_view child) noexcept
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        uint32_t item_index, std::string_view child_prefix,
+        std::string_view child) noexcept
     {
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            std::string_view candidate_lang;
-            uint32_t candidate_item_index = 0U;
-            const bool parsed
-                = item_index == 0U
-                      ? parse_structured_lang_alt_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_child_name,
-                            &candidate_lang)
-                      : parse_indexed_structured_lang_alt_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_item_index,
-                            &candidate_child_name, &candidate_lang);
-            if (!parsed
-                || (item_index != 0U && candidate_item_index != item_index)) {
-                continue;
-            }
-
-            std::string_view raw_child_prefix;
-            std::string_view raw_child_name;
-            if (!split_qualified_xmp_property_name(candidate_child_name,
-                                                   &raw_child_prefix,
-                                                   &raw_child_name)) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            std::string_view portable_child_prefix;
-            std::string_view portable_child;
-            bool normalized_child = false;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &portable_child_prefix, &portable_child,
-                    &normalized_child)) {
-                continue;
-            }
-            if (portable_base == base && portable_child_prefix == child_prefix
-                && portable_child == child) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::LangAlt, prefix, base,
+            std::numeric_limits<size_t>::max(), item_index, child_prefix, child,
+            0U, {}, {}, nullptr);
     }
 
     static bool existing_xmp_has_explicit_structured_scalar_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, size_t skip_entry_index, uint32_t item_index,
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        size_t skip_entry_index, uint32_t item_index,
         std::string_view child_prefix, std::string_view child,
         EntryId* out_source_entry = nullptr) noexcept
     {
-        if (out_source_entry)
-            *out_source_entry = kInvalidEntryId;
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i == skip_entry_index) {
-                continue;
-            }
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            uint32_t candidate_item_index = 0U;
-            const bool parsed
-                = item_index == 0U
-                      ? parse_structured_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_child_name)
-                      : parse_indexed_structured_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_item_index,
-                            &candidate_child_name);
-            if (!parsed
-                || (item_index != 0U && candidate_item_index != item_index)) {
-                continue;
-            }
-
-            std::string_view raw_child_prefix;
-            std::string_view raw_child_name;
-            if (!split_qualified_xmp_property_name(candidate_child_name,
-                                                   &raw_child_prefix,
-                                                   &raw_child_name)) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            std::string_view portable_child_prefix;
-            std::string_view portable_child;
-            bool normalized_child = false;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &portable_child_prefix, &portable_child,
-                    &normalized_child)) {
-                continue;
-            }
-            if (portable_base == base && portable_child_prefix == child_prefix
-                && portable_child == child) {
-                if (out_source_entry)
-                    *out_source_entry = static_cast<EntryId>(i);
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::Scalar, prefix, base,
+            skip_entry_index, item_index, child_prefix, child, 0U, {}, {},
+            out_source_entry);
     }
 
     static bool existing_xmp_has_explicit_lang_alt_base(
@@ -6582,387 +6762,77 @@ namespace {
     }
 
     static bool existing_xmp_has_explicit_structured_nested_lang_alt_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, uint32_t item_index, std::string_view child,
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        uint32_t item_index, std::string_view child,
         std::string_view grandchild) noexcept
     {
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            std::string_view candidate_grandchild_name;
-            std::string_view candidate_lang;
-            uint32_t candidate_item_index = 0U;
-            const bool parsed
-                = item_index == 0U
-                      ? parse_nested_structured_lang_alt_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_child_name,
-                            &candidate_grandchild_name, &candidate_lang)
-                      : parse_indexed_nested_structured_lang_alt_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_item_index,
-                            &candidate_child_name, &candidate_grandchild_name,
-                            &candidate_lang);
-            if (!parsed
-                || (item_index != 0U && candidate_item_index != item_index)) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            std::string_view portable_child_prefix;
-            std::string_view portable_child;
-            std::string_view portable_grandchild_prefix;
-            std::string_view portable_grandchild;
-            bool normalized_child      = false;
-            bool normalized_grandchild = false;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &portable_child_prefix, &portable_child, &normalized_child)
-                || !resolve_existing_xmp_nested_grandchild_to_portable(
-                    prefix, portable_base, portable_child_prefix,
-                    portable_child, candidate_grandchild_name,
-                    &portable_grandchild_prefix, &portable_grandchild,
-                    &normalized_grandchild)) {
-                continue;
-            }
-            if (portable_base == base && portable_child == child
-                && portable_grandchild == grandchild) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::NestedLangAlt, prefix, base,
+            std::numeric_limits<size_t>::max(), item_index, {}, child, 0U, {},
+            grandchild, nullptr);
     }
 
     static bool existing_xmp_has_explicit_structured_nested_indexed_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, uint32_t item_index, std::string_view child,
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        uint32_t item_index, std::string_view child,
         std::string_view grandchild) noexcept
     {
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            std::string_view candidate_grandchild_name;
-            uint32_t candidate_grandchild_index = 0U;
-            uint32_t candidate_item_index       = 0U;
-            const bool parsed
-                = item_index == 0U
-                      ? parse_nested_structured_indexed_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_child_name,
-                            &candidate_grandchild_name,
-                            &candidate_grandchild_index)
-                      : parse_indexed_nested_structured_indexed_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_item_index,
-                            &candidate_child_name, &candidate_grandchild_name,
-                            &candidate_grandchild_index);
-            if (!parsed || candidate_grandchild_index == 0U
-                || (item_index != 0U && candidate_item_index != item_index)) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            std::string_view portable_child_prefix;
-            std::string_view portable_child;
-            std::string_view portable_grandchild_prefix;
-            std::string_view portable_grandchild;
-            bool normalized_child      = false;
-            bool normalized_grandchild = false;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &portable_child_prefix, &portable_child, &normalized_child)
-                || !resolve_existing_xmp_nested_grandchild_to_portable(
-                    prefix, portable_base, portable_child_prefix,
-                    portable_child, candidate_grandchild_name,
-                    &portable_grandchild_prefix, &portable_grandchild,
-                    &normalized_grandchild)) {
-                continue;
-            }
-            if (portable_base == base && portable_child == child
-                && portable_grandchild == grandchild) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::NestedIndexed, prefix, base,
+            std::numeric_limits<size_t>::max(), item_index, {}, child, 0U, {},
+            grandchild, nullptr);
     }
 
     static bool existing_xmp_has_explicit_structured_indexed_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, size_t skip_entry_index, uint32_t item_index,
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        size_t skip_entry_index, uint32_t item_index,
         std::string_view child_prefix, std::string_view child) noexcept
     {
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i == skip_entry_index) {
-                continue;
-            }
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            uint32_t candidate_child_index = 0U;
-            uint32_t candidate_item_index  = 0U;
-            bool parsed                    = false;
-            const std::string_view candidate_path
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.property_path);
-            if (item_index == 0U) {
-                parsed = parse_structured_indexed_xmp_property_name(
-                    candidate_path, &candidate_base_name, &candidate_child_name,
-                    &candidate_child_index);
-            } else {
-                parsed = parse_indexed_structured_indexed_xmp_property_name(
-                    candidate_path, &candidate_base_name, &candidate_item_index,
-                    &candidate_child_name, &candidate_child_index);
-                if (!parsed) {
-                    std::string_view ignored_grandchild;
-                    parsed
-                        = parse_indexed_structured_indexed_nested_xmp_property_name(
-                            candidate_path, &candidate_base_name,
-                            &candidate_item_index, &candidate_child_name,
-                            &candidate_child_index, &ignored_grandchild);
-                }
-            }
-            if (!parsed || candidate_child_index == 0U) {
-                continue;
-            }
-            if (item_index != 0U && candidate_item_index != item_index) {
-                continue;
-            }
-
-            std::string_view raw_child_prefix;
-            std::string_view raw_child_name;
-            if (!split_qualified_xmp_property_name(candidate_child_name,
-                                                   &raw_child_prefix,
-                                                   &raw_child_name)) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            std::string_view portable_child_prefix;
-            std::string_view portable_child;
-            bool normalized_child = false;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &portable_child_prefix, &portable_child,
-                    &normalized_child)) {
-                continue;
-            }
-            if (portable_base == base && portable_child_prefix == child_prefix
-                && portable_child == child) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::IndexedParent, prefix, base,
+            skip_entry_index, item_index, child_prefix, child, 0U, {}, {},
+            nullptr);
     }
 
     static bool existing_xmp_has_explicit_structured_indexed_child_item(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, size_t skip_entry_index, uint32_t item_index,
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        size_t skip_entry_index, uint32_t item_index,
         std::string_view child_prefix, std::string_view child,
         uint32_t child_index) noexcept
     {
-        if (child_index == 0U) {
+        if (child_index == 0U)
             return false;
-        }
-
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i == skip_entry_index) {
-                continue;
-            }
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            uint32_t candidate_child_index = 0U;
-            uint32_t candidate_item_index  = 0U;
-            bool parsed                    = false;
-            const std::string_view candidate_path
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.property_path);
-            if (item_index == 0U) {
-                parsed = parse_structured_indexed_xmp_property_name(
-                    candidate_path, &candidate_base_name, &candidate_child_name,
-                    &candidate_child_index);
-            } else {
-                parsed = parse_indexed_structured_indexed_xmp_property_name(
-                    candidate_path, &candidate_base_name, &candidate_item_index,
-                    &candidate_child_name, &candidate_child_index);
-            }
-            if (!parsed || candidate_child_index != child_index) {
-                continue;
-            }
-            if (item_index != 0U && candidate_item_index != item_index) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            std::string_view portable_child_prefix;
-            std::string_view portable_child;
-            bool normalized_child = false;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &portable_child_prefix, &portable_child,
-                    &normalized_child)) {
-                continue;
-            }
-            if (portable_base == base && portable_child_prefix == child_prefix
-                && portable_child == child) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::IndexedItem, prefix, base,
+            skip_entry_index, item_index, child_prefix, child, child_index, {},
+            {}, nullptr);
     }
 
     static bool
     existing_xmp_has_explicit_indexed_structured_indexed_nested_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, uint32_t item_index,
-        std::string_view child_prefix, std::string_view child) noexcept
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        uint32_t item_index, std::string_view child_prefix,
+        std::string_view child) noexcept
     {
         if (prefix.empty() || base.empty() || item_index == 0U
             || child.empty()) {
             return false;
         }
-
-        for (size_t i = 0; i < entries.size(); ++i) {
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            std::string_view ignored_grandchild;
-            uint32_t candidate_item_index  = 0U;
-            uint32_t candidate_child_index = 0U;
-            if (!parse_indexed_structured_indexed_nested_xmp_property_name(
-                    arena_string(arena,
-                                 candidate.key.data.xmp_property.property_path),
-                    &candidate_base_name, &candidate_item_index,
-                    &candidate_child_name, &candidate_child_index,
-                    &ignored_grandchild)
-                || candidate_item_index != item_index
-                || candidate_child_index == 0U) {
-                continue;
-            }
-
-            std::string_view raw_child_prefix;
-            std::string_view raw_child_name;
-            if (!split_qualified_xmp_property_name(candidate_child_name,
-                                                   &raw_child_prefix,
-                                                   &raw_child_name)) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            const std::string_view portable_child_prefix
-                = raw_child_prefix.empty() ? prefix : raw_child_prefix;
-            const std::string_view portable_child
-                = portable_property_name_for_existing_xmp(portable_child_prefix,
-                                                          raw_child_name);
-            if (portable_base == base && portable_child_prefix == child_prefix
-                && portable_child == child) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::IndexedNestedParent, prefix, base,
+            std::numeric_limits<size_t>::max(), item_index, child_prefix, child,
+            0U, {}, {}, nullptr);
     }
 
     static bool
     existing_xmp_has_explicit_indexed_structured_indexed_nested_scalar_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, size_t skip_entry_index, uint32_t item_index,
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        size_t skip_entry_index, uint32_t item_index,
         std::string_view child_prefix, std::string_view child,
         uint32_t child_index, std::string_view grandchild_prefix,
         std::string_view grandchild) noexcept
@@ -6971,76 +6841,16 @@ namespace {
             || child_index == 0U || grandchild.empty()) {
             return false;
         }
-
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i == skip_entry_index) {
-                continue;
-            }
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            std::string_view candidate_grandchild_name;
-            uint32_t candidate_item_index  = 0U;
-            uint32_t candidate_child_index = 0U;
-            if (!parse_indexed_structured_indexed_nested_xmp_property_name(
-                    arena_string(arena,
-                                 candidate.key.data.xmp_property.property_path),
-                    &candidate_base_name, &candidate_item_index,
-                    &candidate_child_name, &candidate_child_index,
-                    &candidate_grandchild_name)
-                || candidate_item_index != item_index
-                || candidate_child_index != child_index) {
-                continue;
-            }
-
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            std::string_view portable_child_prefix;
-            std::string_view portable_child;
-            std::string_view portable_grandchild_prefix;
-            std::string_view portable_grandchild;
-            bool normalized_child      = false;
-            bool normalized_grandchild = false;
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &portable_child_prefix, &portable_child, &normalized_child)
-                || !resolve_existing_xmp_nested_grandchild_to_portable(
-                    prefix, portable_base, portable_child_prefix,
-                    portable_child, candidate_grandchild_name,
-                    &portable_grandchild_prefix, &portable_grandchild,
-                    &normalized_grandchild)) {
-                continue;
-            }
-            if (portable_base == base && portable_child_prefix == child_prefix
-                && portable_child == child
-                && portable_grandchild_prefix == grandchild_prefix
-                && portable_grandchild == grandchild) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::IndexedNestedScalar, prefix, base,
+            skip_entry_index, item_index, child_prefix, child, child_index,
+            grandchild_prefix, grandchild, nullptr);
     }
 
     static bool existing_xmp_has_explicit_structured_nested_scalar_child(
-        const ByteArena& arena, std::span<const PortableCustomNsDecl> decls,
-        std::span<const Entry> entries, std::string_view prefix,
-        std::string_view base, size_t skip_entry_index, uint32_t item_index,
+        const SpanWriter& w, std::string_view prefix, std::string_view base,
+        size_t skip_entry_index, uint32_t item_index,
         std::string_view child_prefix, std::string_view child,
         std::string_view grandchild_prefix,
         std::string_view grandchild) noexcept
@@ -7049,76 +6859,11 @@ namespace {
             || grandchild.empty()) {
             return false;
         }
-
-        for (size_t i = 0; i < entries.size(); ++i) {
-            if (i == skip_entry_index) {
-                continue;
-            }
-            const Entry& candidate = entries[i];
-            if (any(candidate.flags, EntryFlags::Deleted)
-                || candidate.key.kind != MetaKeyKind::XmpProperty) {
-                continue;
-            }
-
-            const std::string_view candidate_ns
-                = arena_string(arena,
-                               candidate.key.data.xmp_property.schema_ns);
-            std::string_view candidate_prefix;
-            if (!portable_ns_to_prefix(candidate_ns, decls, &candidate_prefix)
-                || candidate_prefix != prefix) {
-                continue;
-            }
-
-            std::string_view candidate_base_name;
-            std::string_view candidate_child_name;
-            std::string_view candidate_grandchild_name;
-            uint32_t candidate_item_index = 0U;
-            const bool parsed
-                = item_index == 0U
-                      ? parse_nested_structured_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_child_name,
-                            &candidate_grandchild_name)
-                      : parse_indexed_nested_structured_xmp_property_name(
-                            arena_string(arena, candidate.key.data.xmp_property
-                                                    .property_path),
-                            &candidate_base_name, &candidate_item_index,
-                            &candidate_child_name, &candidate_grandchild_name);
-            if (!parsed
-                || (item_index != 0U && candidate_item_index != item_index)) {
-                continue;
-            }
-
-            std::string_view candidate_child_prefix;
-            std::string_view candidate_child;
-            std::string_view candidate_grandchild_prefix;
-            std::string_view candidate_grandchild;
-            bool normalized_child      = false;
-            bool normalized_grandchild = false;
-            const std::string_view portable_base
-                = portable_property_name_for_existing_xmp(prefix,
-                                                          candidate_base_name);
-            if (!resolve_existing_xmp_structured_child_to_portable(
-                    prefix, portable_base, candidate_child_name,
-                    &candidate_child_prefix, &candidate_child,
-                    &normalized_child)
-                || !resolve_existing_xmp_nested_grandchild_to_portable(
-                    prefix, portable_base, candidate_child_prefix,
-                    candidate_child, candidate_grandchild_name,
-                    &candidate_grandchild_prefix, &candidate_grandchild,
-                    &normalized_grandchild)) {
-                continue;
-            }
-            if (portable_base == base && candidate_child_prefix == child_prefix
-                && candidate_child == child
-                && candidate_grandchild_prefix == grandchild_prefix
-                && candidate_grandchild == grandchild) {
-                return true;
-            }
-        }
-
-        return false;
+        return find_portable_explicit_structured_child(
+            w.explicit_structured_children,
+            PortableExplicitStructuredKind::NestedScalar, prefix, base,
+            skip_entry_index, item_index, child_prefix, child, 0U,
+            grandchild_prefix, grandchild, nullptr);
     }
 
     struct PortablePropertyClaim final {
@@ -8793,12 +8538,15 @@ namespace {
             }
             if (options.profile == XmpPortableProfile::Standard) {
                 for (const auto& field : kPortableDateFields) {
-                    if (((ns == field.schema && name == field.property)
-                         || (ns == kXmpNsXmp && !field.alias.empty()
-                             && name == field.alias))
+                    if (!((ns == field.schema && name == field.property)
+                          || (ns == kXmpNsXmp && !field.alias.empty()
+                              && name == field.alias)))
+                        continue;
+                    std::string date;
+                    if (normalize_portable_exif_date(arena, e.value, &date)
                         && emit_portable_camera_date(w, prefix, portable_name,
                                                      arena, entries, field,
-                                                     e.origin.block, e.value,
+                                                     e.origin.block, date,
                                                      true))
                         return true;
                 }
@@ -9083,8 +8831,8 @@ namespace {
                     && required_nested_shape
                            == PortableStructuredChildShape::LangAlt
                     && !existing_xmp_has_explicit_structured_nested_lang_alt_child(
-                        arena, decls, entries, prefix, portable_base, 0U,
-                        portable_child, portable_grandchild)) {
+                        *w, prefix, portable_base, 0U, portable_child,
+                        portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -9120,8 +8868,8 @@ namespace {
                            && required_nested_shape
                                   == PortableStructuredChildShape::Indexed
                            && !existing_xmp_has_explicit_structured_nested_indexed_child(
-                               arena, decls, entries, prefix, portable_base, 0U,
-                               portable_child, portable_grandchild)) {
+                               *w, prefix, portable_base, 0U, portable_child,
+                               portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -9298,9 +9046,8 @@ namespace {
                     && required_nested_shape
                            == PortableStructuredChildShape::LangAlt
                     && !existing_xmp_has_explicit_structured_nested_lang_alt_child(
-                        arena, decls, entries, prefix, portable_base,
-                        nested_item_index, portable_child,
-                        portable_grandchild)) {
+                        *w, prefix, portable_base, nested_item_index,
+                        portable_child, portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -9338,9 +9085,8 @@ namespace {
                            && required_nested_shape
                                   == PortableStructuredChildShape::Indexed
                            && !existing_xmp_has_explicit_structured_nested_indexed_child(
-                               arena, decls, entries, prefix, portable_base,
-                               nested_item_index, portable_child,
-                               portable_grandchild)) {
+                               *w, prefix, portable_base, nested_item_index,
+                               portable_child, portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -9376,9 +9122,8 @@ namespace {
             }
             if ((normalized_child || normalized_grandchild)
                 && existing_xmp_has_explicit_structured_nested_scalar_child(
-                    arena, decls, entries, prefix, portable_base,
-                    current_entry_index, nested_item_index,
-                    portable_child_prefix, portable_child,
+                    *w, prefix, portable_base, current_entry_index,
+                    nested_item_index, portable_child_prefix, portable_child,
                     portable_grandchild_prefix, portable_grandchild)) {
                 return false;
             }
@@ -9574,9 +9319,8 @@ namespace {
             }
             if ((normalized_child || normalized_grandchild)
                 && existing_xmp_has_explicit_indexed_structured_indexed_nested_scalar_child(
-                    arena, decls, entries, prefix, portable_base,
-                    current_entry_index, nested_item_index,
-                    portable_child_prefix, portable_child,
+                    *w, prefix, portable_base, current_entry_index,
+                    nested_item_index, portable_child_prefix, portable_child,
                     nested_child_item_index, portable_grandchild_prefix,
                     portable_grandchild)) {
                 return false;
@@ -9673,8 +9417,8 @@ namespace {
                            == PortableStructuredChildShape::Indexed
                     && grandchild_lang == "x-default"
                     && !existing_xmp_has_explicit_structured_nested_indexed_child(
-                        arena, decls, entries, prefix, portable_base, 0U,
-                        portable_child, portable_grandchild)) {
+                        *w, prefix, portable_base, 0U, portable_child,
+                        portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -9800,8 +9544,8 @@ namespace {
                            == PortableStructuredChildShape::LangAlt
                     && nested_grandchild_index == 1U
                     && !existing_xmp_has_explicit_structured_nested_lang_alt_child(
-                        arena, decls, entries, prefix, portable_base, 0U,
-                        portable_child, portable_grandchild)) {
+                        *w, prefix, portable_base, 0U, portable_child,
+                        portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -9931,9 +9675,8 @@ namespace {
                            == PortableStructuredChildShape::Indexed
                     && grandchild_lang == "x-default"
                     && !existing_xmp_has_explicit_structured_nested_indexed_child(
-                        arena, decls, entries, prefix, portable_base,
-                        nested_lang_item_index, portable_child,
-                        portable_grandchild)) {
+                        *w, prefix, portable_base, nested_lang_item_index,
+                        portable_child, portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10059,9 +9802,8 @@ namespace {
                            == PortableStructuredChildShape::LangAlt
                     && nested_grandchild_index == 1U
                     && !existing_xmp_has_explicit_structured_nested_lang_alt_child(
-                        arena, decls, entries, prefix, portable_base,
-                        nested_index_item_index, portable_child,
-                        portable_grandchild)) {
+                        *w, prefix, portable_base, nested_index_item_index,
+                        portable_child, portable_grandchild)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10192,9 +9934,8 @@ namespace {
                            == PortableStructuredChildShape::Scalar
                     && child_lang == "x-default"
                     && !existing_xmp_has_explicit_structured_scalar_child(
-                        arena, decls, entries, prefix, portable_base,
-                        current_entry_index, 0U, portable_child_prefix,
-                        portable_child)) {
+                        *w, prefix, portable_base, current_entry_index, 0U,
+                        portable_child_prefix, portable_child)) {
                     bool new_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10222,9 +9963,8 @@ namespace {
                                   == PortableStructuredChildShape::Indexed
                            && child_lang == "x-default"
                            && !existing_xmp_has_explicit_structured_indexed_child(
-                               arena, decls, entries, prefix, portable_base,
-                               entries.size(), 0U, portable_child_prefix,
-                               portable_child)) {
+                               *w, prefix, portable_base, entries.size(), 0U,
+                               portable_child_prefix, portable_child)) {
                     bool new_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10344,9 +10084,9 @@ namespace {
                            == PortableStructuredChildShape::Scalar
                     && child_lang == "x-default"
                     && !existing_xmp_has_explicit_structured_scalar_child(
-                        arena, decls, entries, prefix, portable_base,
-                        current_entry_index, item_lang_index,
-                        portable_child_prefix, portable_child)) {
+                        *w, prefix, portable_base, current_entry_index,
+                        item_lang_index, portable_child_prefix,
+                        portable_child)) {
                     bool new_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10380,13 +10120,11 @@ namespace {
                            == PortableStructuredChildShape::Indexed
                     && child_lang == "x-default"
                     && !existing_xmp_has_explicit_structured_indexed_child(
-                        arena, decls, entries, prefix, portable_base,
-                        entries.size(), item_lang_index, portable_child_prefix,
-                        portable_child)
+                        *w, prefix, portable_base, entries.size(),
+                        item_lang_index, portable_child_prefix, portable_child)
                     && !existing_xmp_has_explicit_indexed_structured_indexed_nested_child(
-                        arena, decls, entries, prefix, portable_base,
-                        item_lang_index, portable_child_prefix,
-                        portable_child)) {
+                        *w, prefix, portable_base, item_lang_index,
+                        portable_child_prefix, portable_child)) {
                     bool new_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10507,9 +10245,8 @@ namespace {
                            == PortableStructuredChildShape::Scalar
                     && child_index == 1U
                     && !existing_xmp_has_explicit_structured_scalar_child(
-                        arena, decls, entries, prefix, portable_base,
-                        current_entry_index, 0U, portable_child_prefix,
-                        portable_child)) {
+                        *w, prefix, portable_base, current_entry_index, 0U,
+                        portable_child_prefix, portable_child)) {
                     bool new_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10537,7 +10274,7 @@ namespace {
                                   == PortableStructuredChildShape::LangAlt
                            && child_index == 1U
                            && !existing_xmp_has_explicit_structured_lang_alt_child(
-                               arena, decls, entries, prefix, portable_base, 0U,
+                               *w, prefix, portable_base, 0U,
                                portable_child_prefix, portable_child)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
@@ -10572,9 +10309,8 @@ namespace {
             }
             if (normalized_child
                 && existing_xmp_has_explicit_structured_indexed_child_item(
-                    arena, decls, entries, prefix, portable_base,
-                    current_entry_index, 0U, portable_child_prefix,
-                    portable_child, child_index)) {
+                    *w, prefix, portable_base, current_entry_index, 0U,
+                    portable_child_prefix, portable_child, child_index)) {
                 return false;
             }
             if (options.existing_standard_namespace_policy
@@ -10663,9 +10399,8 @@ namespace {
                            == PortableStructuredChildShape::Scalar
                     && child_item_index == 1U
                     && !existing_xmp_has_explicit_structured_scalar_child(
-                        arena, decls, entries, prefix, portable_base,
-                        current_entry_index, item_index, portable_child_prefix,
-                        portable_child)) {
+                        *w, prefix, portable_base, current_entry_index,
+                        item_index, portable_child_prefix, portable_child)) {
                     bool new_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10698,9 +10433,8 @@ namespace {
                                   == PortableStructuredChildShape::LangAlt
                            && child_item_index == 1U
                            && !existing_xmp_has_explicit_structured_lang_alt_child(
-                               arena, decls, entries, prefix, portable_base,
-                               item_index, portable_child_prefix,
-                               portable_child)) {
+                               *w, prefix, portable_base, item_index,
+                               portable_child_prefix, portable_child)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10736,9 +10470,8 @@ namespace {
             }
             if (normalized_child
                 && existing_xmp_has_explicit_structured_indexed_child_item(
-                    arena, decls, entries, prefix, portable_base,
-                    current_entry_index, item_index, portable_child_prefix,
-                    portable_child, child_item_index)) {
+                    *w, prefix, portable_base, current_entry_index, item_index,
+                    portable_child_prefix, portable_child, child_item_index)) {
                 return false;
             }
             if (options.existing_standard_namespace_policy
@@ -10835,9 +10568,8 @@ namespace {
                     && required_child_shape
                            == PortableStructuredChildShape::LangAlt
                     && !existing_xmp_has_explicit_structured_lang_alt_child(
-                        arena, decls, entries, prefix, portable_base,
-                        parsed_item_index, portable_child_prefix,
-                        portable_child)) {
+                        *w, prefix, portable_base, parsed_item_index,
+                        portable_child_prefix, portable_child)) {
                     bool new_base_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10873,13 +10605,12 @@ namespace {
                     && required_child_shape
                            == PortableStructuredChildShape::Indexed
                     && !existing_xmp_has_explicit_structured_indexed_child(
-                        arena, decls, entries, prefix, portable_base,
-                        entries.size(), parsed_item_index,
-                        portable_child_prefix, portable_child)
-                    && !existing_xmp_has_explicit_indexed_structured_indexed_nested_child(
-                        arena, decls, entries, prefix, portable_base,
+                        *w, prefix, portable_base, entries.size(),
                         parsed_item_index, portable_child_prefix,
-                        portable_child)) {
+                        portable_child)
+                    && !existing_xmp_has_explicit_indexed_structured_indexed_nested_child(
+                        *w, prefix, portable_base, parsed_item_index,
+                        portable_child_prefix, portable_child)) {
                     bool new_claim = false;
                     if (!claim_portable_property_key(
                             claims, prefix, portable_base,
@@ -10914,9 +10645,8 @@ namespace {
             EntryId explicit_child_source = kInvalidEntryId;
             if (normalized_child
                 && existing_xmp_has_explicit_structured_scalar_child(
-                    arena, decls, entries, prefix, portable_base,
-                    current_entry_index, parsed_item_index,
-                    portable_child_prefix, portable_child,
+                    *w, prefix, portable_base, current_entry_index,
+                    parsed_item_index, portable_child_prefix, portable_child,
                     &explicit_child_source)) {
                 if (!w->projection_outcomes.empty()
                     && explicit_child_source != kInvalidEntryId) {
@@ -11008,8 +10738,8 @@ namespace {
             if (has_required_child_shape
                 && required_child_shape == PortableStructuredChildShape::LangAlt
                 && !existing_xmp_has_explicit_structured_lang_alt_child(
-                    arena, decls, entries, prefix, portable_base, 0U,
-                    portable_child_prefix, portable_child)) {
+                    *w, prefix, portable_base, 0U, portable_child_prefix,
+                    portable_child)) {
                 bool new_base_claim = false;
                 if (!claim_portable_property_key(
                         claims, prefix, portable_base,
@@ -11041,9 +10771,8 @@ namespace {
                        && required_child_shape
                               == PortableStructuredChildShape::Indexed
                        && !existing_xmp_has_explicit_structured_indexed_child(
-                           arena, decls, entries, prefix, portable_base,
-                           entries.size(), 0U, portable_child_prefix,
-                           portable_child)) {
+                           *w, prefix, portable_base, entries.size(), 0U,
+                           portable_child_prefix, portable_child)) {
                 bool new_claim = false;
                 if (!claim_portable_property_key(
                         claims, prefix, portable_base,
@@ -11075,8 +10804,8 @@ namespace {
         EntryId explicit_child_source = kInvalidEntryId;
         if (normalized_child
             && existing_xmp_has_explicit_structured_scalar_child(
-                arena, decls, entries, prefix, portable_base,
-                current_entry_index, 0U, portable_child_prefix, portable_child,
+                *w, prefix, portable_base, current_entry_index, 0U,
+                portable_child_prefix, portable_child,
                 &explicit_child_source)) {
             if (!w->projection_outcomes.empty()
                 && explicit_child_source != kInvalidEntryId) {
@@ -11211,6 +10940,24 @@ namespace {
             detail::kXmpStructureMaxUriBytes, uri);
     }
 
+    static bool portable_known_prefix_for_flat_component(
+        std::string_view prefix, char* storage,
+        std::string_view* out_prefix) noexcept
+    {
+        if (!out_prefix)
+            return false;
+        *out_prefix = prefix;
+        if (!prefix.starts_with("nsu_"))
+            return true;
+        std::string_view uri;
+        if (!decode_flat_namespace(prefix, storage, &uri))
+            return false;
+        std::string_view known_prefix;
+        if (xmp_ns_to_portable_prefix(uri, &known_prefix))
+            *out_prefix = known_prefix;
+        return true;
+    }
+
     static bool collect_portable_namespaces(
         const ByteArena& arena, std::span<const Entry> entries,
         const XmpPortableOptions& options,
@@ -11236,6 +10983,17 @@ namespace {
 
             const auto ns = arena_string(arena,
                                          e.key.data.xmp_property.schema_ns);
+            const auto path
+                = arena_string(arena, e.key.data.xmp_property.property_path);
+            // XML and XMLNS cannot be rebound to generated prefixes. The
+            // toolkit marker is already supplied by the packet envelope.
+            // Keep other top-level metadata, including decoded rdf:About.
+            if (ns == "http://www.w3.org/XML/1998/namespace"
+                || ns == "http://www.w3.org/2000/xmlns/"
+                || (ns == kXmpNsX && path == "XMPToolkit")) {
+                use->overrides.push_back({ i, {} });
+                continue;
+            }
             std::string_view prefix;
             const bool standard = xmp_ns_to_portable_prefix(ns, &prefix);
             if (standard)
@@ -11247,19 +11005,11 @@ namespace {
             else
                 prefix = "#custom";  // Cannot collide with an XML prefix.
 
-            const auto path
-                = arena_string(arena, e.key.data.xmp_property.property_path);
             // Non-scalar values are outside the portable property subset.
             // Reject only unsupported paths that the writer would otherwise
             // attempt to serialize.
             if (!portable_scalar_like_value_supported(arena, e.value))
                 continue;
-            // The decoder exposes the envelope's x:xmptk attribute for
-            // inspection. The writer already emits its own toolkit marker.
-            if (ns == kXmpNsX && path == "XMPToolkit") {
-                use->overrides.push_back({ i, {} });
-                continue;
-            }
             PortablePathParts parts;
             if (!portable_path_parts(path, &parts)) {
                 if (preserve)
@@ -11284,22 +11034,62 @@ namespace {
             if (!resolve_existing_xmp_structured_child_to_portable(
                     prefix, base, parts.child, &child_prefix, &child, nullptr))
                 continue;
-            if (!parts.grandchild.empty()
-                && !resolve_existing_xmp_nested_grandchild_to_portable(
-                    prefix, base, child_prefix, child, parts.grandchild,
-                    &grandchild_prefix, &grandchild, nullptr))
-                continue;
+            bool encoded_component = child_prefix.starts_with("nsu_");
+            char child_uri_storage[detail::kXmpStructureMaxUriBytes];
+            std::string_view emitted_child_prefix;
+            if (!portable_known_prefix_for_flat_component(
+                    child_prefix, child_uri_storage, &emitted_child_prefix)) {
+                return false;
+            }
+            if (emitted_child_prefix != child_prefix) {
+                child_prefix = emitted_child_prefix;
+                child = portable_property_name_for_existing_xmp(child_prefix,
+                                                                child);
+                (void)standard_existing_xmp_normalize_structured_child_prefix(
+                    prefix, base, &child_prefix, &child);
+            }
+            if (!parts.grandchild.empty()) {
+                if (!resolve_existing_xmp_nested_grandchild_to_portable(
+                        prefix, base, child_prefix, child, parts.grandchild,
+                        &grandchild_prefix, &grandchild, nullptr)) {
+                    continue;
+                }
+                encoded_component = encoded_component
+                                    || grandchild_prefix.starts_with("nsu_");
+                char grandchild_uri_storage[detail::kXmpStructureMaxUriBytes];
+                std::string_view emitted_grandchild_prefix;
+                if (!portable_known_prefix_for_flat_component(
+                        grandchild_prefix, grandchild_uri_storage,
+                        &emitted_grandchild_prefix)) {
+                    return false;
+                }
+                if (emitted_grandchild_prefix != grandchild_prefix) {
+                    grandchild_prefix = emitted_grandchild_prefix;
+                    grandchild        = portable_property_name_for_existing_xmp(
+                        grandchild_prefix, grandchild);
+                    (void)
+                        standard_existing_xmp_normalize_nested_grandchild_prefix(
+                            prefix, base, child_prefix, child,
+                            &grandchild_prefix, &grandchild);
+                }
+            }
             if (!parts.leaf.empty()
                 && !resolve_existing_xmp_component_to_portable(
                     prefix, parts.leaf, &leaf_prefix, &leaf))
                 continue;
+            encoded_component = encoded_component
+                                || leaf_prefix.starts_with("nsu_");
 
-            bool encoded  = false;
+            bool encoded  = encoded_component;
             bool filtered = false;
             for (const auto field :
                  { child_prefix, grandchild_prefix, leaf_prefix }) {
-                if (field.empty() || field == prefix || use->mark(field)
-                    || field == "xml" || field == "rdf" || field == "x")
+                // A syntax prefix cannot name a data field. The decoder
+                // treats these names as XML or RDF structure.
+                if (field == "xmlns" || field == "xml" || field == "rdf"
+                    || field == "x")
+                    return false;
+                if (field.empty() || field == prefix || use->mark(field))
                     continue;
                 if (field.starts_with("nsu_")) {
                     char storage[detail::kXmpStructureMaxUriBytes];
@@ -11473,6 +11263,22 @@ namespace {
         }
 
         bool new_claim = false;
+        if (const PortableDateField* field
+            = standard_camera_date_field(w->profile, ifd, tag)) {
+            // Only a usable date may take precedence over a stored XMP
+            // timestamp. This applies to the native name and its XMP alias.
+            std::string date;
+            if (!normalize_portable_exif_date(arena, v, &date)
+                || !claim_portable_property_key(claims, prefix, emitted_name,
+                                                PortablePropertyOwner::Exif,
+                                                PortablePropertyShape::Scalar,
+                                                &new_claim)
+                || !new_claim)
+                return false;
+            return emit_portable_camera_date(w, prefix, emitted_name, arena,
+                                             entries, *field, scope_block, date,
+                                             false);
+        }
         if (!claim_portable_property_key(
                 claims, prefix, emitted_name, PortablePropertyOwner::Exif,
                 (tag == 0xa462U
@@ -11491,8 +11297,7 @@ namespace {
 
         if (emit_portable_exif_tag_property_override(w, prefix, ifd, tag,
                                                      emitted_name, arena,
-                                                     entries, v, flags,
-                                                     scope_block)) {
+                                                     entries, v, flags)) {
             return true;
         }
 
@@ -12112,7 +11917,7 @@ namespace {
         std::string_view prefix, std::string_view ifd, uint16_t tag,
         std::string_view name, const ByteArena& arena,
         std::span<const Entry> entries, const MetaValue& v, EntryFlags flags,
-        XmpPortableProfile profile, BlockId scope_block) noexcept
+        XmpPortableProfile profile) noexcept
     {
         if (profile == XmpPortableProfile::Standard && ifd == "exififd"
             && (tag == 0x9010U || tag == 0x9011U || tag == 0x9012U
@@ -12126,12 +11931,16 @@ namespace {
                    && detail::user_comment_value(arena, v, version, flags,
                                                  nullptr);
         }
+        if (standard_camera_date_field(profile, ifd, tag)) {
+            std::string date;
+            return normalize_portable_exif_date(arena, v, &date);
+        }
         SpanWriter w(std::span<std::byte> {}, 0U);
         w.profile             = profile;
         const uint64_t before = w.needed;
         if (emit_portable_exif_tag_property_override(&w, prefix, ifd, tag, name,
-                                                     arena, entries, v, flags,
-                                                     scope_block)) {
+                                                     arena, entries, v,
+                                                     flags)) {
             return w.needed > before;
         }
         return emit_portable_property(&w, prefix, name, arena, v)
@@ -12224,9 +12033,10 @@ namespace {
                     continue;
                 }
 
-                if (portable_exif_property_would_emit(
-                        prefix, ifd, tag, portable_tag_name, arena, entries,
-                        e.value, e.flags, options.profile, e.origin.block)) {
+                if (portable_exif_property_would_emit(prefix, ifd, tag,
+                                                      portable_tag_name, arena,
+                                                      entries, e.value, e.flags,
+                                                      options.profile)) {
                     if (ifd == "exififd" && tag == 0x9286U)
                         (void)out_lang_alt->insert(PortableGeneratedLangAltKey {
                             { prefix, portable_tag_name }, "x-default" });
@@ -12251,7 +12061,7 @@ namespace {
                 if (!xmp_alias_name.empty()
                     && portable_exif_property_would_emit(
                         "xmp", ifd, tag, xmp_alias_name, arena, entries,
-                        e.value, e.flags, options.profile, e.origin.block)) {
+                        e.value, e.flags, options.profile)) {
                     (void)out->insert(PortablePropertyGeneratedShape {
                         PortablePropertyKey { "xmp", xmp_alias_name },
                         PortablePropertyShape::Scalar });
@@ -14247,6 +14057,7 @@ namespace {
                     || (idx.prefix == group_prefix && idx.base < group_base)) {
                     group_prefix = idx.prefix;
                     group_base   = idx.base;
+                    have_group   = true;
                 }
             }
             if (m < structured_nested->size()) {
@@ -14257,6 +14068,7 @@ namespace {
                         && nested.base < group_base)) {
                     group_prefix = nested.prefix;
                     group_base   = nested.base;
+                    have_group   = true;
                 }
             }
             if (n < structured_nested_lang_alt->size()) {
@@ -16141,6 +15953,21 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
         return r;
     }
     w.path_overrides = namespace_use.overrides;
+
+    std::vector<PortableExplicitStructuredLookup> explicit_structured_children;
+    if (options.include_existing_xmp
+        && !build_portable_explicit_structured_lookup(
+            arena,
+            std::span<const PortableCustomNsDecl>(custom_decls.data(),
+                                                  custom_decls.size()),
+            es, w.path_overrides, &explicit_structured_children)) {
+        r.status = XmpDumpStatus::InvalidMetadata;
+        return r;
+    }
+    w.explicit_structured_children
+        = std::span<const PortableExplicitStructuredLookup>(
+            explicit_structured_children.data(),
+            explicit_structured_children.size());
 
     const bool emit_custom_structures
         = options.include_existing_xmp

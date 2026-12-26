@@ -1270,6 +1270,76 @@ TEST(XmpDump, PortableGeneratesXmpCreateDateAliasFromExifDigitizedTime)
               std::string_view::npos);
 }
 
+TEST(XmpDump, StandardProfileKeepsStoredXmpDateWhenExifDateIsInvalid)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry entry;
+    entry.origin.block = block;
+    entry.key          = make_exif_tag_key(store.arena(), "ifd0", 0x0132U);
+    entry.value = make_text(store.arena(), "not-a-date", TextEncoding::Ascii);
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    entry.value = make_text(store.arena(), "2025:02:29 11:22:33",
+                            TextEncoding::Ascii);
+    for (const uint16_t tag : { uint16_t { 0x9003U }, uint16_t { 0x9004U } }) {
+        entry.key = make_exif_tag_key(store.arena(), "exififd", tag);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    }
+    entry.value = make_text(store.arena(), "1999-01-02T03:04:05",
+                            TextEncoding::Utf8);
+    for (const auto name : { "ModifyDate", "CreateDate" }) {
+        entry.key = make_xmp_property_key(store.arena(),
+                                          "http://ns.adobe.com/xap/1.0/", name);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    }
+    entry.key = make_xmp_property_key(store.arena(),
+                                      "http://ns.adobe.com/tiff/1.0/",
+                                      "DateTime");
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    for (const auto name : { "DateTimeOriginal", "DateTimeDigitized" }) {
+        entry.key = make_xmp_property_key(store.arena(),
+                                          "http://ns.adobe.com/exif/1.0/",
+                                          name);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    }
+    store.finalize();
+
+    XmpPortableOptions opts;
+    opts.profile              = XmpPortableProfile::Standard;
+    opts.include_exif         = true;
+    opts.include_iptc         = false;
+    opts.include_existing_xmp = true;
+    for (const auto policy :
+         { XmpConflictPolicy::CurrentBehavior, XmpConflictPolicy::GeneratedWins,
+           XmpConflictPolicy::ExistingWins }) {
+        opts.conflict_policy = policy;
+        SCOPED_TRACE(static_cast<int>(policy));
+        for (const auto managed :
+             { XmpExistingStandardNamespacePolicy::PreserveAll,
+               XmpExistingStandardNamespacePolicy::CanonicalizeManaged }) {
+            SCOPED_TRACE(static_cast<int>(managed));
+            opts.existing_standard_namespace_policy = managed;
+            std::array<std::byte, 4096U> out {};
+            const auto result = dump_xmp_portable(store, out, opts);
+            ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+            const std::string_view xml(reinterpret_cast<const char*>(out.data()),
+                                       static_cast<size_t>(result.written));
+            for (const auto name :
+                 { "xmp:ModifyDate", "xmp:CreateDate", "tiff:DateTime",
+                   "exif:DateTimeOriginal", "exif:DateTimeDigitized" }) {
+                const std::string property = std::string("<") + name
+                                             + ">1999-01-02T03:04:05</" + name
+                                             + ">";
+                EXPECT_EQ(count_substring(xml, property), 1U) << name;
+            }
+            EXPECT_EQ(xml.find("not-a-date"), std::string_view::npos);
+            EXPECT_EQ(xml.find("2025"), std::string_view::npos);
+        }
+    }
+}
+
 TEST(XmpDump, PortableCanonicalizesManagedXmpDateAliasesOnlyWhenAvailable)
 {
     MetaStore store;
@@ -3551,12 +3621,32 @@ TEST(XmpDump, PortableCustomUnsupportedPathFailsWithoutPublishingOutput)
                  "nsu_75726e3a6974656d:Mime");
     entry.value = make_text(store.arena(), "image/jpeg", TextEncoding::Utf8);
     (void)store.add_entry(entry);
+
+    Entry format;
+    format.origin.block = entry.origin.block;
+    format.key          = make_xmp_property_key(store.arena(),
+                                                "http://purl.org/dc/elements/1.1/",
+                                                "format");
+    format.value = make_text(store.arena(), "image/jpeg", TextEncoding::Utf8);
+    (void)store.add_entry(format);
     store.finalize();
+
     XmpPortableOptions options;
     options.include_existing_xmp = true;
+    std::array<std::byte, 4096> known_only_output {};
+    const auto known_only_result = dump_xmp_portable(store, known_only_output,
+                                                     options);
+    ASSERT_EQ(known_only_result.status, XmpDumpStatus::Ok);
+    const std::string_view known_only_xml(
+        reinterpret_cast<const char*>(known_only_output.data()),
+        static_cast<size_t>(known_only_result.written));
+    EXPECT_NE(known_only_xml.find("<dc:format>image/jpeg</dc:format>"),
+              std::string_view::npos);
+
     options.existing_namespace_policy
         = XmpExistingNamespacePolicy::PreserveCustom;
-    std::array<std::byte, 4096> output {};
+    std::array<std::byte, 4096> output;
+    output.fill(std::byte { 0x5a });
     const auto before = output;
     const auto result = dump_xmp_portable(store, output, options);
     EXPECT_EQ(result.status, XmpDumpStatus::InvalidMetadata);
@@ -4452,6 +4542,172 @@ TEST(XmpDump, PortableCanonicalizesXmpMmStructuredBaseShapes)
     EXPECT_EQ(
         s.find("<stVer:event>legacy-event</stVer:event>"),
         std::string_view::npos);
+}
+
+TEST(XmpDump, PortableDeclaresNamespaceIntroducedByXmpMmChildRename)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry action;
+    action.key = make_xmp_property_key(
+        store.arena(), "http://ns.adobe.com/xap/1.0/mm/",
+        "History[1]/nsu_687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f6d6d2f:action");
+    action.value = make_text(store.arena(), "created", TextEncoding::Utf8);
+    action.origin.block = block;
+    ASSERT_NE(store.add_entry(action), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions opts;
+    opts.include_exif         = false;
+    opts.include_iptc         = false;
+    opts.include_existing_xmp = true;
+
+    std::vector<std::byte> out(4096);
+    const XmpDumpResult r
+        = dump_xmp_portable(store, std::span<std::byte>(out.data(), out.size()),
+                            opts);
+    ASSERT_EQ(r.status, XmpDumpStatus::Ok);
+
+    const std::string_view xml(reinterpret_cast<const char*>(out.data()),
+                               static_cast<size_t>(r.written));
+    EXPECT_NE(
+        xml.find(
+            "xmlns:stEvt=\"http://ns.adobe.com/xap/1.0/sType/ResourceEvent#\""),
+        std::string_view::npos);
+    EXPECT_NE(xml.find("<stEvt:action>created</stEvt:action>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("xmlns:omns"), std::string_view::npos);
+}
+
+TEST(XmpDump, PortableIndexedNestedChildShapePrecedesLangAltAlias)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry legacy_alias;
+    legacy_alias.key = make_xmp_property_key(
+        store.arena(), "http://ns.adobe.com/xap/1.0/t/pg/",
+        "Fonts[1]/stFnt:childFontFiles[@xml:lang=x-default]");
+    legacy_alias.value        = make_text(store.arena(), "legacy-font.otf",
+                                          TextEncoding::Utf8);
+    legacy_alias.origin.block = block;
+    legacy_alias.origin.order_in_block = 0U;
+    ASSERT_NE(store.add_entry(legacy_alias), kInvalidEntryId);
+
+    Entry nested_indexed_child;
+    nested_indexed_child.key = make_xmp_property_key(
+        store.arena(), "http://ns.adobe.com/xap/1.0/t/pg/",
+        "Fonts[1]/nsu_"
+        "687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f742f70672f"
+        ":childFontFiles[1]/stFnt:fontName");
+    nested_indexed_child.value        = make_text(store.arena(), "Regular",
+                                                  TextEncoding::Utf8);
+    nested_indexed_child.origin.block = block;
+    nested_indexed_child.origin.order_in_block = 1U;
+    ASSERT_NE(store.add_entry(nested_indexed_child), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions opts;
+    opts.include_exif         = false;
+    opts.include_iptc         = false;
+    opts.include_existing_xmp = true;
+
+    const XmpDumpResult measured = dump_xmp_portable(store, {}, opts);
+    ASSERT_EQ(measured.status, XmpDumpStatus::OutputTruncated);
+    std::vector<std::byte> out(static_cast<size_t>(measured.needed));
+    const XmpDumpResult r = dump_xmp_portable(store, out, opts);
+    ASSERT_EQ(r.status, XmpDumpStatus::Ok);
+    EXPECT_EQ(r.needed, measured.needed);
+    EXPECT_EQ(r.written, measured.needed);
+    std::vector<std::byte> short_output(out.size() - 1U);
+    const auto short_result = dump_xmp_portable(store, short_output, opts);
+    EXPECT_EQ(short_result.status, XmpDumpStatus::OutputTruncated);
+    EXPECT_EQ(short_result.needed, measured.needed);
+    EXPECT_TRUE(
+        std::equal(short_output.begin(), short_output.end(), out.begin()));
+
+    const std::string_view xml(reinterpret_cast<const char*>(out.data()),
+                               static_cast<size_t>(r.written));
+    const std::string_view child = "<stFnt:childFontFiles>";
+    const size_t child_pos       = xml.find(child);
+    ASSERT_NE(child_pos, std::string_view::npos);
+    EXPECT_EQ(xml.find(child, child_pos + child.size()),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<stFnt:fontName>Regular</stFnt:fontName>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("legacy-font.otf"), std::string_view::npos);
+}
+
+TEST(XmpDump, PortableFiltersReservedXmlNamespacesAndRetainsOtherProperties)
+{
+    MetaStore store;
+    Entry property;
+    property.origin.block = store.add_block(BlockInfo {});
+    property.value        = make_text(store.arena(), "syntax only",
+                                      TextEncoding::Utf8);
+    for (const auto ns : { "http://www.w3.org/XML/1998/namespace",
+                           "http://www.w3.org/2000/xmlns/" }) {
+        property.key = make_xmp_property_key(store.arena(), ns, "Item");
+        ASSERT_NE(store.add_entry(property), kInvalidEntryId);
+    }
+    property.key   = make_xmp_property_key(store.arena(),
+                                           "http://purl.org/dc/elements/1.1/",
+                                           "format");
+    property.value = make_text(store.arena(), "image/jpeg", TextEncoding::Utf8);
+    ASSERT_NE(store.add_entry(property), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions opts;
+    opts.include_existing_xmp = true;
+    for (const auto policy : { XmpExistingNamespacePolicy::KnownPortableOnly,
+                               XmpExistingNamespacePolicy::PreserveCustom }) {
+        opts.existing_namespace_policy = policy;
+        std::array<std::byte, 4096> out {};
+        const auto result = dump_xmp_portable(store, out, opts);
+        ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+        const std::string_view xml(reinterpret_cast<const char*>(out.data()),
+                                   static_cast<size_t>(result.written));
+        EXPECT_NE(xml.find("<dc:format>image/jpeg</dc:format>"),
+                  std::string_view::npos);
+        EXPECT_EQ(xml.find("syntax only"), std::string_view::npos);
+        EXPECT_EQ(xml.find("xmlns:omns"), std::string_view::npos);
+    }
+}
+
+TEST(XmpDump, PortableRejectsSyntaxPrefixesAsStructuredFields)
+{
+    for (const auto path :
+         { "Foo/rdf:Description", "Foo/x:Envelope", "Foo/xml:lang",
+           "Foo/xmlns:Binding", "Foo[1]/Bar/rdf:Description", "Foo/Bar/x:Field",
+           "Foo[1]/Bar/Baz/xml:Field" }) {
+        SCOPED_TRACE(path);
+        MetaStore store;
+        Entry property;
+        property.origin.block = store.add_block(BlockInfo {});
+        property.key          = make_xmp_property_key(
+            store.arena(), "http://ns.adobe.com/xmp/1.0/DynamicMedia/", path);
+        property.value = make_text(store.arena(), "not a field",
+                                   TextEncoding::Utf8);
+        ASSERT_NE(store.add_entry(property), kInvalidEntryId);
+        store.finalize();
+        XmpPortableOptions opts;
+        opts.include_existing_xmp = true;
+        for (const auto policy :
+             { XmpExistingNamespacePolicy::KnownPortableOnly,
+               XmpExistingNamespacePolicy::PreserveCustom }) {
+            opts.existing_namespace_policy = policy;
+            std::array<std::byte, 4096> out {};
+            out.fill(std::byte { 0x5A });
+            const auto prior  = out;
+            const auto result = dump_xmp_portable(store, out, opts);
+            EXPECT_EQ(result.status, XmpDumpStatus::InvalidMetadata);
+            EXPECT_EQ(result.written, 0U);
+            EXPECT_EQ(out, prior);
+        }
+    }
 }
 
 TEST(XmpDump, PortableCanonicalizesAdobeStructuredWorkflowNamespaces)
@@ -7089,6 +7345,65 @@ TEST(XmpDump, PortablePreservesNestedStructuredResources)
     EXPECT_NE(
         s.find("<rdf:li>13</rdf:li>"),
         std::string_view::npos);
+}
+
+TEST(XmpDump, PortableGroupsMixedNestedChildrenByStructuredBase)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry foo_scalar;
+    foo_scalar.key = make_xmp_property_key(
+        store.arena(), "http://ns.adobe.com/xmp/1.0/DynamicMedia/", "Foo/a/b");
+    foo_scalar.value = make_text(store.arena(), "scalar", TextEncoding::Utf8);
+    foo_scalar.origin.block = block;
+    ASSERT_NE(store.add_entry(foo_scalar), kInvalidEntryId);
+
+    Entry foo_indexed;
+    foo_indexed.key
+        = make_xmp_property_key(store.arena(),
+                                "http://ns.adobe.com/xmp/1.0/DynamicMedia/",
+                                "Foo/c/d[1]");
+    foo_indexed.value = make_text(store.arena(), "indexed", TextEncoding::Utf8);
+    foo_indexed.origin.block = block;
+    ASSERT_NE(store.add_entry(foo_indexed), kInvalidEntryId);
+
+    Entry bar_scalar;
+    bar_scalar.key = make_xmp_property_key(
+        store.arena(), "http://ns.adobe.com/xmp/1.0/DynamicMedia/", "Bar/e/f");
+    bar_scalar.value = make_text(store.arena(), "bar", TextEncoding::Utf8);
+    bar_scalar.origin.block = block;
+    ASSERT_NE(store.add_entry(bar_scalar), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions opts;
+    opts.include_exif         = false;
+    opts.include_iptc         = false;
+    opts.include_existing_xmp = true;
+
+    std::vector<std::byte> out(4096);
+    const XmpDumpResult r
+        = dump_xmp_portable(store, std::span<std::byte>(out.data(), out.size()),
+                            opts);
+    ASSERT_EQ(r.status, XmpDumpStatus::Ok);
+
+    const std::string_view s(reinterpret_cast<const char*>(out.data()),
+                             static_cast<size_t>(r.written));
+    const std::string_view foo = "<xmpDM:Foo rdf:parseType=\"Resource\">";
+    const size_t foo_pos       = s.find(foo);
+    ASSERT_NE(foo_pos, std::string_view::npos);
+    EXPECT_EQ(s.find(foo, foo_pos + foo.size()), std::string_view::npos);
+    EXPECT_NE(s.find("<xmpDM:a rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    EXPECT_NE(s.find("<xmpDM:c rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    const std::string_view bar = "<xmpDM:Bar rdf:parseType=\"Resource\">";
+    const size_t bar_pos       = s.find(bar);
+    ASSERT_NE(bar_pos, std::string_view::npos);
+    EXPECT_EQ(s.find(bar, bar_pos + bar.size()), std::string_view::npos);
+    EXPECT_NE(s.find("<xmpDM:e rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
 }
 
 TEST(XmpDump, PortableCanonicalizesIndexedNestedStructuredAddressAliases)
@@ -12378,51 +12693,64 @@ TEST(XmpDump, StandardProfileTracksStructuredXmpDuplicatesAfterGrouping)
 
 TEST(XmpDump, TrackedStructuredAliasSuppressionUsesTheAcceptedChild)
 {
-    MetaStore store;
-    const BlockId block = store.add_block(BlockInfo {});
-    ASSERT_NE(block, kInvalidBlockId);
-    Entry legacy_identifier;
-    legacy_identifier.key
-        = make_xmp_property_key(store.arena(),
-                                "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
-                                "LocationShown[1]/GPSLatitude");
-    legacy_identifier.value        = make_text(store.arena(), "legacy-id",
-                                               TextEncoding::Utf8);
-    legacy_identifier.origin.block = block;
-    const EntryId legacy_id        = store.add_entry(legacy_identifier);
-    ASSERT_NE(legacy_id, kInvalidEntryId);
+    for (const bool reverse : { false, true }) {
+        SCOPED_TRACE(reverse);
+        MetaStore store;
+        Entry field;
+        field.origin.block = store.add_block(BlockInfo {});
+        ASSERT_NE(field.origin.block, kInvalidBlockId);
+        const auto alias = make_xmp_property_key(
+            store.arena(), "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+            "LocationShown[1]/GPSLatitude");
+        const auto canonical = make_xmp_property_key(
+            store.arena(), "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+            "LocationShown[1]/exif:GPSLatitude");
+        const auto match      = make_text(store.arena(), "canonical-id",
+                                          TextEncoding::Utf8);
+        const auto conflict   = make_text(store.arena(), "legacy-id",
+                                          TextEncoding::Utf8);
+        field.key             = alias;
+        field.value           = reverse ? match : conflict;
+        const EntryId earlier = store.add_entry(field);
+        ASSERT_NE(earlier, kInvalidEntryId);
+        field.key              = canonical;
+        field.value            = match;
+        const EntryId selected = store.add_entry(field);
+        ASSERT_NE(selected, kInvalidEntryId);
+        field.key           = alias;
+        field.value         = reverse ? conflict : match;
+        const EntryId later = store.add_entry(field);
+        ASSERT_NE(later, kInvalidEntryId);
+        store.finalize();
 
-    Entry canonical_identifier;
-    canonical_identifier.key
-        = make_xmp_property_key(store.arena(),
-                                "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
-                                "LocationShown[1]/exif:GPSLatitude");
-    canonical_identifier.value        = make_text(store.arena(), "canonical-id",
-                                                  TextEncoding::Utf8);
-    canonical_identifier.origin.block = block;
-    const EntryId canonical_id        = store.add_entry(canonical_identifier);
-    ASSERT_NE(canonical_id, kInvalidEntryId);
-    store.finalize();
-
-    XmpSidecarRequest request;
-    request.format               = XmpSidecarFormat::Portable;
-    request.portable_profile     = XmpPortableProfile::Standard;
-    request.include_exif         = false;
-    request.include_iptc         = false;
-    request.include_existing_xmp = true;
-    std::vector<std::byte> output;
-    std::vector<detail::ProjectionOutcome> outcomes(
-        store.entries().size(), detail::ProjectionOutcome::Unmapped);
-    const XmpDumpResult result
-        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
-    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
-    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
-                               output.size());
-    EXPECT_NE(xml.find("<exif:GPSLatitude>canonical-id</exif:GPSLatitude>"),
-              std::string_view::npos);
-    EXPECT_EQ(xml.find("legacy-id"), std::string_view::npos);
-    EXPECT_EQ(outcomes[legacy_id], detail::ProjectionOutcome::Conflict);
-    EXPECT_EQ(outcomes[canonical_id], detail::ProjectionOutcome::Emitted);
+        XmpSidecarRequest request;
+        request.format               = XmpSidecarFormat::Portable;
+        request.portable_profile     = XmpPortableProfile::Standard;
+        request.include_exif         = false;
+        request.include_iptc         = false;
+        request.include_existing_xmp = true;
+        std::vector<std::byte> output;
+        using Outcome = detail::ProjectionOutcome;
+        std::vector<Outcome> outcomes(store.entries().size(),
+                                      Outcome::Unmapped);
+        const auto result = detail::dump_xmp_sidecar_tracked(store, &output,
+                                                             request, outcomes);
+        ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+        const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                                   output.size());
+        EXPECT_EQ(count_substring(
+                      xml, "<exif:GPSLatitude>canonical-id</exif:GPSLatitude>"),
+                  1U);
+        EXPECT_EQ(xml.find("legacy-id"), std::string_view::npos);
+        EXPECT_EQ(outcomes[selected], Outcome::Emitted);
+        // Alias attribution compares against the first matching source other
+        // than itself. The earlier alias sees the explicit entry, while the
+        // later alias sees the earlier one. Reversing their values exercises
+        // both comparisons without changing the canonical output.
+        EXPECT_EQ(outcomes[earlier],
+                  reverse ? Outcome::Equivalent : Outcome::Conflict);
+        EXPECT_EQ(outcomes[later], Outcome::Conflict);
+    }
 }
 
 TEST(XmpDump, TrackedSidecarDoesNotPublishObservationsOnLimitFailure)
