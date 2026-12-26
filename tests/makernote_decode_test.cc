@@ -13505,8 +13505,9 @@ TEST(MakerNoteDecode, LaterSubdirectoriesSurviveOneLargeValue)
                 store.finalize();
                 const auto ids = store.find_all(exif_key(name, 0x0100U));
                 EXPECT_EQ(ids.size(), 1U);
-                if (!ids.empty())
+                if (!ids.empty()) {
                     EXPECT_EQ(store.entry(ids[0]).value.data.u64, 42U);
+                }
             }
         }
     }
