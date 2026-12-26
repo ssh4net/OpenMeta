@@ -534,6 +534,21 @@ namespace {
     }
 
 
+    static bool is_utf16_packet(std::span<const std::byte> bytes) noexcept
+    {
+        if (bytes.size() < 4U)
+            return false;
+        const std::byte nul { 0 };
+        const std::byte lt { '<' };
+        const std::byte fe { 0xfe };
+        const std::byte ff { 0xff };
+        return (bytes[0] == fe && bytes[1] == ff)
+               || (bytes[0] == ff && bytes[1] == fe)
+               || (bytes[0] == lt && bytes[1] == nul && bytes[3] == nul)
+               || (bytes[0] == nul && bytes[1] == lt && bytes[2] == nul);
+    }
+
+
     static std::span<const std::byte>
     normalize_xmp_packet(std::span<const std::byte> bytes) noexcept
     {
@@ -621,6 +636,7 @@ namespace {
 
     struct Frame final {
         bool is_rdf                        = false;
+        bool is_rdf_value                  = false;
         bool is_description                = false;
         bool skip_subtree                  = false;
         bool is_array_container            = false;
@@ -655,6 +671,12 @@ namespace {
         bool truncated = false;
     };
 
+    struct AttributeView final {
+        NameParts name;
+        const XML_Char* value;
+    };
+    using Attributes = std::span<const AttributeView>;
+
     struct Ctx final {
         MetaStore* store = nullptr;
         BlockId block    = kInvalidBlockId;
@@ -664,6 +686,8 @@ namespace {
         detail::JpegXmpLink* jpeg_xmp_link = nullptr;
         bool omit_jpeg_xmp_link          = false;
         bool skip_xmp_toolkit            = false;
+        bool finish_at_root                = false;
+        bool root_complete                 = false;
 
         XML_Parser parser = nullptr;
 
@@ -679,6 +703,7 @@ namespace {
         uint64_t structure_request_bytes = 0U;
         std::vector<OwnedStructureNamespace> structure_namespaces;
 
+        std::vector<AttributeView> attributes;
         std::vector<Frame> stack;
         std::vector<AbbreviatedField> pending_fields;
     };
@@ -992,22 +1017,20 @@ namespace {
         return true;
     }
 
-    static bool find_xml_lang_attr(Ctx* ctx, const XML_Char** atts,
+    static bool find_xml_lang_attr(Ctx* ctx, Attributes atts,
                                    std::string_view* out_lang) noexcept
     {
-        if (!atts || !out_lang) {
+        if (atts.empty() || !out_lang) {
             return false;
         }
         *out_lang = {};
-        for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-            NameParts ap;
-            if (!cstr_name_parts(ctx, atts[i], &ap))
-                return false;
+        for (const AttributeView& attr : atts) {
+            const NameParts& ap = attr.name;
             if (ap.uri != kXmlNs || ap.local != "lang") {
                 continue;
             }
             std::string_view value;
-            if (!cstr_view(ctx, atts[i + 1], &value))
+            if (!cstr_view(ctx, attr.value, &value))
                 return false;
             *out_lang = trim_ascii_ws(value);
             return !out_lang->empty();
@@ -1396,19 +1419,18 @@ namespace {
 
 
     static bool
-    custom_property_attributes_supported(Ctx* ctx, const XML_Char** atts,
+    custom_property_attributes_supported(Ctx* ctx, Attributes atts,
                                          bool* parse_type_resource) noexcept
     {
         if (!parse_type_resource)
             return false;
         *parse_type_resource = false;
-        if (!custom_structure_scope(ctx) || !atts)
+        if (!custom_structure_scope(ctx) || atts.empty())
             return true;
-        for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-            NameParts name;
+        for (const AttributeView& attr : atts) {
+            const NameParts& name = attr.name;
             std::string_view value;
-            if (!cstr_name_parts(ctx, atts[i], &name)
-                || !cstr_view(ctx, atts[i + 1], &value)) {
+            if (!cstr_view(ctx, attr.value, &value)) {
                 return false;
             }
             if (name.uri == kRdfNs && name.local == "parseType"
@@ -1423,13 +1445,12 @@ namespace {
     }
 
 
-    static bool
-    custom_container_attributes_supported(Ctx* ctx,
-                                          const XML_Char** atts) noexcept
+    static bool custom_container_attributes_supported(Ctx* ctx,
+                                                      Attributes atts) noexcept
     {
-        if (!custom_structure_scope(ctx) || !atts)
+        if (!custom_structure_scope(ctx) || atts.empty())
             return true;
-        if (atts[0]) {
+        if (!atts.empty()) {
             stop_parser(ctx, XmpDecodeStatus::Unsupported);
             return false;
         }
@@ -1438,8 +1459,8 @@ namespace {
 
 
     static bool
-    custom_li_attributes_supported(Ctx* ctx, const XML_Char** atts,
-                                   bool in_lang_alt, std::string_view* language,
+    custom_li_attributes_supported(Ctx* ctx, Attributes atts, bool in_lang_alt,
+                                   std::string_view* language,
                                    bool* parse_type_resource) noexcept
     {
         if (!language || !parse_type_resource)
@@ -1459,13 +1480,12 @@ namespace {
             stop_parser(ctx, XmpDecodeStatus::Unsupported);
             return false;
         }
-        if (!atts)
+        if (atts.empty())
             return true;
-        for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-            NameParts name;
+        for (const AttributeView& attr : atts) {
+            const NameParts& name = attr.name;
             std::string_view value;
-            if (!cstr_name_parts(ctx, atts[i], &name)
-                || !cstr_view(ctx, atts[i + 1], &value)) {
+            if (!cstr_view(ctx, attr.value, &value)) {
                 return false;
             }
             if (name.uri == kXmlNs && name.local == "lang" && in_lang_alt)
@@ -1597,14 +1617,11 @@ namespace {
     // Only the current opening tag can be pending. An ordinary text value or
     // rdf:value child indicates qualifiers, not fields of a resource. Expat's
     // attribute pointers expire at the end of this callback.
-    static void collect_abbreviated_fields(Ctx* ctx,
-                                           const XML_Char** atts) noexcept
+    static void collect_abbreviated_fields(Ctx* ctx, Attributes atts) noexcept
     {
         const auto& limits = ctx->options.limits;
-        for (size_t i = 0; atts[i] && atts[i + 1U]; i += 2U) {
-            NameParts name;
-            if (!cstr_name_parts(ctx, atts[i], &name))
-                return;
+        for (const AttributeView& attr : atts) {
+            const NameParts& name = attr.name;
             if (name.uri == kRdfNs
                 && (name.local == "resource" || name.local == "parseType"
                     || name.local == "datatype"))
@@ -1613,11 +1630,10 @@ namespace {
         const size_t base = ctx->path.size();
         uint64_t bytes    = 0U;
         uint64_t total    = ctx->total_value_bytes;
-        for (size_t i = 0; atts[i] && atts[i + 1U]; i += 2U) {
-            NameParts name;
+        for (const AttributeView& attr : atts) {
+            const NameParts& name = attr.name;
             std::string_view attribute_value;
-            if (!cstr_name_parts(ctx, atts[i], &name)
-                || !cstr_view(ctx, atts[i + 1U], &attribute_value)) {
+            if (!cstr_view(ctx, attr.value, &attribute_value)) {
                 return;
             }
             if (name.uri.empty() || name.local.empty() || name.uri == kRdfNs
@@ -1671,19 +1687,9 @@ namespace {
     }
 
 
-    static void XMLCALL start_element(void* user_data, const XML_Char* name_c,
-                                      const XML_Char** atts)
+    static void process_start_element(Ctx* ctx, const XML_Char* name_c,
+                                      Attributes atts)
     {
-        Ctx* ctx = reinterpret_cast<Ctx*>(user_data);
-        if (should_stop(ctx) || !name_c) {
-            return;
-        }
-
-        if (ctx->stack.size() >= ctx->options.limits.max_depth) {
-            stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
-            return;
-        }
-
         if (!ctx->stack.empty()) {
             ctx->stack.back().had_child_element = true;
         }
@@ -1691,6 +1697,10 @@ namespace {
         NameParts parts;
         if (!cstr_name_parts(ctx, name_c, &parts))
             return;
+        if (ctx->stack.empty() && ctx->finish_at_root && parts.local != "RDF"
+            && parts.local != "xmpmeta") {
+            ctx->finish_at_root = false;
+        }
         const bool is_rdf     = (parts.uri == kRdfNs);
         const bool is_xml     = (parts.uri == kXmlNs);
         const bool is_desc    = is_rdf && (parts.local == "Description");
@@ -1735,6 +1745,11 @@ namespace {
 
         Frame frame;
         frame.is_rdf             = is_rdf;
+        // A qualified property's rdf:value supplies the scalar at the
+        // current path. Its qualifiers do not form abbreviated fields.
+        frame.is_rdf_value = is_rdf && parts.local == "value"
+                             && !ctx->path.empty()
+                             && ctx->description_depth > 0U;
         frame.is_description     = is_desc;
         frame.is_array_container = is_seq;
         frame.is_alt_container   = is_rdf && (parts.local == "Alt");
@@ -1746,12 +1761,11 @@ namespace {
         // XMP-x:XMPToolkit. This is outside `rdf:RDF`, but is still useful
         // metadata, and some files contain only this attribute.
         if (!ctx->skip_xmp_toolkit && parts.uri == kXmpMetaNs
-            && parts.local == "xmpmeta" && atts) {
-            for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-                NameParts ap;
+            && parts.local == "xmpmeta" && !atts.empty()) {
+            for (const AttributeView& attr : atts) {
+                const NameParts& ap = attr.name;
                 std::string_view av;
-                if (!cstr_name_parts(ctx, atts[i], &ap)
-                    || !cstr_view(ctx, atts[i + 1], &av)) {
+                if (!cstr_view(ctx, attr.value, &av)) {
                     return;
                 }
                 if (ap.uri == kXmpMetaNs && ap.local == "xmptk") {
@@ -1766,7 +1780,7 @@ namespace {
         if (frame.is_description) {
             ctx->description_depth += 1;
             if (!ctx->path.empty() && custom_structure_scope(ctx)) {
-                if (atts && atts[0]) {
+                if (!atts.empty()) {
                     stop_parser(ctx, XmpDecodeStatus::Unsupported);
                     return;
                 }
@@ -1845,25 +1859,26 @@ namespace {
                                                &frame)) {
                 return;
             }
+        }
 
-            // If the property uses rdf:resource, emit it as the value immediately.
-            if (!custom_structure_scope(ctx) && atts) {
-                for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-                    NameParts ap;
-                    std::string_view av;
-                    if (!cstr_name_parts(ctx, atts[i], &ap)
-                        || !cstr_view(ctx, atts[i + 1], &av)) {
-                        return;
-                    }
-                    if (ap.uri == kRdfNs && ap.local == "resource") {
-                        const std::string_view trimmed
-                            = property_text_value(ctx->root_schema_ns,
-                                                  ctx->path, av);
-                        (void)emit_property_text(ctx, ctx->root_schema_ns,
-                                                 ctx->path, trimmed);
-                        frame.emitted_resource_val = true;
-                        break;
-                    }
+        // A resource on rdf:value follows the same rules as the property.
+        if ((frame.is_rdf_value
+             || (ctx->description_depth > 0U && frame.is_nonrdf))
+            && !custom_structure_scope(ctx) && !atts.empty()) {
+            for (const AttributeView& attr : atts) {
+                const NameParts& ap = attr.name;
+                std::string_view av;
+                if (!cstr_view(ctx, attr.value, &av)) {
+                    return;
+                }
+                if (ap.uri == kRdfNs && ap.local == "resource") {
+                    const std::string_view trimmed
+                        = property_text_value(ctx->root_schema_ns, ctx->path,
+                                              av);
+                    (void)emit_property_text(ctx, ctx->root_schema_ns,
+                                             ctx->path, trimmed);
+                    frame.emitted_resource_val = true;
+                    break;
                 }
             }
         }
@@ -1939,7 +1954,7 @@ namespace {
         // Explicit custom structure mode validates its own declaration
         // grammar and rejects unsupported qualifiers before this point.
         if (ctx->description_depth > 0U && !ctx->path.empty()
-            && ctx->options.decode_description_attributes && atts && atts[0]
+            && ctx->options.decode_description_attributes && !atts.empty()
             && !custom_structure_scope(ctx)
             && (frame.is_description || frame.is_nonrdf || frame.is_li)) {
             collect_abbreviated_fields(ctx, atts);
@@ -1951,12 +1966,11 @@ namespace {
 
         // Decode attributes on rdf:Description as top-level properties.
         if (ctx->description_depth > 0 && is_desc && ctx->path.empty()
-            && ctx->options.decode_description_attributes && atts) {
-            for (int i = 0; atts[i] && atts[i + 1]; i += 2) {
-                NameParts ap;
+            && ctx->options.decode_description_attributes && !atts.empty()) {
+            for (const AttributeView& attr : atts) {
+                const NameParts& ap = attr.name;
                 std::string_view av;
-                if (!cstr_name_parts(ctx, atts[i], &ap)
-                    || !cstr_view(ctx, atts[i + 1], &av)) {
+                if (!cstr_view(ctx, attr.value, &av)) {
                     return;
                 }
                 if (ap.uri.empty() || ap.local.empty()) {
@@ -1976,6 +1990,35 @@ namespace {
                 (void)emit_property_text(ctx, ap.uri, ap.local, trimmed);
             }
         }
+    }
+
+
+    static void XMLCALL start_element(void* user_data, const XML_Char* name,
+                                      const XML_Char** atts)
+    {
+        Ctx* ctx = static_cast<Ctx*>(user_data);
+        if (should_stop(ctx) || !name)
+            return;
+        if (ctx->stack.size() >= ctx->options.limits.max_depth) {
+            stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
+            return;
+        }
+
+        // Count each expanded name once, even on elements with no property
+        // path. All users share the split names for this callback only.
+        if (atts) {
+            for (size_t i = 0U; atts[i] && atts[i + 1U]; i += 2U) {
+                std::string_view expanded;
+                if (!cstr_view(ctx, atts[i], &expanded)) {
+                    ctx->attributes.clear();
+                    return;
+                }
+                ctx->attributes.push_back(
+                    { split_name(expanded), atts[i + 1U] });
+            }
+        }
+        process_start_element(ctx, name, ctx->attributes);
+        ctx->attributes.clear();
     }
 
 
@@ -2053,7 +2096,7 @@ namespace {
             && !frame.emitted_resource_val && !frame.had_child_element) {
             if (frame.structure_declared && custom_structure_scope(ctx)) {
                 // The explicit marker represents an empty struct/array node.
-            } else if (frame.is_li || frame.is_nonrdf) {
+            } else if (frame.is_li || frame.is_nonrdf || frame.is_rdf_value) {
                 const std::string_view text
                     = custom_structure_scope(ctx)
                           ? std::string_view(frame.text)
@@ -2088,6 +2131,11 @@ namespace {
             }
             ctx->description_depth -= 1;
         }
+
+        if (ctx->stack.empty() && ctx->finish_at_root && !should_stop(ctx)) {
+            ctx->root_complete = true;
+            XML_StopParser(ctx->parser, XML_FALSE);
+        }
     }
 
 
@@ -2119,7 +2167,7 @@ namespace {
             }
             return;
         }
-        if (!frame.is_li && !frame.is_nonrdf) {
+        if (!frame.is_li && !frame.is_nonrdf && !frame.is_rdf_value) {
             return;
         }
         if (frame.emitted_resource_val) {
@@ -2191,15 +2239,17 @@ namespace {
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
     struct XmpRootProbe final {
         XML_Parser parser = nullptr;
-        bool rdf          = false;
+        bool recognized   = false;
     };
 
     static void XMLCALL probe_xmp_root(void* user, const XML_Char* name,
                                        const XML_Char**)
     {
         XmpRootProbe* probe = static_cast<XmpRootProbe*>(user);
-        probe->rdf          = std::string_view(name)
-                     == "http://www.w3.org/1999/02/22-rdf-syntax-ns#|RDF";
+        const NameParts parts = split_name(name);
+        probe->recognized     = (parts.uri == kRdfNs && parts.local == "RDF")
+                            || (parts.uri == kXmpMetaNs
+                                && parts.local == "xmpmeta");
         XML_StopParser(probe->parser, XML_FALSE);
     }
 
@@ -2229,11 +2279,11 @@ detail::looks_like_xmp_packet(std::span<const std::byte> bytes,
         return true;
     }
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
-    // Only probe possible standalone RDF. A URI inside a comment, a
-    // payload or an unrelated root must not turn the file into XMP.
-    if (head.find("RDF") != std::string_view::npos
-        && head.find("http://www.w3.org/1999/02/22-rdf-syntax-ns#")
-               != std::string_view::npos) {
+    // Let Expat recognize UTF-16 and alternate RDF prefixes. A namespace
+    // inside a comment or unrelated root is insufficient evidence.
+    if (is_utf16_packet(bytes)
+        || (head.find("RDF") != std::string_view::npos
+            && head.find(kRdfNs) != std::string_view::npos)) {
         XmpRootProbe probe;
         ExpatAllocationScope scope(effective_expat_memory_limit(work_left, n));
         probe.parser = XML_ParserCreate_MM(nullptr, &kExpatMemorySuite, "|");
@@ -2252,7 +2302,7 @@ detail::looks_like_xmp_packet(std::span<const std::byte> bytes,
             *limited = true;
             return false;
         }
-        return probe.rdf;
+        return probe.recognized;
     }
 #else
     (void)work_left;
@@ -2293,7 +2343,11 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
         return result;
     }
 
-    const std::span<const std::byte> pkt = normalize_xmp_packet(xmp_bytes);
+    // Keep the BOM and complete UTF-16 units. Let the parser locate the
+    // matching root end so container padding is ignored as it is for UTF-8.
+    const bool utf16 = is_utf16_packet(xmp_bytes);
+    const std::span<const std::byte> pkt
+        = utf16 ? xmp_bytes : normalize_xmp_packet(xmp_bytes);
     if (pkt.empty()) {
         result.status = XmpDecodeStatus::Unsupported;
         return result;
@@ -2306,6 +2360,7 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
         result.status = XmpDecodeStatus::LimitExceeded;
         return result;
     }
+    ctx.finish_at_root          = utf16;
     ctx.flags                   = flags;
     ctx.options                 = options;
     ctx.jpeg_xmp_link           = jpeg_xmp_link;
@@ -2371,7 +2426,10 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
                               == XmpDecodeStatus::OutputTruncated)) {
             // Treat "not XML" as Unsupported, otherwise Malformed.
             const enum XML_Error err = XML_GetErrorCode(ctx.parser);
-            if (err == XML_ERROR_SYNTAX || err == XML_ERROR_NO_ELEMENTS) {
+            if (ctx.root_complete && err == XML_ERROR_ABORTED) {
+                // UTF-16 root was fully parsed before the container trailer.
+            } else if (err == XML_ERROR_SYNTAX
+                       || err == XML_ERROR_NO_ELEMENTS) {
                 merge_status(&ctx.result, XmpDecodeStatus::Unsupported);
             } else {
                 merge_status(&ctx.result, XmpDecodeStatus::Malformed);

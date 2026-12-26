@@ -642,6 +642,28 @@ TEST(PhotoshopIrbDecodeTest, NestedIccHonorsOuterStoreEntryLimit)
 
 
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+TEST(PhotoshopIrbDecodeTest, ZeroXmpPropertyLimitMatchesStandalonePacket)
+{
+    const std::string packet
+        = "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<r:Description xmlns:s='urn:s' s:Label='One'/></r:RDF>";
+    const auto bytes = std::as_bytes(std::span(packet));
+    std::vector<std::byte> irb;
+    append_irb_resource(0x0424U, bytes, &irb);
+    PhotoshopIrbDecodeOptions options;
+    options.xmp.limits.max_properties = 0U;
+    MetaStore direct;
+    const auto single = decode_xmp_packet(bytes, direct, EntryFlags::None,
+                                          options.xmp);
+    EXPECT_EQ(single.status, XmpDecodeStatus::LimitExceeded);
+    EXPECT_EQ(single.entries_decoded, 0U);
+    MetaStore embedded;
+    const auto result = decode_photoshop_irb(irb, embedded, options);
+    EXPECT_EQ(result.status, PhotoshopIrbDecodeStatus::LimitExceeded);
+    EXPECT_EQ(result.xmp_entries_decoded, 0U);
+}
+
+
 TEST(PhotoshopIrbDecodeTest, NestedXmpWorkLimitIsCumulative)
 {
     std::string xmp

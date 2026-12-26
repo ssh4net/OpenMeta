@@ -284,6 +284,31 @@ TEST(SimpleMetaRead, StandaloneRdfUsesTheNamespaceOfTheRoot)
     }
 }
 
+TEST(SimpleMetaRead, StandaloneUtf16XmpUsesTheNamespaceOfTheRoot)
+{
+    constexpr std::u16string_view packets[] = {
+        u"\ufeff<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        u"<r:Description xmlns:p='urn:studio' p:Caption='label'/></r:RDF>",
+        u"<m:xmpmeta xmlns:m='adobe:ns:meta/'>"
+        u"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        u"<r:Description xmlns:p='urn:studio' p:Caption='label'/></r:RDF></m:xmpmeta>"
+    };
+    for (const std::u16string_view packet : packets) {
+        MetaStore store;
+        const auto result = run_simple_meta(std::as_bytes(std::span(packet)),
+                                            &store);
+        EXPECT_EQ(result.xmp.status, XmpDecodeStatus::Ok);
+        EXPECT_EQ(result.xmp.entries_decoded, 1U);
+    }
+    constexpr std::u16string_view other
+        = u"\ufeff<r:RDF xmlns:r='urn:unrelated'/>";
+    MetaStore ignored;
+    const auto unknown = run_simple_meta(std::as_bytes(std::span(other)),
+                                         &ignored);
+    EXPECT_EQ(unknown.xmp.status, XmpDecodeStatus::Unsupported);
+    EXPECT_EQ(unknown.xmp.entries_decoded, 0U);
+}
+
 TEST(SimpleMetaRead, DecodesXmpPacketInsideExifPayload)
 {
     const std::string xml
@@ -305,6 +330,12 @@ TEST(SimpleMetaRead, DecodesXmpPacketInsideExifPayload)
     put_u16le(0U, 8U, &tiff);
     put_u32le(0U, 10U, &tiff);
     app1.insert(app1.end(), tiff.begin(), tiff.end());
+    // A URL with the same prefix but no NUL terminator is not a packet.
+    append_bytes("http://ns.adobe.com/xap/1.0/notes", &app1);
+    MetaStore no_packet;
+    const auto absent = run_simple_meta(make_simple_meta_jpeg(app1),
+                                        &no_packet);
+    EXPECT_EQ(absent.xmp.entries_decoded, 0U);
     append_bytes(std::string_view("http://ns.adobe.com/xap/1.0/\0", 29U),
                  &app1);
     append_bytes(xml, &app1);

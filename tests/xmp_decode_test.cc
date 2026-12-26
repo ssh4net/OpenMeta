@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace openmeta {
 
@@ -303,6 +304,125 @@ TEST(XmpDecodeTest, RejectsOversizedNamespaceBeforeArenaAmplification)
     EXPECT_EQ(result.entries_decoded, 0U);
     EXPECT_LE(store.arena().bytes().size(), 128U);
 }
+
+TEST(XmpDecodeTest, CountsExpandedAttributeNamesOnceBeforePropertySelection)
+{
+    // Equal input sizes isolate the namespace expansion. Neither element
+    // contributes metadata, but each attribute has a fully expanded name.
+    const std::string header
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'"
+          " xmlns:s='urn:s' xmlns:l='urn:studio:metadata'>";
+    const std::string short_names = header
+                                    + "<ignored s:a='1' s:b='2'/></rdf:RDF>";
+    const std::string long_names = header
+                                   + "<ignored l:a='1' l:b='2'/></rdf:RDF>";
+    const auto a = measure_xmp_packet(std::as_bytes(std::span(short_names)));
+    const auto b = measure_xmp_packet(std::as_bytes(std::span(long_names)));
+    ASSERT_EQ(a.status, XmpDecodeStatus::Ok);
+    ASSERT_EQ(b.status, XmpDecodeStatus::Ok);
+    constexpr size_t difference = std::string_view("urn:studio:metadata").size()
+                                  - std::string_view("urn:s").size();
+    EXPECT_EQ(b.decode_work_bytes, a.decode_work_bytes + 2U * difference);
+    EXPECT_EQ(b.entries_decoded, 0U);
+
+    // Padding keeps the parser's allocation cap independent of the last byte
+    // of the work limit. An exact budget succeeds, one byte less stops.
+    std::string padded = long_names;
+    padded.resize(64U * 1024U, ' ');
+    const auto bytes = std::as_bytes(std::span(padded));
+    XmpDecodeOptions options;
+    options.limits.max_total_decode_work_bytes = a.decode_work_bytes
+                                                 + 2U * difference
+                                                 + padded.size()
+                                                 - long_names.size();
+    MetaStore full;
+    const auto exact = decode_xmp_packet(bytes, full, EntryFlags::None,
+                                         options);
+    ASSERT_EQ(exact.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(exact.decode_work_bytes,
+              options.limits.max_total_decode_work_bytes);
+    --options.limits.max_total_decode_work_bytes;
+    MetaStore limited;
+    const auto stopped = decode_xmp_packet(bytes, limited, EntryFlags::None,
+                                           options);
+    EXPECT_EQ(stopped.status, XmpDecodeStatus::LimitExceeded);
+    EXPECT_EQ(stopped.decode_work_bytes,
+              options.limits.max_total_decode_work_bytes);
+}
+
+
+TEST(XmpDecodeTest, QualifiedValuesUseTheirContainingPropertyPath)
+{
+    const std::string packet
+        = "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'"
+          " xmlns:p='urn:studio'><r:Description>"
+          "<p:Caption p:quality='draft'><r:value>early &amp; late</r:value></p:Caption>"
+          "<p:Link r:parseType='Resource'><r:value r:resource='urn:sample'/></p:Link>"
+          "<p:Blank><r:Description><r:value/></r:Description></p:Blank>"
+          "<p:List><r:Seq><r:li><r:value>first</r:value></r:li></r:Seq></p:List>"
+          "<p:Next>second</p:Next></r:Description></r:RDF>";
+    for (bool attributes : { false, true }) {
+        MetaStore store;
+        XmpDecodeOptions options;
+        options.decode_description_attributes = attributes;
+        const auto result = decode_xmp_packet(std::as_bytes(std::span(packet)),
+                                              store, EntryFlags::None, options);
+        ASSERT_EQ(result.status, XmpDecodeStatus::Ok);
+        EXPECT_EQ(result.entries_decoded, 5U);
+        store.finalize();
+        expect_xmp_text_value(store, "urn:studio", "Caption", "early & late");
+        expect_xmp_text_value(store, "urn:studio", "Link", "urn:sample");
+        expect_xmp_text_value(store, "urn:studio", "Blank", "");
+        expect_xmp_text_value(store, "urn:studio", "List[1]", "first");
+        expect_xmp_text_value(store, "urn:studio", "Next", "second");
+        expect_xmp_missing(store, "urn:studio", "Caption/quality");
+    }
+}
+
+
+TEST(XmpDecodeTest, Utf16PacketsStopAtTheCompleteRoot)
+{
+    constexpr std::u16string_view xml
+        = u"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          u"<r:Description xmlns:p='urn:studio'>"
+          u"<p:Text><![CDATA[\u00e9 </r:RDF>]]></p:Text>"
+          u"</r:Description></r:RDF>";
+    for (bool little : { true, false }) {
+        for (bool bom : { true, false }) {
+            SCOPED_TRACE(little);
+            SCOPED_TRACE(bom);
+            std::u16string text;
+            if (bom)
+                text += u'\ufeff';
+            text += xml;
+            std::vector<std::byte> wire;
+            for (const char16_t c : text) {
+                wire.push_back(
+                    static_cast<std::byte>(little ? c & 255U : c >> 8U));
+                wire.push_back(
+                    static_cast<std::byte>(little ? c >> 8U : c & 255U));
+            }
+            const size_t root_size = wire.size();
+            wire.push_back(std::byte { 0 });
+            wire.push_back(std::byte { '>' });
+            wire.push_back(std::byte { 7 });
+            MetaStore store;
+            const auto result = decode_xmp_packet(wire, store);
+            ASSERT_EQ(result.status, XmpDecodeStatus::Ok);
+            EXPECT_GE(result.decode_work_bytes, wire.size());
+            EXPECT_EQ(result.entries_decoded, 1U);
+            store.finalize();
+            expect_xmp_text_value(store, "urn:studio", "Text",
+                                  "\xc3\xa9 </r:RDF>");
+            MetaStore incomplete;
+            const auto cut
+                = decode_xmp_packet(std::span(wire).first(root_size - 2U),
+                                    incomplete);
+            EXPECT_EQ(cut.status, XmpDecodeStatus::Malformed);
+        }
+    }
+}
+
 
 TEST(XmpDecodeTest, WorkBudgetCountsExpandedNamesOutsideDescription)
 {

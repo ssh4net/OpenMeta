@@ -3247,8 +3247,7 @@ decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
             const uint32_t nested_entry_limit
                 = decoder_store_limits_internal::effective_max_total_entries(
                     options.limits.max_total_entries);
-            if (nested_options.limits.max_properties == 0U
-                || nested_options.limits.max_properties > nested_entry_limit) {
+            if (nested_options.limits.max_properties > nested_entry_limit) {
                 nested_options.limits.max_properties = nested_entry_limit;
             }
             const uint64_t nested_arena_limit

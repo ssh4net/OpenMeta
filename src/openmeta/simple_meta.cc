@@ -1125,36 +1125,29 @@ namespace {
     }
 
 
-    static bool match_bytes(std::span<const std::byte> bytes, uint64_t offset,
-                            const char* s, uint32_t n) noexcept
+    static size_t find_xmp_signature(std::span<const std::byte> bytes,
+                                     std::string_view signature) noexcept
     {
-        if (!s || offset + n > bytes.size()) {
-            return false;
-        }
-        return std::memcmp(bytes.data() + static_cast<size_t>(offset), s,
-                           static_cast<size_t>(n))
-               == 0;
-    }
+        if (signature.empty() || signature.size() > bytes.size())
+            return std::string_view::npos;
 
-
-    static uint64_t find_bytes(std::span<const std::byte> bytes, uint64_t begin,
-                               uint64_t end, const char* s, uint32_t n) noexcept
-    {
-        if (!s || n == 0U) {
-            return UINT64_MAX;
+        // Only start a comparison where the complete signature, including
+        // its terminating NUL, fits inside the already charged search window.
+        const size_t last = bytes.size() - signature.size();
+        size_t offset     = 0U;
+        while (offset <= last) {
+            const void* match = std::memchr(bytes.data() + offset,
+                                            signature.front(),
+                                            last - offset + 1U);
+            if (!match)
+                break;
+            offset = static_cast<size_t>(static_cast<const std::byte*>(match)
+                                         - bytes.data());
+            if (std::memcmp(match, signature.data(), signature.size()) == 0)
+                return offset;
+            ++offset;
         }
-        if (end > bytes.size()) {
-            end = bytes.size();
-        }
-        if (begin > end || n > end - begin) {
-            return UINT64_MAX;
-        }
-        for (uint64_t off = begin; off + n <= end; ++off) {
-            if (match_bytes(bytes, off, s, n)) {
-                return off;
-            }
-        }
-        return UINT64_MAX;
+        return std::string_view::npos;
     }
 
 
@@ -1352,10 +1345,11 @@ namespace {
             xmp->status = XmpDecodeStatus::LimitExceeded;
             return true;
         }
-        const uint64_t sig_off
-            = find_bytes(bytes, 0U, max_search, kXmpSig,
-                         static_cast<uint32_t>(sizeof(kXmpSig) - 1U));
-        if (sig_off == UINT64_MAX) {
+        const size_t sig_off
+            = find_xmp_signature(bytes.first(static_cast<size_t>(max_search)),
+                                 std::string_view(kXmpSig,
+                                                  sizeof(kXmpSig) - 1U));
+        if (sig_off == std::string_view::npos) {
             return false;
         }
 
