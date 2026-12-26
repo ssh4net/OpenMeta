@@ -443,7 +443,7 @@ namespace {
             if (value_bytes > options.limits.max_value_bytes) {
                 mark_part_skipped(status_out,
                                   ExifLimitReason::ValueCountTooLarge);
-                return;
+                continue;
             }
 
             const uint64_t sub_ifd_off = entry.value_or_off32;
@@ -724,7 +724,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
                 if (value_bytes > options.limits.max_value_bytes) {
                     mark_part_skipped(status_out,
                                       ExifLimitReason::ValueCountTooLarge);
-                    return true;
+                    continue;
                 }
                 sub_ifd_off = value_or_off32;
             }
@@ -844,7 +844,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
                 if (value_bytes > options.limits.max_value_bytes) {
                     mark_part_skipped(status_out,
                                       ExifLimitReason::ValueCountTooLarge);
-                    return true;
+                    continue;
                 }
                 sub_ifd_off = value_or_off32;
             }

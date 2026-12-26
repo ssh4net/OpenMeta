@@ -99,10 +99,8 @@ namespace {
                                  text_len),
                 TextEncoding::Ascii);
 
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1U;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return;
         }
     }
 
@@ -243,10 +241,8 @@ namespace {
                                                 status_out);
             }
 
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return true;
         }
 
         return true;
@@ -366,10 +362,8 @@ namespace {
                                                 status_out);
             }
 
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return true;
         }
 
         return true;
@@ -557,10 +551,8 @@ namespace {
             }
 
             maybe_mark_ricoh_main_contextual_name(&entry);
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return;
         }
     }
 
@@ -623,10 +615,8 @@ namespace {
             entry.flags |= EntryFlags::Derived;
             entry.value = make_u8(u8(stable[i]));
 
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return;
         }
     }
 
@@ -906,7 +896,7 @@ namespace {
             } else if (ref_abs.value_bytes > options.limits.max_value_bytes) {
                 mark_part_skipped(status_out,
                                   ExifLimitReason::ValueCountTooLarge);
-                return added;
+                continue;
             } else {
                 bool decoded = false;
 
@@ -1038,15 +1028,9 @@ namespace {
                 }
             }
 
-            if (store.add_entry(entry) == kInvalidEntryId) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            if (!add_makernote_entry(store, entry, status_out))
                 return added;
-            }
             added = true;
-            ++status_out->entries_decoded;
-            if (status_out->status == ExifDecodeStatus::LimitExceeded) {
-                return added;
-            }
         }
 
         return added;
@@ -1687,10 +1671,8 @@ namespace {
             }
 
             maybe_mark_ricoh_main_contextual_name(&entry);
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1U;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return true;
         }
         return true;
     }
@@ -1787,7 +1769,7 @@ namespace {
             } else if (value_bytes > options.limits.max_value_bytes) {
                 mark_part_skipped(status_out,
                                   ExifLimitReason::ValueCountTooLarge);
-                return true;
+                continue;
             } else if (value_bytes <= 4U) {
                 value_raw  = entry_raw.subspan(8U,
                                                static_cast<size_t>(value_bytes));
@@ -1859,16 +1841,8 @@ namespace {
                 entry.flags |= EntryFlags::Unreadable;
             }
 
-            if (store.add_entry(entry) == kInvalidEntryId) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
+            if (!add_makernote_entry(store, entry, status_out))
                 return true;
-            }
-            if (status_out) {
-                status_out->entries_decoded += 1U;
-                if (status_out->status == ExifDecodeStatus::LimitExceeded) {
-                    return true;
-                }
-            }
         }
         return true;
     }

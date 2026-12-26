@@ -501,10 +501,8 @@ decode_casio_makernote(const TiffConfig& parent_cfg,
             }
         }
 
-        (void)store.add_entry(entry);
-        if (status_out) {
-            status_out->entries_decoded += 1;
-        }
+        if (!add_makernote_entry(store, entry, status_out))
+            return true;
     }
 
     decode_casio_binary_subdirs(mk_ifd0, store, options, status_out);

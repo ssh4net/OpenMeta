@@ -13376,6 +13376,143 @@ TEST(MakerNoteDecode, CanonTextScoringChargesOnlyTheInspectedPrefix)
 }
 
 
+TEST(MakerNoteDecode, WorkLimitDoesNotPublishAnUnfinishedValue)
+{
+    std::vector<std::byte> kodak;
+    append_bytes(&kodak, "II");
+    append_u16le(&kodak, 42U);
+    append_u32le(&kodak, 8U);
+    append_u16le(&kodak, 2U);
+    append_u16le(&kodak, 0U);  // Kodak padded IFD
+    append_classic_ifd_entry_le(&kodak, 0x0104U, 3U, 1U, 9U);
+    append_classic_ifd_entry_le(&kodak, 0x0200U, 3U, 1U, 1U);
+    append_u32le(&kodak, 0U);
+    struct Sample {
+        std::string_view make;
+        std::vector<std::byte> note;
+    };
+    const Sample samples[] = {
+        { "CASIO", make_casio_type2_makernote() },
+        { "SAMSUNG", make_samsung_stmn_makernote() },
+        { "SAMSUNG", make_samsung_type2_makernote() },
+        { "PENTAX", make_pentax_makernote() },
+        { "KODAK", kodak },
+        { "RICOH", make_ricoh_type2_makernote() },
+        { "RICOH", make_ricoh_classic_makernote() },
+    };
+    for (const Sample& sample : samples) {
+        SCOPED_TRACE(std::string(sample.make));
+        SCOPED_TRACE(sample.note.size());
+        const auto tiff = make_test_tiff_with_makernote(sample.make,
+                                                        sample.note);
+        for (bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            std::array<ExifIfdRef, 8> refs {};
+            MetaStore full;
+            const auto control = decode_with_outer_refs(tiff, full, refs,
+                                                        options, callback);
+            ASSERT_EQ(control.status, ExifDecodeStatus::Ok);
+            ASSERT_GT(control.decode_work_bytes, 1U);
+            ASSERT_GT(control.entries_decoded, 3U);
+            options.limits.max_total_decode_work_bytes
+                = control.decode_work_bytes - 1U;
+            MetaStore limited;
+            const auto stopped = decode_with_outer_refs(tiff, limited, refs,
+                                                        options, callback);
+            EXPECT_EQ(stopped.status, ExifDecodeStatus::LimitExceeded);
+            EXPECT_EQ(stopped.limit_reason,
+                      ExifLimitReason::MaxTotalDecodeWorkBytes);
+            EXPECT_LE(stopped.decode_work_bytes,
+                      options.limits.max_total_decode_work_bytes);
+            EXPECT_EQ(stopped.entries_decoded, limited.entries().size());
+            for (const Entry& entry : limited.entries())
+                EXPECT_NE(entry.value.kind, MetaValueKind::Empty);
+        }
+    }
+}
+
+
+TEST(MakerNoteDecode, LaterSubdirectoriesSurviveOneLargeValue)
+{
+    // Old Olympus directories can point outside the MakerNote's own span.
+    // Equipment is a 78-byte external directory followed by CameraSettings.
+    constexpr std::string_view olympus = "OLYMPUS";
+    constexpr uint32_t equipment       = 57U + 7U + 38U;
+    std::vector<std::byte> om;
+    append_bytes(&om, "OLYMP");
+    om.push_back(std::byte { 0 });
+    append_u16le(&om, 1U);
+    append_u16le(&om, 2U);
+    append_classic_ifd_entry_le(&om, 0x2010U, 7U, 78U, equipment);
+    append_classic_ifd_entry_le(&om, 0x2020U, 4U, 1U, equipment + 78U);
+    append_u32le(&om, 0U);
+    auto olympus_tiff = make_test_tiff_with_makernote(olympus, om);
+    ASSERT_EQ(olympus_tiff.size(), equipment);
+    append_u16le(&olympus_tiff, 6U);
+    for (uint16_t i = 1U; i <= 6U; ++i)
+        append_classic_ifd_entry_le(&olympus_tiff, i, 3U, 1U, i);
+    append_u32le(&olympus_tiff, 0U);
+    append_u16le(&olympus_tiff, 1U);
+    append_classic_ifd_entry_le(&olympus_tiff, 0x0100U, 3U, 1U, 42U);
+    append_u32le(&olympus_tiff, 0U);
+
+    // The Ricoh camera-info directory holds an out-of-line value before a
+    // small inline field. Both values are present in the original TIFF.
+    constexpr uint32_t ricoh_subdir = 57U + 5U + 26U;
+    std::vector<std::byte> ricoh(8U);
+    append_u16le(&ricoh, 1U);
+    append_classic_ifd_entry_le(&ricoh, 0x2001U, 4U, 1U, ricoh_subdir);
+    append_u32le(&ricoh, 0U);
+    auto ricoh_tiff = make_test_tiff_with_makernote("RICOH", ricoh);
+    ASSERT_EQ(ricoh_tiff.size(), ricoh_subdir);
+    append_bytes(&ricoh_tiff, "[Ricoh Camera Info]");
+    ricoh_tiff.push_back(std::byte { 0 });
+    append_u16be(&ricoh_tiff, 2U);
+    append_u16be(&ricoh_tiff, 0x0101U);
+    append_u16be(&ricoh_tiff, 7U);
+    append_u32be(&ricoh_tiff, 78U);
+    append_u32be(&ricoh_tiff, ricoh_subdir + 50U);
+    append_u16be(&ricoh_tiff, 0x0100U);
+    append_u16be(&ricoh_tiff, 3U);
+    append_u32be(&ricoh_tiff, 1U);
+    append_u16be(&ricoh_tiff, 42U);
+    append_u16be(&ricoh_tiff, 0U);
+    append_u32be(&ricoh_tiff, 0U);
+    ricoh_tiff.resize(ricoh_tiff.size() + 78U, std::byte { 1 });
+
+    for (bool is_olympus : { true, false }) {
+        SCOPED_TRACE(is_olympus);
+        const auto& tiff            = is_olympus ? olympus_tiff : ricoh_tiff;
+        const std::string_view name = is_olympus ? "mk_olympus_camerasettings_0"
+                                                 : "mk_ricoh_subdir_0";
+        for (bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            for (uint32_t cap : { 78U, 76U }) {
+                SCOPED_TRACE(cap);
+                ExifDecodeOptions options;
+                options.decode_makernote       = true;
+                options.limits.max_value_bytes = cap;
+                std::array<ExifIfdRef, 8> refs {};
+                MetaStore store;
+                const auto result = decode_with_outer_refs(tiff, store, refs,
+                                                           options, callback);
+                EXPECT_EQ(result.status, ExifDecodeStatus::Ok);
+                EXPECT_EQ(result.limit_reason,
+                          cap == 78U ? ExifLimitReason::None
+                                     : ExifLimitReason::ValueCountTooLarge);
+                store.finalize();
+                const auto ids = store.find_all(exif_key(name, 0x0100U));
+                EXPECT_EQ(ids.size(), 1U);
+                if (!ids.empty())
+                    EXPECT_EQ(store.entry(ids[0]).value.data.u64, 42U);
+            }
+        }
+    }
+}
+
+
 TEST(MakerNoteDecode, OuterIfdReferencesExcludePrivateDirectories)
 {
     const std::vector<std::byte> mn = make_nikon_makernote();

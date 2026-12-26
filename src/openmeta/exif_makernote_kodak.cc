@@ -1100,10 +1100,8 @@ namespace {
                                                 options.limits, status_out);
             }
 
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return true;
         }
 
         return true;

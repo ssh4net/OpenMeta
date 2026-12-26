@@ -377,6 +377,11 @@ namespace exif_internal {
 
     void update_status(ExifDecodeResult* out, ExifDecodeStatus status) noexcept;
 
+    // A hard stop may leave a partially decoded value. Never publish it or
+    // count it. Flagged entries from a local skip are still useful.
+    bool add_makernote_entry(MetaStore& store, const Entry& entry,
+                             ExifDecodeResult* result) noexcept;
+
     MetaValue decode_tiff_value(const TiffConfig& cfg,
                                 std::span<const std::byte> bytes, uint16_t type,
                                 uint64_t count, uint64_t value_off,

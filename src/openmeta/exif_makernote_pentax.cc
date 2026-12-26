@@ -238,10 +238,8 @@ namespace {
             entry.flags |= EntryFlags::Derived;
             entry.value = make_u8(u8(stable[i]));
 
-            (void)store.add_entry(entry);
-            if (status_out) {
-                status_out->entries_decoded += 1;
-            }
+            if (!add_makernote_entry(store, entry, status_out))
+                return;
         }
     }
 
@@ -1103,10 +1101,8 @@ decode_pentax_makernote(std::span<const std::byte> maker_note_bytes,
             entry.origin.name_context_variant = 1U;
         }
 
-        (void)store.add_entry(entry);
-        if (status_out) {
-            status_out->entries_decoded += 1;
-        }
+        if (!add_makernote_entry(store, entry, status_out))
+            return true;
     }
 
     if (!use_type2 && !pentax_ifd0.empty()) {

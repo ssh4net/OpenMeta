@@ -4668,6 +4668,25 @@ namespace exif_internal {
         ::openmeta::update_status(out, status);
     }
 
+    bool add_makernote_entry(MetaStore& store, const Entry& entry,
+                             ExifDecodeResult* result) noexcept
+    {
+        if (result && result->status == ExifDecodeStatus::LimitExceeded)
+            return false;
+        if (store.resource_limit_exceeded()
+            || store.add_entry(entry) == kInvalidEntryId) {
+            mark_limit_exceeded(result,
+                                store.arena().limit_exceeded()
+                                    ? ExifLimitReason::MaxArenaBytes
+                                    : ExifLimitReason::MaxTotalEntries,
+                                0U, entry.key.data.exif_tag.tag);
+            return false;
+        }
+        if (result)
+            ++result->entries_decoded;
+        return true;
+    }
+
     MetaValue decode_tiff_value(const TiffConfig& cfg,
                                 std::span<const std::byte> bytes, uint16_t type,
                                 uint64_t count, uint64_t value_off,
