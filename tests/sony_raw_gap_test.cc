@@ -701,6 +701,40 @@ TEST(SonyRawGaps, Sr2PrivateReportsExactDecryptionScratch)
 }  // namespace openmeta
 
 namespace openmeta {
+TEST(SonyRawGaps, Sr2PrivateValuesShareTheOuterWorkBudget)
+{
+    const auto bytes = encrypted_sr2_fixture();
+    ReadTransferSourceSnapshotRandomAccessOptions options;
+    options.decode_makernote = true;
+    std::array<ExifIfdRef, 4> ifds {};
+    ReadTransferSourceSnapshotRandomAccessScratch scratch;
+    scratch.ifds = ifds;
+    const auto snapshot = read_transfer_source_snapshot_random_access(
+        make_random_access_source_range(make_memory_random_access_source(bytes)),
+        ContainerFormat::Tiff, scratch, options);
+    ASSERT_EQ(snapshot.read.exif.status, ExifDecodeStatus::Ok);
+    EXPECT_GT(snapshot.read.exif.decode_work_bytes, 64U);
+    EXPECT_EQ(snapshot.read.decode_work_bytes,
+              snapshot.read.exif.decode_work_bytes);
+    for (bool callback : { false, true }) {
+        SCOPED_TRACE(callback);
+        MetaStore full;
+        const auto control = decode(bytes, full, callback);
+        ASSERT_EQ(control.status, ExifDecodeStatus::Ok);
+        ASSERT_GT(control.decode_work_bytes, 64U);
+        ExifDecodeLimits limits;
+        limits.max_total_decode_work_bytes = control.decode_work_bytes - 1U;
+        MetaStore limited;
+        const auto stopped = decode(bytes, limited, callback, limits);
+        EXPECT_EQ(stopped.status, ExifDecodeStatus::LimitExceeded);
+        EXPECT_EQ(stopped.limit_reason,
+                  ExifLimitReason::MaxTotalDecodeWorkBytes);
+        EXPECT_LE(stopped.decode_work_bytes,
+                  limits.max_total_decode_work_bytes);
+        EXPECT_LT(stopped.entries_decoded, control.entries_decoded);
+    }
+}
+
 TEST(SonyRawGaps, Sr2PrivateSharesOuterIfdBudget)
 {
     for (bool callback : { false, true }) for (uint32_t max_ifds : {1U,2U,3U}) {

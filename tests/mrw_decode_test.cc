@@ -5,6 +5,7 @@
 #include "openmeta/exif_tag_names.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/metadata_query.h"
+#include "openmeta/metadata_transfer.h"
 #include "openmeta/simple_meta.h"
 
 #include <array>
@@ -558,6 +559,22 @@ TEST(MrwDecode, RandomAccessMatchesMemoryAndReadsOnlyMetadataChunks)
     EXPECT_EQ(callback_result.decode.status, memory_result.status);
     EXPECT_EQ(callback_result.decode.entries_decoded,
               memory_result.entries_decoded);
+    // The file header, five segment headers and three native bodies
+    // count toward work. The TIFF payload and the pixel tail do not.
+    constexpr uint64_t native_bytes = 8U + 5U * 8U + 24U + 12U + 84U;
+    EXPECT_GE(memory_result.decode_work_bytes, native_bytes);
+    EXPECT_GE(callback_result.decode.decode_work_bytes, native_bytes);
+    EXPECT_EQ(callback_result.decode.decode_work_bytes,
+              callback_result.input.bytes_requested);
+    ReadTransferSourceSnapshotRandomAccessScratch snapshot_scratch;
+    snapshot_scratch.read_window = read_window;
+    snapshot_scratch.value       = value_scratch;
+    const auto snapshot          = read_transfer_source_snapshot_random_access(
+        range, ContainerFormat::Mrw, snapshot_scratch);
+    ASSERT_TRUE(snapshot.complete());
+    EXPECT_GE(snapshot.read.exif.decode_work_bytes, native_bytes);
+    EXPECT_EQ(snapshot.read.decode_work_bytes,
+              snapshot.read.exif.decode_work_bytes);
     memory_store.finalize();
     callback_store.finalize();
 
@@ -585,6 +602,55 @@ TEST(MrwDecode, RandomAccessMatchesMemoryAndReadsOnlyMetadataChunks)
     EXPECT_EQ(callback_hue->value.elem_type, memory_hue->value.elem_type);
     EXPECT_EQ(callback_hue->value.data.i64, memory_hue->value.data.i64);
     EXPECT_EQ(callback_hue->value.data.i64, -128);
+}
+
+TEST(MrwDecode, NativeWorkLimitsStopBeforeTheNextSegmentBody)
+{
+    const auto file = make_mrw_fixture();
+    MrwCallbackState state;
+    state.bytes       = file;
+    const auto source = make_callback_random_access_source(file.size(), &state,
+                                                           mrw_read_at);
+    const auto range  = make_random_access_source_range(source);
+    std::array<std::byte, 128> values {};
+    ExifRandomAccessScratch scratch;
+    scratch.value = values;
+    for (bool callback : { false, true }) {
+        SCOPED_TRACE(callback);
+        ExifDecodeLimits limits;
+        for (unsigned pass = 0U; pass < 3U; ++pass) {
+            MetaStore store;
+            const auto result
+                = callback
+                      ? mrw_internal::decode_mrw_native_random_access(
+                            range, store, scratch, limits,
+                            RandomAccessReadLimits {})
+                            .decode
+                      : mrw_internal::decode_mrw_native(file, store, limits);
+            if (pass == 0U) {
+                ASSERT_EQ(result.status, ExifDecodeStatus::Ok);
+                ASSERT_GT(result.decode_work_bytes, 8U);
+                limits.max_total_decode_work_bytes = result.decode_work_bytes;
+            } else if (pass == 1U) {
+                ASSERT_EQ(result.status, ExifDecodeStatus::Ok);
+                EXPECT_EQ(result.decode_work_bytes,
+                          limits.max_total_decode_work_bytes);
+                // Exclude the trailing padding header and one byte of RIF.
+                limits.max_total_decode_work_bytes -= 9U;
+            } else {
+                EXPECT_EQ(result.status, ExifDecodeStatus::LimitExceeded);
+                EXPECT_EQ(result.limit_reason,
+                          ExifLimitReason::MaxTotalDecodeWorkBytes);
+                EXPECT_LE(result.decode_work_bytes,
+                          limits.max_total_decode_work_bytes);
+                store.finalize();
+                EXPECT_NE(find_entry(store, "mk_minoltaraw_wbg_0", 0x0004U),
+                          nullptr);
+                EXPECT_EQ(find_entry(store, "mk_minoltaraw_rif_0", 0x003bU),
+                          nullptr);
+            }
+        }
+    }
 }
 
 TEST(MrwDecode, RandomAccessReportsScratchAndValueLimitGaps)
@@ -1025,6 +1091,9 @@ TEST(MrwDecode, SimpleMetaOptionGatesNativeGroupsAndKeepsTtwExif)
                            payload_indices, options);
     EXPECT_EQ(ordinary_result.scan.status, ScanStatus::Ok);
     EXPECT_EQ(ordinary_result.exif.status, ExifDecodeStatus::Ok);
+    EXPECT_GT(native_result.exif.decode_work_bytes,
+              ordinary_result.exif.decode_work_bytes);
+    EXPECT_GT(native_result.decode_work_bytes, ordinary_result.decode_work_bytes);
     ordinary_store.finalize();
     EXPECT_EQ(find_entry(ordinary_store, "mk_minoltaraw_prd_0", 0x0008U),
               nullptr);

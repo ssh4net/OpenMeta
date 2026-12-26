@@ -2180,10 +2180,10 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
         const ExifDecodeResult mrw
             = mrw_internal::decode_mrw_native(file_bytes, store,
                                               options.exif.limits);
+        record_exif_work(budget, exif, mrw);
         if (mrw.status != ExifDecodeStatus::Unsupported
             || mrw.entries_decoded > 0U) {
             any_exif = true;
-            record_exif_work(budget, exif, mrw);
             merge_exif_status(&exif.status, mrw.status);
             exif.entries_decoded += mrw.entries_decoded;
         }

@@ -22392,6 +22392,7 @@ namespace {
                     remaining_random_access_limits(read_limits, out.input));
             merge_random_access_state(&out.input, exif.input);
             out.read.exif            = exif.decode;
+            out.read.decode_work_bytes = exif.decode.decode_work_bytes;
             out.value_scratch_needed = exif.value_scratch_needed;
             add_exif_snapshot_residuals(&out, exif);
             if (!out.input.ok()) {
@@ -22450,6 +22451,7 @@ namespace {
             }
             merge_random_access_state(&out.input, native.input);
             out.read.exif            = native.decode;
+            out.read.decode_work_bytes = native.decode.decode_work_bytes;
             out.value_scratch_needed = native.value_scratch_needed;
             add_exif_snapshot_residuals(&out, native);
             if (!out.input.ok()) {

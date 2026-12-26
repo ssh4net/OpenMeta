@@ -158,14 +158,18 @@ namespace {
     }
 
     static bool contains_prd_segment(std::span<const std::byte> file_bytes,
-                                     uint64_t metadata_end, bool le) noexcept
+                                     uint64_t metadata_end, bool le,
+                                     const ExifDecodeLimits& limits,
+                                     ExifDecodeResult* result) noexcept
     {
         // ExifTool sets MinoltaPRD from an 8-byte FirmwareID only for
         // standalone MRW; the caller applies that file-type gate. This
         // pre-scan finds the gate; the main walk validates the full stream.
         uint64_t offset = 8U;
         while (offset < metadata_end) {
-            if (metadata_end - offset < 8U) {
+            if (metadata_end - offset < 8U
+                || !exif_internal::charge_decode_work(limits, result, 8U,
+                                                      offset)) {
                 return false;
             }
             uint32_t segment_size = 0U;
@@ -564,6 +568,8 @@ decode_mrw_native(std::span<const std::byte> file_bytes, MetaStore& store,
         return out;
     }
 
+    if (!exif_internal::charge_decode_work(limits, &out, 8U))
+        return out;
     const bool le = matches(file_bytes, 0U, "\0MRI", 4U);
     std::array<char, 64> make_scratch {};
     std::array<char, 64> model_scratch {};
@@ -587,8 +593,11 @@ decode_mrw_native(std::span<const std::byte> file_bytes, MetaStore& store,
         return out;
     }
     const uint64_t metadata_end = 8U + static_cast<uint64_t>(metadata_size);
-    rif_context.prd_present
-        = standalone_mrm && contains_prd_segment(file_bytes, metadata_end, le);
+    rif_context.prd_present     = standalone_mrm
+                              && contains_prd_segment(file_bytes, metadata_end,
+                                                      le, limits, &out);
+    if (out.status == ExifDecodeStatus::LimitExceeded)
+        return out;
     store.constrain_resources(limits.max_total_entries, limits.max_arena_bytes);
     if (store.resource_limit_exceeded()) {
         set_limit(&out, ExifLimitReason::MaxArenaBytes);
@@ -604,6 +613,8 @@ decode_mrw_native(std::span<const std::byte> file_bytes, MetaStore& store,
             update_status(&out, ExifDecodeStatus::Malformed);
             break;
         }
+        if (!exif_internal::charge_decode_work(limits, &out, 8U, offset))
+            break;
         uint32_t segment_size = 0U;
         if (!read_dword(file_bytes, offset + 4U, le, &segment_size)) {
             update_status(&out, ExifDecodeStatus::Malformed);
@@ -628,6 +639,10 @@ decode_mrw_native(std::span<const std::byte> file_bytes, MetaStore& store,
                 set_limit(&out, ExifLimitReason::MaxIfds);
                 break;
             }
+            // Charge native bodies only. TTW has its own TIFF decoder.
+            if (!exif_internal::charge_decode_work(limits, &out, segment_size,
+                                                   offset))
+                break;
             ++known_blocks;
             block = store.add_block(BlockInfo {});
             if (block == kInvalidBlockId) {
@@ -691,6 +706,8 @@ decode_mrw_native_random_access(
     std::array<std::byte, 8U> header {};
     const size_t header_size = static_cast<size_t>(
         source.size < header.size() ? source.size : header.size());
+    if (!exif_internal::charge_decode_work(limits, &result.decode, header_size))
+        return result;
     if (random_access_read_exact(source, 0U,
                                  std::span<std::byte>(header).first(header_size),
                                  &result.input, read_limits)
@@ -731,6 +748,9 @@ decode_mrw_native_random_access(
             update_status(&result.decode, ExifDecodeStatus::Malformed);
             return result;
         }
+        if (!exif_internal::charge_decode_work(limits, &result.decode, 8U,
+                                               offset))
+            return result;
         std::array<std::byte, 8U> segment_header {};
         if (random_access_read_exact(source, offset, segment_header,
                                      &result.input, read_limits)
@@ -778,6 +798,9 @@ decode_mrw_native_random_access(
     uint32_t known_blocks = 0U;
     offset                = 8U;
     while (offset < metadata_end) {
+        if (!exif_internal::charge_decode_work(limits, &result.decode, 8U,
+                                               offset))
+            return result;
         std::array<std::byte, 8U> segment_header {};
         if (random_access_read_exact(source, offset, segment_header,
                                      &result.input, read_limits)
@@ -805,6 +828,11 @@ decode_mrw_native_random_access(
                 set_limit(&result.decode, ExifLimitReason::MaxIfds);
                 break;
             }
+            if (segment_size <= limits.max_value_bytes
+                && segment_size <= scratch.value.size()
+                && !exif_internal::charge_decode_work(limits, &result.decode,
+                                                      segment_size, offset))
+                break;
             ++known_blocks;
             block = store.add_block(BlockInfo {});
             if (block == kInvalidBlockId) {
