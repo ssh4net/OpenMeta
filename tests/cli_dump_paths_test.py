@@ -160,6 +160,14 @@ def _test_metadump(command: list[str], root: Path, label: str) -> None:
     source = case / "source.jpg"
     destination = case / "existing.xmp"
     source.write_bytes(_jpeg())
+    result = _run(
+        f"{label}: new explicit output",
+        [*command, "--no-build-info", "--out", str(destination), str(source)],
+        case,
+    )
+    _require(result.returncode == 0, f"{label}: new explicit output failed")
+    _require(destination.stat().st_size > 0, f"{label}: empty explicit output")
+    _require(not list(case.glob("*.openmeta-tmp-*")), f"{label}: leftover staging file")
     original = b"keep-existing-output"
     destination.write_bytes(original)
     result = _run(

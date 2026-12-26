@@ -254,6 +254,20 @@ private:
                 return AtomicWriteStatus::IoError;
             }
         } else {
+#    if defined(__linux__) && defined(RENAME_NOREPLACE) && defined(AT_FDCWD)
+            // Publish the complete file on volumes without hard links. A
+            // competing creator must still win if it filled the empty path.
+            if (::renameat2(AT_FDCWD, temp_.c_str(), AT_FDCWD, path_.c_str(),
+                            RENAME_NOREPLACE) == 0) {
+                staged_ = false;
+                return AtomicWriteStatus::Ok;
+            }
+            if (errno == EEXIST)
+                return AtomicWriteStatus::Exists;
+            if (errno != ENOSYS && errno != EINVAL && errno != EOPNOTSUPP)
+                return AtomicWriteStatus::IoError;
+#    endif
+            // The target stays unopened even if neither primitive works.
             if (::link(temp_.c_str(), path_.c_str()) != 0) {
                 return errno == EEXIST ? AtomicWriteStatus::Exists
                                        : AtomicWriteStatus::IoError;
