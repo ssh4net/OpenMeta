@@ -13,6 +13,24 @@
   exceeds a per-part limit. Report the first skipped part through
   `ExifDecodeResult::limit_reason` and a validation warning. Reserve
   `LimitExceeded` for limits on the whole read and on the first directory.
+- Count only outer TIFF directories in the caller's IFD buffer. Charge
+  private MakerNote visits to the same traversal budget and preserve the
+  store's entry ceiling across nested TIFF reads.
+- Reuse Canon model information and limit text scoring to 256 bytes per
+  candidate. Count native MRW reads and report RAW snapshot decode work.
+  Stop adding MakerNote entries when the work budget runs out.
+- Count expanded XMP attribute names on all elements. Keep qualified
+  `rdf:value` data and accept complete UTF-16 packets with trailing padding.
+  Honor a zero XMP property allowance in Photoshop resources.
+- Index structured XMP children once per portable export. Group nested
+  fields under one parent and declare the namespace of the final field
+  name. Filter reserved XML schemas and reject syntax prefixes used as
+  data fields. Keep valid stored XMP dates when a Standard-profile EXIF
+  date cannot be converted.
+- Preserve non-ASCII text in concept comparisons. Reconcile repeated
+  IPTC values in block order and recognize a separate UTF-8 declaration
+  with matching block information. Allow a fully deleted XMP
+  `LearningOptOutIn` group to remove the EXIF field under `ReplaceExisting`.
 - Read PrintIM entries in the byte order that fits the block. Pentax and Ricoh
   files store them in big-endian order.
 - Stream derived HEIF property reads over resolved extents and move large
@@ -25,6 +43,8 @@
   POSIX permissions and ownership on overwrite, and handle UTF-8 Windows
   file paths consistently. Escape text and names for terminal output
   and keep JSON valid for paths containing non-UTF-8 bytes.
+- Publish new files on Linux volumes that support a no-replace rename
+  even when hard links are unavailable.
 - Check sidecar file type and size before mapping and share the remaining
   decode budget with embedded metadata. Use `MappedFile::open_with_size`
   for size diagnostics from the handle used to read the file.

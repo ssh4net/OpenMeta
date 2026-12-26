@@ -40,7 +40,9 @@ Recommended limits by block family:
   cycles through recorded offsets are skipped. This scanner budget also applies
   before EXIF decoding and on measurement paths.
 - XMP RDF/XML (element nesting): keep `xmp_limits.max_depth <= 128` and
-  `xmp_limits.max_properties <= 200000`.
+  `xmp_limits.max_properties <= 200000`. A direct XMP or Photoshop IRB
+  decode with `max_properties = 0` permits no XMP properties. Calling
+  `normalize_resource_policy` first replaces zero with the 200,000 default.
 - JUMBF/C2PA (nested BMFF + CBOR): keep `jumbf_limits.max_box_depth <= 32`,
   `max_boxes <= 65536`, `max_cbor_depth <= 64`, and
   `max_cbor_items <= 200000`. Keep `max_semantic_work` finite; zero selects
@@ -90,12 +92,18 @@ own scratch growth independently.
 Standalone ICC, IPTC-IIM, Photoshop IRB and OpenEXR decoders constrain the
 whole destination store, including entries already present. Their new
 `max_total_entries` and `max_arena_bytes` fields default to 200,000 and
-64 MiB. Zero selects those defaults. Nested decoders keep any tighter
-existing limits. Discard partial results after a limit failure.
+64 MiB. Zero selects those defaults. The tightest nonzero ceilings stay
+with the store after the decoder returns. Use a fresh store for an
+independent read. A nested TIFF can use only the remaining entry budget.
+Its remaining allowance does not lower the ceiling on the parent store.
+Discard partial results after a hard limit failure.
 
 The work counter charges payload processing, multipart lookups, and EXIF
-and XMP decoding. JUMBF uses separate semantic and path counters. The
-counters are deterministic units of work. They do not measure elapsed time
+and XMP decoding. It includes native MRW metadata reads, Canon text
+scoring (at most 256 bytes per candidate text per pass), and expanded
+XMP attribute names even on elements that produce no properties. JUMBF
+uses separate semantic and path counters. The counters are deterministic
+units of work. They do not measure elapsed time
 or total process memory. `max_decode_millis` is reserved. Enforce hard
 deadlines and process memory limits in the host when required.
 
@@ -108,8 +116,11 @@ when choosing limits from measured work counters.
 Use `simple_meta_read_growing` for bounded retries. It allows four decode
 passes and never re-appends an earlier pass to the store. With caller-owned
 fixed buffers, retry only `OutputTruncated`. The scan's `needed` counts
-descriptors, the EXIF result's `ifds_needed` counts directories and the
-payload result's `needed` counts bytes. `LimitExceeded` is terminal.
+descriptors, the EXIF result's `ifds_needed` counts outer TIFF directory
+slots and the payload result's `needed` counts bytes. Only the first
+`ifds_written` slots contain references. Private MakerNote directories
+consume `max_ifds` without adding to either output count.
+`LimitExceeded` is terminal.
 A scan past the hard cap reports at most 65,537 descriptors. Never use
 that sentinel as an allocation request. Treat partial metadata as incomplete.
 For example, an EXIF limit can stop a read before a later XMP packet is
@@ -123,9 +134,10 @@ that is too large, and continues with the next part. The status is then not
 first skipped part, `metaread` prints them as `exif_limit`, and validation adds
 the warning `exif/part_skipped`. An ordinary entry whose value is longer than
 `max_value_bytes` stays in the store without the value, marked `Truncated`.
-The first directory of a TIFF stream is the exception, because its limit does end
-the read. The limits on directories, total entries, arena bytes and decode work
-always apply to the whole read.
+An oversized first directory in the outer TIFF ends the read. An oversized
+first directory inside a private MakerNote TIFF skips only that note.
+The limits on directory count, total entries, arena bytes and decode work
+apply to the whole read.
 
 With MakerNote decoding enabled, OpenMeta expands only the first eligible
 MakerNote in each EXIF directory. It keeps subsequent original tags subject
@@ -167,6 +179,9 @@ inputs, finish reading the bytes into owned memory before parsing. In Python
 use `openmeta.read_bytes` with an explicit input cap.
 
 Built-in output writers stage files exclusively in the destination directory.
+On Linux, publication to an empty path tries a no-replace rename where
+available and falls back to a hard link if unsupported. If neither method
+works, the write fails without exposing an incomplete file.
 Existing links and non-regular targets are refused on replacement. On POSIX
 an overwrite preserves the owner's user ID, group ID and ordinary permission
 bits or fails before publication. Set-ID bits are omitted. A file replacement

@@ -121,7 +121,10 @@ carriers that were explicitly merged.
 | `GeneratedWins` | EXIF-derived, IPTC-derived, existing XMP | Generated EXIF/IPTC projection wins over existing XMP. |
 
 When generated EXIF and generated IPTC projection both claim the same portable
-property, EXIF-derived output is emitted first and wins.
+property, EXIF-derived output is emitted first and wins. With the
+`Standard` profile, an EXIF camera date can claim its native property
+and XMP alias only after it passes format and calendar checks. A valid
+stored timestamp survives an invalid EXIF date under all three policies.
 
 `xmp_existing_standard_namespace_policy` applies inside the existing-XMP pass:
 - `PreserveAll` keeps existing standard portable namespace entries subject to
@@ -132,8 +135,21 @@ property, EXIF-derived output is emitted first and wins.
 `xmp_existing_namespace_policy` controls breadth:
 - `KnownPortableOnly` keeps only standard portable namespaces known to
   OpenMeta.
-- `PreserveCustom` also preserves safe simple or indexed properties from
-  custom namespaces.
+- `PreserveCustom` also includes supported custom properties and
+  [declared structures](structured_xmp_editing.md).
+
+`PreserveCustom` is strict. If a selected custom path cannot be represented,
+portable serialization returns `InvalidMetadata` before writing any bytes.
+This protects callers from replacing a packet with a partial copy. To export
+only standard properties, select `KnownPortableOnly` explicitly. For example,
+a valid `dc:format` can still be exported under that policy when a custom
+path in the same store is invalid.
+
+The XML and XMLNS namespace URIs are reserved. Both policies exclude
+them as top-level property schemas. In selected structures, `xml:`,
+`xmlns:`, `rdf:` and `x:` cannot name data fields. Such paths fail before
+output. The writer still uses XML and RDF syntax for language selectors,
+arrays and resources.
 
 ## Paired IPTC Creation Dates
 

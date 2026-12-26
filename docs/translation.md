@@ -671,8 +671,11 @@ active/deleted state or only one axis returns `IncompleteSourceGroup`.
 | `photoshop:Source` | `Source` (2:115) | 32 |
 
 The default-language and indexed paths must match exactly. Creator and keyword
-items retain numeric XMP index order. Duplicate singleton properties or
-duplicate active indexes are ambiguous and fail rather than selecting a value.
+items retain numeric XMP index order. For existing repeated IPTC destinations,
+translation sorts the entries by block ID, position within the block and
+entry ID before matching them to source items. Updates retain each native
+entry's position. Duplicate singleton properties or duplicate active indexes
+are ambiguous and fail.
 IPTC-IIM limits are byte limits; text is never truncated.
 
 Non-ASCII values remain UTF-8. Translation emits IPTC `CodedCharacterSet`
@@ -2386,8 +2389,11 @@ The selected source has `LearningOptOutIn/NumberOfSets` and either a typed
 `LearningOptOutIn/Values[1]` through `[2*n]`. Each pair is usage/intention:
 the first usage is zero, usage values are unique, usage is 0..4 and intention
 is 0..2. Root values, sparse indexes, duplicate sources and partial deletion
-fail atomically. A dirty tombstone removes the native tag only with
-`ReplaceExisting`.
+fail atomically. With `ReplaceExisting`, a dirty `NumberOfSets` tombstone
+can remove the native tag on its own or together with a deleted `Values`
+array or a complete sequence of deleted pairs. A missing half of a pair,
+an index gap or a live value beside the deleted count leaves native data
+unchanged and returns `IncompleteSource`.
 
 The caller supplies `exif_version` as `300` or `310` when a source is selected;
 the translator never creates or changes ExifVersion. The default policy is
