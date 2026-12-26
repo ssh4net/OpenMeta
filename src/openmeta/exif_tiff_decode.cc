@@ -1045,9 +1045,14 @@ namespace {
             return;
         }
         if (ifd_name.starts_with("mk_canon")) {
-            const std::string_view model
+            std::string_view model
                 = find_cached_exif_ascii_value(store, context, "ifd0",
                                                0x0110 /* Model */);
+            if (model.empty() && context) {
+                (void)context->find_first_ascii("mk_canon0", 0x0006U, &model);
+                // Match the fixed-size model copy used by the Canon decoder.
+                model = model.substr(0U, 127U);
+            }
             if (ifd_name == "mk_canon0" && tag == 0x0000U
                 && entry->origin.wire_type.family == WireFamily::Tiff
                 && entry->origin.wire_type.code == 3U
@@ -4296,6 +4301,11 @@ namespace exif_internal {
                 continue;
             }
             if (entry.value.kind == MetaValueKind::Text) {
+                // Keep the incremental miss until a usable ImageType arrives.
+                if (entry.value.data.span.size == 0U && ifd == "mk_canon0"
+                    && tag == 0x0006U) {
+                    continue;
+                }
                 value_span   = entry.value.data.span;
                 value_length = entry.value.data.span.size;
                 found        = true;

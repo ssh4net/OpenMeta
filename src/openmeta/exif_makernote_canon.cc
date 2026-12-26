@@ -71,6 +71,9 @@ canon_find_first_exif_ascii_value(const MetaStore& store, std::string_view ifd,
         }
 
         if (e.value.kind == MetaValueKind::Text) {
+            if (e.value.data.span.size == 0U && ifd == "mk_canon0") {
+                continue;
+            }
             return canon_arena_string(arena, e.value.data.span);
         }
         if (e.value.kind != MetaValueKind::Bytes) {
@@ -157,13 +160,12 @@ canon_find_model_text(const MetaStore& store, std::span<char> buf) noexcept
 }
 
 static std::string_view
-canon_find_model_text_in_main_ifd(const TiffConfig& mk_cfg,
-                                  std::span<const std::byte> tiff_bytes,
-                                  uint64_t entries_off, uint16_t entry_count,
-                                  uint64_t maker_note_off,
-                                  uint64_t maker_note_ifd_bytes,
-                                  const MakerNoteLayout& layout,
-                                  std::span<char> buf) noexcept
+canon_find_model_text_in_main_ifd(
+    const TiffConfig& mk_cfg, std::span<const std::byte> tiff_bytes,
+    uint64_t entries_off, uint16_t entry_count, uint64_t maker_note_off,
+    uint64_t maker_note_ifd_bytes, const MakerNoteLayout& layout,
+    std::span<char> buf, const ExifDecodeLimits& limits,
+    ExifDecodeResult* status) noexcept
 {
     for (uint32_t i = 0; i < entry_count; ++i) {
         const uint64_t eoff = entries_off + uint64_t(i) * 12ULL;
@@ -172,7 +174,9 @@ canon_find_model_text_in_main_ifd(const TiffConfig& mk_cfg,
         if (!read_classic_ifd_entry(mk_cfg, tiff_bytes, eoff, &ifd_entry)) {
             return {};
         }
-        if (ifd_entry.tag != 0x0006U) {
+        if (ifd_entry.tag != 0x0006U
+            || (ifd_entry.type != 2U && ifd_entry.type != 7U
+                && ifd_entry.type != 129U)) {
             continue;
         }
 
@@ -181,16 +185,24 @@ canon_find_model_text_in_main_ifd(const TiffConfig& mk_cfg,
                                            nullptr)) {
             return {};
         }
-        if ((!ref.inline_value
-             && canon_value_overlaps_ifd(ref.value_off, ref.value_bytes,
-                                         maker_note_off, maker_note_ifd_bytes))
+        if (ref.value_bytes > limits.max_value_bytes
+            || (!ref.inline_value
+                && canon_value_overlaps_ifd(ref.value_off, ref.value_bytes,
+                                            maker_note_off,
+                                            maker_note_ifd_bytes))
             || ref.value_off > tiff_bytes.size()
             || ref.value_bytes > tiff_bytes.size() - ref.value_off) {
             return {};
         }
+        const size_t length = ref.value_bytes < buf.size()
+                                  ? static_cast<size_t>(ref.value_bytes)
+                                  : buf.size();
+        if (!charge_decode_work(limits, status, length, maker_note_off,
+                                ifd_entry.tag)) {
+            return {};
+        }
         return canon_copy_ascii_bytes(
-            tiff_bytes.subspan(static_cast<size_t>(ref.value_off),
-                               static_cast<size_t>(ref.value_bytes)),
+            tiff_bytes.subspan(static_cast<size_t>(ref.value_off), length),
             buf);
     }
 
@@ -1908,13 +1920,33 @@ canon_choose_u32_binary_dir_offset(
 }
 
 
+// A short prefix is enough to distinguish plausible text offsets. Charge
+// each candidate before looking at its bytes. The decoded value stays intact.
+static bool
+score_canon_text(std::span<const std::byte> raw, uint32_t weight,
+                 const ExifDecodeLimits& limits, ExifDecodeResult* status,
+                 uint64_t ifd_offset, uint16_t tag, uint32_t* score) noexcept
+{
+    constexpr size_t kProbeBytes = 256U;
+    if (raw.size() > kProbeBytes) {
+        raw = raw.first(kProbeBytes);
+    }
+    if (!charge_decode_work(limits, status, raw.size(), ifd_offset, tag)) {
+        return false;
+    }
+    if (canon_looks_like_text(raw)) {
+        *score += weight;
+    }
+    return true;
+}
+
 static int64_t
 guess_canon_value_base(const TiffConfig& cfg,
                        std::span<const std::byte> tiff_bytes,
                        uint64_t maker_note_off, uint64_t maker_note_bytes,
                        uint16_t entry_count, uint64_t ifd_needed_bytes,
                        const ExifDecodeLimits& limits, bool have_offset_schema,
-                       int32_t offset_schema) noexcept
+                       int32_t offset_schema, ExifDecodeResult* status) noexcept
 {
     if (tiff_bytes.empty() || maker_note_bytes == 0 || entry_count == 0
         || ifd_needed_bytes == 0) {
@@ -2011,7 +2043,43 @@ guess_canon_value_base(const TiffConfig& cfg,
         }
     }
 
-    const auto score_signature_base = [&](int64_t base) noexcept -> uint32_t {
+    struct Candidate final {
+        int64_t base   = 0;
+        uint32_t score = 0;
+        uint32_t in_mn = 0;
+    };
+
+    Candidate cands[4] {};
+    cands[0].base = base_abs;
+    cands[1].base = base_mn;
+    cands[2].base = (base_auto != INT64_MIN) ? base_auto : base_abs;
+    cands[3].base = (base_schema != INT64_MIN) ? base_schema : base_abs;
+
+    const bool cand_enabled[4]      = { true, true, base_auto != INT64_MIN,
+                                        base_schema != INT64_MIN };
+    const bool cand_overlaps_ifd[4] = {
+        canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
+                                      ifd_needed_bytes, entry_count, limits,
+                                      cands[0].base),
+        canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
+                                      ifd_needed_bytes, entry_count, limits,
+                                      cands[1].base),
+        base_auto != INT64_MIN
+            && canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
+                                             ifd_needed_bytes, entry_count,
+                                             limits, cands[2].base),
+        base_schema != INT64_MIN
+            && canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
+                                             ifd_needed_bytes, entry_count,
+                                             limits, cands[3].base),
+    };
+
+    uint32_t sig_scores[4] {};
+    for (size_t c = 0; c < 4; ++c) {
+        if (!cand_enabled[c] || cand_overlaps_ifd[c]) {
+            continue;
+        }
+        const int64_t base = cands[c].base;
         uint32_t score = 0;
         for (uint32_t i = 0; i < entry_count; ++i) {
             const uint64_t eoff = entries_off + uint64_t(i) * 12ULL;
@@ -2073,57 +2141,13 @@ guess_canon_value_base(const TiffConfig& cfg,
                 const std::span<const std::byte> raw
                     = tiff_bytes.subspan(static_cast<size_t>(abs_off),
                                          static_cast<size_t>(value_bytes));
-                if (canon_looks_like_text(raw)) {
-                    score += 8U;
+                if (!score_canon_text(raw, 8U, limits, status, maker_note_off,
+                                      tag, &score)) {
+                    return 0;
                 }
             }
         }
-        return score;
-    };
-
-    struct Candidate final {
-        int64_t base   = 0;
-        uint32_t score = 0;
-        uint32_t in_mn = 0;
-    };
-
-    Candidate cands[4] {};
-    cands[0].base = base_abs;
-    cands[1].base = base_mn;
-    cands[2].base = (base_auto != INT64_MIN) ? base_auto : base_abs;
-    cands[3].base = (base_schema != INT64_MIN) ? base_schema : base_abs;
-
-    const bool cand_enabled[4]      = { true, true, base_auto != INT64_MIN,
-                                        base_schema != INT64_MIN };
-    const bool cand_overlaps_ifd[4] = {
-        canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
-                                      ifd_needed_bytes, entry_count, limits,
-                                      cands[0].base),
-        canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
-                                      ifd_needed_bytes, entry_count, limits,
-                                      cands[1].base),
-        base_auto != INT64_MIN
-            && canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
-                                             ifd_needed_bytes, entry_count,
-                                             limits, cands[2].base),
-        base_schema != INT64_MIN
-            && canon_value_base_overlaps_ifd(cfg, tiff_bytes, maker_note_off,
-                                             ifd_needed_bytes, entry_count,
-                                             limits, cands[3].base),
-    };
-
-    uint32_t sig_scores[4] {};
-    if (!cand_overlaps_ifd[0]) {
-        sig_scores[0] = score_signature_base(base_abs);
-    }
-    if (!cand_overlaps_ifd[1]) {
-        sig_scores[1] = score_signature_base(base_mn);
-    }
-    if (cand_enabled[2] && !cand_overlaps_ifd[2]) {
-        sig_scores[2] = score_signature_base(base_auto);
-    }
-    if (cand_enabled[3] && !cand_overlaps_ifd[3]) {
-        sig_scores[3] = score_signature_base(base_schema);
+        sig_scores[c] = score;
     }
 
     uint32_t best_sig     = 0U;
@@ -2215,8 +2239,9 @@ guess_canon_value_base(const TiffConfig& cfg,
                 const std::span<const std::byte> raw
                     = tiff_bytes.subspan(static_cast<size_t>(abs_off),
                                          static_cast<size_t>(value_bytes));
-                if (canon_looks_like_text(raw)) {
-                    cand.score += 3;
+                if (!score_canon_text(raw, 3U, limits, status, maker_note_off,
+                                      tag, &cand.score)) {
+                    return 0;
                 }
             }
         }
@@ -5028,7 +5053,11 @@ decode_canon_makernote(const TiffConfig& cfg,
               : guess_canon_value_base(mk_cfg, tiff_bytes, maker_note_off,
                                        maker_note_span_bytes, entry_count,
                                        needed, options.limits,
-                                       have_offset_schema, offset_schema);
+                                       have_offset_schema, offset_schema,
+                                       status_out);
+    if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+        return true;
+    }
     const int64_t auto_value_base
         = canon_compute_auto_value_base(mk_cfg, tiff_bytes, maker_note_off,
                                         entry_count, needed, options.limits);
@@ -5046,8 +5075,11 @@ decode_canon_makernote(const TiffConfig& cfg,
         model = canon_find_model_text_in_main_ifd(mk_cfg, tiff_bytes,
                                                   entries_off, entry_count,
                                                   maker_note_off, needed,
-                                                  layout,
-                                                  std::span<char>(model_buf));
+                                                  layout, model_buf,
+                                                  options.limits, status_out);
+        if (status_out->status == ExifDecodeStatus::LimitExceeded) {
+            return true;
+        }
     }
 
     bool afinfo3_present       = false;
@@ -5173,8 +5205,20 @@ decode_canon_makernote(const TiffConfig& cfg,
         }
         status_out->entries_decoded += 1U;
 
-        if (tag == 0x0006 && model.empty()) {
-            model = canon_find_model_text(store, std::span<char>(model_buf));
+        // Only this entry can supply new model evidence. Copy it before
+        // expanding any subtable that might grow the arena.
+        if (tag == 0x0006U && model.empty()) {
+            if (entry.value.kind == MetaValueKind::Text) {
+                model = canon_copy_string_view(
+                    canon_arena_string(store.arena(), entry.value.data.span),
+                    model_buf);
+            } else if (entry.value.kind == MetaValueKind::Bytes) {
+                const auto raw = store.arena().span(entry.value.data.span);
+                model = canon_copy_ascii_bytes(raw.size() > sizeof(model_buf)
+                                                   ? raw.first(sizeof(model_buf))
+                                                   : raw,
+                                               model_buf);
+            }
         }
 
         const std::span<const std::byte> value_raw

@@ -13265,6 +13265,117 @@ decode_with_outer_refs(std::span<const std::byte> tiff, MetaStore& store,
 }
 
 
+TEST(MakerNoteDecode, CanonUsesFirstUsableImageTypeWhenModelIsAbsent)
+{
+    const std::vector<std::byte> main = make_canon_main_tag0000_makernote();
+    constexpr char image_type[]       = "Canon DC410";
+    std::vector<std::byte> mn;
+    append_u16le(&mn, 4U);
+    append_classic_ifd_entry_le(&mn, 0x0006U, 3U, 1U, 1U);
+    append_classic_ifd_entry_le(&mn, 0x0006U, 2U, 1U, 0U);
+    append_classic_ifd_entry_le(&mn, 0x0006U, 2U, sizeof(image_type), 54U);
+    append_classic_ifd_entry_le(&mn, 0x0000U, 3U, 6U, 54U + sizeof(image_type));
+    append_u32le(&mn, 0U);
+    for (const char c : image_type) {
+        mn.push_back(static_cast<std::byte>(c));
+    }
+    mn.insert(mn.end(), main.begin() + 18U, main.end());
+
+    for (bool explicit_model : { false, true }) {
+        const std::vector<std::byte> tiff
+            = explicit_model
+                  ? make_test_tiff_with_makernote_and_model("Canon",
+                                                            "Canon EOS C300",
+                                                            mn)
+                  : make_test_tiff_with_makernote("Canon", mn);
+        for (bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            SCOPED_TRACE(explicit_model);
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            MetaStore store;
+            std::array<ExifIfdRef, 8> ifds {};
+            const ExifDecodeResult res
+                = decode_with_outer_refs(tiff, store, ifds, options, callback);
+            ASSERT_EQ(res.status, ExifDecodeStatus::Ok);
+            store.finalize();
+            EXPECT_EQ(store.find_all(exif_key("mk_canon0", 0x0006U)).size(),
+                      3U);
+            const auto ids = store.find_all(exif_key("mk_canon0", 0x0000U));
+            ASSERT_EQ(ids.size(), 1U);
+            const Entry& e = store.entry(ids[0]);
+            EXPECT_EQ(e.origin.name_context_kind,
+                      EntryNameContextKind::CanonMain0000);
+            EXPECT_EQ(e.origin.name_context_variant, explicit_model ? 2U : 1U);
+        }
+    }
+}
+
+
+TEST(MakerNoteDecode, CanonTextScoringChargesOnlyTheInspectedPrefix)
+{
+    uint64_t firmware_work = 0U;
+    for (uint16_t tag : { uint16_t(0x0007U), uint16_t(0x1234U) }) {
+        SCOPED_TRACE(tag);
+        uint64_t previous = 0U;
+        for (uint32_t size : { 48U, 256U, 384U }) {
+            SCOPED_TRACE(size);
+            uint64_t byte_work = 0U;
+            for (uint16_t type : { uint16_t(7U), uint16_t(2U) }) {
+                std::vector<std::byte> mn;
+                append_u16le(&mn, 1U);
+                append_classic_ifd_entry_le(&mn, tag, type, size, 18U);
+                append_u32le(&mn, 0U);
+                mn.resize(18U + size, std::byte { 'A' });
+                mn.back()       = std::byte { 0 };
+                const auto tiff = make_test_tiff_with_makernote("Canon", mn);
+                MetaStore store;
+                std::array<ExifIfdRef, 8> ifds {};
+                ExifDecodeOptions options;
+                options.decode_makernote      = true;
+                const ExifDecodeResult result = decode_exif_tiff(tiff, store,
+                                                                 ifds, options);
+                ASSERT_EQ(result.status, ExifDecodeStatus::Ok);
+                store.finalize();
+                const auto ids = store.find_all(exif_key("mk_canon0", tag));
+                ASSERT_EQ(ids.size(), 1U);
+                if (type == 7U) {
+                    byte_work = result.decode_work_bytes;
+                    continue;
+                }
+                const Entry& entry = store.entry(ids[0]);
+                EXPECT_EQ(entry.value.kind, MetaValueKind::Text);
+                EXPECT_EQ(entry.value.data.span.size, size - 1U);
+                ASSERT_GT(result.decode_work_bytes, byte_work);
+                const uint64_t extra = result.decode_work_bytes - byte_work;
+                if (size <= 256U) {
+                    EXPECT_GT(extra, previous);
+                } else {
+                    EXPECT_EQ(extra, previous);
+                }
+                previous = extra;
+
+                MetaStore limited;
+                options.limits.max_total_decode_work_bytes = byte_work;
+                const ExifDecodeResult stopped
+                    = decode_exif_tiff(tiff, limited, ifds, options);
+                EXPECT_EQ(stopped.status, ExifDecodeStatus::LimitExceeded);
+                EXPECT_LE(stopped.decode_work_bytes, byte_work);
+                EXPECT_EQ(stopped.limit_reason,
+                          ExifLimitReason::MaxTotalDecodeWorkBytes);
+                EXPECT_EQ(stopped.limit_tag, tag);
+            }
+        }
+        if (tag == 0x0007U) {
+            firmware_work = previous;
+        } else {
+            // Firmware takes part in both the signature and generic passes.
+            EXPECT_GT(firmware_work, previous);
+        }
+    }
+}
+
+
 TEST(MakerNoteDecode, OuterIfdReferencesExcludePrivateDirectories)
 {
     const std::vector<std::byte> mn = make_nikon_makernote();
