@@ -1276,6 +1276,361 @@ namespace {
         EXPECT_EQ(unequal.entries_added, 0U);
     }
 
+    TEST(MetadataReconcile, RepeatedKeywordsAcrossBlocksUseStableOrder)
+    {
+        constexpr std::string_view dc = "http://purl.org/dc/elements/1.1/";
+        constexpr std::array<std::string_view, 4U> words = { "red", "green",
+                                                             "blue", "red" };
+        for (const bool split : { false, true }) {
+            SCOPED_TRACE(split);
+            MetaStore store;
+            const BlockId first  = store.add_block(BlockInfo {});
+            const BlockId second = split ? store.add_block(BlockInfo {})
+                                         : first;
+            for (uint32_t i = 0U; i < words.size(); ++i) {
+                const BlockId block  = i < 2U ? first : second;
+                const uint32_t order = (split ? i % 2U : i) + 1U;
+                ASSERT_NE(add_iptc_text(&store, block, 25U, words[i], order),
+                          kInvalidEntryId);
+            }
+            store.finalize();
+            MetadataReconcileOptions options;
+            // Four scratch projections plus four final additions.
+            options.max_operations = 7U;
+            const auto limited = reconcile_descriptive_metadata(store, options,
+                                                                &store);
+            EXPECT_EQ(limited.status,
+                      MetadataReconcileStatus::OperationLimitExceeded);
+            EXPECT_EQ(limited.entries_added + limited.entries_updated
+                          + limited.entries_removed,
+                      0U);
+            ASSERT_EQ(store.entries().size(), words.size());
+            options.max_operations = 8U;
+            const auto result = reconcile_descriptive_metadata(store, options,
+                                                               &store);
+            ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+            EXPECT_EQ(result.entries_added, words.size());
+            for (uint32_t i = 0U; i < words.size(); ++i) {
+                const std::string path = "subject[" + std::to_string(i + 1U)
+                                         + "]";
+                const EntryId id = find_xmp(store, dc, path);
+                ASSERT_NE(id, kInvalidEntryId);
+                const Entry& entry = store.entry(id);
+                EXPECT_EQ(entry_text(store, entry), words[i]);
+                EXPECT_EQ(entry.origin.block, i < 2U ? first : second);
+                EXPECT_EQ(entry.origin.order_in_block,
+                          (split ? i % 2U : i) + 1U);
+            }
+        }
+    }
+
+    TEST(MetadataReconcile, IptcWinsAndReplacesKeywordsAcrossBlocks)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        MetaStore source;
+        const BlockId xmp_first   = source.add_block(BlockInfo {});
+        const BlockId xmp_second  = source.add_block(BlockInfo {});
+        const BlockId iptc_first  = source.add_block(BlockInfo {});
+        const BlockId iptc_second = source.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&source, xmp_first, kDc, "subject[1]", "old-a"),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&source, xmp_second, kDc, "subject[2]", "old-b"),
+                  kInvalidEntryId);
+        ASSERT_NE(add_iptc_text(&source, iptc_first, 25U, "new-a", 1U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_iptc_text(&source, iptc_second, 25U, "new-b", 1U),
+                  kInvalidEntryId);
+        source.finalize();
+
+        MetadataReconcileOptions options;
+        options.family_priority = { MetadataReconcileFamily::Iptc,
+                                    MetadataReconcileFamily::Xmp,
+                                    MetadataReconcileFamily::Exif };
+        options.conflict_policy
+            = MetadataReconcileConflictPolicy::PreferSourceOrder;
+        MetaStore output;
+        const MetadataReconcileResult result
+            = reconcile_descriptive_metadata(source, options, &output);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.entries_updated, 2U);
+        EXPECT_EQ(result.entries_removed, 0U);
+        const EntryId first  = find_xmp(output, kDc, "subject[1]");
+        const EntryId second = find_xmp(output, kDc, "subject[2]");
+        ASSERT_NE(first, kInvalidEntryId);
+        ASSERT_NE(second, kInvalidEntryId);
+        EXPECT_EQ(entry_text(output, output.entry(first)), "new-a");
+        EXPECT_EQ(entry_text(output, output.entry(second)), "new-b");
+    }
+
+    TEST(MetadataReconcile, XmpWinsAndReplacesKeywordsAcrossBlocks)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        static constexpr std::array<std::string_view, 4U> kValues
+            = { "fresh-a", "fresh-b", "fresh-a", "fresh-d" };
+        MetaStore source;
+        const BlockId xmp_block         = source.add_block(BlockInfo {});
+        const BlockId first_iptc_block  = source.add_block(BlockInfo {});
+        const BlockId second_iptc_block = source.add_block(BlockInfo {});
+        for (size_t i = 0U; i < kValues.size(); ++i) {
+            const std::string path = "subject[" + std::to_string(i + 1U) + "]";
+            ASSERT_NE(add_xmp_text(&source, xmp_block, kDc, path, kValues[i]),
+                      kInvalidEntryId);
+        }
+        // One value already matches in block order. A global sort by
+        // rank alone would move it and require a fourth update.
+        const std::array<EntryId, 4U> targets
+            = { add_iptc_text(&source, first_iptc_block, 25U, "old-a", 1U),
+                add_iptc_text(&source, first_iptc_block, 25U, "fresh-b", 2U),
+                add_iptc_text(&source, second_iptc_block, 25U, "old-c", 1U),
+                add_iptc_text(&source, second_iptc_block, 25U, "old-d", 2U) };
+        for (const EntryId id : targets) {
+            ASSERT_NE(id, kInvalidEntryId);
+        }
+        source.finalize();
+
+        MetadataReconcileOptions options;
+        options.family_priority = { MetadataReconcileFamily::Xmp,
+                                    MetadataReconcileFamily::Iptc,
+                                    MetadataReconcileFamily::Exif };
+        options.conflict_policy
+            = MetadataReconcileConflictPolicy::PreferSourceOrder;
+        MetaStore output;
+        const MetadataReconcileResult result
+            = reconcile_descriptive_metadata(source, options, &output);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(result.entries_updated, 3U);
+        EXPECT_EQ(result.entries_removed, 0U);
+        ASSERT_EQ(output.entries().size(), source.entries().size());
+        for (size_t i = 0U; i < targets.size(); ++i) {
+            const Entry& entry = output.entry(targets[i]);
+            EXPECT_FALSE(any(entry.flags, EntryFlags::Deleted));
+            EXPECT_EQ(entry_text(output, entry), kValues[i]);
+            EXPECT_EQ(entry.origin.block,
+                      i < 2U ? first_iptc_block : second_iptc_block);
+            EXPECT_EQ(entry.origin.order_in_block, i % 2U + 1U);
+        }
+
+        const MetadataReconcileResult second
+            = reconcile_descriptive_metadata(output, options, &output);
+        ASSERT_EQ(second.status, MetadataReconcileStatus::Ok);
+        EXPECT_EQ(second.entries_added + second.entries_updated
+                      + second.entries_removed,
+                  0U);
+    }
+
+    static EntryId add_utf8_marker(MetaStore* store, BlockId block)
+    {
+        constexpr std::array<std::byte, 3U> marker
+            = { std::byte { 0x1bU }, std::byte { 0x25U }, std::byte { 0x47U } };
+        Entry entry;
+        entry.key          = make_iptc_dataset_key(1U, 90U);
+        entry.value        = make_bytes(store->arena(), marker);
+        entry.origin.block = block;
+        entry.flags        = EntryFlags::Dirty;
+        return store->add_entry(entry);
+    }
+
+    TEST(MetadataReconcile, Utf8ProjectionAcceptsMarkerInCompatibleBlock)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        static constexpr std::string_view kTitle = "Caf\xc3\xa9";
+        const BlockInfo compatible_info {};
+
+        MetaStore source;
+        const BlockId title_block  = source.add_block(compatible_info);
+        const BlockId marker_block = source.add_block(compatible_info);
+        ASSERT_NE(add_xmp_text(&source, title_block, kDc,
+                               "title[@xml:lang=x-default]", kTitle),
+                  kInvalidEntryId);
+        ASSERT_NE(add_utf8_marker(&source, marker_block), kInvalidEntryId);
+        source.finalize();
+
+        MetadataReconcileOptions options;
+        options.description = false;
+        options.creators    = false;
+        options.keywords    = false;
+        options.copyright   = false;
+        MetaStore output;
+        const MetadataReconcileResult result
+            = reconcile_descriptive_metadata(source, options, &output);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        const EntryId title = find_iptc(output, 5U);
+        ASSERT_NE(title, kInvalidEntryId);
+        EXPECT_EQ(entry_text(output, output.entry(title)), kTitle);
+        EXPECT_EQ(output.entry(title).origin.block, title_block);
+
+        EntryId output_marker = kInvalidEntryId;
+        for (EntryId id = 0U; id < output.entries().size(); ++id) {
+            const Entry& entry = output.entry(id);
+            if (entry.key.kind == MetaKeyKind::IptcDataset
+                && entry.key.data.iptc_dataset.record == 1U
+                && entry.key.data.iptc_dataset.dataset == 90U
+                && !any(entry.flags, EntryFlags::Deleted))
+                output_marker = id;
+        }
+        ASSERT_NE(output_marker, kInvalidEntryId);
+        EXPECT_EQ(output.entry(output_marker).origin.block, marker_block);
+
+        MetaStore native_source;
+        const BlockId native_title_block = native_source.add_block(
+            compatible_info);
+        const BlockId native_marker_block = native_source.add_block(
+            compatible_info);
+        ASSERT_NE(add_iptc_text(&native_source, native_title_block, 5U, kTitle,
+                                7U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_utf8_marker(&native_source, native_marker_block),
+                  kInvalidEntryId);
+        native_source.finalize();
+        // Charge the original IPTC title, original and scratch markers, and
+        // both the scratch and final XMP titles.
+        constexpr uint64_t kMarkerBytes = 4U + 3U;
+        constexpr uint64_t kXmpTitleBytes
+            = kDc.size() + std::string_view("title[@xml:lang=x-default]").size()
+              + kTitle.size();
+        MetadataReconcileOptions native_options = options;
+        native_options.max_total_participating_bytes
+            = 4U + kTitle.size() + 2U * (kMarkerBytes + kXmpTitleBytes);
+        MetaStore native_output;
+        const MetadataReconcileResult native_result
+            = reconcile_descriptive_metadata(native_source, native_options,
+                                             &native_output);
+        ASSERT_EQ(native_result.status, MetadataReconcileStatus::Ok);
+        const EntryId native_xmp = find_xmp(native_output, kDc,
+                                            "title[@xml:lang=x-default]");
+        ASSERT_NE(native_xmp, kInvalidEntryId);
+        EXPECT_EQ(entry_text(native_output, native_output.entry(native_xmp)),
+                  kTitle);
+        EXPECT_EQ(native_output.entry(native_xmp).origin.block,
+                  native_title_block);
+        EXPECT_EQ(native_output.entry(native_xmp).origin.order_in_block, 7U);
+
+        MetadataReconcileOptions native_limit = options;
+        native_limit.max_operations           = 2U;
+        MetaStore native_sentinel;
+        const BlockId native_sentinel_block = native_sentinel.add_block(
+            BlockInfo {});
+        ASSERT_NE(add_xmp_text(&native_sentinel, native_sentinel_block,
+                               "https://example.test/custom/", "Note",
+                               "retain"),
+                  kInvalidEntryId);
+        native_sentinel.finalize();
+        const MetadataReconcileResult native_limited
+            = reconcile_descriptive_metadata(native_source, native_limit,
+                                             &native_sentinel);
+        EXPECT_EQ(native_limited.status,
+                  MetadataReconcileStatus::OperationLimitExceeded);
+        ASSERT_EQ(native_sentinel.entries().size(), 1U);
+        EXPECT_EQ(entry_text(native_sentinel, native_sentinel.entry(0U)),
+                  "retain");
+
+        --native_options.max_total_participating_bytes;
+        const MetadataReconcileResult byte_limited
+            = reconcile_descriptive_metadata(native_source, native_options,
+                                             &native_sentinel);
+        EXPECT_EQ(byte_limited.status,
+                  MetadataReconcileStatus::SourceLimitExceeded);
+        EXPECT_EQ(byte_limited.failed_stage, MetadataReconcileStage::Preflight);
+        EXPECT_EQ(byte_limited.entries_added, 0U);
+        ASSERT_EQ(native_sentinel.entries().size(), 1U);
+        EXPECT_EQ(entry_text(native_sentinel, native_sentinel.entry(0U)),
+                  "retain");
+
+        MetaStore incompatible;
+        const BlockId incompatible_title_block = incompatible.add_block(
+            compatible_info);
+        const BlockId incompatible_marker_block = incompatible.add_block(
+            BlockInfo { 1U, 2U, 4U });
+        ASSERT_NE(add_xmp_text(&incompatible, incompatible_title_block, kDc,
+                               "title[@xml:lang=x-default]", kTitle),
+                  kInvalidEntryId);
+        ASSERT_NE(add_utf8_marker(&incompatible, incompatible_marker_block),
+                  kInvalidEntryId);
+        incompatible.finalize();
+
+        MetaStore sentinel;
+        const BlockId sentinel_block = sentinel.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&sentinel, sentinel_block,
+                               "https://example.test/custom/", "Note",
+                               "retain"),
+                  kInvalidEntryId);
+        sentinel.finalize();
+        const MetadataReconcileResult rejected
+            = reconcile_descriptive_metadata(incompatible, options, &sentinel);
+        EXPECT_EQ(rejected.status,
+                  MetadataReconcileStatus::SourceEncodingConflict);
+        ASSERT_EQ(sentinel.entries().size(), 1U);
+        EXPECT_EQ(entry_text(sentinel, sentinel.entry(0U)), "retain");
+    }
+
+    TEST(MetadataReconcile, CompatibleCharsetMarkersStayBlockLocal)
+    {
+        MetaStore source;
+        const BlockId first_block  = source.add_block(BlockInfo {});
+        const BlockId second_block = source.add_block(BlockInfo {});
+        ASSERT_NE(add_utf8_marker(&source, first_block), kInvalidEntryId);
+        ASSERT_NE(add_utf8_marker(&source, second_block), kInvalidEntryId);
+        ASSERT_NE(add_iptc_text(&source, first_block, 25U, "Caf\xc3\xa9", 1U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_iptc_text(&source, second_block, 25U, "Ni\xc3\xb1o", 1U),
+                  kInvalidEntryId);
+        source.finalize();
+
+        MetaStore output;
+        const MetadataReconcileResult result = reconcile_descriptive_metadata(
+            source, MetadataReconcileOptions {}, &output);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        const EntryId first  = find_xmp(output,
+                                        "http://purl.org/dc/elements/1.1/",
+                                        "subject[1]");
+        const EntryId second = find_xmp(output,
+                                        "http://purl.org/dc/elements/1.1/",
+                                        "subject[2]");
+        ASSERT_NE(first, kInvalidEntryId);
+        ASSERT_NE(second, kInvalidEntryId);
+        EXPECT_EQ(entry_text(output, output.entry(first)), "Caf\xc3\xa9");
+        EXPECT_EQ(entry_text(output, output.entry(second)), "Ni\xc3\xb1o");
+        EXPECT_EQ(output.entry(first).origin.block, first_block);
+        EXPECT_EQ(output.entry(second).origin.block, second_block);
+        uint32_t active_markers = 0U;
+        for (const Entry& entry : output.entries()) {
+            if (entry.key.kind == MetaKeyKind::IptcDataset
+                && entry.key.data.iptc_dataset.record == 1U
+                && entry.key.data.iptc_dataset.dataset == 90U
+                && !any(entry.flags, EntryFlags::Deleted))
+                ++active_markers;
+        }
+        EXPECT_EQ(active_markers, 2U);
+
+        MetaStore ambiguous;
+        const BlockId marker_first  = ambiguous.add_block(BlockInfo {});
+        const BlockId marker_second = ambiguous.add_block(BlockInfo {});
+        const BlockId value_block   = ambiguous.add_block(BlockInfo {});
+        ASSERT_NE(add_utf8_marker(&ambiguous, marker_first), kInvalidEntryId);
+        ASSERT_NE(add_utf8_marker(&ambiguous, marker_second), kInvalidEntryId);
+        ASSERT_NE(add_iptc_text(&ambiguous, value_block, 25U, "Caf\xc3\xa9", 1U),
+                  kInvalidEntryId);
+        ambiguous.finalize();
+        MetaStore unchanged;
+        const BlockId sentinel_block = unchanged.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&unchanged, sentinel_block,
+                               "https://example.test/custom/", "Note", "keep"),
+                  kInvalidEntryId);
+        unchanged.finalize();
+        const MetadataReconcileResult rejected = reconcile_descriptive_metadata(
+            ambiguous, MetadataReconcileOptions {}, &unchanged);
+        EXPECT_EQ(rejected.status,
+                  MetadataReconcileStatus::SourceEncodingConflict);
+        EXPECT_EQ(rejected.failed_stage, MetadataReconcileStage::Preflight);
+        ASSERT_EQ(unchanged.entries().size(), 1U);
+        EXPECT_EQ(entry_text(unchanged, unchanged.entry(0U)), "keep");
+    }
+
     TEST(MetadataReconcile, Utf8ProjectionKeepsMarkerInSourceBlockAndReapplies)
     {
         static constexpr std::string_view kDc

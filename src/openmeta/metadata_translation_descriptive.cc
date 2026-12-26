@@ -49,6 +49,20 @@ namespace {
         bool deleted     = false;
     };
 
+    struct NativeEntryOrder final {
+        const MetaStore& source;
+
+        bool operator()(EntryId a, EntryId b) const noexcept
+        {
+            const Origin& left  = source.entry(a).origin;
+            const Origin& right = source.entry(b).origin;
+            return detail::IptcValuePosition { left.block, left.order_in_block,
+                                               a }
+                   < detail::IptcValuePosition { right.block,
+                                                 right.order_in_block, b };
+        }
+    };
+
     struct PlannedMapping final {
         const MappingDescriptor* descriptor = nullptr;
         std::vector<SourceText> values;
@@ -379,13 +393,8 @@ namespace {
                 plan->native_entries.push_back(id);
             }
         }
-        std::stable_sort(
-            plan->native_entries.begin(), plan->native_entries.end(),
-            [&source](EntryId a, EntryId b) {
-                const uint32_t ao = source.entry(a).origin.order_in_block;
-                const uint32_t bo = source.entry(b).origin.order_in_block;
-                return ao == bo ? a < b : ao < bo;
-            });
+        std::sort(plan->native_entries.begin(), plan->native_entries.end(),
+                  NativeEntryOrder { source });
         plan->exact = plan->native_entries.size() == plan->values.size();
         if (plan->exact) {
             for (size_t i = 0U; i < plan->values.size(); ++i) {

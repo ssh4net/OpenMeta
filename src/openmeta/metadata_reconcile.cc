@@ -111,25 +111,31 @@ namespace {
         std::vector<ValueRef> materialized;
     };
 
-    struct CharsetBlock final {
-        BlockId block           = kInvalidBlockId;
-        EntryId marker          = kInvalidEntryId;
-        uint32_t marker_count   = 0U;
-        uint32_t marker_bytes   = 0U;
-        bool marker_shape_valid = true;
-        bool marker_value_valid = true;
-        bool marker_required    = false;
+    struct CharsetMarkerRef final {
+        BlockInfo info;
+        BlockId block   = kInvalidBlockId;
+        EntryId entry   = kInvalidEntryId;
+        bool info_valid = false;
+        bool valid      = false;
+    };
+
+    struct CharsetLookup final {
+        std::vector<CharsetMarkerRef> markers;
+    };
+
+    struct CharsetMarkerCopy final {
+        BlockId block  = kInvalidBlockId;
+        EntryId marker = kInvalidEntryId;
     };
 
     struct IptcOrder final {
         bool operator()(const ValueRef& left,
                         const ValueRef& right) const noexcept
         {
-            if (left.block != right.block)
-                return left.block < right.block;
-            if (left.order != right.order)
-                return left.order < right.order;
-            return left.entry < right.entry;
+            return detail::IptcValuePosition { left.block, left.order,
+                                               left.entry }
+                   < detail::IptcValuePosition { right.block, right.order,
+                                                 right.entry };
         }
     };
 
@@ -146,6 +152,64 @@ namespace {
         bool operator()(BlockId left, BlockId right) const noexcept
         {
             return left < right;
+        }
+    };
+
+    struct CharsetMarkerCopyOrder final {
+        bool operator()(const CharsetMarkerCopy& left,
+                        const CharsetMarkerCopy& right) const noexcept
+        {
+            if (left.block != right.block)
+                return left.block < right.block;
+            return left.marker < right.marker;
+        }
+    };
+
+    struct CharsetMarkerCopyBlockEqual final {
+        bool operator()(const CharsetMarkerCopy& left,
+                        const CharsetMarkerCopy& right) const noexcept
+        {
+            return left.block == right.block;
+        }
+    };
+
+    enum class CharsetMarkerResolution : uint8_t {
+        Missing,
+        Found,
+        Ambiguous,
+        Invalid
+    };
+
+    struct BlockInfoOrder final {
+        bool operator()(const BlockInfo& left,
+                        const BlockInfo& right) const noexcept
+        {
+            if (left.format != right.format)
+                return left.format < right.format;
+            if (left.container != right.container)
+                return left.container < right.container;
+            return left.id < right.id;
+        }
+    };
+
+    struct CharsetMarkerRefOrder final {
+        bool operator()(const CharsetMarkerRef& left,
+                        const CharsetMarkerRef& right) const noexcept
+        {
+            if (left.info_valid != right.info_valid)
+                return left.info_valid;
+            if (!left.info_valid) {
+                if (left.block != right.block)
+                    return left.block < right.block;
+                return left.entry < right.entry;
+            }
+            if (BlockInfoOrder {}(left.info, right.info))
+                return true;
+            if (BlockInfoOrder {}(right.info, left.info))
+                return false;
+            if (left.block != right.block)
+                return left.block < right.block;
+            return left.entry < right.entry;
         }
     };
 
@@ -880,33 +944,111 @@ namespace {
         return MetadataReconcileStatus::Ok;
     }
 
-    static size_t charset_info_index(std::span<const CharsetBlock> blocks,
-                                     BlockId block) noexcept
+    static bool utf8_charset_marker_valid(const MetaStore& store,
+                                          const Entry& entry) noexcept;
+
+    static bool same_block_info(const BlockInfo& left,
+                                const BlockInfo& right) noexcept
     {
-        size_t low  = 0U;
-        size_t high = blocks.size();
-        while (low < high) {
-            const size_t middle = low + (high - low) / 2U;
-            if (blocks[middle].block < block)
-                low = middle + 1U;
-            else
-                high = middle;
-        }
-        return low < blocks.size() && blocks[low].block == block
-                   ? low
-                   : blocks.size();
+        return !BlockInfoOrder {}(left, right)
+               && !BlockInfoOrder {}(right, left);
     }
 
-    static MetadataReconcileStatus collect_charset_candidates(
-        const MetaStore& source, FieldPlan* plans,
-        const MetadataReconcileOptions& options, Budget* budget,
-        std::vector<CharsetBlock>* out_blocks, MetadataReconcileResult* error)
+    static bool collect_charset_marker_lookup(const MetaStore& source,
+                                              CharsetLookup* lookup)
     {
-        if (!plans || !budget || !out_blocks || !error)
+        if (!lookup)
+            return false;
+        lookup->markers.clear();
+        for (EntryId id = 0U; id < source.entries().size(); ++id) {
+            const Entry& entry = source.entry(id);
+            if (entry.key.kind != MetaKeyKind::IptcDataset
+                || entry.key.data.iptc_dataset.record != 1U
+                || entry.key.data.iptc_dataset.dataset != 90U
+                || any(entry.flags, EntryFlags::Deleted))
+                continue;
+            CharsetMarkerRef ref;
+            ref.block      = entry.origin.block;
+            ref.info_valid = ref.block != kInvalidBlockId
+                             && ref.block < source.block_count();
+            if (ref.info_valid)
+                ref.info = source.block_info(ref.block);
+            ref.entry = id;
+            ref.valid = utf8_charset_marker_valid(source, entry);
+            lookup->markers.push_back(ref);
+        }
+        std::sort(lookup->markers.begin(), lookup->markers.end(),
+                  CharsetMarkerRefOrder {});
+        return true;
+    }
+
+    static CharsetMarkerResolution
+    resolve_local_charset_marker(const MetaStore& store,
+                                 const CharsetLookup& lookup, BlockId block,
+                                 EntryId* marker) noexcept
+    {
+        if (marker)
+            *marker = kInvalidEntryId;
+        if (block == kInvalidBlockId || block >= store.block_count())
+            return CharsetMarkerResolution::Missing;
+        const CharsetMarkerRef key { store.block_info(block), block, 0U, true,
+                                     false };
+        const auto local = std::lower_bound(lookup.markers.begin(),
+                                            lookup.markers.end(), key,
+                                            CharsetMarkerRefOrder {});
+        if (local == lookup.markers.end() || !local->info_valid
+            || !same_block_info(local->info, key.info) || local->block != block)
+            return CharsetMarkerResolution::Missing;
+        if (marker)
+            *marker = local->entry;
+        const auto next = local + 1;
+        if (next != lookup.markers.end() && next->info_valid
+            && same_block_info(next->info, key.info) && next->block == block)
+            return CharsetMarkerResolution::Ambiguous;
+        return local->valid ? CharsetMarkerResolution::Found
+                            : CharsetMarkerResolution::Invalid;
+    }
+
+    static CharsetMarkerResolution
+    resolve_charset_marker(const MetaStore& store, const CharsetLookup& lookup,
+                           BlockId block, EntryId* marker) noexcept
+    {
+        const CharsetMarkerResolution local
+            = resolve_local_charset_marker(store, lookup, block, marker);
+        if (local != CharsetMarkerResolution::Missing)
+            return local;
+        if (block == kInvalidBlockId || block >= store.block_count())
+            return CharsetMarkerResolution::Missing;
+        const BlockInfo& info = store.block_info(block);
+        const CharsetMarkerRef key { info, 0U, 0U, true, false };
+        const auto compatible = std::lower_bound(lookup.markers.begin(),
+                                                 lookup.markers.end(), key,
+                                                 CharsetMarkerRefOrder {});
+        if (compatible == lookup.markers.end() || !compatible->info_valid
+            || !same_block_info(compatible->info, info))
+            return CharsetMarkerResolution::Missing;
+        if (marker)
+            *marker = compatible->entry;
+        const auto next = compatible + 1;
+        if (next != lookup.markers.end() && next->info_valid
+            && same_block_info(next->info, info))
+            return CharsetMarkerResolution::Ambiguous;
+        return compatible->valid ? CharsetMarkerResolution::Found
+                                 : CharsetMarkerResolution::Invalid;
+    }
+
+    static MetadataReconcileStatus
+    collect_charset_candidates(const MetaStore& source, FieldPlan* plans,
+                               const MetadataReconcileOptions& options,
+                               Budget* budget, CharsetLookup* lookup,
+                               MetadataReconcileResult* error)
+    {
+        if (!plans || !budget || !lookup || !error)
             return MetadataReconcileStatus::InternalError;
-        out_blocks->clear();
         if (!options.participate_iptc)
             return MetadataReconcileStatus::Ok;
+        if (!collect_charset_marker_lookup(source, lookup))
+            return MetadataReconcileStatus::InternalError;
         std::vector<BlockId> relevant;
         for (FieldPlan& plan : std::span<FieldPlan, 5U>(plans, 5U)) {
             if (!field_selected(plan, options))
@@ -915,6 +1057,22 @@ namespace {
                 if (pending.block == kInvalidBlockId)
                     continue;
                 relevant.push_back(pending.block);
+                const Entry& value_entry = source.entry(pending.entry);
+                const std::span<const std::byte> bytes = source.arena().span(
+                    value_entry.value.data.span);
+                bool non_ascii = false;
+                for (const std::byte byte : bytes)
+                    non_ascii = non_ascii
+                                || std::to_integer<uint8_t>(byte) >= 0x80U;
+                if (!non_ascii)
+                    continue;
+                EntryId marker = kInvalidEntryId;
+                if (resolve_charset_marker(source, *lookup, pending.block,
+                                           &marker)
+                        == CharsetMarkerResolution::Found
+                    && marker < source.entries().size()
+                    && source.entry(marker).origin.block != pending.block)
+                    relevant.push_back(source.entry(marker).origin.block);
             }
         }
         if (relevant.empty())
@@ -922,26 +1080,12 @@ namespace {
         std::sort(relevant.begin(), relevant.end(), BlockOrder {});
         relevant.erase(std::unique(relevant.begin(), relevant.end()),
                        relevant.end());
-        out_blocks->reserve(relevant.size());
-        for (const BlockId block : relevant)
-            out_blocks->push_back(CharsetBlock { block });
-
-        for (EntryId id = 0U; id < source.entries().size(); ++id) {
-            const Entry& entry = source.entry(id);
-            if (entry.key.kind != MetaKeyKind::IptcDataset
-                || entry.key.data.iptc_dataset.record != 1U
-                || entry.key.data.iptc_dataset.dataset != 90U
-                || any(entry.flags, EntryFlags::Deleted)
-                || entry.origin.block == kInvalidBlockId)
+        for (const CharsetMarkerRef& ref : lookup->markers) {
+            if (ref.block == kInvalidBlockId
+                || !std::binary_search(relevant.begin(), relevant.end(),
+                                       ref.block, BlockOrder {}))
                 continue;
-            const size_t index = charset_info_index(*out_blocks,
-                                                    entry.origin.block);
-            if (index == out_blocks->size())
-                continue;
-            CharsetBlock& info = (*out_blocks)[index];
-            ++info.marker_count;
-            if (info.marker == kInvalidEntryId)
-                info.marker = id;
+            const Entry& entry    = source.entry(ref.entry);
             uint32_t value_bytes  = 0U;
             const bool value_kind = entry.value.kind == MetaValueKind::Text
                                     || entry.value.kind == MetaValueKind::Bytes;
@@ -950,46 +1094,9 @@ namespace {
                 value_bytes = entry.value.data.span.size;
             if (!charge_property(budget, 4U, value_bytes, options,
                                  MetadataReconcileField::None,
-                                 MetadataReconcileFamily::Iptc, id, error))
+                                 MetadataReconcileFamily::Iptc, ref.entry,
+                                 error))
                 return error->status;
-            if (!flags_valid(entry)
-                || !pending_value_shape(entry, source.arena(), true,
-                                        &value_bytes)
-                || value_bytes != kUtf8Escape.size()) {
-                info.marker_shape_valid = false;
-                continue;
-            }
-            info.marker_bytes = value_bytes;
-        }
-        return MetadataReconcileStatus::Ok;
-    }
-
-    static MetadataReconcileStatus
-    validate_charset_blocks(const MetaStore& source,
-                            std::span<const CharsetBlock> blocks,
-                            MetadataReconcileResult* error) noexcept
-    {
-        for (const CharsetBlock& info : blocks) {
-            if (info.marker_count > 1U || !info.marker_shape_valid)
-                return error->status
-                       = MetadataReconcileStatus::SourceEncodingConflict,
-                       error->failed_family = MetadataReconcileFamily::Iptc,
-                       error->failed_stage  = MetadataReconcileStage::Preflight,
-                       error->failed_entry  = info.marker, error->status;
-            if (info.marker_count == 0U)
-                continue;
-            const Entry& marker                    = source.entry(info.marker);
-            const std::span<const std::byte> bytes = source.arena().span(
-                marker.value.data.span);
-            if (bytes.size() != kUtf8Escape.size()
-                || !std::equal(bytes.begin(), bytes.end(),
-                               kUtf8Escape.begin())) {
-                error->status = MetadataReconcileStatus::SourceEncodingConflict;
-                error->failed_family = MetadataReconcileFamily::Iptc;
-                error->failed_stage  = MetadataReconcileStage::Preflight;
-                error->failed_entry  = info.marker;
-                return error->status;
-            }
         }
         return MetadataReconcileStatus::Ok;
     }
@@ -1027,7 +1134,7 @@ namespace {
     static MetadataReconcileStatus
     validate_pending_values(const MetaStore& source, FieldPlan* plans,
                             const MetadataReconcileOptions& options,
-                            std::span<const CharsetBlock> charsets,
+                            const CharsetLookup& charsets,
                             MetadataReconcileResult* error)
     {
         for (FieldPlan& plan : std::span<FieldPlan, 5U>(plans, 5U)) {
@@ -1077,19 +1184,24 @@ namespace {
                         return error->status;
                     }
                 } else {
-                    const size_t index = charset_info_index(charsets,
-                                                            pending.block);
-                    if (index == charsets.size()) {
-                        *error = failure(MetadataReconcileStatus::InternalError,
-                                         plan.field,
-                                         MetadataReconcileFamily::Iptc,
-                                         MetadataReconcileStage::Preflight,
-                                         pending.entry);
+                    EntryId local_marker = kInvalidEntryId;
+                    const CharsetMarkerResolution local
+                        = resolve_local_charset_marker(source, charsets,
+                                                       pending.block,
+                                                       &local_marker);
+                    if (local == CharsetMarkerResolution::Ambiguous
+                        || local == CharsetMarkerResolution::Invalid) {
+                        *error = failure(
+                            MetadataReconcileStatus::SourceEncodingConflict,
+                            MetadataReconcileField::None,
+                            MetadataReconcileFamily::Iptc,
+                            MetadataReconcileStage::Preflight, local_marker);
                         return error->status;
                     }
-                    const CharsetBlock& charset = charsets[index];
-                    if (charset.marker_count > 1U || !charset.marker_shape_valid
-                        || (non_ascii && charset.marker_count != 1U)) {
+                    if (non_ascii
+                        && resolve_charset_marker(source, charsets,
+                                                  pending.block, nullptr)
+                               != CharsetMarkerResolution::Found) {
                         *error = failure(
                             MetadataReconcileStatus::SourceEncodingConflict,
                             plan.field, MetadataReconcileFamily::Iptc,
@@ -1423,16 +1535,17 @@ namespace {
         return budget && add_u64(&budget->operations, count);
     }
 
-    static bool source_has_active_marker(const MetaStore& source) noexcept
+    static bool utf8_charset_marker_valid(const MetaStore& store,
+                                          const Entry& entry) noexcept
     {
-        for (const Entry& entry : source.entries()) {
-            if (entry.key.kind == MetaKeyKind::IptcDataset
-                && entry.key.data.iptc_dataset.record == 1U
-                && entry.key.data.iptc_dataset.dataset == 90U
-                && !any(entry.flags, EntryFlags::Deleted))
-                return true;
-        }
-        return false;
+        uint32_t value_bytes = 0U;
+        if (!flags_valid(entry)
+            || !pending_value_shape(entry, store.arena(), true, &value_bytes)
+            || value_bytes != kUtf8Escape.size())
+            return false;
+        const std::span<const std::byte> bytes = store.arena().span(
+            entry.value.data.span);
+        return std::equal(bytes.begin(), bytes.end(), kUtf8Escape.begin());
     }
 
     static bool value_has_non_ascii(const ValueRef& value) noexcept
@@ -1442,6 +1555,38 @@ namespace {
                 return true;
         }
         return false;
+    }
+
+    static bool collect_iptc_charset_marker_copies(
+        const MetaStore& source, const FieldPlan* plans,
+        const CharsetLookup& lookup, std::vector<CharsetMarkerCopy>* out_copies)
+    {
+        if (!plans || !out_copies)
+            return false;
+        out_copies->clear();
+        for (const FieldPlan& plan :
+             std::span<const FieldPlan, 5U>(plans, 5U)) {
+            if (!plan.project_iptc_to_xmp)
+                continue;
+            for (const ValueRef& value : plan.iptc.values) {
+                if (!value_has_non_ascii(value))
+                    continue;
+                EntryId marker = kInvalidEntryId;
+                if (resolve_charset_marker(source, lookup, value.block, &marker)
+                        != CharsetMarkerResolution::Found
+                    || marker >= source.entries().size())
+                    return false;
+                if (source.entry(marker).origin.block != value.block)
+                    out_copies->push_back(
+                        CharsetMarkerCopy { value.block, marker });
+            }
+        }
+        std::sort(out_copies->begin(), out_copies->end(),
+                  CharsetMarkerCopyOrder {});
+        out_copies->erase(std::unique(out_copies->begin(), out_copies->end(),
+                                      CharsetMarkerCopyBlockEqual {}),
+                          out_copies->end());
+        return true;
     }
 
     static bool project_xmp_needed(FieldPlan& plan,
@@ -1510,65 +1655,25 @@ namespace {
     }
 
     static MetadataReconcileStatus preflight_global_xmp_to_iptc_charset(
-        const MetaStore& source, const FieldPlan* plans,
-        const MetadataReconcileOptions& options, Budget* budget,
-        MetadataReconcileResult* error)
+        const MetaStore& source, const CharsetLookup& lookup,
+        const FieldPlan* plans, const MetadataReconcileOptions& options,
+        Budget* budget, MetadataReconcileResult* error)
     {
-        uint32_t active_markers = 0U;
-        EntryId marker_id       = kInvalidEntryId;
-        uint32_t marker_bytes   = 0U;
-        bool marker_shape_valid = true;
-        bool has_marker         = false;
-        for (EntryId id = 0U; id < source.entries().size(); ++id) {
-            const Entry& entry = source.entry(id);
-            if (entry.key.kind != MetaKeyKind::IptcDataset
-                || entry.key.data.iptc_dataset.record != 1U
-                || entry.key.data.iptc_dataset.dataset != 90U
-                || any(entry.flags, EntryFlags::Deleted))
-                continue;
-            has_marker = true;
-            ++active_markers;
-            if (marker_id == kInvalidEntryId)
-                marker_id = id;
-            uint32_t bytes = 0U;
-            if ((entry.value.kind == MetaValueKind::Bytes
-                 || entry.value.kind == MetaValueKind::Text)
-                && entry.value.count == entry.value.data.span.size
-                && span_valid(source.arena(), entry.value.data.span))
-                bytes = entry.value.data.span.size;
-            if (!charge_property(budget, 4U, bytes, options,
-                                 MetadataReconcileField::None,
-                                 MetadataReconcileFamily::Iptc, id, error))
-                return error->status;
-            if (!flags_valid(entry)
-                || !pending_value_shape(entry, source.arena(), true, &bytes)
-                || bytes != kUtf8Escape.size()) {
-                marker_shape_valid = false;
-                continue;
+        if (!lookup.markers.empty()) {
+            for (const CharsetMarkerRef& ref : lookup.markers) {
+                const Entry& entry = source.entry(ref.entry);
+                uint32_t bytes     = 0U;
+                if ((entry.value.kind == MetaValueKind::Bytes
+                     || entry.value.kind == MetaValueKind::Text)
+                    && entry.value.count == entry.value.data.span.size
+                    && span_valid(source.arena(), entry.value.data.span))
+                    bytes = entry.value.data.span.size;
+                if (!charge_property(budget, 4U, bytes, options,
+                                     MetadataReconcileField::None,
+                                     MetadataReconcileFamily::Iptc, ref.entry,
+                                     error))
+                    return error->status;
             }
-            marker_bytes = bytes;
-        }
-        if (has_marker) {
-            if (active_markers != 1U || !marker_shape_valid) {
-                *error = failure(MetadataReconcileStatus::SourceEncodingConflict,
-                                 MetadataReconcileField::None,
-                                 MetadataReconcileFamily::Iptc,
-                                 MetadataReconcileStage::Preflight, marker_id);
-                return error->status;
-            }
-            const Entry& marker = source.entry(marker_id);
-            const std::span<const std::byte> marker_value = source.arena().span(
-                marker.value.data.span);
-            if (marker_value.size() != kUtf8Escape.size()
-                || !std::equal(marker_value.begin(), marker_value.end(),
-                               kUtf8Escape.begin())) {
-                *error = failure(MetadataReconcileStatus::SourceEncodingConflict,
-                                 MetadataReconcileField::None,
-                                 MetadataReconcileFamily::Iptc,
-                                 MetadataReconcileStage::Preflight, marker_id);
-                return error->status;
-            }
-            (void)marker_bytes;
             return MetadataReconcileStatus::Ok;
         }
 
@@ -1638,9 +1743,7 @@ namespace {
 
     static MetadataReconcileStatus preflight_projected_iptc_charsets(
         const MetaStore& source, const FieldPlan* plans,
-        const MetadataReconcileOptions& options,
-        std::span<const CharsetBlock> validated_source_blocks, Budget* budget,
-        MetadataReconcileResult* error)
+        const CharsetLookup& charsets, MetadataReconcileResult* error)
     {
         std::vector<BlockId> required_blocks;
         std::vector<BlockId> non_ascii_blocks;
@@ -1680,77 +1783,33 @@ namespace {
                                            non_ascii_blocks.end()),
                                non_ascii_blocks.end());
 
-        std::vector<CharsetBlock> output_blocks;
-        output_blocks.reserve(required_blocks.size());
         for (const BlockId block : required_blocks) {
-            CharsetBlock info { block };
-            const size_t old_index = charset_info_index(validated_source_blocks,
-                                                        block);
-            if (old_index < validated_source_blocks.size()) {
-                info = validated_source_blocks[old_index];
-            } else {
-                for (EntryId id = 0U; id < source.entries().size(); ++id) {
-                    const Entry& entry = source.entry(id);
-                    if (entry.key.kind != MetaKeyKind::IptcDataset
-                        || entry.key.data.iptc_dataset.record != 1U
-                        || entry.key.data.iptc_dataset.dataset != 90U
-                        || entry.origin.block != block
-                        || any(entry.flags, EntryFlags::Deleted))
-                        continue;
-                    ++info.marker_count;
-                    if (info.marker == kInvalidEntryId)
-                        info.marker = id;
-                    uint32_t value_bytes = 0U;
-                    if ((entry.value.kind == MetaValueKind::Bytes
-                         || entry.value.kind == MetaValueKind::Text)
-                        && entry.value.count == entry.value.data.span.size
-                        && span_valid(source.arena(), entry.value.data.span))
-                        value_bytes = entry.value.data.span.size;
-                    if (!charge_property(budget, 4U, value_bytes, options,
-                                         MetadataReconcileField::None,
-                                         MetadataReconcileFamily::Iptc, id,
-                                         error))
-                        return error->status;
-                    if (!flags_valid(entry)
-                        || !pending_value_shape(entry, source.arena(), true,
-                                                &value_bytes)
-                        || value_bytes != kUtf8Escape.size()) {
-                        info.marker_shape_valid = false;
-                        continue;
-                    }
-                    const std::span<const std::byte> bytes
-                        = source.arena().span(entry.value.data.span);
-                    info.marker_value_valid = std::equal(bytes.begin(),
-                                                         bytes.end(),
-                                                         kUtf8Escape.begin());
-                }
-            }
-            if (info.marker_count > 1U || !info.marker_shape_valid
-                || (info.marker_count == 1U && !info.marker_value_valid)) {
-                *error
-                    = failure(MetadataReconcileStatus::SourceEncodingConflict,
-                              MetadataReconcileField::None,
-                              MetadataReconcileFamily::Iptc,
-                              MetadataReconcileStage::Preflight, info.marker);
+            EntryId marker = kInvalidEntryId;
+            const CharsetMarkerResolution local
+                = resolve_local_charset_marker(source, charsets, block,
+                                               &marker);
+            if (local == CharsetMarkerResolution::Ambiguous
+                || local == CharsetMarkerResolution::Invalid) {
+                *error = failure(MetadataReconcileStatus::SourceEncodingConflict,
+                                 MetadataReconcileField::None,
+                                 MetadataReconcileFamily::Iptc,
+                                 MetadataReconcileStage::Preflight, marker);
                 return error->status;
             }
-            output_blocks.push_back(info);
         }
 
         if (!non_ascii_blocks.empty()) {
-            const bool has_global_marker = source_has_active_marker(source);
-            if (!has_global_marker && non_ascii_blocks.size() > 1U) {
+            if (charsets.markers.empty() && non_ascii_blocks.size() > 1U) {
                 MetadataReconcileField failed_field
                     = MetadataReconcileField::None;
                 EntryId failed_entry = kInvalidEntryId;
                 for (const FieldPlan& plan :
                      std::span<const FieldPlan, 5U>(plans, 5U)) {
-                    if (plan.project_xmp_to_iptc
-                        && failed_entry == kInvalidEntryId) {
-                        for (const ValueRef& value :
-                             projection_xmp(plan).values) {
-                            if (!value_has_non_ascii(value))
-                                continue;
+                    if (!plan.project_xmp_to_iptc
+                        || failed_entry != kInvalidEntryId)
+                        continue;
+                    for (const ValueRef& value : projection_xmp(plan).values) {
+                        if (value_has_non_ascii(value)) {
                             failed_field = plan.field;
                             failed_entry = value.entry;
                             break;
@@ -1764,12 +1823,10 @@ namespace {
                 return error->status;
             }
             for (const BlockId block : non_ascii_blocks) {
-                const size_t index = charset_info_index(output_blocks, block);
-                if (index == output_blocks.size())
-                    return MetadataReconcileStatus::InternalError;
-                const bool marker_exists = output_blocks[index].marker_count
-                                           == 1U;
-                if (has_global_marker && !marker_exists) {
+                const CharsetMarkerResolution resolution
+                    = resolve_charset_marker(source, charsets, block, nullptr);
+                if (!charsets.markers.empty()
+                    && resolution != CharsetMarkerResolution::Found) {
                     MetadataReconcileField failed_field
                         = MetadataReconcileField::None;
                     EntryId failed_entry = kInvalidEntryId;
@@ -1793,15 +1850,6 @@ namespace {
                         MetadataReconcileStatus::SourceEncodingConflict,
                         failed_field, MetadataReconcileFamily::Xmp,
                         MetadataReconcileStage::Preflight, failed_entry);
-                    return error->status;
-                }
-                if (!has_global_marker && marker_exists) {
-                    *error = failure(
-                        MetadataReconcileStatus::SourceEncodingConflict,
-                        MetadataReconcileField::None,
-                        MetadataReconcileFamily::Iptc,
-                        MetadataReconcileStage::Preflight,
-                        output_blocks[index].marker);
                     return error->status;
                 }
             }
@@ -2339,7 +2387,7 @@ namespace {
     }
 
     static bool source_marker_present_for_projection(
-        const MetaStore& source, const FieldPlan* plans,
+        const CharsetLookup& lookup, const FieldPlan* plans,
         EntryId* first_non_ascii_source) noexcept
     {
         bool non_ascii = false;
@@ -2358,15 +2406,16 @@ namespace {
                     *first_non_ascii_source = value.entry;
             }
         }
-        return non_ascii && source_has_active_marker(source);
+        return non_ascii && !lookup.markers.empty();
     }
 
     static bool cost_utf8_marker(const MetaStore& source,
+                                 const CharsetLookup& lookup,
                                  const FieldPlan* plans, Budget* budget)
     {
         EntryId source_entry = kInvalidEntryId;
         const bool has_existing_marker
-            = source_marker_present_for_projection(source, plans,
+            = source_marker_present_for_projection(lookup, plans,
                                                    &source_entry);
         bool needs_marker = source_entry != kInvalidEntryId;
         if (!needs_marker || has_existing_marker)
@@ -2396,10 +2445,11 @@ namespace {
     static MetadataReconcileStatus
     preflight_costs(const MetaStore& source, FieldPlan* plans,
                     const MetadataReconcileOptions& options, Budget* budget,
-                    std::span<const CharsetBlock> source_charsets,
+                    const CharsetLookup& source_charsets,
+                    std::vector<CharsetMarkerCopy>* marker_copies,
                     MetadataReconcileResult* error)
     {
-        if (!plans || !budget || !error)
+        if (!plans || !budget || !marker_copies || !error)
             return MetadataReconcileStatus::InternalError;
         for (FieldPlan& plan : std::span<FieldPlan, 5U>(plans, 5U)) {
             if (!cost_xmp_to_iptc(source, plan, budget)
@@ -2407,6 +2457,35 @@ namespace {
                 *error = failure(MetadataReconcileStatus::SourceLimitExceeded,
                                  plan.field, plan.winner,
                                  MetadataReconcileStage::Preflight);
+                return error->status;
+            }
+        }
+        if (!collect_iptc_charset_marker_copies(source, plans, source_charsets,
+                                                marker_copies)) {
+            *error = failure(MetadataReconcileStatus::SourceEncodingConflict,
+                             MetadataReconcileField::None,
+                             MetadataReconcileFamily::Iptc,
+                             MetadataReconcileStage::Preflight);
+            return error->status;
+        }
+        if (!add_u64(&budget->operations, marker_copies->size())
+            || !add_u64(&budget->scratch_additions, marker_copies->size())) {
+            *error = failure(MetadataReconcileStatus::SourceLimitExceeded,
+                             MetadataReconcileField::None,
+                             MetadataReconcileFamily::Iptc,
+                             MetadataReconcileStage::Preflight);
+            return error->status;
+        }
+        for (const CharsetMarkerCopy& copy : *marker_copies) {
+            const Entry& marker        = source.entry(copy.marker);
+            const uint64_t value_bytes = marker.value.data.span.size;
+            if (!add_u64(&budget->output_key_value_bytes, 4U + value_bytes)
+                || !add_u64(&budget->scratch_arena_bytes, value_bytes)) {
+                *error = failure(MetadataReconcileStatus::SourceLimitExceeded,
+                                 MetadataReconcileField::None,
+                                 MetadataReconcileFamily::Iptc,
+                                 MetadataReconcileStage::Preflight,
+                                 copy.marker);
                 return error->status;
             }
         }
@@ -2450,7 +2529,7 @@ namespace {
                 }
             }
         }
-        if (!cost_utf8_marker(source, plans, budget)) {
+        if (!cost_utf8_marker(source, source_charsets, plans, budget)) {
             *error = failure(MetadataReconcileStatus::SourceLimitExceeded,
                              MetadataReconcileField::None,
                              MetadataReconcileFamily::Xmp,
@@ -2459,14 +2538,15 @@ namespace {
         }
         if (project_xmp_to_iptc_non_ascii(plans)) {
             const MetadataReconcileStatus charset_status
-                = preflight_global_xmp_to_iptc_charset(source, plans, options,
-                                                       budget, error);
+                = preflight_global_xmp_to_iptc_charset(source, source_charsets,
+                                                       plans, options, budget,
+                                                       error);
             if (charset_status != MetadataReconcileStatus::Ok)
                 return charset_status;
         }
         const MetadataReconcileStatus projected_charset_status
-            = preflight_projected_iptc_charsets(source, plans, options,
-                                                source_charsets, budget, error);
+            = preflight_projected_iptc_charsets(source, plans, source_charsets,
+                                                error);
         if (projected_charset_status != MetadataReconcileStatus::Ok)
             return projected_charset_status;
         const uint64_t total_text = budget->input_text_bytes
@@ -2673,10 +2753,10 @@ namespace {
         return result;
     }
 
-    static bool clear_projection_scratch(const MetaStore& source,
-                                         const FieldPlan* plans,
-                                         MetaStore* scratch,
-                                         uint32_t* operations)
+    static bool
+    clear_projection_scratch(const MetaStore& source, const FieldPlan* plans,
+                             std::span<const CharsetMarkerCopy> marker_copies,
+                             MetaStore* scratch, uint32_t* operations)
     {
         if (!plans || !scratch || !operations)
             return false;
@@ -2695,6 +2775,9 @@ namespace {
                 && !any(entry.flags, EntryFlags::Deleted))
                 ++op_count;
         }
+        if (marker_copies.size() > UINT32_MAX - op_count)
+            return false;
+        op_count += static_cast<uint32_t>(marker_copies.size());
         if (op_count == 0U) {
             *scratch    = source;
             *operations = 0U;
@@ -2718,6 +2801,20 @@ namespace {
                 && !any(entry.flags, EntryFlags::Deleted))
                 edit.tombstone(id);
         }
+        for (const CharsetMarkerCopy& copy : marker_copies) {
+            if (copy.marker >= source.entries().size())
+                return false;
+            const Entry& source_marker = source.entry(copy.marker);
+            if (!utf8_charset_marker_valid(source, source_marker))
+                return false;
+            Entry entry                 = source_marker;
+            entry.value                 = make_bytes(edit.arena(),
+                                                     source.arena().span(
+                                         source_marker.value.data.span));
+            entry.origin.block          = copy.block;
+            entry.origin.wire_type_name = ByteSpan {};
+            edit.add_entry(entry);
+        }
         if (edit.ops().size() != op_count)
             return false;
         *scratch    = commit(source, std::span<const MetaEdit>(&edit, 1U));
@@ -2725,14 +2822,14 @@ namespace {
         return !scratch->resource_limit_exceeded();
     }
 
-    static MetadataReconcileResult
-    translate_batch_iptc_to_xmp(const MetaStore& source, const FieldPlan* plans,
-                                const MetadataReconcileOptions& options,
-                                MetaStore* candidate,
-                                uint32_t* scratch_operations)
+    static MetadataReconcileResult translate_batch_iptc_to_xmp(
+        const MetaStore& source, const FieldPlan* plans,
+        const MetadataReconcileOptions& options,
+        std::span<const CharsetMarkerCopy> marker_copies, MetaStore* candidate,
+        uint32_t* scratch_operations)
     {
         MetaStore scratch;
-        if (!clear_projection_scratch(source, plans, &scratch,
+        if (!clear_projection_scratch(source, plans, marker_copies, &scratch,
                                       scratch_operations))
             return failure(MetadataReconcileStatus::InternalError,
                            MetadataReconcileField::None,
@@ -3691,13 +3788,16 @@ namespace {
 
     static MetadataReconcileStatus validate_projected_iptc_charsets(
         const MetaStore& store, const FieldPlan* plans,
-        const MetadataReconcileOptions& options, Budget* budget,
-        MetadataReconcileResult* error)
+        const MetadataReconcileOptions& options, MetadataReconcileResult* error)
     {
-        if (!plans || !budget || !error)
+        if (!plans || !error)
             return MetadataReconcileStatus::InternalError;
         if (!options.participate_iptc)
             return MetadataReconcileStatus::Ok;
+
+        CharsetLookup charsets;
+        if (!collect_charset_marker_lookup(store, &charsets))
+            return MetadataReconcileStatus::InternalError;
 
         std::vector<BlockId> relevant_blocks;
         for (const FieldPlan& plan :
@@ -3722,8 +3822,6 @@ namespace {
         relevant_blocks.erase(std::unique(relevant_blocks.begin(),
                                           relevant_blocks.end()),
                               relevant_blocks.end());
-        std::vector<CharsetBlock> blocks;
-        blocks.reserve(relevant_blocks.size());
         for (const BlockId block : relevant_blocks) {
             if (block == kInvalidBlockId)
                 continue;
@@ -3734,7 +3832,17 @@ namespace {
                                  MetadataReconcileStage::ProjectIptc);
                 return error->status;
             }
-            blocks.push_back(CharsetBlock { block });
+            EntryId marker = kInvalidEntryId;
+            const CharsetMarkerResolution local
+                = resolve_local_charset_marker(store, charsets, block, &marker);
+            if (local == CharsetMarkerResolution::Ambiguous
+                || local == CharsetMarkerResolution::Invalid) {
+                *error = failure(MetadataReconcileStatus::SourceEncodingConflict,
+                                 MetadataReconcileField::None,
+                                 MetadataReconcileFamily::Iptc,
+                                 MetadataReconcileStage::ProjectIptc, marker);
+                return error->status;
+            }
         }
 
         for (const FieldPlan& plan :
@@ -3750,17 +3858,12 @@ namespace {
                     || any(entry.flags, EntryFlags::Deleted))
                     continue;
                 uint32_t value_bytes = 0U;
-                if (!flags_valid(entry)
-                    || !pending_value_shape(entry, store.arena(), true,
-                                            &value_bytes)) {
-                    *error = failure(MetadataReconcileStatus::InvalidSourceValue,
-                                     plan.field, MetadataReconcileFamily::Iptc,
-                                     MetadataReconcileStage::ProjectIptc, id);
-                    return error->status;
-                }
                 std::string_view text;
                 bool non_ascii = false;
-                if (!read_text_value(store, entry, true, &text, &non_ascii)) {
+                if (!flags_valid(entry)
+                    || !pending_value_shape(entry, store.arena(), true,
+                                            &value_bytes)
+                    || !read_text_value(store, entry, true, &text, &non_ascii)) {
                     *error = failure(MetadataReconcileStatus::InvalidSourceValue,
                                      plan.field, MetadataReconcileFamily::Iptc,
                                      MetadataReconcileStage::ProjectIptc, id);
@@ -3773,92 +3876,15 @@ namespace {
                     return error->status;
                 }
                 if (non_ascii
-                    && (entry.origin.block == kInvalidBlockId
-                        || entry.origin.block >= store.block_count())) {
+                    && resolve_charset_marker(store, charsets,
+                                              entry.origin.block, nullptr)
+                           != CharsetMarkerResolution::Found) {
                     *error = failure(
                         MetadataReconcileStatus::SourceEncodingConflict,
                         plan.field, MetadataReconcileFamily::Iptc,
                         MetadataReconcileStage::ProjectIptc, id);
                     return error->status;
                 }
-                if (non_ascii
-                    && charset_info_index(blocks, entry.origin.block)
-                           == blocks.size()) {
-                    *error = failure(
-                        MetadataReconcileStatus::SourceEncodingConflict,
-                        plan.field, MetadataReconcileFamily::Iptc,
-                        MetadataReconcileStage::ProjectIptc, id);
-                    return error->status;
-                }
-                if (non_ascii) {
-                    const size_t block_index
-                        = charset_info_index(blocks, entry.origin.block);
-                    if (block_index < blocks.size())
-                        blocks[block_index].marker_required = true;
-                }
-            }
-        }
-
-        for (EntryId id = 0U; id < store.entries().size(); ++id) {
-            const Entry& entry = store.entry(id);
-            if (entry.key.kind != MetaKeyKind::IptcDataset
-                || entry.key.data.iptc_dataset.record != 1U
-                || entry.key.data.iptc_dataset.dataset != 90U
-                || entry.origin.block == kInvalidBlockId
-                || any(entry.flags, EntryFlags::Deleted))
-                continue;
-            const size_t index = charset_info_index(blocks, entry.origin.block);
-            if (index == blocks.size())
-                continue;
-            CharsetBlock& info = blocks[index];
-            ++info.marker_count;
-            if (info.marker == kInvalidEntryId)
-                info.marker = id;
-            uint32_t value_bytes = 0U;
-            if (!flags_valid(entry)
-                || !pending_value_shape(entry, store.arena(), true, &value_bytes)
-                || value_bytes != kUtf8Escape.size()) {
-                info.marker_shape_valid = false;
-                continue;
-            }
-            const std::span<const std::byte> bytes = store.arena().span(
-                entry.value.data.span);
-            info.marker_value_valid = std::equal(bytes.begin(), bytes.end(),
-                                                 kUtf8Escape.begin());
-        }
-        for (const CharsetBlock& info : blocks) {
-            if (info.marker_count > 1U || !info.marker_shape_valid
-                || (info.marker_count == 1U && !info.marker_value_valid)) {
-                *error
-                    = failure(MetadataReconcileStatus::SourceEncodingConflict,
-                              MetadataReconcileField::None,
-                              MetadataReconcileFamily::Iptc,
-                              MetadataReconcileStage::ProjectIptc, info.marker);
-                return error->status;
-            }
-            if (info.marker_required && info.marker_count != 1U) {
-                MetadataReconcileField field = MetadataReconcileField::None;
-                EntryId source_entry         = kInvalidEntryId;
-                for (const FieldPlan& plan :
-                     std::span<const FieldPlan, 5U>(plans, 5U)) {
-                    if (!plan.project_xmp_to_iptc)
-                        continue;
-                    for (const ValueRef& value : projection_xmp(plan).values) {
-                        if (value.block == info.block
-                            && value_has_non_ascii(value)) {
-                            field        = plan.field;
-                            source_entry = value.entry;
-                            break;
-                        }
-                    }
-                    if (source_entry != kInvalidEntryId)
-                        break;
-                }
-                *error = failure(MetadataReconcileStatus::SourceEncodingConflict,
-                                 field, MetadataReconcileFamily::Xmp,
-                                 MetadataReconcileStage::ProjectIptc,
-                                 source_entry);
-                return error->status;
             }
         }
         return MetadataReconcileStatus::Ok;
@@ -4083,9 +4109,9 @@ reconcile_descriptive_metadata(const MetaStore& source,
                                      &error);
     if (status != MetadataReconcileStatus::Ok)
         return error;
-    std::vector<CharsetBlock> charset_blocks;
+    CharsetLookup charset_lookup;
     status = collect_charset_candidates(source, plans.data(), options, &budget,
-                                        &charset_blocks, &error);
+                                        &charset_lookup, &error);
     if (status != MetadataReconcileStatus::Ok)
         return error;
     if (budget.input_text_bytes > options.max_total_text_bytes
@@ -4097,13 +4123,8 @@ reconcile_descriptive_metadata(const MetaStore& source,
                        MetadataReconcileField::None,
                        MetadataReconcileFamily::None,
                        MetadataReconcileStage::Preflight);
-    status = validate_charset_blocks(source, charset_blocks, &error);
-    if (status != MetadataReconcileStatus::Ok) {
-        error.failed_field = MetadataReconcileField::None;
-        return error;
-    }
     status = validate_pending_values(source, plans.data(), options,
-                                     charset_blocks, &error);
+                                     charset_lookup, &error);
     if (status != MetadataReconcileStatus::Ok)
         return error;
 
@@ -4112,8 +4133,9 @@ reconcile_descriptive_metadata(const MetaStore& source,
         = resolve_authority(plans.data(), options, &groups);
     if (authority.status != MetadataReconcileStatus::Ok)
         return authority;
+    std::vector<CharsetMarkerCopy> charset_marker_copies;
     status = preflight_costs(source, plans.data(), options, &budget,
-                             charset_blocks, &error);
+                             charset_lookup, &charset_marker_copies, &error);
     if (status != MetadataReconcileStatus::Ok)
         return error;
 
@@ -4156,9 +4178,10 @@ reconcile_descriptive_metadata(const MetaStore& source,
         if (do_iptc_to_xmp) {
             MetaStore projected_owner;
             uint32_t scratch_ops = 0U;
-            iptc_to_xmp = translate_batch_iptc_to_xmp(stage, plans.data(),
-                                                      options, &projected_owner,
-                                                      &scratch_ops);
+            iptc_to_xmp
+                = translate_batch_iptc_to_xmp(stage, plans.data(), options,
+                                              charset_marker_copies,
+                                              &projected_owner, &scratch_ops);
             if (iptc_to_xmp.status != MetadataReconcileStatus::Ok)
                 return iptc_to_xmp;
             actual_operations += scratch_ops;
@@ -4206,7 +4229,7 @@ reconcile_descriptive_metadata(const MetaStore& source,
                        MetadataReconcileFamily::None,
                        MetadataReconcileStage::Publish);
     status = validate_projected_iptc_charsets(stage, plans.data(), options,
-                                              &budget, &error);
+                                              &error);
     if (status != MetadataReconcileStatus::Ok)
         return error;
     if (stage.resource_limit_exceeded()

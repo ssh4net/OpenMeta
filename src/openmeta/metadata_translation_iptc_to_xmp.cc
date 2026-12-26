@@ -75,13 +75,10 @@ namespace {
     struct SourceOrder final {
         bool operator()(const SourceText& a, const SourceText& b) const noexcept
         {
-            if (a.block != b.block) {
-                return a.block < b.block;
-            }
-            if (a.order_in_block != b.order_in_block) {
-                return a.order_in_block < b.order_in_block;
-            }
-            return a.entry_id < b.entry_id;
+            return detail::IptcValuePosition { a.block, a.order_in_block,
+                                               a.entry_id }
+                   < detail::IptcValuePosition { b.block, b.order_in_block,
+                                                 b.entry_id };
         }
     };
 

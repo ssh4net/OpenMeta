@@ -95,6 +95,10 @@ publication. `PreferSourceOrder` uses the first present family in the unique
 canonical DC wins over a conflicting TIFF alias under that explicit preference;
 an alias supplies a missing DC value. The managed alias is synchronized too.
 Creator order matters. Keywords compare as multisets, retaining repeated text.
+When reconciliation updates repeated IPTC entries, it uses the block ID,
+the position within that block and the entry ID, in that order. A second
+block can restart its positions at one. This ordering keeps the operation
+count and the edits consistent when only some values change.
 Duplicate active singleton keys or duplicate XMP array indices are ambiguous,
 even when their text matches.
 
@@ -130,11 +134,19 @@ the same original source entry twice. Native IPTC field byte limits still apply
 (64 title, 2,000 caption, 32 per byline, 64 per keyword, 128 rights).
 Enabled EXIF projections also obey the existing profile translator text limits.
 
-Native non-ASCII IPTC needs exactly one ESC `%` `G` charset declaration in the
-same valid origin block. An invalid-block sentinel is never a shared charset
-scope. Output is checked again after projection. If existing block layout
-cannot safely represent the new encoding, the transaction fails with
-`SourceEncodingConflict`; it does not invent provenance or retag unrelated data.
+For non-ASCII IPTC text, reconciliation first checks the value's own block
+for a UTF-8 declaration (dataset 1:90, ESC `%` `G`). When that block has no
+marker, it may use exactly one declaration from a block with the same
+`BlockInfo` format, container and ID. Invalid block references cannot supply
+or inherit a declaration. Ambiguous or incompatible declarations cause
+`SourceEncodingConflict`. Output is checked again after projection.
+
+For IPTC-to-XMP translation, reconciliation copies an inherited marker
+only into temporary storage, once per receiving block. Each copy costs
+one operation, one scratch entry, three arena bytes and seven participating
+bytes (four for the key and three for the value). The original marker and
+text keep their separate origins. The standalone IPTC-to-XMP translator still requires
+a declaration in the native value's own block.
 
 ```cpp
 openmeta::MetadataReconcileOptions options;

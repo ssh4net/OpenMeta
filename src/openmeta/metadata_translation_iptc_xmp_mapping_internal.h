@@ -12,6 +12,23 @@
 
 namespace openmeta::detail {
 
+// Repeated datasets restart their placement ranks in each block. Read,
+// preflight and write must select the same positional targets.
+struct IptcValuePosition final {
+    BlockId block;
+    uint32_t order;
+    EntryId entry;
+
+    bool operator<(const IptcValuePosition& other) const noexcept
+    {
+        if (block != other.block)
+            return block < other.block;
+        if (order != other.order)
+            return order < other.order;
+        return entry < other.entry;
+    }
+};
+
 enum class IptcXmpPropertyShape : uint8_t {
     Scalar,
     LangAlt,
