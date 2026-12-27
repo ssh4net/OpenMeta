@@ -1263,6 +1263,8 @@ TEST(ExifTiffDecode, JpegKeepRetainsParentRelativeValuesWithoutOldPadding)
             const auto result = prepare_metadata_for_target(store, request,
                                                             &bundle);
             ASSERT_EQ(result.status, TransferStatus::Ok);
+            EXPECT_EQ(result.message.find("earlier TIFF values"),
+                      std::string::npos);
             ASSERT_EQ(bundle.blocks.size(), 1U);
             const auto& payload = bundle.blocks[0].payload;
             ASSERT_GE(payload.size(), 6U + 166U);
@@ -1279,6 +1281,51 @@ TEST(ExifTiffDecode, JpegKeepRetainsParentRelativeValuesWithoutOldPadding)
             readback.finalize();
             ASSERT_NO_FATAL_FAILURE(check(readback));
         }
+    }
+}
+
+TEST(ExifTiffDecode, JpegKeepReportsEarlierMakerNoteValuesWithoutCopyingThem)
+{
+    auto tiff = make_minolta_parent_tiff(80U);
+    tiff.insert(tiff.begin() + 64U, 64U, std::byte {});
+    write_u32le_at(&tiff, 56U, 128U);
+    std::memcpy(tiff.data() + 80U, "BEFORE", 6U);
+    for (const bool positional : { false, true }) {
+        SCOPED_TRACE(positional);
+        MetaStore store;
+        ASSERT_NO_FATAL_FAILURE(
+            read_for_maker_note_transfer(tiff, positional, &store));
+        const auto values = store.find_all(exif_key("mk_minolta0", 0x0114U));
+        ASSERT_EQ(values.size(), 1U);
+        ASSERT_EQ(store.entry(values.front()).origin.maker_note_offset, 80U);
+        PrepareTransferRequest request;
+        request.include_xmp_app1 = false;
+        PreparedTransferBundle bundle;
+        const auto prepared = prepare_metadata_for_target(store, request,
+                                                          &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        EXPECT_GT(prepared.warnings, 0U);
+        EXPECT_NE(prepared.message.find("earlier TIFF values"),
+                  std::string::npos)
+            << prepared.message;
+        bool warned = false;
+        for (const auto& decision : bundle.policy_decisions) {
+            if (decision.subject == TransferPolicySubject::MakerNote) {
+                warned = decision.message.find("earlier TIFF values")
+                         != std::string::npos;
+            }
+        }
+        EXPECT_TRUE(warned);
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        const auto& payload = bundle.blocks.front().payload;
+        ASSERT_GE(payload.size(), 6U + 128U + 66U);
+        EXPECT_EQ(std::memcmp(payload.data() + 6U + 128U, tiff.data() + 128U,
+                              66U),
+                  0);
+        const std::string_view bytes(reinterpret_cast<const char*>(
+                                         payload.data()),
+                                     payload.size());
+        EXPECT_EQ(bytes.find("BEFORE"), std::string_view::npos);
     }
 }
 

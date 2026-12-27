@@ -689,6 +689,7 @@ namespace {
         uint32_t decoded_only_makernote_skipped_count = 0;
         uint32_t preserved_raw_makernote_count        = 0;
         uint32_t anchored_makernote_count             = 0U;
+        uint32_t preceding_makernote_values           = 0U;
         std::vector<std::byte> tiff_payload;
         std::vector<TimePatchSlot> time_patch_map;
         struct PatchSourceSlot final {
@@ -8155,6 +8156,7 @@ namespace {
         bool have_endian      = false;
         uint32_t size         = 8U;
         uint32_t minimum_size = 8U;
+        uint32_t preceding_values = 0U;
 
         void finish_note() noexcept
         {
@@ -8271,7 +8273,7 @@ namespace {
             const uint32_t offset = entry.origin.maker_note_offset;
             const uint32_t index  = entry.origin.order_in_block;
             if (note.empty() || record < note_offset + 2U
-                || offset < note_offset || offset > kMaxJpegExifTiffBytes
+                || offset > kMaxJpegExifTiffBytes
                 || index > (record - note_offset - 2U) / 12U
                 || any(entry.flags, EntryFlags::Dirty | EntryFlags::Derived
                                         | EntryFlags::Truncated
@@ -8285,7 +8287,8 @@ namespace {
                 return true;
             const uint32_t note_end = note_offset
                                       + static_cast<uint32_t>(note.size());
-            if (offset + bytes <= note_end && record + 12U <= note_end)
+            if (offset >= note_offset && offset + bytes <= note_end
+                && record + 12U <= note_end)
                 return true;
             const uint32_t directory_offset = record - 2U - index * 12U;
             const auto directory            = known_bytes(directory_offset);
@@ -8325,6 +8328,14 @@ namespace {
                         && !matches_value_offset(
                             read_u32_tiff(prefix, 8U, order), offset, order))))
                 return true;
+            if (offset < note_offset) {
+                // An earlier value can alias a deleted outer TIFF field or
+                // a directory. The decoded row proves the reference, not
+                // exclusive ownership of its original storage.
+                if (bytes > 4U && prefix.size() >= 12U)
+                    ++preceding_values;
+                return true;
+            }
             SerializedIfdEntry encoded;
             if (!encode_tiff_value(store, entry, true, &encoded))
                 return true;
@@ -8673,6 +8684,7 @@ namespace {
                 expanded.push_back(&child.second);
             order = expanded;
         }
+        out.preceding_makernote_values = layout.preceding_values;
         if (!layout.start_layout())
             return out;
         for (SerializedIfd* ifd : order) {
@@ -19396,6 +19408,16 @@ prepare_metadata_for_target_impl(
                       + " of "
                       + std::to_string(exif_build.preserved_raw_makernote_count)
                       + " notes without vendor offset relocation, checksum repair or semantic validation";
+            }
+            if (exif_build.preceding_makernote_values != 0U) {
+                const std::string warning
+                    = "earlier TIFF values referenced by a JPEG MakerNote were not copied ("
+                      + std::to_string(exif_build.preceding_makernote_values)
+                      + ")";
+                ++r.warnings;
+                append_message(&r.message, warning);
+                if (decision)
+                    append_message(&decision->message, warning);
             }
         }
         if ((request.exif_requirements.version || exif_build.limit_exceeded

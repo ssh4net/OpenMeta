@@ -46,7 +46,8 @@
 
 - Keep an unchanged JPEG MakerNote at its decoded TIFF offset in the
   original byte order. Retain supported private values outside the note
-  without copying old EXIF padding. Reject conflicting placements.
+  without copying old EXIF padding. Warn when a verified record references
+  an earlier value that cannot be retained. Reject conflicting placements.
 
 - Keep JPEG MPF previews and gain maps reachable when a metadata edit
   moves the index or changes the primary image size. Update direct output

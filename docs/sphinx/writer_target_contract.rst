@@ -458,6 +458,15 @@ replacement requires matching leading segments of the same size and no
 other changes. A rewrite preserves the image data and unrelated markers.
 It updates valid MPF references and removes obsolete C2PA fragments.
 
+With ``Keep``, the JPEG writer uses the source TIFF byte order and reserves
+an unchanged MakerNote's position when the decoder recorded its offset.
+Conflicting reservations or an oversized APP1 stop preparation. The
+writer can preserve supported private values outside the note. It warns
+when a decoded private record points to an earlier TIFF value it cannot
+place. Copying the earlier bytes could restore a field the host removed.
+New stores and version 1 snapshots can lack position information. Check
+the vendor fields your application needs after rewriting.
+
 Deleting the last native EXIF, IPTC or ICC entry requests removal of the
 enabled carrier. Without a privacy filter, an absent source alone leaves
 destination metadata in place.

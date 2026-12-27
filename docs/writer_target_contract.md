@@ -277,6 +277,10 @@ decoder recorded one. It packs new directories and values around the
 reservation. Conflicting reservations or a layout too large for APP1 fail
 preparation. The writer can also retain supported out-of-line values from
 decoded private records. It does not copy arbitrary gaps from the source.
+Preparation warns when a verified private directory row refers to an
+earlier TIFF value that the writer cannot place. The earlier bytes may
+also belong to a field the host removed. This diagnostic covers only
+references with decoded location hints.
 
 Position hints belong to the in-memory decode. A newly constructed store
 or a store restored from a version 1 snapshot can lack them. In that case
