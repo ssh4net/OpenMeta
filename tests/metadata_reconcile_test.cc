@@ -944,6 +944,130 @@ namespace {
         EXPECT_TRUE(any(output.entry(exif).flags, EntryFlags::Deleted));
     }
 
+    TEST(MetadataReconcile, CreatorRemovalKeepsOneTiffArtistRecord)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        static constexpr std::string_view kTiff
+            = "http://ns.adobe.com/tiff/1.0/";
+        for (const bool include_live_artist : { false, true }) {
+            SCOPED_TRACE(include_live_artist ? "live TIFF artist"
+                                             : "missing TIFF artist");
+            MetaStore source;
+            const BlockId block = source.add_block(BlockInfo {});
+            ASSERT_NE(add_xmp_text(&source, block, kDc, "creator[1]", "",
+                                   EntryFlags::Dirty | EntryFlags::Deleted, 0U),
+                      kInvalidEntryId);
+            if (include_live_artist) {
+                ASSERT_NE(add_xmp_text(&source, block, kTiff, "Artist", "Alice",
+                                       EntryFlags::None, 1U),
+                          kInvalidEntryId);
+            }
+            source.finalize();
+
+            MetadataReconcileOptions options;
+            options.enable_exif_bridge = true;
+            options.participate_iptc   = false;
+            options.conflict_policy
+                = MetadataReconcileConflictPolicy::PreferSourceOrder;
+            options.deletion_policy
+                = MetadataReconcileDeletionPolicy::PropagateDirty;
+            MetaStore output;
+            const MetadataReconcileResult first
+                = reconcile_descriptive_metadata(source, options, &output);
+            ASSERT_EQ(first.status, MetadataReconcileStatus::Ok);
+            const EntryId artist = find_xmp(output, kTiff, "Artist", true);
+            ASSERT_NE(artist, kInvalidEntryId);
+            EXPECT_EQ(any(output.entry(artist).flags, EntryFlags::Deleted),
+                      !include_live_artist);
+            if (include_live_artist)
+                EXPECT_EQ(entry_text(output, output.entry(artist)), "Alice");
+
+            const size_t entries_after_first = output.entries().size();
+            const MetadataReconcileResult repeated
+                = reconcile_descriptive_metadata(output, options, &output);
+            ASSERT_EQ(repeated.status, MetadataReconcileStatus::Ok);
+            EXPECT_EQ(repeated.entries_added + repeated.entries_updated
+                          + repeated.entries_removed,
+                      0U);
+            EXPECT_EQ(output.entries().size(), entries_after_first);
+            EXPECT_EQ(find_xmp(output, kTiff, "Artist", true), artist);
+        }
+    }
+
+    TEST(MetadataReconcile,
+         CreatorHistoryIgnoresRepeatedDeletesAndRejectsLiveDuplicates)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        static constexpr std::string_view kTiff
+            = "http://ns.adobe.com/tiff/1.0/";
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&source, block, kDc, "creator[1]", "",
+                               EntryFlags::Dirty | EntryFlags::Deleted, 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&source, block, kDc, "creator[1]", "",
+                               EntryFlags::Dirty | EntryFlags::Deleted, 1U),
+                  kInvalidEntryId);
+        source.finalize();
+
+        MetadataReconcileOptions options;
+        options.enable_exif_bridge = true;
+        options.participate_iptc   = false;
+        options.conflict_policy
+            = MetadataReconcileConflictPolicy::PreferSourceOrder;
+        options.deletion_policy
+            = MetadataReconcileDeletionPolicy::PropagateDirty;
+        MetaStore output;
+        const MetadataReconcileResult result
+            = reconcile_descriptive_metadata(source, options, &output);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        const EntryId artist = find_xmp(output, kTiff, "Artist", true);
+        ASSERT_NE(artist, kInvalidEntryId);
+        EXPECT_TRUE(any(output.entry(artist).flags, EntryFlags::Deleted));
+        size_t aliases_after_first = 0U;
+        for (EntryId id = 0U; id < output.entries().size(); ++id) {
+            const Entry& entry = output.entry(id);
+            if (entry.key.kind == MetaKeyKind::XmpProperty
+                && entry_schema(output, entry) == kTiff
+                && entry_path(output, entry) == "Artist")
+                ++aliases_after_first;
+        }
+        EXPECT_EQ(aliases_after_first, 1U);
+        const size_t entries_after_first = output.entries().size();
+        const MetadataReconcileResult repeated
+            = reconcile_descriptive_metadata(output, options, &output);
+        ASSERT_EQ(repeated.status, MetadataReconcileStatus::Ok);
+        EXPECT_EQ(repeated.entries_added + repeated.entries_updated
+                      + repeated.entries_removed,
+                  0U);
+        EXPECT_EQ(output.entries().size(), entries_after_first);
+        size_t aliases_after_repeat = 0U;
+        for (EntryId id = 0U; id < output.entries().size(); ++id) {
+            const Entry& entry = output.entry(id);
+            if (entry.key.kind == MetaKeyKind::XmpProperty
+                && entry_schema(output, entry) == kTiff
+                && entry_path(output, entry) == "Artist")
+                ++aliases_after_repeat;
+        }
+        EXPECT_EQ(aliases_after_repeat, aliases_after_first);
+
+        MetaStore ambiguous;
+        const BlockId ambiguous_block = ambiguous.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&ambiguous, ambiguous_block, kDc, "creator[1]",
+                               "Alice", EntryFlags::Dirty, 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&ambiguous, ambiguous_block, kDc, "creator[1]",
+                               "Bob", EntryFlags::Dirty, 1U),
+                  kInvalidEntryId);
+        ambiguous.finalize();
+        options.enable_exif_bridge = false;
+        EXPECT_EQ(
+            reconcile_descriptive_metadata(ambiguous, options, &output).status,
+            MetadataReconcileStatus::AmbiguousSource);
+    }
+
     TEST(MetadataReconcile, IgnoreDeletionKeepsActiveIptcAndExifValues)
     {
         static constexpr std::string_view kDc

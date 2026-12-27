@@ -674,13 +674,15 @@ The default-language and indexed paths must match exactly. Creator and keyword
 items retain numeric XMP index order. For existing repeated IPTC destinations,
 translation sorts the entries by block ID, position within the block and
 entry ID before matching them to source items. Updates retain each native
-entry's position. Duplicate singleton properties or duplicate active indexes
-are ambiguous and fail.
+entry's position. New items follow the last native item in its block. If
+the group is new, all its items use the first source item's block. Duplicate
+singleton properties or duplicate active indexes are ambiguous and fail.
 IPTC-IIM limits are byte limits; text is never truncated.
 
 Non-ASCII values remain UTF-8. Translation emits IPTC `CodedCharacterSet`
 (1:90) with `ESC % G` when the marker is absent and every existing active IPTC
-value is ASCII or will be replaced by the same transaction. An incompatible
+value is ASCII or will be replaced by the same transaction. A new marker
+uses the block of the first destination needing UTF-8. An incompatible
 charset marker or unrelated legacy high-bit data returns
 `NativeEncodingConflict` without modifying the output.
 

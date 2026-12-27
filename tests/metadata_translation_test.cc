@@ -4378,6 +4378,59 @@ namespace {
         }
     }
 
+    TEST(MetadataTranslation, RepeatedIptcAppendsKeepTextAndCharsetTogether)
+    {
+        const std::vector<std::string_view> values
+            = { "First", "\xe4\xba\xac\xe9\x83\xbd", "Last" };
+        for (const bool native : { false, true }) {
+            SCOPED_TRACE(native);
+            MetaStore source;
+            const BlockId first  = source.add_block(BlockInfo {});
+            const BlockId second = source.add_block(BlockInfo {});
+            ASSERT_NE(add_xmp_text(&source, first, kXmpNsDc, "subject[1]",
+                                   values[0], EntryFlags::Dirty, 4U),
+                      kInvalidEntryId);
+            ASSERT_NE(add_xmp_text(&source, second, kXmpNsDc, "subject[2]",
+                                   values[1], EntryFlags::Dirty, 1U),
+                      kInvalidEntryId);
+            ASSERT_NE(add_xmp_text(&source, first, kXmpNsDc, "subject[3]",
+                                   values[2], EntryFlags::Dirty, 5U),
+                      kInvalidEntryId);
+            if (native) {
+                ASSERT_NE(add_iptc_bytes(&source, second, 25U, "Old", 23U),
+                          kInvalidEntryId);
+            }
+            source.finalize();
+
+            MetadataDescriptiveTranslationOptions options;
+            options.conflict_policy
+                = MetadataDescriptiveTranslationConflictPolicy::ReplaceExisting;
+            MetaStore output;
+            const auto result
+                = translate_xmp_descriptive_metadata(source, options, &output);
+            ASSERT_EQ(result.status, MetadataDescriptiveTranslationStatus::Ok);
+            ASSERT_TRUE(result.utf8_charset_added);
+            EXPECT_EQ(active_iptc_values(output, 25U), values);
+            for (const Entry& entry : output.entries()) {
+                if (entry.key.kind == MetaKeyKind::IptcDataset
+                    && !any(entry.flags, EntryFlags::Deleted)) {
+                    EXPECT_EQ(entry.origin.block, native ? second : first);
+                    if (entry.key.data.iptc_dataset.record == 2U)
+                        EXPECT_EQ(entry.origin.order_in_block,
+                                  native ? 23U : 0U);
+                }
+            }
+            const auto repeated
+                = translate_xmp_descriptive_metadata(output, options, &output);
+            ASSERT_EQ(repeated.status,
+                      MetadataDescriptiveTranslationStatus::Ok);
+            EXPECT_EQ(repeated.entries_added + repeated.entries_updated
+                          + repeated.entries_removed,
+                      0U);
+            EXPECT_EQ(active_iptc_values(output, 25U), values);
+        }
+    }
+
     TEST(MetadataTranslation,
          IptcWorkflowRejectsDuplicateSourcesAndMalformedText)
     {

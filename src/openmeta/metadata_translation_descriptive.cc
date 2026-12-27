@@ -437,13 +437,27 @@ namespace {
         return false;
     }
 
+    static BlockId iptc_destination_block(const MetaStore& source,
+                                          const PlannedMapping& plan,
+                                          size_t index) noexcept
+    {
+        // An appended item follows the last native value, even when its XMP
+        // source was decoded earlier. Keep new groups together as well.
+        if (!plan.native_entries.empty()) {
+            const size_t native = std::min(index,
+                                           plan.native_entries.size() - 1U);
+            return source.entry(plan.native_entries[native]).origin.block;
+        }
+        return source.entry(plan.values.front().entry_id).origin.block;
+    }
+
     static MetadataDescriptiveTranslationStatus
     plan_utf8_charset(const MetaStore& source,
                       std::span<const PlannedMapping> plans,
                       uint64_t max_inspected_bytes, bool* out_add,
-                      EntryId* out_source) noexcept
+                      EntryId* out_source, BlockId* out_block) noexcept
     {
-        if (!out_add || !out_source) {
+        if (!out_add || !out_source || !out_block) {
             return MetadataDescriptiveTranslationStatus::InternalError;
         }
         *out_add    = false;
@@ -454,14 +468,16 @@ namespace {
             if (!plan.eligible || plan.preserved) {
                 continue;
             }
-            for (const SourceText& value : plan.values) {
-                if (contains_non_ascii(value.text)) {
+            for (size_t i = 0U; i < plan.values.size(); ++i) {
+                if (contains_non_ascii(plan.values[i].text)) {
                     needed = true;
-                    if (*out_source == kInvalidEntryId) {
-                        *out_source = value.entry_id;
-                    }
+                    *out_source = plan.values[i].entry_id;
+                    *out_block  = iptc_destination_block(source, plan, i);
+                    break;
                 }
             }
+            if (needed)
+                break;
         }
         if (!needed) {
             return MetadataDescriptiveTranslationStatus::Ok;
@@ -531,7 +547,8 @@ namespace {
     static bool append_iptc_entry(MetaEdit* edit, const MetaStore& source,
                                   const MappingDescriptor& descriptor,
                                   const SourceText& value,
-                                  uint32_t repeated_order) noexcept
+                                  uint32_t repeated_order,
+                                  BlockId repeated_block) noexcept
     {
         if (!edit || value.entry_id >= source.entries().size()) {
             return false;
@@ -542,6 +559,7 @@ namespace {
         entry.origin = source.entry(value.entry_id).origin;
         if (descriptor.repeated) {
             // Equal ranks retain append order, even after a UINT32_MAX rank.
+            entry.origin.block          = repeated_block;
             entry.origin.order_in_block = repeated_order;
         }
         if (entry.origin.wire_type_name.size > 0U) {
@@ -558,7 +576,8 @@ namespace {
 
     static bool append_utf8_charset_entry(MetaEdit* edit,
                                           const MetaStore& source,
-                                          EntryId source_entry) noexcept
+                                          EntryId source_entry,
+                                          BlockId target_block) noexcept
     {
         if (!edit || source_entry >= source.entries().size()) {
             return false;
@@ -569,6 +588,7 @@ namespace {
         entry.key                   = make_iptc_dataset_key(1U, 90U);
         entry.value                 = make_bytes(edit->arena(), kUtf8Escape);
         entry.origin                = source.entry(source_entry).origin;
+        entry.origin.block          = target_block;
         entry.origin.order_in_block = 0U;
         if (entry.origin.wire_type_name.size > 0U) {
             entry.origin.wire_type_name = edit->arena().append(
@@ -783,11 +803,12 @@ translate_iptc_text_mappings(
     }
 
     bool add_utf8_charset = false;
+    BlockId charset_block = kInvalidBlockId;
     EntryId utf8_source   = kInvalidEntryId;
     const MetadataDescriptiveTranslationStatus charset_status
         = plan_utf8_charset(source, plans,
                             options.max_total_text_bytes - total_text_bytes,
-                            &add_utf8_charset, &utf8_source);
+                            &add_utf8_charset, &utf8_source, &charset_block);
     if (charset_status != MetadataDescriptiveTranslationStatus::Ok) {
         result.status              = charset_status;
         result.failed_source_entry = utf8_source;
@@ -857,15 +878,19 @@ translate_iptc_text_mappings(
                             : source.entry(plan.native_entries[overlap - 1U])
                                   .origin.order_in_block;
         for (size_t i = overlap; i < plan.values.size(); ++i) {
+            const BlockId repeated_block = iptc_destination_block(source, plan,
+                                                                  i);
             if (append_iptc_entry(&edit, source, *plan.descriptor,
-                                  plan.values[i], repeated_order)) {
+                                  plan.values[i], repeated_order,
+                                  repeated_block)) {
                 ++result.entries_added;
             }
         }
         ++result.groups_translated;
     }
     if (add_utf8_charset
-        && append_utf8_charset_entry(&edit, source, utf8_source)) {
+        && append_utf8_charset_entry(&edit, source, utf8_source,
+                                     charset_block)) {
         ++result.entries_added;
         result.utf8_charset_added = true;
     }
@@ -1171,10 +1196,12 @@ translate_xmp_structured_location_metadata(
     }
 
     bool add_charset       = false;
+    BlockId charset_block  = kInvalidBlockId;
     EntryId charset_source = kInvalidEntryId;
     result.status          = plan_utf8_charset(source, plans,
                                                options.max_total_text_bytes - text_bytes,
-                                               &add_charset, &charset_source);
+                                               &add_charset, &charset_source,
+                                               &charset_block);
     if (result.status != Status::Ok) {
         return result;
     }
@@ -1244,8 +1271,11 @@ translate_xmp_structured_location_metadata(
                     = flat ? append_flat_location_entry(&edit, source,
                                                         *plan.descriptor,
                                                         plan.values[0U])
-                           : append_iptc_entry(&edit, source, *plan.descriptor,
-                                               plan.values[0U], 0U);
+                           : append_iptc_entry(
+                                 &edit, source, *plan.descriptor,
+                                 plan.values[0U], 0U,
+                                 source.entry(plan.values[0U].entry_id)
+                                     .origin.block);
                 if (appended) {
                     ++result.entries_added;
                 }
@@ -1254,7 +1284,8 @@ translate_xmp_structured_location_metadata(
         ++result.groups_translated;
     }
     if (add_charset
-        && append_utf8_charset_entry(&edit, source, charset_source)) {
+        && append_utf8_charset_entry(&edit, source, charset_source,
+                                     charset_block)) {
         ++result.entries_added;
         result.utf8_charset_added = true;
     }

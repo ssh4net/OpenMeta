@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Retain IPTC keyword and creator order across repeated XMP translations.
+  Keep the UTF-8 marker with the text and treat repeated XMP deletions as
+  one request during descriptive reconciliation.
+
 - Pack sparse TIFF pages and SubIFDs in numeric order and discard source
   directory pointers that cannot be regenerated. Count written dates once
   and exclude deleted Panasonic RAW fields from transfer counts. Honor

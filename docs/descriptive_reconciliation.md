@@ -104,7 +104,9 @@ even when their text matches.
 
 Absence does not request deletion. The default `Ignore` policy ignores
 tombstones. `PropagateDirty` accepts dirty deletion intent only when the group
-has no active replacement. Active items supersede item tombstones. Clean
+has no active replacement. Multiple dirty deletions of the same XMP array
+item or TIFF-XMP alias represent one request. Repeating reconciliation
+does not add another deletion. Active items supersede item tombstones. Clean
 tombstones are ignored before their stale payload is inspected. Non-default
 language siblings and unrelated/custom XMP remain in the store.
 

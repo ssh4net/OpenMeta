@@ -67,11 +67,6 @@ namespace {
         uint32_t value_bytes = 0U;
     };
 
-    struct DeleteRef final {
-        EntryId entry  = kInvalidEntryId;
-        uint32_t index = 0U;
-    };
-
     struct ValueRef final {
         EntryId entry  = kInvalidEntryId;
         uint32_t index = 0U;
@@ -83,10 +78,10 @@ namespace {
     struct FamilyState final {
         ValueState state = ValueState::Absent;
         std::vector<PendingValue> pending;
-        std::vector<DeleteRef> deletions;
         std::vector<ValueRef> values;
         EntryId first_entry             = kInvalidEntryId;
         EntryId dirty_delete            = kInvalidEntryId;
+        EntryId second_native_delete    = kInvalidEntryId;
         EntryId clean_delete            = kInvalidEntryId;
         EntryId projection_dirty_delete = kInvalidEntryId;
         uint32_t inspected_properties   = 0U;
@@ -649,9 +644,9 @@ namespace {
                 state.max_index    = std::max(state.max_index, index);
                 ++state.inspected_properties;
                 if (deleted) {
-                    state.deletions.push_back(DeleteRef { id, index });
-                    if (state.dirty_delete == kInvalidEntryId)
-                        state.dirty_delete = id;
+                    // Edit history can contain the same deleted path more
+                    // than once. Only live values compete for an index.
+                    state.dirty_delete = id;
                 } else {
                     state.pending.push_back(PendingValue {
                         id, index, entry.origin.block,
@@ -723,9 +718,10 @@ namespace {
                 FamilyState& state = plan.iptc;
                 ++state.inspected_properties;
                 if (deleted) {
-                    state.deletions.push_back(DeleteRef { id, 0U });
                     if (state.dirty_delete == kInvalidEntryId)
                         state.dirty_delete = id;
+                    else if (state.second_native_delete == kInvalidEntryId)
+                        state.second_native_delete = id;
                 } else {
                     state.pending.push_back(PendingValue {
                         id, 0U, entry.origin.block, entry.origin.order_in_block,
@@ -800,9 +796,7 @@ namespace {
                     return error->status;
                 FamilyState& state = plan.alias;
                 if (deleted) {
-                    state.deletions.push_back(DeleteRef { id, 0U });
-                    if (state.dirty_delete == kInvalidEntryId)
-                        state.dirty_delete = id;
+                    state.dirty_delete = id;
                 } else {
                     if (state.first_entry == kInvalidEntryId)
                         state.first_entry = id;
@@ -929,9 +923,10 @@ namespace {
                                      id, error))
                     return error->status;
                 if (deleted) {
-                    state.deletions.push_back(DeleteRef { id, 0U });
                     if (state.dirty_delete == kInvalidEntryId)
                         state.dirty_delete = id;
+                    else if (state.second_native_delete == kInvalidEntryId)
+                        state.second_native_delete = id;
                 } else {
                     if (state.first_entry == kInvalidEntryId)
                         state.first_entry = id;
@@ -1243,40 +1238,21 @@ namespace {
                                      : plan.iptc.values[1U].entry);
                 return error->status;
             }
-            if (plan.xmp.values.empty()
-                && options.deletion_policy
-                       == MetadataReconcileDeletionPolicy::PropagateDirty) {
-                for (size_t i = 0U; i < plan.xmp.deletions.size(); ++i) {
-                    for (size_t j = i + 1U; j < plan.xmp.deletions.size();
-                         ++j) {
-                        if (!plan.descriptor->repeated
-                            || plan.xmp.deletions[i].index
-                                   == plan.xmp.deletions[j].index) {
-                            *error = failure(
-                                MetadataReconcileStatus::AmbiguousSource,
-                                plan.field, MetadataReconcileFamily::Xmp,
-                                MetadataReconcileStage::Preflight,
-                                plan.xmp.deletions[j].entry);
-                            return error->status;
-                        }
-                    }
-                }
-            }
             if (plan.iptc.values.empty()
                 && options.deletion_policy
                        == MetadataReconcileDeletionPolicy::PropagateDirty
                 && !plan.descriptor->repeated
-                && plan.iptc.deletions.size() > 1U) {
+                && plan.iptc.second_native_delete != kInvalidEntryId) {
                 *error = failure(MetadataReconcileStatus::AmbiguousSource,
                                  plan.field, MetadataReconcileFamily::Iptc,
                                  MetadataReconcileStage::Preflight,
-                                 plan.iptc.deletions[1U].entry);
+                                 plan.iptc.second_native_delete);
                 return error->status;
             }
             plan.xmp.state
                 = !plan.xmp.values.empty()
                       ? ValueState::Active
-                      : (!plan.xmp.deletions.empty()
+                      : (plan.xmp.dirty_delete != kInvalidEntryId
                                  && options.deletion_policy
                                         == MetadataReconcileDeletionPolicy::
                                             PropagateDirty
@@ -1285,7 +1261,7 @@ namespace {
             plan.iptc.state
                 = !plan.iptc.values.empty()
                       ? ValueState::Active
-                      : (!plan.iptc.deletions.empty()
+                      : (plan.iptc.dirty_delete != kInvalidEntryId
                                  && options.deletion_policy
                                         == MetadataReconcileDeletionPolicy::
                                             PropagateDirty
@@ -1336,30 +1312,20 @@ namespace {
                                  plan.exif.values[1U].entry);
                 return error->status;
             }
-            if (plan.alias.values.empty()
-                && options.deletion_policy
-                       == MetadataReconcileDeletionPolicy::PropagateDirty
-                && plan.alias.deletions.size() > 1U) {
-                *error = failure(MetadataReconcileStatus::AmbiguousSource,
-                                 plan.field, MetadataReconcileFamily::Xmp,
-                                 MetadataReconcileStage::Preflight,
-                                 plan.alias.deletions[1U].entry);
-                return error->status;
-            }
             if (plan.exif.values.empty()
                 && options.deletion_policy
                        == MetadataReconcileDeletionPolicy::PropagateDirty
-                && plan.exif.deletions.size() > 1U) {
+                && plan.exif.second_native_delete != kInvalidEntryId) {
                 *error = failure(MetadataReconcileStatus::AmbiguousSource,
                                  plan.field, MetadataReconcileFamily::Exif,
                                  MetadataReconcileStage::Preflight,
-                                 plan.exif.deletions[1U].entry);
+                                 plan.exif.second_native_delete);
                 return error->status;
             }
             plan.alias.state
                 = !plan.alias.values.empty()
                       ? ValueState::Active
-                      : (!plan.alias.deletions.empty()
+                      : (plan.alias.dirty_delete != kInvalidEntryId
                                  && options.deletion_policy
                                         == MetadataReconcileDeletionPolicy::
                                             PropagateDirty
@@ -1368,7 +1334,7 @@ namespace {
             plan.exif.state
                 = !plan.exif.values.empty()
                       ? ValueState::Active
-                      : (!plan.exif.deletions.empty()
+                      : (plan.exif.dirty_delete != kInvalidEntryId
                                  && options.deletion_policy
                                         == MetadataReconcileDeletionPolicy::
                                             PropagateDirty
@@ -2247,7 +2213,7 @@ namespace {
                             if (!add_u64(&budget->operations, 1U))
                                 return false;
                         }
-                    } else if (plan.xmp.deletions.empty()) {
+                    } else if (plan.xmp.dirty_delete == kInvalidEntryId) {
                         if (!account_projected_operation(budget,
                                                          canonical_key_bytes,
                                                          0U, true))
@@ -2273,7 +2239,7 @@ namespace {
                 if (!plan.alias.values.empty()) {
                     if (!add_u64(&budget->operations, 1U))
                         return false;
-                } else if (plan.alias.deletions.empty()) {
+                } else if (plan.alias.dirty_delete == kInvalidEntryId) {
                     if (!account_projected_operation(budget, alias_key_bytes,
                                                      0U, true))
                         return false;
@@ -3235,7 +3201,7 @@ namespace {
                         edit.tombstone(value.entry);
                         ++result.entries_removed;
                     }
-                } else if (plan.xmp.deletions.empty()) {
+                } else if (plan.xmp.dirty_delete == kInvalidEntryId) {
                     EntryId origin_entry = desired.dirty_delete;
                     if (origin_entry == kInvalidEntryId
                         && !desired.values.empty())
@@ -3322,7 +3288,7 @@ namespace {
                 if (!plan.alias.values.empty()) {
                     edit.tombstone(plan.alias.values[0U].entry);
                     ++result.entries_removed;
-                } else if (plan.alias.deletions.empty()) {
+                } else if (plan.alias.dirty_delete == kInvalidEntryId) {
                     EntryId origin_entry = desired.dirty_delete;
                     if (origin_entry == kInvalidEntryId)
                         origin_entry = plan.xmp.dirty_delete;
