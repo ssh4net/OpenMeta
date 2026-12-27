@@ -142,8 +142,8 @@ Portable XMP
 
 Select ``XmpPortableProfile::Standard`` in ``XmpPortableOptions::profile``,
 ``XmpSidecarRequest::portable_profile`` or
-``PrepareTransferRequest::xmp_portable_profile``. The C++ CLI flag is
-``--xmp-profile standard``. The profile applies to portable output.
+``PrepareTransferRequest::xmp_portable_profile``. Both transfer CLIs
+accept ``--xmp-profile standard``. The profile applies to portable output.
 Alias reads and the compatibility option remain available.
 
 .. code-block:: python
@@ -300,6 +300,9 @@ means the selected output lacks the supplied field. ``target_override``
 means the encoder supplied a different value. A matching generated field
 on that route counts as represented. Set ``target_image_spec`` from the
 output encoder and check it against the actual target.
+The native CLI reads JPEG dimensions from the target frame. Supply
+``--target-width`` and ``--target-height`` explicitly to compare it with
+``python -m openmeta.python.metatransfer`` on the same output facts.
 
 ``reindexed`` counts explicit flat XMP array items whose positions changed.
 They count toward ``affected_entries`` and stay out of ``omitted``.

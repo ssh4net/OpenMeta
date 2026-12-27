@@ -487,6 +487,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--format", choices=["portable", "lossless"], default="portable", help="XMP mode for transfer-prepared APP1 XMP")
     ap.add_argument("--portable", action="store_true", help="alias for --format portable")
     ap.add_argument("--lossless", action="store_true", help="alias for --format lossless")
+    ap.add_argument("--xmp-profile", choices=("compatibility", "standard"),
+                    help="select portable XMP property names and date handling")
+    ap.add_argument("--emit-empty-xmp", action="store_true",
+                    help="generate a packet even with no source fields")
     ap.add_argument("--xmp-include-existing", action="store_true", help="include existing decoded XMP in generated transfer XMP")
     ap.add_argument("--xmp-existing-namespace-policy", choices=["known_portable_only", "preserve_custom"], default="known_portable_only", help="existing XMP namespace writeback policy for generated portable XMP")
     ap.add_argument("--xmp-existing-standard-namespace-policy", choices=["preserve_all", "canonicalize_managed"], default="preserve_all", help="reconcile existing managed standard portable XMP properties against canonical EXIF/IPTC mappings")
@@ -737,8 +741,9 @@ def main(argv: list[str]) -> int:
     if args.max_omission_details is not None and not 0 <= args.max_omission_details <= 4096:
         ap.error("--max-omission-details must be between 0 and 4096")
     reporting = args.loss_policy is not None or args.max_omission_details is not None
-    if inspect_mode_count > 0 and reporting:
-        ap.error("loss reporting options require a transfer or edit")
+    customize_projection = reporting or args.xmp_profile is not None or args.emit_empty_xmp
+    if inspect_mode_count > 0 and customize_projection:
+        ap.error("projection options require a transfer or edit")
     if inspect_mode_count > 0 and target_image_spec is not None:
         ap.error("target image spec options are transfer/edit options")
     if (
@@ -1189,8 +1194,11 @@ def main(argv: list[str]) -> int:
         dng_target_mode = openmeta.DngTargetMode.TemplateTarget
 
     projection = None
-    if reporting or args.omit_gps or args.omit_personal or args.jpeg_remove_missing:
+    if customize_projection or args.omit_gps or args.omit_personal or args.jpeg_remove_missing:
         projection = openmeta.TransferProjectionOptions()
+        if args.xmp_profile:
+            projection.xmp_portable_profile = getattr(openmeta.XmpPortableProfile, args.xmp_profile.capitalize())
+        projection.emit_empty_xmp = args.emit_empty_xmp
         if args.loss_policy:
             projection.loss_policy = getattr(openmeta.TransferLossPolicy, args.loss_policy.capitalize())
         if args.max_omission_details is not None:

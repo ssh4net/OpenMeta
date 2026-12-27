@@ -1,13 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise projection options on a detached document, snapshot and file."""
 
+import contextlib
+import io
 import math
 import struct
+import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from openmeta.python import get_exr_attribute_batch, probe_exr_attribute_batch
+from openmeta.python.metatransfer import main as transfer_cli
 
 import openmeta as om
 
@@ -269,6 +274,44 @@ def test_profile_and_files(directory):
     assert any(a["part_index"] == 4 for a in result["exr_attribute_summary"])
 
 
+def test_projection_cli(directory):
+    help_text = subprocess.check_output(
+        [sys.executable, "-Werror", "-m", "openmeta.python.metatransfer", "--help"],
+        text=True,
+    )
+    assert "--xmp-profile" in help_text and "--loss-policy" in help_text
+    frame = directory / "blank.jpg"
+    source = directory / "source.jpg"
+    output = directory / "cli.jpg"
+    frame.write_bytes(jpeg_header())
+    # A 16-bit source claim must not enter the 8-bit destination.
+    payload = (
+        b"Exif\0\0II*\0\x08\0\0\0\x02\0"
+        + struct.pack("<HHII", 0x0102, 3, 1, 16)
+        + struct.pack("<HHI4s", 0x0131, 2, 4, b"App\0")
+        + bytes(4)
+    )
+    source.write_bytes(
+        b"\xff\xd8\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload + jpeg_header()[2:]
+    )
+    common = ["--no-build-info", "--force", "--target-jpeg", str(frame), "-o", str(output)]
+    with contextlib.redirect_stdout(io.StringIO()):
+        for profile, spelling in (("standard", b"xmp:CreatorTool"), ("compatibility", b"tiff:Software")):
+            assert transfer_cli([*common, "--xmp-profile", profile, str(source)]) == 0
+            assert b"<" + spelling + b">App<" in output.read_bytes()
+        assert transfer_cli([*common, "--emit-empty-xmp", str(frame)]) == 0
+        assert b"http://ns.adobe.com/xap/1.0/" in output.read_bytes()
+    previous = output.read_bytes()
+    log = io.StringIO()
+    with contextlib.redirect_stdout(log):
+        status = transfer_cli([
+            *common, "--loss-policy", "exact", "--max-omission-details", "0", str(source)
+        ])
+    assert status == 1 and "code=property_loss" in log.getvalue(), log.getvalue()
+    assert "truncated=yes target_image=2" in log.getvalue() and "  omission:" not in log.getvalue()
+    assert output.read_bytes() == previous
+
+
 def test_exact_projection(directory):
     options = om.TransferProjectionOptions()
     options.xmp_portable_profile = standard
@@ -380,3 +423,4 @@ if __name__ == "__main__":
         test_profile_and_files(Path(temp))
         test_loss(Path(temp))
         test_exact_projection(Path(temp))
+        test_projection_cli(Path(temp))
