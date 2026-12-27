@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Decode each TIFF IPTC carrier once even when the caller requests no
+  directory references. Preserve repeated datasets, their source order
+  and the raw TIFF tag.
+
 - Apply GPS and personal field filters to enabled TIFF and DNG destination
   EXIF records. Retire stale camera directories on TIFF capture replacement,
   remove empty EXIF pointers and clear superseded Photoshop IPTC copies.

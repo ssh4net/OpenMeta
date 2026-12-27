@@ -20,6 +20,7 @@
 #include "openmeta/photoshop_irb_decode.h"
 #include "openmeta/xmp_decode.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstring>
@@ -1239,9 +1240,71 @@ namespace {
     }
 
 
+    // A standalone TIFF exposes tag 33723 both in its EXIF directory and
+    // as an IPTC block. Use the scanner's IFD offsets to identify these
+    // blocks. Equal datasets in distinct records are legitimate repeats.
+    struct ScannedTiffIptc final {
+        static constexpr size_t kMaxIfds = 256U;  // TIFF scan traversal bound
+        std::array<BlockId, kMaxIfds> ids;
+        size_t count = 0U;
+
+        bool contains(BlockId id) const noexcept
+        {
+            return std::binary_search(ids.data(), ids.data() + count, id);
+        }
+    };
+
+    static ExifDecodeResult
+    decode_tiff_with_iptc(std::span<const std::byte> tiff, MetaStore& store,
+                          std::span<ExifIfdRef> output,
+                          const ExifDecodeOptions& options,
+                          std::span<const ContainerBlockRef> blocks,
+                          ScannedTiffIptc& direct) noexcept
+    {
+        std::array<uint64_t, ScannedTiffIptc::kMaxIfds> offsets;
+        size_t count = 0U;
+        // A scan visits each IFD once, emitting its fields consecutively.
+        for (const auto& b : blocks) {
+            if (b.format == ContainerFormat::Tiff
+                && b.kind == ContainerBlockKind::IptcIim && b.id == 0x83BBU
+                && b.group != 0U && count < offsets.size()
+                && (!count || offsets[count - 1U] != b.group))
+                offsets[count++] = b.group;
+        }
+        if (!count)
+            return decode_exif_tiff(tiff, store, output, options);
+        std::sort(offsets.data(), offsets.data() + count);
+
+        // Callers may omit the public directory list or supply a short
+        // span. Retain a bounded private list for the association only.
+        std::array<ExifIfdRef, ScannedTiffIptc::kMaxIfds> scratch;
+        auto refs   = output.size() >= scratch.size()
+                          ? output
+                          : std::span<ExifIfdRef>(scratch);
+        auto result = decode_exif_tiff(tiff, store, refs, options);
+        for (const auto& ref : refs.first(result.ifds_written)) {
+            if (direct.count < direct.ids.size()
+                && std::binary_search(offsets.data(), offsets.data() + count,
+                                      ref.offset))
+                direct.ids[direct.count++] = ref.block;
+        }
+        std::sort(direct.ids.data(), direct.ids.data() + direct.count);
+        if (refs.data() != output.data()) {
+            const auto n = std::min<size_t>(output.size(), result.ifds_written);
+            if (n)
+                std::copy_n(refs.begin(), n, output.begin());
+            if (!output.empty() && n < result.ifds_written
+                && result.status == ExifDecodeStatus::Ok)
+                result.status = ExifDecodeStatus::OutputTruncated;
+            result.ifds_written = static_cast<uint32_t>(n);
+        }
+        return result;
+    }
+
     static void
     decode_exif_carried_metadata(MetaStore& store, size_t entry_start,
                                  size_t entry_end, std::span<std::byte> payload,
+                                 const ScannedTiffIptc& direct,
                                  const SimpleMetaDecodeOptions& options,
                                  detail::DecodeBudget& budget) noexcept
     {
@@ -1265,7 +1328,8 @@ namespace {
                 && icc_count < icc_payloads.size()) {
                 icc_payloads[icc_count++] = e.value.data.span;
             } else if (e.key.data.exif_tag.tag == 0x83BBU
-                       && iptc_count < iptc_payloads.size()) {
+                       && iptc_count < iptc_payloads.size()
+                       && !direct.contains(e.origin.block)) {
                 iptc_payloads[iptc_count++] = e.value.data.span;
             }
         }
@@ -1675,8 +1739,19 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
             }
 
             const size_t entry_start = store.entries().size();
+            ScannedTiffIptc direct;
+            const bool standalone_tiff
+                = result.scan.status == ScanStatus::Ok
+                  && block.format == ContainerFormat::Tiff && block.id == 0U
+                  && block.data_offset == 0U && block.outer_offset == 0U
+                  && block.data_size == block_bytes.size()
+                  && block.outer_size == block.data_size;
             const ExifDecodeResult one
-                = decode_exif_tiff(block_bytes, store, ifd_slice, options.exif);
+                = standalone_tiff
+                      ? decode_tiff_with_iptc(block_bytes, store, ifd_slice,
+                                              options.exif, blocks_view, direct)
+                      : decode_exif_tiff(block_bytes, store, ifd_slice,
+                                         options.exif);
             const size_t entry_end = store.entries().size();
             if (block.format == ContainerFormat::Cr3
                 && block.id == fourcc('C', 'M', 'T', '1')) {
@@ -1706,7 +1781,7 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
             if (read_stopped(budget, store, exif, xmp, jumbf))
                 break;
             decode_exif_carried_metadata(store, entry_start, entry_end, payload,
-                                         options, budget);
+                                         direct, options, budget);
             if (read_stopped(budget, store, exif, xmp, jumbf))
                 break;
 

@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -113,6 +114,27 @@ namespace {
         PayloadOptions payload_options;
         return simple_meta_read(bytes, *store, blocks, ifds, payload,
                                 payload_parts, exif_options, payload_options);
+    }
+
+    static std::vector<std::byte>
+    make_tiff_with_iptc(std::span<const std::byte> iptc, uint16_t type,
+                        uint32_t carrier_count)
+    {
+        const size_t table_end = 8U + 2U + carrier_count * 12U + 4U;
+        std::vector<std::byte> tiff(table_end);
+        tiff[0U] = std::byte { 'I' };
+        tiff[1U] = std::byte { 'I' };
+        put_u16le(42U, 2U, &tiff);
+        put_u32le(8U, 4U, &tiff);
+        put_u16le(static_cast<uint16_t>(carrier_count), 8U, &tiff);
+        for (uint32_t i = 0U; i < carrier_count; ++i) {
+            const uint32_t offset = static_cast<uint32_t>(table_end
+                                                          + i * iptc.size());
+            put_tiff_entry(0x83BBU, type, static_cast<uint32_t>(iptc.size()),
+                           offset, 10U + i * 12U, &tiff);
+            tiff.insert(tiff.end(), iptc.begin(), iptc.end());
+        }
+        return tiff;
     }
 
 }  // namespace
@@ -397,6 +419,88 @@ TEST(SimpleMetaRead, DecodesIccAndIptcStoredInExifTags)
     }
     EXPECT_GT(icc_entries, 0U);
     EXPECT_GT(iptc_entries, 0U);
+}
+
+TEST(SimpleMetaRead, TiffIptcTagIsDecodedOncePerPhysicalCarrier)
+{
+    const std::array<std::byte, 12U> iptc {
+        std::byte { 0x1CU }, std::byte { 0x02U }, std::byte { 0x19U },
+        std::byte { 0U },    std::byte { 1U },    std::byte { 'a' },
+        std::byte { 0x1CU }, std::byte { 0x02U }, std::byte { 0x19U },
+        std::byte { 0U },    std::byte { 1U },    std::byte { 'a' },
+    };
+    const std::array<uint16_t, 2U> types { 1U, 7U };
+    for (const uint16_t type : types) {
+        for (const uint32_t carriers : { 1U, 2U }) {
+            const auto tiff = make_tiff_with_iptc(iptc, type, carriers);
+            MetaStore store;
+            const SimpleMetaResult read = run_simple_meta(tiff, &store);
+            ASSERT_EQ(read.exif.status, ExifDecodeStatus::Ok);
+            uint32_t datasets   = 0U;
+            uint32_t raw_fields = 0U;
+            for (const Entry& entry : store.entries()) {
+                if (entry.key.kind == MetaKeyKind::IptcDataset) {
+                    ++datasets;
+                } else if (entry.key.kind == MetaKeyKind::ExifTag
+                           && entry.key.data.exif_tag.tag == 0x83BBU) {
+                    ++raw_fields;
+                    EXPECT_EQ(entry.origin.wire_type.code, type);
+                    EXPECT_EQ(entry.origin.wire_count, iptc.size());
+                    const auto raw = store.arena().span(entry.value.data.span);
+                    EXPECT_TRUE(std::equal(raw.begin(), raw.end(), iptc.begin(),
+                                           iptc.end()));
+                }
+            }
+            EXPECT_EQ(raw_fields, carriers);
+            EXPECT_EQ(datasets, 2U * carriers)
+                << "type " << type << " carrier count " << carriers;
+        }
+    }
+}
+
+TEST(SimpleMetaRead, TiffIptcSelectionDoesNotDependOnPublicIfdCapacity)
+{
+    const std::array<std::byte, 6U> iptc {
+        std::byte { 0x1CU }, std::byte { 0x02U }, std::byte { 0x19U },
+        std::byte { 0U },    std::byte { 1U },    std::byte { 'a' },
+    };
+    auto tiff       = make_tiff_with_iptc(iptc, 7U, 1U);
+    const auto next = static_cast<uint32_t>(tiff.size());
+    put_u32le(next, 22U, &tiff);
+    tiff.resize(next + 18U);
+    put_u16le(1U, next, &tiff);
+    put_tiff_entry(0x83BBU, 7U, 6U, next + 18U, next + 2U, &tiff);
+    tiff.insert(tiff.end(), iptc.begin(), iptc.end());
+    for (const uint32_t capacity : { 0U, 1U, 2U, 256U }) {
+        SCOPED_TRACE(capacity);
+        MetaStore store;
+        std::array<ContainerBlockRef, 8> blocks {};
+        std::array<ExifIfdRef, 256> ifds {};
+        std::array<std::byte, 512> payload {};
+        std::array<uint32_t, 8> parts {};
+        const auto read = simple_meta_read(tiff, store, blocks,
+                                           std::span(ifds).first(capacity),
+                                           payload, parts, ExifDecodeOptions {},
+                                           PayloadOptions {});
+        ASSERT_EQ(read.scan.status, ScanStatus::Ok);
+        EXPECT_EQ(read.exif.status, capacity == 1U
+                                        ? ExifDecodeStatus::OutputTruncated
+                                        : ExifDecodeStatus::Ok);
+        EXPECT_EQ(read.exif.ifds_needed, 2U);
+        EXPECT_EQ(read.exif.ifds_written, std::min(capacity, 2U));
+        if (capacity) {
+            EXPECT_EQ(ifds[0].offset, 8U);
+        }
+        if (capacity >= 2U) {
+            EXPECT_EQ(ifds[1].offset, next);
+        }
+        EXPECT_EQ(std::count_if(store.entries().begin(), store.entries().end(),
+                                [](const Entry& e) {
+                                    return e.key.kind
+                                           == MetaKeyKind::IptcDataset;
+                                }),
+                  2);
+    }
 }
 
 #else
