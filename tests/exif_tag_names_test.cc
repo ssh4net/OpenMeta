@@ -977,6 +977,33 @@ TEST(ExifTagNames, CanonModelFamiliesDoNotFallBackToMainTableNames)
 }
 
 
+TEST(ExifTagNames, CanonGenericSubtableFamiliesRequireUnambiguousNames)
+{
+    using openmeta::exif_tag_name;
+
+    EXPECT_EQ(exif_tag_name("mk_canon_colordata_0", 0x0000),
+              std::string_view("ColorDataVersion"));
+    EXPECT_TRUE(exif_tag_name("mk_canon_colordata_0", 0x001D).empty());
+    EXPECT_TRUE(exif_tag_name("mk_canon_colordata_0", 0xFFFF).empty());
+
+    // An exact main-table name takes precedence over the family fallback.
+    EXPECT_EQ(exif_tag_name("mk_canon_camerainfo_0", 0x0003),
+              std::string_view("CanonFlashInfo"));
+    EXPECT_EQ(exif_tag_name("mk_canon_camerainfo_0", 0x0005),
+              std::string_view("FNumber"));
+    EXPECT_TRUE(exif_tag_name("mk_canon_camerainfo_0", 0x0000).empty());
+}
+
+
+TEST(ExifTagNames, KodakMainUsesUnambiguousTypeFamilyFallback)
+{
+    using openmeta::exif_tag_name;
+
+    EXPECT_EQ(exif_tag_name("mk_kodak0", 0x0002),
+              std::string_view("PreviewImageSize"));
+}
+
+
 TEST(ExifTagNames, CanonCustomFunctions2UnknownTagsUseStablePlaceholderNames)
 {
     using openmeta::exif_tag_name;

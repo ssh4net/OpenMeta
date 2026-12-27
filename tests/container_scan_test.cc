@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "jumbf_test_fixture.h"
+#include "../src/openmeta/signature_search_internal.h"
 #include "openmeta/container_scan.h"
 #include "openmeta/simple_meta.h"
 
@@ -660,6 +661,10 @@ namespace {
         append_u16le(&raf, 0);  // entry count
         append_u32le(&raf, 0);  // next IFD
 
+        // Skip an unterminated URL and a signature with matching endpoints.
+        append_bytes(&raf, "http://ns.adobe.com/xap/1.0/notes");
+        append_bytes(&raf, "http://ns.adobe.com/xap/1.1/");
+        raf.push_back(std::byte { 0x00 });
         const uint32_t sig_off = 512U;
         while (raf.size() < sig_off) {
             raf.push_back(std::byte { 0x00 });
@@ -679,6 +684,8 @@ namespace {
             "</rdf:RDF>"
             "</x:xmpmeta>");
 
+        const size_t packet_size = raf.size() - data_off;
+        append_bytes(&raf, "after the XMP packet");
         std::array<ContainerBlockRef, 16> blocks {};
         const ScanResult res
             = scan_auto(std::span<const std::byte>(raf.data(), raf.size()),
@@ -698,12 +705,53 @@ namespace {
                 found = true;
                 EXPECT_EQ(b.outer_offset, static_cast<uint64_t>(sig_off));
                 EXPECT_EQ(b.data_offset, static_cast<uint64_t>(data_off));
-                EXPECT_GT(b.data_size, 32U);
+                EXPECT_EQ(b.data_size, packet_size);
                 break;
             }
         }
 
         EXPECT_TRUE(found);
+    }
+
+    TEST(ContainerScan, SignatureSearchPreservesBoundsOrderAndTerminator)
+    {
+        constexpr std::string_view signature("ABC\0", 4U);
+        constexpr size_t absent = std::string_view::npos;
+        std::array<std::byte, 96> bytes {};
+        const std::span<const std::byte> window(bytes);
+        std::memcpy(bytes.data(), "A?C\0", signature.size());
+        std::memcpy(bytes.data() + 16, "ABCx", signature.size());
+        EXPECT_EQ(detail::find_signature(bytes, signature), absent);
+        EXPECT_EQ(detail::find_signature(bytes, {}), absent);
+        EXPECT_EQ(detail::find_signature({}, signature), absent);
+
+        std::memcpy(bytes.data() + 16, signature.data(), signature.size());
+        std::memcpy(bytes.data() + 48, signature.data(), signature.size());
+        EXPECT_EQ(detail::find_signature(bytes, signature), 16U);
+        EXPECT_EQ(detail::find_signature(window.subspan(16), signature), 0U);
+        EXPECT_EQ(detail::find_signature(window.subspan(17), signature), 31U);
+        EXPECT_EQ(detail::find_signature(window.first(19), signature), absent);
+        EXPECT_EQ(detail::find_signature(window.subspan(16, 3), signature),
+                  absent);
+    }
+
+    TEST(ContainerScan, SignatureSearchChecksEveryTailLength)
+    {
+        constexpr std::string_view signature("ABC\0", 4U);
+        std::array<std::byte, 100> bytes {};
+        for (size_t start = 0; start <= 96U; ++start) {
+            bytes.fill(std::byte { '.' });
+            std::memcpy(bytes.data() + start, signature.data(),
+                        signature.size());
+            const auto window = std::span<const std::byte>(bytes).first(
+                start + signature.size());
+            EXPECT_EQ(detail::find_signature(window, signature), start)
+                << "start " << start;
+            EXPECT_EQ(detail::find_signature(window.first(window.size() - 1U),
+                                             signature),
+                      std::string_view::npos)
+                << "start " << start;
+        }
     }
 
     TEST(ContainerScan, RafUsesHeaderDeclaredFujiIfdOffset)

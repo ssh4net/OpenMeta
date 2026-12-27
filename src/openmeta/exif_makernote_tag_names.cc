@@ -20,6 +20,9 @@ namespace {
 
 #include "exif_makernote_tag_names_generated.inc"
 
+    static constexpr uint32_t kMakerNoteTableCount = static_cast<uint32_t>(
+        sizeof(kMakerNoteTables) / sizeof(kMakerNoteTables[0]));
+
     static constexpr MakerNoteTagNameEntry kMakernoteNikoncustomSettingsd4Extra[]
         = {
               { 0x0000u, "CustomSettingsBank" },
@@ -392,13 +395,14 @@ namespace {
     }
 
 
-    static int compare_key_to_cstr(std::string_view a, const char* b) noexcept
+    static constexpr int compare_key_to_cstr(std::string_view a,
+                                             const char* b) noexcept
     {
         // Lexicographic compare of a string_view to a NUL-terminated string.
         // Avoids strlen() on every comparison.
         size_t i = 0;
         for (; i < a.size(); ++i) {
-            const char bc = b ? b[i] : '\0';
+            const char bc = b[i];
             if (bc == '\0') {
                 // b shorter -> a greater.
                 return 1;
@@ -412,37 +416,55 @@ namespace {
             }
         }
         // a exhausted.
-        const char bc = b ? b[i] : '\0';
-        return (bc == '\0') ? 0 : -1;
+        return (b[i] == '\0') ? 0 : -1;
     }
 
 
-    static const MakerNoteTableMap* find_table(std::string_view key) noexcept
+    static constexpr bool maker_note_tables_are_sorted_unique() noexcept
     {
-        const uint32_t count = static_cast<uint32_t>(
-            sizeof(kMakerNoteTables) / sizeof(kMakerNoteTables[0]));
-
-        uint32_t lo = 0;
-        uint32_t hi = count;
-        while (lo < hi) {
-            const uint32_t mid         = lo + (hi - lo) / 2U;
-            const MakerNoteTableMap& t = kMakerNoteTables[mid];
-            if (!t.key) {
-                // Generated tables should never include null keys, but don't
-                // crash if they do.
-                return nullptr;
+        for (uint32_t i = 0; i < kMakerNoteTableCount; ++i) {
+            const char* const key = kMakerNoteTables[i].key;
+            if (!key) {
+                return false;
             }
-            const int cmp = compare_key_to_cstr(key, t.key);
-            if (cmp == 0) {
-                return &t;
-            }
-            if (cmp < 0) {
-                hi = mid;
-            } else {
-                lo = mid + 1U;
+            if (i > 0) {
+                const char* const previous = kMakerNoteTables[i - 1U].key;
+                if (compare_key_to_cstr(std::string_view(previous), key) >= 0) {
+                    return false;
+                }
             }
         }
-        return nullptr;
+        return true;
+    }
+
+    static_assert(maker_note_tables_are_sorted_unique(),
+                  "MakerNote table keys must be non-null and strictly sorted");
+
+
+    struct MakerNoteTableSearchResult final {
+        uint32_t position              = 0;
+        const MakerNoteTableMap* exact = nullptr;
+    };
+
+    static MakerNoteTableSearchResult
+    search_table_key(std::string_view key) noexcept
+    {
+        uint32_t lo = 0;
+        uint32_t hi = kMakerNoteTableCount;
+        while (lo < hi) {
+            const uint32_t mid             = lo + (hi - lo) / 2U;
+            const MakerNoteTableMap& table = kMakerNoteTables[mid];
+            const int cmp = compare_key_to_cstr(key, table.key);
+            if (cmp == 0) {
+                return { mid, &table };
+            }
+            if (cmp > 0) {
+                lo = mid + 1U;
+            } else {
+                hi = mid;
+            }
+        }
+        return { lo, nullptr };
     }
 
 
@@ -584,7 +606,7 @@ namespace {
         for (size_t i = 0; i < table.size(); ++i) {
             buf[n++] = table[i];
         }
-        return find_table(std::string_view(buf, n));
+        return search_table_key(std::string_view(buf, n)).exact;
     }
 
 
@@ -1389,18 +1411,12 @@ namespace {
     find_unique_tag_name_by_key_prefix(std::string_view prefix,
                                        uint16_t tag) noexcept
     {
-        const uint32_t count = static_cast<uint32_t>(
-            sizeof(kMakerNoteTables) / sizeof(kMakerNoteTables[0]));
+        const uint32_t first = search_table_key(prefix).position;
         std::string_view chosen;
-        for (uint32_t i = 0; i < count; ++i) {
+        for (uint32_t i = first; i < kMakerNoteTableCount; ++i) {
             const MakerNoteTableMap& table = kMakerNoteTables[i];
-            if (!table.key) {
-                continue;
-            }
-            const std::string_view key(table.key);
-            if (key.size() < prefix.size()
-                || key.substr(0, prefix.size()) != prefix) {
-                continue;
+            if (!std::string_view(table.key).starts_with(prefix)) {
+                break;
             }
             const std::string_view name = find_tag_name(table.entries,
                                                         table.count, tag);

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Speed up searches for standalone RAF and embedded EXIF XMP packets.
+  Keep the existing scan windows, packet order and decode work limits.
+- Restrict Canon and Kodak MakerNote name lookups to tables with the matching
+  prefix. Keep ambiguous tags unnamed when the matching tables disagree.
 - Bound metadata scan counts, automatic scratch growth, decompression and
   decoder work across each read. Add `simple_meta_read_growing` and expose
   the read counters and limits in Python. Rebuild consumers with matching

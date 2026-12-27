@@ -5,10 +5,12 @@
 #include "image_quick_info_internal.h"
 #include "jp2_metadata_internal.h"
 #include "photoshop_irb_internal.h"
+#include "signature_search_internal.h"
 
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <string_view>
 
 namespace openmeta {
 namespace {
@@ -118,21 +120,23 @@ namespace {
                                uint64_t end, const char* s,
                                uint32_t s_len) noexcept
     {
-        if (!s || s_len == 0U) {
+        if (!s) {
             return UINT64_MAX;
         }
         if (end > bytes.size()) {
             end = bytes.size();
         }
-        if (begin > end || s_len > end - begin) {
+        if (begin > end) {
             return UINT64_MAX;
         }
-        for (uint64_t off = begin; off + s_len <= end; ++off) {
-            if (match(bytes, off, s, s_len)) {
-                return off;
-            }
-        }
-        return UINT64_MAX;
+        const std::span<const std::byte> window
+            = bytes.subspan(static_cast<size_t>(begin),
+                            static_cast<size_t>(end - begin));
+        const size_t offset = detail::find_signature(
+            window, std::string_view(s, static_cast<size_t>(s_len)));
+        return offset == std::string_view::npos
+                   ? UINT64_MAX
+                   : begin + static_cast<uint64_t>(offset);
     }
 
 

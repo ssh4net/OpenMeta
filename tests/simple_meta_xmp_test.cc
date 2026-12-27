@@ -336,6 +336,8 @@ TEST(SimpleMetaRead, DecodesXmpPacketInsideExifPayload)
     const auto absent = run_simple_meta(make_simple_meta_jpeg(app1),
                                         &no_packet);
     EXPECT_EQ(absent.xmp.entries_decoded, 0U);
+    append_bytes(std::string_view("http://ns.adobe.com/xap/1.1/\0", 29U),
+                 &app1);
     append_bytes(std::string_view("http://ns.adobe.com/xap/1.0/\0", 29U),
                  &app1);
     append_bytes(xml, &app1);

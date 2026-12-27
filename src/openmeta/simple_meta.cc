@@ -8,6 +8,7 @@
 #include "exif_tiff_decode_internal.h"
 #include "mrw_decode_internal.h"
 #include "raf_decode_internal.h"
+#include "signature_search_internal.h"
 #include "x3f_decode_internal.h"
 #include "xmp_probe_internal.h"
 
@@ -1125,32 +1126,6 @@ namespace {
     }
 
 
-    static size_t find_xmp_signature(std::span<const std::byte> bytes,
-                                     std::string_view signature) noexcept
-    {
-        if (signature.empty() || signature.size() > bytes.size())
-            return std::string_view::npos;
-
-        // Only start a comparison where the complete signature, including
-        // its terminating NUL, fits inside the already charged search window.
-        const size_t last = bytes.size() - signature.size();
-        size_t offset     = 0U;
-        while (offset <= last) {
-            const void* match = std::memchr(bytes.data() + offset,
-                                            signature.front(),
-                                            last - offset + 1U);
-            if (!match)
-                break;
-            offset = static_cast<size_t>(static_cast<const std::byte*>(match)
-                                         - bytes.data());
-            if (std::memcmp(match, signature.data(), signature.size()) == 0)
-                return offset;
-            ++offset;
-        }
-        return std::string_view::npos;
-    }
-
-
     static uint32_t
     find_jpeg_xmp_extension_seed(std::span<const std::byte> file_bytes,
                                  std::span<const ContainerBlockRef> blocks,
@@ -1346,9 +1321,9 @@ namespace {
             return true;
         }
         const size_t sig_off
-            = find_xmp_signature(bytes.first(static_cast<size_t>(max_search)),
-                                 std::string_view(kXmpSig,
-                                                  sizeof(kXmpSig) - 1U));
+            = detail::find_signature(
+                bytes.first(static_cast<size_t>(max_search)),
+                std::string_view(kXmpSig, sizeof(kXmpSig) - 1U));
         if (sig_off == std::string_view::npos) {
             return false;
         }
