@@ -474,7 +474,10 @@ namespace {
             const uint64_t entry_off = entries_off + uint64_t(i) * 12ULL;
             ClassicIfdEntry entry;
             uint64_t value_bytes = 0U;
+            // A zero count can describe an empty value. It cannot make
+            // an unknown TIFF type valid when scoring a candidate IFD.
             if (!read_classic_ifd_entry(cfg, maker_note, entry_off, &entry)
+                || (entry.count32 == 0U && tiff_type_size(entry.type) == 0U)
                 || !classic_ifd_entry_value_bytes(entry, &value_bytes)
                 || value_bytes > limits.max_value_bytes) {
                 continue;

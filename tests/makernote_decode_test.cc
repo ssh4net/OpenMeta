@@ -16072,6 +16072,43 @@ TEST(MakerNoteDecode, RelocatesOnlyFullyPackedPrivateRationals)
 }
 
 
+TEST(MakerNoteDecode, LeicaCallbackIgnoresPaddingWhenRankingDirectories)
+{
+    std::vector<std::byte> note;
+    append_bytes(&note, "LEICA");
+    note.resize(8U);
+    append_u16le(&note, 2U);
+    append_classic_ifd_entry_le(&note, 1U, 3U, 1U, 7U);
+    append_classic_ifd_entry_le(&note, 2U, 3U, 1U, 8U);
+    append_u32le(&note, 0U);
+
+    // A count followed by zero padding does not form a six-row IFD.
+    append_u16le(&note, 6U);
+    note.resize(note.size() + 6U * 12U + 4U);
+    const auto tiff = make_test_tiff_with_makernote("LEICA", note);
+    MetaStore span;
+    MetaStore callback;
+    ExifDecodeOptions options;
+    options.decode_makernote = true;
+    ASSERT_EQ(decode_exif_tiff(tiff, span, {}, options).status,
+              ExifDecodeStatus::Ok);
+    const auto result
+        = decode_makernote_callback_with_poisoned_scratch(tiff, callback);
+    ASSERT_TRUE(result.complete());
+    ASSERT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+    for (MetaStore* store : { &span, &callback }) {
+        store->finalize();
+        for (uint16_t tag = 1U; tag <= 2U; ++tag) {
+            const Entry* field = find_entry(*store, "mk_panasonic0", tag);
+            ASSERT_NE(field, nullptr);
+            ASSERT_EQ(field->value.kind, MetaValueKind::Scalar);
+            EXPECT_EQ(field->value.data.u64, 6U + tag);
+        }
+        EXPECT_EQ(find_entry(*store, "mk_panasonic0", 0U), nullptr);
+    }
+}
+
+
 TEST(MakerNoteDecode, PanasonicNullSerialNeverUsesOuterTiffHeader)
 {
     std::vector<std::byte> note;
@@ -16603,6 +16640,54 @@ TEST(MakerNoteDecode, OlympusNestedWalkHonorsCallerWorkBudget)
     EXPECT_LE(limited.decode_work_bytes,
               limited_options.limits.max_total_decode_work_bytes);
 }
+
+TEST(MakerNoteDecode, OldOlympusKeepsDistinctFeDirectoriesInBothReaders)
+{
+    const std::string_view make = "OLYMPUS";
+    const uint32_t root         = 57U + static_cast<uint32_t>(make.size());
+    std::vector<std::byte> note;
+    append_bytes(&note, "OLYMP");
+    note.push_back(std::byte { 0 });
+    append_u16le(&note, 1U);
+    append_u16le(&note, 3U);
+    // Two tags reference the same child. Only a distinct offset takes
+    // the next index, even when both children contain the same field.
+    constexpr uint32_t first = 8U + 2U + 3U * 12U + 4U;
+    append_classic_ifd_entry_le(&note, 0x2100U, 4U, 1U, root + first);
+    append_classic_ifd_entry_le(&note, 0x2200U, 4U, 1U, root + first);
+    append_classic_ifd_entry_le(&note, 0x2300U, 4U, 1U, root + first + 18U);
+    append_u32le(&note, 0U);
+    ASSERT_EQ(note.size(), first);
+    for (const uint32_t value : { 91U, 92U }) {
+        append_u16le(&note, 1U);
+        append_classic_ifd_entry_le(&note, 0x0200U, 3U, 1U, value);
+        append_u32le(&note, 0U);
+    }
+    const auto tiff = make_test_tiff_with_makernote(make, note);
+    MetaStore span;
+    MetaStore callback;
+    ExifDecodeOptions options;
+    options.decode_makernote = true;
+    ASSERT_EQ(decode_exif_tiff(tiff, span, {}, options).status,
+              ExifDecodeStatus::Ok);
+    const auto result
+        = decode_makernote_callback_with_poisoned_scratch(tiff, callback);
+    ASSERT_TRUE(result.complete());
+    ASSERT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+    for (MetaStore* store : { &span, &callback }) {
+        store->finalize();
+        const auto a = store->find_all(
+            exif_key("mk_olympus_fetags_0", 0x0200U));
+        const auto b = store->find_all(
+            exif_key("mk_olympus_fetags_1", 0x0200U));
+        ASSERT_EQ(a.size(), 1U);
+        ASSERT_EQ(b.size(), 1U);
+        EXPECT_EQ(store->entry(a[0]).value.data.u64, 91U);
+        EXPECT_EQ(store->entry(b[0]).value.data.u64, 92U);
+        EXPECT_EQ(find_entry(*store, "mk_olympus_fetags_2", 0x0200U), nullptr);
+    }
+}
+
 
 TEST(MakerNoteDecode, DecodesOlympusOldStyleMakerNoteNestedSubIfds)
 {
