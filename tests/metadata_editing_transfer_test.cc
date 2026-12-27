@@ -699,6 +699,43 @@ namespace {
         }
     }
 
+    TEST(MetadataEditingTransfer, JpegDanglingExifPointerDoesNotKeepOldNames)
+    {
+        for (const bool deleted : { false, true }) {
+            SCOPED_TRACE(deleted);
+            MetaStore source;
+            Entry entry;
+            entry.key   = make_exif_tag_key(source.arena(), "ifd0", 0x8769U);
+            entry.value = make_u32(26U);
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            entry.key   = make_exif_tag_key(source.arena(), "exififd", 0xA437U);
+            entry.value = make_text(source.arena(), "Photographer",
+                                    TextEncoding::Ascii);
+            if (deleted)
+                entry.flags = EntryFlags::Deleted | EntryFlags::Dirty;
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            entry.flags = EntryFlags::None;
+            entry.key   = make_xmp_property_key(source.arena(),
+                                                "http://ns.adobe.com/xap/1.0/",
+                                                "Label");
+            entry.value = make_text(source.arena(), "Retain",
+                                    TextEncoding::Utf8);
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            source.finalize();
+            PrepareTransferRequest request;
+            request.omit_personal = !deleted;
+            PreparedTransferBundle bundle;
+            const auto prepared = prepare_metadata_for_target(source, request,
+                                                              &bundle);
+            ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+            EXPECT_TRUE(bundle.remove_existing_exif);
+            EXPECT_FALSE(bundle.remove_existing_xmp);
+            ASSERT_FALSE(bundle.blocks.empty());
+            for (const auto& block : bundle.blocks)
+                EXPECT_EQ(block.route, "jpeg:app1-xmp");
+        }
+    }
+
     TEST(MetadataEditingTransfer, JpegApp1RemovalIsEditOnlyAndRejectsConflicts)
     {
         const std::array input = { std::byte { 0xFF }, std::byte { 0xD8 },

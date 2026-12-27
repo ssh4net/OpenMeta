@@ -8684,7 +8684,7 @@ namespace {
     };
 
     struct NativeCarrierStates final {
-        NativeCarrierState exif;
+        bool exif_deleted = false;
         NativeCarrierState iptc;
         NativeCarrierState icc;
     };
@@ -8698,7 +8698,10 @@ namespace {
         for (const Entry& entry : store.entries()) {
             NativeCarrierState* state = nullptr;
             switch (entry.key.kind) {
-            case MetaKeyKind::ExifTag: state = &states.exif; break;
+            case MetaKeyKind::ExifTag:
+                states.exif_deleted |= any(entry.flags, EntryFlags::Deleted)
+                                       && any(entry.flags, EntryFlags::Dirty);
+                continue;
             case MetaKeyKind::IptcDataset: state = &states.iptc; break;
             case MetaKeyKind::IccHeaderField:
             case MetaKeyKind::IccTag: state = &states.icc; break;
@@ -8708,6 +8711,20 @@ namespace {
             state->dirty |= any(entry.flags, EntryFlags::Dirty);
         }
         return states;
+    }
+
+    // The reader exposes directory links as entries. A link with no surviving
+    // target cannot produce a new JPEG segment or cancel an explicit removal.
+    static bool has_jpeg_exif_value(const MetaStore& store) noexcept
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind == MetaKeyKind::ExifTag
+                && !any(entry.flags, EntryFlags::Deleted)
+                && !is_standard_tiff_ifd_pointer_tag(
+                    entry.key.data.exif_tag.tag))
+                return true;
+        }
+        return false;
     }
 
     static bool has_photoshop_iptc_resource(const MetaStore& store) noexcept
@@ -17359,8 +17376,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                       || (jpeg && filter_counts.omitted_iptc
                                           && iptc_dataset_count == 0U));
     bundle.remove_existing_exif
-        = jpeg && request.include_exif_app1 && exif_entry_count == 0U
-          && (carriers.exif.removed() || filter_counts.omitted_exif);
+        = jpeg && request.include_exif_app1
+          && (carriers.exif_deleted || filter_counts.omitted_exif)
+          && (exif_entry_count == 0U || !has_jpeg_exif_value(prepared_store));
     // Timestamp intents address individual tags, even when every source
     // ExifIFD member is deleted. Do not also request a whole-directory clear.
     const bool explicit_empty_exif_ifd
@@ -17368,7 +17386,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
           && !bundle.tiff_merge_existing_exif
           && bundle.tiff_exif_removals.empty()
           && exif_ifd_is_explicitly_removed(store);
-    const bool has_exif = exif_entry_count > 0U || explicit_empty_exif_ifd
+    const bool has_exif = (exif_entry_count > 0U
+                           && !bundle.remove_existing_exif)
+                          || explicit_empty_exif_ifd
                           || request.target_format == TransferTargetFormat::Dng;
     const bool has_iptc = iptc_dataset_count > 0U
                           || has_photoshop_iptc_resource(prepared_store);
