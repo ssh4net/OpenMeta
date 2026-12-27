@@ -16282,6 +16282,69 @@ TEST(MakerNoteDecode, RandomAccessDecodesOlympusRelativeSubIfd)
     EXPECT_EQ(store.entry(ids[0]).value.data.u64, 2U);
 }
 
+TEST(MakerNoteDecode, JpegReportsUnreadableEpsonOuterValues)
+{
+    std::vector<std::byte> note;
+    append_bytes(&note, "EPSON");
+    note.resize(8U);
+    append_u16le(&note, 1U);
+    append_classic_ifd_entry_le(&note, 0x0300U, 5U, 1U, 0U);
+    append_u32le(&note, 0U);
+    auto tiff       = make_test_tiff_with_makernote("EPSON", note);
+    const auto root = tiff.size() - note.size();
+    write_u32le_at(&tiff, root + 18U, static_cast<uint32_t>(tiff.size()));
+    for (const bool readable : { false, true }) {
+        SCOPED_TRACE(readable);
+        if (readable) {
+            append_u32le(&tiff, 1U);
+            append_u32le(&tiff, 15U);
+        }
+        for (const bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            MetaStore store;
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            const auto result
+                = callback
+                      ? decode_makernote_callback_with_poisoned_scratch(tiff,
+                                                                        store)
+                            .decode
+                      : decode_exif_tiff(tiff, store, {}, options);
+            ASSERT_EQ(result.status, readable ? ExifDecodeStatus::Ok
+                                              : ExifDecodeStatus::Malformed);
+            store.finalize();
+            const Entry* field = find_entry(store, "mk_olympus0", 0x0300U);
+            ASSERT_NE(field, nullptr);
+            EXPECT_EQ(any(field->flags, EntryFlags::Unreadable), !readable);
+            PrepareTransferRequest request;
+            request.include_xmp_app1   = false;
+            request.include_icc_app2   = false;
+            request.include_iptc_app13 = false;
+            PreparedTransferBundle bundle;
+            const auto prepared = prepare_metadata_for_target(store, request,
+                                                              &bundle);
+            ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+            constexpr std::string_view warning
+                = "unreadable external JPEG MakerNote values";
+            EXPECT_EQ(prepared.message.find(warning) != std::string::npos,
+                      !readable);
+            bool warned = false;
+            for (const auto& decision : bundle.policy_decisions) {
+                if (decision.subject == TransferPolicySubject::MakerNote)
+                    warned = decision.message.find(warning)
+                             != std::string::npos;
+            }
+            EXPECT_EQ(warned, !readable);
+            request.omit_personal = true;
+            const auto filtered   = prepare_metadata_for_target(store, request,
+                                                                &bundle);
+            EXPECT_EQ(filtered.status, TransferStatus::Ok);
+            EXPECT_EQ(filtered.message.find(warning), std::string::npos);
+        }
+    }
+}
+
+
 TEST(MakerNoteDecode, JpegRebuildsOnlyOwnedOlympusRelativeDirectories)
 {
     // The value of 0x927c stops just before Equipment. The child rows,

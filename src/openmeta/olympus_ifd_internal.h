@@ -10,6 +10,18 @@
 
 namespace openmeta::exif_internal {
 
+inline bool
+olympus_has_outer_offsets(std::span<const std::byte> note) noexcept
+{
+    if (note.size() < 8U)
+        return false;
+    const auto* data = note.data();
+    return std::memcmp(data, "OLYMP\0", 6U) == 0
+           || std::memcmp(data, "EPSON\0", 6U) == 0
+           || std::memcmp(data, "MINOL\0", 6U) == 0
+           || std::memcmp(data, "CAMER\0", 6U) == 0;
+}
+
 // Unlike the older OLYMP header, these two families have an inner
 // byte-order marker and use offsets relative to the note itself.
 inline uint32_t

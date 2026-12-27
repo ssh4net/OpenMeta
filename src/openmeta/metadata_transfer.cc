@@ -692,6 +692,7 @@ namespace {
         uint32_t anchored_makernote_count             = 0U;
         uint32_t preceding_makernote_values           = 0U;
         uint32_t unresolved_makernote_directories     = 0U;
+        uint32_t unreadable_makernote_values          = 0U;
         std::vector<std::byte> tiff_payload;
         std::vector<TimePatchSlot> time_patch_map;
         struct PatchSourceSlot final {
@@ -5484,6 +5485,21 @@ namespace {
         return nullptr;
     }
 
+    static void warn_makernote_layout(PrepareTransferResult& result,
+                                      PreparedTransferPolicyDecision* decision,
+                                      uint32_t count,
+                                      const char* message) noexcept
+    {
+        if (!count)
+            return;
+        const std::string warning = std::string(message) + " ("
+                                    + std::to_string(count) + ")";
+        ++result.warnings;
+        append_message(&result.message, warning);
+        if (decision)
+            append_message(&decision->message, warning);
+    }
+
     static TransferFileStatus map_file_status(MappedFileStatus status) noexcept
     {
         switch (status) {
@@ -8161,6 +8177,7 @@ namespace {
         uint32_t minimum_size = 8U;
         uint32_t preceding_values = 0U;
         uint32_t unresolved_directories = 0U;
+        uint32_t unreadable_values      = 0U;
         std::map<uint32_t, std::string_view> olympus_children;
         TiffEndian olympus_order = TiffEndian::Little;
         uint32_t olympus_next    = 0U;
@@ -8295,6 +8312,34 @@ namespace {
                                                              suffix.end()));
             }
             return true;
+        }
+
+        // Older Olympus and Epson directories can point past the end
+        // of APP1. An unreadable entry has no usable location hint. Match
+        // its original row before warning that repacking may expose other
+        // bytes through the same pointer.
+        bool unreadable_outer_reference(const Entry& e) const noexcept
+        {
+            if (!any(e.flags, EntryFlags::Unreadable)
+                || any(e.flags, EntryFlags::Derived | EntryFlags::Dirty)
+                || e.origin.wire_type.family != WireFamily::Tiff
+                || note.size() < 10U
+                || !exif_internal::olympus_has_outer_offsets(note))
+                return false;
+            const uint32_t i = e.origin.order_in_block;
+            if (i >= read_u16_tiff(note, 8U, endian)
+                || i >= (note.size() - 10U) / 12U)
+                return false;
+            const auto row        = note.subspan(10U + 12U * i, 12U);
+            const uint16_t type   = e.origin.wire_type.code;
+            const uint64_t length = uint64_t(tiff_type_size(type))
+                                    * e.origin.wire_count;
+            const uint32_t offset = read_u32_tiff(row, 8U, endian);
+            return length > 4U && offset >= note_offset
+                   && offset + length > note_offset + note.size()
+                   && read_u16_tiff(row, 0U, endian) == e.key.data.exif_tag.tag
+                   && read_u16_tiff(row, 2U, endian) == type
+                   && read_u32_tiff(row, 4U, endian) == e.origin.wire_count;
         }
 
         bool matches_value_offset(const MetaStore& store, const Entry& entry,
@@ -8636,6 +8681,9 @@ namespace {
             const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd_name);
             if (ifd_ref.slot == ExifIfdSlot::Unsupported && !ifd_ref.is_page
                 && !ifd_ref.is_subifd) {
+                if (ifd_name == "mk_olympus0"
+                    && layout.unreadable_outer_reference(e))
+                    ++layout.unreadable_values;
                 if (!layout.note.empty() && e.origin.maker_note_offset != 0U
                     && is_decoded_makernote_ifd_name(ifd_name)
                     && !layout.reserve_private_value(store, e))
@@ -8863,6 +8911,7 @@ namespace {
         layout.finish_note();
         out.unresolved_makernote_directories = layout.unresolved_directories;
         out.preceding_makernote_values = layout.preceding_values;
+        out.unreadable_makernote_values      = layout.unreadable_values;
         if (!layout.start_layout())
             return out;
         for (SerializedIfd* ifd : order) {
@@ -19601,27 +19650,15 @@ prepare_metadata_for_target_impl(
                       + std::to_string(exif_build.preserved_raw_makernote_count)
                       + " notes without vendor offset relocation, checksum repair or semantic validation";
             }
-            if (exif_build.unresolved_makernote_directories != 0U) {
-                const std::string warning
-                    = "external JPEG MakerNote directories could not be reconstructed ("
-                      + std::to_string(
-                          exif_build.unresolved_makernote_directories)
-                      + ")";
-                ++r.warnings;
-                append_message(&r.message, warning);
-                if (decision)
-                    append_message(&decision->message, warning);
-            }
-            if (exif_build.preceding_makernote_values != 0U) {
-                const std::string warning
-                    = "earlier TIFF values referenced by a JPEG MakerNote were not copied ("
-                      + std::to_string(exif_build.preceding_makernote_values)
-                      + ")";
-                ++r.warnings;
-                append_message(&r.message, warning);
-                if (decision)
-                    append_message(&decision->message, warning);
-            }
+            warn_makernote_layout(
+                r, decision, exif_build.unresolved_makernote_directories,
+                "external JPEG MakerNote directories could not be reconstructed");
+            warn_makernote_layout(
+                r, decision, exif_build.preceding_makernote_values,
+                "earlier TIFF values referenced by a JPEG MakerNote were not copied");
+            warn_makernote_layout(
+                r, decision, exif_build.unreadable_makernote_values,
+                "unreadable external JPEG MakerNote values may resolve differently after repacking");
         }
         if ((request.exif_requirements.version || exif_build.limit_exceeded
              || exif_build.serialized_count != 0U || exif_build.value_rejected)

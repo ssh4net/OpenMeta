@@ -633,10 +633,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
     //   "OLYMP\0" or "EPSON\0" or "CAMER\0" + u16(version) + classic IFD at +8
     // where value offsets are relative to the outer EXIF/TIFF header (not the
     // MakerNote start).
-    if (match_bytes(mn_decl, 0, "OLYMP\0", 6)
-        || match_bytes(mn_decl, 0, "EPSON\0", 6)
-        || match_bytes(mn_decl, 0, "MINOL\0", 6)
-        || match_bytes(mn_decl, 0, "CAMER\0", 6)) {
+    if (olympus_has_outer_offsets(mn_decl)) {
         const uint64_t main_ifd_off = maker_note_off + 8ULL;
         if (!looks_like_classic_ifd(parent_cfg, tiff_bytes, main_ifd_off,
                                     options.limits)) {
@@ -908,10 +905,7 @@ decode_olympus_makernote_from_source(SourceTiffReader* source,
             return false;
         cfg.bigtiff              = false;
         offsets.out_of_line_base = maker_note_off;
-    } else if (!match_bytes(maker_note, 0U, "OLYMP\0", 6U)
-               && !match_bytes(maker_note, 0U, "EPSON\0", 6U)
-               && !match_bytes(maker_note, 0U, "MINOL\0", 6U)
-               && !match_bytes(maker_note, 0U, "CAMER\0", 6U)) {
+    } else if (!olympus_has_outer_offsets(maker_note)) {
         return false;
     }
     if (maker_note_off > UINT64_MAX - header) {
