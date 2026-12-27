@@ -300,6 +300,22 @@ arbitrary private namespaces, image content or disabled carriers. When a
 privacy filter is active, descriptive synchronization uses regenerated EXIF
 so the target's original bytes cannot restore omitted fields.
 
+With EXIF enabled, a JPEG edit also checks retained FLIR APP1 data. The
+bundle flags `redact_jpeg_flir_gps` and `redact_jpeg_flir_serials` follow
+`omit_gps` and `omit_personal` respectively. The writer clears GPS records
+and their index entries, or the camera, lens and filter serial slots in
+CameraInfo. It preserves all other thermal bytes. A serial tag can still
+be present with an empty value. Fresh emit has no such target records.
+
+`JpegEditPlan::redacted_flir_bytes` counts cleared ranges in bytes.
+An actual change requires a rewrite and invalidates existing C2PA data.
+Prepare a new signing context on the redacted output. Planning rejects
+incomplete or overlapping layouts. It returns `Unsupported` when a needed
+change encounters an unsupported version, a nonzero truncated serial,
+a selected record checksum or a stream header checksum. In this case
+keep the original private. The [FLIR streaming format, Rev A](https://www.studocu.vn/vn/document/truong-dai-hoc-ky-thuat-y-duoc-da-nang/lich-su-dang/streaming-format-for-thermovision-a320g-revision-history-rev-a/136699467)
+describes separate record and header integrity fields.
+
 JPEG editing selects every matching marker in the primary image, including
 markers after image tables and between scans. It recognizes the EXIF
 padding variants accepted by the reader, standard and extended XMP and

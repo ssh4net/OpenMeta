@@ -327,7 +327,161 @@ find_preserved_chunk(
     return chunks.size();
 }
 
-TEST(JpegIptcC2pa, DoesNotSignAnIndexBeforeTheFinalManifestSizeIsKnown)
+// Build a multipart thermal stream with one raw sample, one GPS record
+// and one camera serial. The GPS record straddles a JPEG table marker.
+static std::vector<std::byte>
+thermal_jpeg(bool gps, bool serial, bool manifest, bool checksum)
+{
+    std::vector<std::byte> fff(20U);
+    fff[0] = fff[1] = fff[2] = std::byte { 'F' };
+    append_u32be(&fff, 100U);
+    append_u32be(&fff, 64U);
+    append_u32be(&fff, 3U);
+    fff.resize(60U);
+    append_u32be(&fff, checksum ? 1U : 0U);
+    const auto record = [&](uint16_t type, uint32_t offset, uint32_t size) {
+        append_u16be(&fff, type);
+        fff.resize(fff.size() + 10U);
+        append_u32be(&fff, offset);
+        append_u32be(&fff, size);
+        fff.resize(fff.size() + 12U);
+    };
+    record(1U, 160U, 16U);
+    if (gps)
+        record(0x2BU, 176U, 64U);
+    else
+        fff.resize(128U);
+    record(0x20U, 240U, 276U);
+    fff.resize(176U, std::byte { 0xBC });
+    fff.resize(240U, gps ? std::byte { 0x63 } : std::byte {});
+    fff.resize(500U);
+    fff.resize(516U, serial ? std::byte { 'S' } : std::byte {});
+    std::vector<std::byte> image;
+    append_u16be(&image, 0xFFD8U);
+    if (manifest)
+        append_jpeg_segment(&image, 0xEBU, make_app11_c2pa_payload());
+    for (uint8_t index = 0U; index < 2U; ++index) {
+        std::vector<std::byte> part = { std::byte { 'F' },
+                                        std::byte { 'L' },
+                                        std::byte { 'I' },
+                                        std::byte { 'R' },
+                                        std::byte {},
+                                        std::byte { 1U },
+                                        static_cast<std::byte>(index),
+                                        std::byte { 1U } };
+        const auto data             = index == 0U ? std::span(fff).first(184U)
+                                                  : std::span(fff).subspan(184U);
+        part.insert(part.end(), data.begin(), data.end());
+        append_jpeg_segment(&image, 0xE1U, part);
+        if (index == 0U)
+            append_jpeg_segment(&image, 0xDBU, {});
+    }
+    constexpr std::array scan = { std::byte { 1 },  std::byte { 1 },
+                                  std::byte { 0 },  std::byte { 0 },
+                                  std::byte { 63 }, std::byte { 0 } };
+    append_jpeg_segment(&image, 0xDAU, scan);
+    image.push_back(std::byte { 0x19 });
+    append_u16be(&image, 0xFFD9U);
+    image.push_back(std::byte { 0x46 });
+    return image;
+}
+
+TEST(JpegIptcC2pa, RedactsOnlySelectedThermalFieldsInDirectAndPackagedOutput)
+{
+    using namespace openmeta;
+    const auto source = thermal_jpeg(true, true, true, false);
+    for (unsigned mask = 1U; mask <= 3U; ++mask) {
+        SCOPED_TRACE(mask);
+        PrepareTransferRequest request;
+        request.omit_gps      = (mask & 1U) != 0;
+        request.omit_personal = (mask & 2U) != 0;
+        PreparedTransferBundle bundle;
+        ASSERT_EQ(
+            prepare_metadata_for_target(MetaStore {}, request, &bundle).status,
+            TransferStatus::Ok);
+        EXPECT_TRUE(bundle.blocks.empty());
+        EXPECT_EQ(bundle.redact_jpeg_flir_gps, request.omit_gps);
+        EXPECT_EQ(bundle.redact_jpeg_flir_serials, request.omit_personal);
+        const auto expected = thermal_jpeg(!request.omit_gps,
+                                           !request.omit_personal, false,
+                                           false);
+        const auto plan     = plan_prepared_bundle_jpeg_edit(source, bundle);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_EQ(plan.selected_mode, JpegEditMode::MetadataRewrite);
+        EXPECT_EQ(plan.removed_existing_c2pa_segments, 1U);
+        EXPECT_EQ(plan.redacted_flir_bytes,
+                  (request.omit_gps ? 96U : 0U)
+                      + (request.omit_personal ? 16U : 0U));
+        std::vector<std::byte> out;
+        ASSERT_EQ(
+            apply_prepared_bundle_jpeg_edit(source, bundle, plan, &out).status,
+            TransferStatus::Ok);
+        EXPECT_EQ(out, expected);
+        PreparedTransferPackagePlan package;
+        ASSERT_EQ(build_prepared_bundle_jpeg_package(source, bundle, plan,
+                                                     &package)
+                      .status,
+                  TransferStatus::Ok);
+        std::vector<std::byte> replay(out.size());
+        SpanTransferByteWriter writer(replay);
+        ASSERT_EQ(write_prepared_transfer_package(source, bundle, package,
+                                                  writer)
+                      .status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(replay, expected);
+        const auto repeat = plan_prepared_bundle_jpeg_edit(expected, bundle);
+        EXPECT_EQ(repeat.status, TransferStatus::Ok);
+        EXPECT_EQ(repeat.redacted_flir_bytes, 0U);
+        EXPECT_TRUE(repeat.in_place_possible);
+        request.include_exif_app1 = false;
+        ASSERT_EQ(
+            prepare_metadata_for_target(MetaStore {}, request, &bundle).status,
+            TransferStatus::Ok);
+        EXPECT_FALSE(bundle.redact_jpeg_flir_gps);
+        EXPECT_FALSE(bundle.redact_jpeg_flir_serials);
+        const auto disabled = plan_prepared_bundle_jpeg_edit(source, bundle);
+        EXPECT_EQ(disabled.redacted_flir_bytes, 0U);
+        EXPECT_EQ(disabled.removed_existing_c2pa_segments, 0U);
+    }
+}
+
+TEST(JpegIptcC2pa, RefusesUnrepresentableThermalEditsBeforeWriting)
+{
+    using namespace openmeta;
+    const auto source  = thermal_jpeg(true, true, false, false);
+    const auto checked = thermal_jpeg(true, true, false, true);
+    PreparedTransferBundle bundle;
+    bundle.redact_jpeg_flir_gps = true;
+    PlanJpegEditOptions force;
+    force.mode = JpegEditMode::InPlace;
+    EXPECT_EQ(plan_prepared_bundle_jpeg_edit(source, bundle, force).status,
+              TransferStatus::Unsupported);
+    const auto plan = plan_prepared_bundle_jpeg_edit(source, bundle);
+    ASSERT_EQ(plan.status, TransferStatus::Ok);
+    EXPECT_EQ(plan_prepared_bundle_jpeg_edit(checked, bundle).status,
+              TransferStatus::Unsupported);
+    const std::vector<std::byte> sentinel = { std::byte { 0x68 } };
+    auto output                           = sentinel;
+    EXPECT_EQ(
+        apply_prepared_bundle_jpeg_edit(checked, bundle, plan, &output).status,
+        TransferStatus::Unsupported);
+    EXPECT_EQ(output, sentinel);
+    PreparedTransferPackagePlan package;
+    package.output_size = 99U;
+    EXPECT_EQ(build_prepared_bundle_jpeg_package(checked, bundle, plan, &package)
+                  .status,
+              TransferStatus::Unsupported);
+    EXPECT_EQ(package.output_size, 99U);
+    bundle.redact_jpeg_flir_gps = false;
+    EXPECT_EQ(plan_prepared_bundle_jpeg_edit(checked, bundle).status,
+              TransferStatus::Ok);
+    EXPECT_EQ(
+        apply_prepared_bundle_jpeg_edit(source, bundle, plan, &output).code,
+        EmitTransferCode::PlanMismatch);
+    EXPECT_EQ(output, sentinel);
+}
+
+TEST(JpegIptcC2pa, RefusesSigningForUnboundThermalOrIndexChanges)
 {
     using namespace openmeta;
     std::vector<std::byte> source;
@@ -349,6 +503,28 @@ TEST(JpegIptcC2pa, DoesNotSignAnIndexBeforeTheFinalManifestSizeIsKnown)
     ASSERT_EQ(initial.binding.status, TransferStatus::Ok)
         << initial.binding.message << " " << initial.prepare.message;
     const auto previous_binding = context.handoff.binding_bytes;
+    PrepareTransferRequest privacy = request;
+    privacy.omit_gps               = true;
+    const auto thermal             = thermal_jpeg(true, true, true, false);
+    const auto redacted = prepare_c2pa_signing_context(read.snapshot, thermal,
+                                                       privacy, &context);
+    EXPECT_EQ(redacted.binding.status, TransferStatus::Unsupported)
+        << redacted.binding.message;
+    EXPECT_EQ(context.handoff.binding_bytes, previous_binding);
+
+    // Privacy disables signing at prepare time. A changed request must
+    // also be rejected when revalidating an existing signing context.
+    PreparedTransferC2paSigningContext existing;
+    const auto prepared = prepare_c2pa_signing_context(read.snapshot, thermal,
+                                                       request, &existing);
+    ASSERT_EQ(prepared.binding.status, TransferStatus::Ok)
+        << prepared.binding.message;
+    existing.bundle.redact_jpeg_flir_gps = true;
+    const auto checked = validate_prepared_c2pa_signing_context(existing,
+                                                                thermal);
+    EXPECT_EQ(checked.status, TransferStatus::Unsupported) << checked.message;
+    EXPECT_NE(checked.message.find("FLIR"), std::string::npos);
+
     // Single-image big-endian MP index, with one 16-byte MP Entry.
     std::vector<std::byte> index;
     append_u32be(&index, 0x4D504600U);

@@ -24,6 +24,7 @@
 
 #include "iptc_iim_serialize_internal.h"
 #include "jp2_metadata_internal.h"
+#include "jpeg_flir_privacy_internal.h"
 #include "jpeg_photoshop_irb.h"
 #include "jpeg_xmp_read_internal.h"
 #include "jpeg_xmp_split_internal.h"
@@ -1372,6 +1373,7 @@ namespace {
         size_t scan_end       = 0;
         size_t eoi_end        = 0;
         JpegMpfIndex mpf;
+        std::vector<detail::JpegFlirRedaction> flir_redactions;
         std::vector<ExistingJpegSegment> leading_segments;
         std::vector<ExistingJpegSegment> later_segments;
         std::string message;
@@ -1489,6 +1491,9 @@ namespace {
         if (marker == 0xE1U && is_jpeg_exif_payload(payload)) {
             known = true;
             route = "jpeg:app1-exif";
+        } else if (marker == 0xE1U && has_prefix(payload, "FLIR\0", 5U)) {
+            known = true;
+            route = "jpeg:app1-flir";
         } else if (marker == 0xE1U && is_jpeg_xmp_payload(payload)) {
             known = true;
             route = "jpeg:app1-xmp";
@@ -1584,12 +1589,12 @@ namespace {
         }
     }
 
-    static bool jpeg_route_is_removable_carrier(std::string_view route) noexcept
+    static bool jpeg_route_is_editable_carrier(std::string_view route) noexcept
     {
         return route == "jpeg:app1-exif" || route == "jpeg:app1-xmp"
-               || route == "jpeg:app2-icc" || route == "jpeg:app11-jumbf"
-               || route == "jpeg:app11-c2pa" || route == "jpeg:app13-iptc"
-               || route == "jpeg:com";
+               || route == "jpeg:app1-flir" || route == "jpeg:app2-icc"
+               || route == "jpeg:app11-jumbf" || route == "jpeg:app11-c2pa"
+               || route == "jpeg:app13-iptc" || route == "jpeg:com";
     }
 
     // Leave an unrelated image tail opaque, as the leading-segment editor
@@ -1694,7 +1699,7 @@ namespace {
                     marker, input.subspan(payload_off, payload_len),
                     &segment.route_known, &segment);
                 if (segment.route_known
-                    && jpeg_route_is_removable_carrier(segment.route)) {
+                    && jpeg_route_is_editable_carrier(segment.route)) {
                     if (scan->later_segments.size() >= 4096U) {
                         scan->status = TransferStatus::LimitExceeded;
                         scan->message
@@ -1718,9 +1723,9 @@ namespace {
     // The complete MP Entry array is inside one retained APP2 marker.
     // Substitute just that array for both direct output and range packages.
     template<class AppendSource, class AppendInline>
-    static void append_jpeg_source_range(const JpegMpfIndex& mpf, size_t start,
-                                         size_t size, AppendSource source,
-                                         AppendInline bytes)
+    static void append_jpeg_mpf_range(const JpegMpfIndex& mpf, size_t start,
+                                      size_t size, AppendSource source,
+                                      AppendInline bytes)
     {
         if (mpf.table.empty() || mpf.table_offset < start
             || mpf.table_offset - start >= size) {
@@ -1734,6 +1739,30 @@ namespace {
         const size_t consumed = prefix + mpf.table.size();
         if (consumed < size)
             source(start + consumed, size - consumed);
+    }
+
+    // Every retained source range consists of whole markers. FLIR spans
+    // are sorted, lie inside a single APP1 and cannot overlap MPF APP2.
+    template<class AppendSource, class AppendInline>
+    static void append_jpeg_source_range(const JpegScanResult& scan,
+                                         size_t start, size_t size,
+                                         AppendSource source,
+                                         AppendInline bytes)
+    {
+        const size_t end  = start + size;
+        const auto& edits = scan.flir_redactions;
+        const auto before = [](const detail::JpegFlirRedaction& edit,
+                               size_t offset) { return edit.offset < offset; };
+        auto it = std::lower_bound(edits.begin(), edits.end(), start, before);
+        for (; it != edits.end() && it->offset < end; ++it) {
+            if (it->offset > start)
+                append_jpeg_mpf_range(scan.mpf, start, it->offset - start,
+                                      source, bytes);
+            bytes(std::vector<std::byte>(it->size));
+            start = it->offset + it->size;
+        }
+        if (start < end)
+            append_jpeg_mpf_range(scan.mpf, start, end - start, source, bytes);
     }
 
     template<class AppendSource, class AppendResidual>
@@ -2000,14 +2029,43 @@ namespace {
         return true;
     }
 
-    static TransferStatus
-    prepare_jpeg_iptc_resources(std::span<const std::byte> input,
-                                const std::vector<PlannedJpegSegment>& desired,
-                                bool remove_existing_iptc, JpegScanResult* scan,
-                                std::string* message) noexcept
+    static TransferStatus prepare_jpeg_existing_resources(
+        std::span<const std::byte> input,
+        const std::vector<PlannedJpegSegment>& desired,
+        const PreparedTransferBundle& bundle, JpegScanResult* scan,
+        std::string* message) noexcept
     {
+        if (bundle.redact_jpeg_flir_gps || bundle.redact_jpeg_flir_serials) {
+            std::vector<detail::JpegFlirPart> parts;
+            for (const auto* segments :
+                 { &scan->leading_segments, &scan->later_segments }) {
+                for (const auto& segment : *segments) {
+                    if (segment.route == "jpeg:app1-flir") {
+                        if (parts.size() >= 256U) {
+                            *message = "too many JPEG FLIR APP1 parts";
+                            return TransferStatus::LimitExceeded;
+                        }
+                        parts.push_back({ segment.payload_off,
+                                          input.subspan(segment.payload_off,
+                                                        segment.payload_len) });
+                    }
+                }
+            }
+            if (!parts.empty()) {
+                const auto status = detail::plan_jpeg_flir_redactions(
+                    parts, bundle.redact_jpeg_flir_gps,
+                    bundle.redact_jpeg_flir_serials, &scan->flir_redactions);
+                if (status != TransferStatus::Ok) {
+                    *message
+                        = status == TransferStatus::Unsupported
+                              ? "cannot redact JPEG FLIR records with an unsupported layout or checksum"
+                              : "cannot redact incomplete or invalid JPEG FLIR records";
+                    return status;
+                }
+            }
+        }
         const bool desired_iptc = route_in_desired("jpeg:app13-iptc", desired);
-        if (!desired_iptc && !remove_existing_iptc) {
+        if (!desired_iptc && !bundle.remove_existing_iptc) {
             return TransferStatus::Ok;
         }
         if (desired_iptc) {
@@ -2082,6 +2140,7 @@ namespace {
         bool strip_existing_xmp) noexcept
     {
         if (!desired.empty() || strip_existing_xmp
+            || bundle.redact_jpeg_flir_gps || bundle.redact_jpeg_flir_serials
             || has_carrier_removal(bundle)) {
             return true;
         }
@@ -2102,7 +2161,7 @@ namespace {
         const std::vector<PlannedJpegSegment>& desired,
         const JpegScanResult& scan, bool strip_existing_xmp) noexcept
     {
-        if (!desired.empty())
+        if (!desired.empty() || !scan.flir_redactions.empty())
             return true;
         if ((bundle.remove_existing_exif
              && jpeg_scan_has_route(scan, "jpeg:app1-exif"))
@@ -2235,7 +2294,10 @@ namespace {
         const bool invalidate_existing_c2pa
             = jpeg_existing_change_invalidates_c2pa(bundle, desired, scan,
                                                     options.strip_existing_xmp);
-        bool in_place_possible  = true;
+        // At most 256 FLIR parts, each smaller than 64 KiB.
+        for (const auto& edit : scan.flir_redactions)
+            plan.redacted_flir_bytes += static_cast<uint32_t>(edit.size);
+        bool in_place_possible  = scan.flir_redactions.empty();
         uint32_t in_place_count = 0;
         uint64_t replaced_bytes = 0;
         for (size_t i = 0; i < desired.size(); ++i) {
@@ -2434,6 +2496,7 @@ namespace {
                && current.replaced_segments == plan.replaced_segments
                && current.replaced_exif_carriers == plan.replaced_exif_carriers
                && current.replaced_xmp_carriers == plan.replaced_xmp_carriers
+               && current.redacted_flir_bytes == plan.redacted_flir_bytes
                && current.appended_segments == plan.appended_segments
                && current.removed_existing_segments
                       == plan.removed_existing_segments
@@ -2658,9 +2721,8 @@ namespace {
 
         std::string resource_message;
         const TransferStatus resource_status
-            = prepare_jpeg_iptc_resources(input_jpeg, desired,
-                                          bundle.remove_existing_iptc, &scan,
-                                          &resource_message);
+            = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
+                                              &scan, &resource_message);
         if (resource_status != TransferStatus::Ok) {
             if (failure_status) {
                 *failure_status = resource_status;
@@ -2668,6 +2730,16 @@ namespace {
             if (err) {
                 *err = resource_message;
             }
+            return false;
+        }
+        if (!scan.flir_redactions.empty()) {
+            // Binding source chunks cannot express cleared bytes inside
+            // a retained marker. A signer must see the redacted stream.
+            if (failure_status)
+                *failure_status = TransferStatus::Unsupported;
+            if (err)
+                *err
+                    = "redact JPEG FLIR data before preparing a signing context";
             return false;
         }
 
@@ -18156,6 +18228,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                   && (carriers.iptc.removed()
                                       || (jpeg && filter_counts.omitted_iptc
                                           && iptc_dataset_count == 0U));
+    bundle.redact_jpeg_flir_gps = jpeg && request.include_exif_app1
+                                  && request.omit_gps;
+    bundle.redact_jpeg_flir_serials = jpeg && request.include_exif_app1
+                                      && request.omit_personal;
     bundle.remove_existing_exif
         = jpeg && request.include_exif_app1
           && (carriers.exif_deleted || filter_counts.omitted_exif)
@@ -26557,9 +26633,8 @@ plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         return plan;
     }
 
-    plan.status = prepare_jpeg_iptc_resources(input_jpeg, desired,
-                                              bundle.remove_existing_iptc,
-                                              &scan, &plan.message);
+    plan.status = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
+                                                  &scan, &plan.message);
     if (plan.status != TransferStatus::Ok) {
         return plan;
     }
@@ -26629,9 +26704,8 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         return out;
     }
 
-    out.status = prepare_jpeg_iptc_resources(input_jpeg, desired,
-                                             bundle.remove_existing_iptc, &scan,
-                                             &out.message);
+    out.status = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
+                                                 &scan, &out.message);
     if (out.status != TransferStatus::Ok) {
         out.code   = EmitTransferCode::InvalidPayload;
         out.errors = 1U;
@@ -26714,7 +26788,7 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
             staged.insert(staged.end(), bytes.begin(), bytes.end());
         };
         append_jpeg_source_range(
-            scan.mpf, start, size,
+            scan, start, size,
             [&](size_t offset, size_t length) {
                 append_bytes(input_jpeg.subspan(offset, length));
             },
@@ -27362,9 +27436,8 @@ build_prepared_bundle_jpeg_package(
         return out;
     }
 
-    out.status = prepare_jpeg_iptc_resources(input_jpeg, desired,
-                                             bundle.remove_existing_iptc, &scan,
-                                             &out.message);
+    out.status = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
+                                                 &scan, &out.message);
     if (out.status != TransferStatus::Ok) {
         out.code   = EmitTransferCode::InvalidPayload;
         out.errors = 1U;
@@ -27468,7 +27541,7 @@ build_prepared_bundle_jpeg_package(
 
     const auto copy_source = [&](size_t start, size_t size) {
         append_jpeg_source_range(
-            scan.mpf, start, size,
+            scan, start, size,
             [&](size_t offset, size_t length) {
                 append_package_source_chunk(destination, offset, length);
             },

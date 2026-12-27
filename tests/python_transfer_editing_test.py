@@ -65,6 +65,38 @@ def native_values(document):
     return {entry.tag: entry.value() for entry in document if entry.tag is not None}
 
 
+def test_thermal_privacy():
+    # A GPS record and an unrelated raw sample share one FLIR APP1.
+    stream = bytearray(176)
+    stream[:4] = b"FFF\0"
+    struct.pack_into(">III", stream, 20, 100, 64, 2)
+    struct.pack_into(">H10xII", stream, 64, 0x2B, 128, 32)
+    struct.pack_into(">H10xII", stream, 96, 1, 160, 16)
+    stream[128:160] = b"G" * 32
+    stream[160:] = b"T" * 16
+    prefix = b"FLIR\0\1\0\0"
+    payload = prefix + stream
+    marker = b"\xff\xe1" + struct.pack(">H", len(payload) + 2)
+    target = JPEG[:2] + marker + payload + JPEG[2:]
+    snapshot = camera().build_transfer_source_snapshot()
+    projection = om.TransferProjectionOptions()
+    projection.omit_gps = True
+    result = om.unsafe_transfer_snapshot_probe(
+        snapshot,
+        target_format=om.TransferTargetFormat.Jpeg,
+        target_bytes=target,
+        include_edited_bytes=True,
+        projection=projection,
+    )
+    assert result["overall_status"] == om.TransferStatus.Ok
+    assert result["redact_jpeg_flir_gps"]
+    assert not result["redact_jpeg_flir_serials"]
+    stream[64:96] = bytes(32)
+    stream[128:160] = bytes(32)
+    assert marker + prefix + stream in result["edited_bytes"]
+    assert payload not in result["edited_bytes"]
+
+
 def test_logical_fields():
     assert om.METADATA_CREATION_CONTRACT_VERSION == 3
     assert om.METADATA_EDITING_CONTRACT_VERSION == 3
@@ -393,6 +425,7 @@ def test_flat_namespaces():
 
 
 if __name__ == "__main__":
+    test_thermal_privacy()
     test_logical_fields()
     test_prefixes()
     if "expat" in om.info_lines()[0]:

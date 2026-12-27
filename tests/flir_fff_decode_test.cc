@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../src/openmeta/jpeg_flir_privacy_internal.h"
 #include "openmeta/simple_meta.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <string_view>
@@ -11,6 +13,10 @@
 
 namespace openmeta {
 namespace {
+
+    using detail::JpegFlirPart;
+    using detail::JpegFlirRedaction;
+    using detail::plan_jpeg_flir_redactions;
 
     static void append_bytes(std::vector<std::byte>* out, std::string_view s)
     {
@@ -42,6 +48,383 @@ namespace {
     {
         const std::span<const std::byte> bytes = arena.span(span);
         return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    }
+
+
+    static void set_u16(std::vector<std::byte>* bytes, size_t offset,
+                        uint16_t value, bool little_endian)
+    {
+        if (little_endian) {
+            (*bytes)[offset] = std::byte { static_cast<uint8_t>(value & 0xFFU) };
+            (*bytes)[offset + 1U]
+                = std::byte { static_cast<uint8_t>((value >> 8U) & 0xFFU) };
+        } else {
+            (*bytes)[offset]
+                = std::byte { static_cast<uint8_t>((value >> 8U) & 0xFFU) };
+            (*bytes)[offset + 1U]
+                = std::byte { static_cast<uint8_t>(value & 0xFFU) };
+        }
+    }
+
+
+    static void set_u32(std::vector<std::byte>* bytes, size_t offset,
+                        uint32_t value, bool little_endian)
+    {
+        for (size_t i = 0U; i < 4U; ++i) {
+            const size_t shift = little_endian ? i * 8U : (3U - i) * 8U;
+            (*bytes)[offset + i]
+                = std::byte { static_cast<uint8_t>((value >> shift) & 0xFFU) };
+        }
+    }
+
+
+    static void set_record(std::vector<std::byte>* bytes, size_t table_offset,
+                           uint16_t type, uint32_t record_offset,
+                           uint32_t record_size, bool little_endian)
+    {
+        set_u16(bytes, table_offset, type, little_endian);
+        set_u32(bytes, table_offset + 0x0CU, record_offset, little_endian);
+        set_u32(bytes, table_offset + 0x10U, record_size, little_endian);
+    }
+
+
+    static std::vector<std::byte> privacy_fff_stream(bool little_endian)
+    {
+        constexpr size_t raw_offset    = 0xA0U;
+        constexpr size_t gps_offset    = 0xC0U;
+        constexpr size_t camera_offset = 0xE0U;
+        constexpr size_t camera_size   = 0x23CU;
+        std::vector<std::byte> stream(camera_offset + camera_size,
+                                      std::byte { 0 });
+        stream[0] = std::byte { 'F' };
+        stream[1] = std::byte { 'F' };
+        stream[2] = std::byte { 'F' };
+        set_u32(&stream, 0x14U, 100U, little_endian);
+        set_u32(&stream, 0x18U, 0x40U, little_endian);
+        set_u32(&stream, 0x1CU, 3U, little_endian);
+
+        set_record(&stream, 0x40U, 0x0001U, raw_offset, 16U, little_endian);
+        set_record(&stream, 0x60U, 0x002BU, gps_offset, 8U, little_endian);
+        set_record(&stream, 0x80U, 0x0020U, camera_offset, camera_size,
+                   little_endian);
+
+        std::fill(stream.begin() + static_cast<std::ptrdiff_t>(raw_offset),
+                  stream.begin()
+                      + static_cast<std::ptrdiff_t>(raw_offset + 16U),
+                  std::byte { 0x77 });
+        std::fill(stream.begin() + static_cast<std::ptrdiff_t>(gps_offset),
+                  stream.begin() + static_cast<std::ptrdiff_t>(gps_offset + 8U),
+                  std::byte { 0x55 });
+        std::fill(stream.begin() + static_cast<std::ptrdiff_t>(camera_offset),
+                  stream.end(), std::byte { 0x22 });
+        std::fill(stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_offset + 0x104U),
+                  stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_offset + 0x114U),
+                  std::byte { 'C' });
+        std::fill(stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_offset + 0x1A0U),
+                  stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_offset + 0x1B0U),
+                  std::byte { 'L' });
+        std::fill(stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_offset + 0x21CU),
+                  stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_offset + 0x23CU),
+                  std::byte { 'F' });
+        return stream;
+    }
+
+
+    static std::vector<std::byte>
+    make_flir_part_payload(std::span<const std::byte> stream, uint8_t index,
+                           uint8_t count_minus_one)
+    {
+        std::vector<std::byte> payload;
+        append_bytes(&payload, "FLIR");
+        payload.push_back(std::byte { 0 });
+        payload.push_back(std::byte { 1 });
+        payload.push_back(std::byte { index });
+        payload.push_back(std::byte { count_minus_one });
+        payload.insert(payload.end(), stream.begin(), stream.end());
+        return payload;
+    }
+
+
+    static size_t app1_file_offset(size_t app1_offset,
+                                   size_t logical_offset) noexcept
+    {
+        return app1_offset + 8U + logical_offset;
+    }
+
+
+    static void expect_redaction(const JpegFlirRedaction& actual,
+                                 size_t expected_offset, size_t expected_size)
+    {
+        EXPECT_EQ(actual.offset, expected_offset);
+        EXPECT_EQ(actual.size, expected_size);
+    }
+
+
+    TEST(FlirPrivacy, PlansLittleAndBigEndianGpsAndSerialRedactions)
+    {
+        constexpr size_t app1_offset   = 1000U;
+        constexpr size_t camera_offset = 0xE0U;
+        for (const bool little_endian : { false, true }) {
+            std::vector<std::byte> stream = privacy_fff_stream(little_endian);
+            if (little_endian) {
+                stream[0] = std::byte { 'A' };
+            }
+            const std::vector<std::byte> payload
+                = make_flir_part_payload(stream, 0U, 0U);
+            const std::array<JpegFlirPart, 1> parts = {
+                JpegFlirPart { app1_offset,
+                               std::span<const std::byte>(payload) },
+            };
+            std::vector<JpegFlirRedaction> redactions = { { 3U, 2U } };
+            ASSERT_EQ(plan_jpeg_flir_redactions(parts, true, true, &redactions),
+                      TransferStatus::Ok);
+            ASSERT_EQ(redactions.size(), 5U);
+            expect_redaction(redactions[0],
+                             app1_file_offset(app1_offset, 0x60U), 0x20U);
+            expect_redaction(redactions[1],
+                             app1_file_offset(app1_offset, 0xC0U), 8U);
+            expect_redaction(redactions[2],
+                             app1_file_offset(app1_offset,
+                                              camera_offset + 0x104U),
+                             16U);
+            expect_redaction(redactions[3],
+                             app1_file_offset(app1_offset,
+                                              camera_offset + 0x1A0U),
+                             16U);
+            expect_redaction(redactions[4],
+                             app1_file_offset(app1_offset,
+                                              camera_offset + 0x21CU),
+                             32U);
+            EXPECT_GE(redactions[0].offset, app1_offset + 8U);
+            EXPECT_LE(redactions.back().offset + redactions.back().size,
+                      app1_offset + payload.size());
+            const size_t raw_begin = app1_file_offset(app1_offset, 0xA0U);
+            const size_t raw_end   = app1_file_offset(app1_offset, 0xB0U);
+            for (const JpegFlirRedaction& range : redactions) {
+                EXPECT_TRUE(range.offset + range.size <= raw_begin
+                            || range.offset >= raw_end);
+            }
+        }
+    }
+
+
+    TEST(FlirPrivacy, SplitsSerialFieldAcrossOutOfOrderParts)
+    {
+        constexpr size_t split                     = 0xE0U + 0x1A0U + 7U;
+        constexpr size_t first_file_offset         = 2000U;
+        constexpr size_t second_file_offset        = 1000U;
+        const std::vector<std::byte> stream        = privacy_fff_stream(true);
+        const std::vector<std::byte> first_payload = make_flir_part_payload(
+            std::span<const std::byte>(stream).first(split), 0U, 1U);
+        const std::vector<std::byte> second_payload = make_flir_part_payload(
+            std::span<const std::byte>(stream).subspan(split), 1U, 1U);
+        const std::array<JpegFlirPart, 2> parts = {
+            JpegFlirPart { second_file_offset,
+                           std::span<const std::byte>(second_payload) },
+            JpegFlirPart { first_file_offset,
+                           std::span<const std::byte>(first_payload) },
+        };
+        std::vector<JpegFlirRedaction> redactions;
+        ASSERT_EQ(plan_jpeg_flir_redactions(parts, false, true, &redactions),
+                  TransferStatus::Ok);
+        ASSERT_EQ(redactions.size(), 4U);
+        expect_redaction(redactions[0], second_file_offset + 8U, 9U);
+        expect_redaction(redactions[1],
+                         second_file_offset + 8U + (0xE0U + 0x21CU - split),
+                         32U);
+        expect_redaction(redactions[2],
+                         app1_file_offset(first_file_offset, 0xE0U + 0x104U),
+                         16U);
+        expect_redaction(redactions[3],
+                         app1_file_offset(first_file_offset, 0xE0U + 0x1A0U),
+                         7U);
+        for (const JpegFlirRedaction& range : redactions) {
+            const bool in_first = range.offset >= first_file_offset + 8U
+                                  && range.offset + range.size
+                                         <= first_file_offset
+                                                + first_payload.size();
+            const bool in_second = range.offset >= second_file_offset + 8U
+                                   && range.offset + range.size
+                                          <= second_file_offset
+                                                 + second_payload.size();
+            EXPECT_TRUE(in_first || in_second);
+        }
+    }
+
+
+    TEST(FlirPrivacy, RejectsOverlapsAndKeepsOutputOnFailure)
+    {
+        constexpr size_t app1_offset  = 1000U;
+        std::vector<std::byte> stream = privacy_fff_stream(false);
+        set_u32(&stream, 0x80U + 0x0CU, 0x70U, false);
+        const std::vector<std::byte> payload    = make_flir_part_payload(stream,
+                                                                         0U, 0U);
+        const std::array<JpegFlirPart, 1> parts = {
+            JpegFlirPart { app1_offset, std::span<const std::byte>(payload) },
+        };
+        std::vector<JpegFlirRedaction> redactions = { { 7U, 3U } };
+        EXPECT_EQ(plan_jpeg_flir_redactions(parts, false, true, &redactions),
+                  TransferStatus::Malformed);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 7U, 3U);
+
+        std::vector<std::byte> record_overlap_stream = privacy_fff_stream(
+            false);
+        set_u32(&record_overlap_stream, 0x60U + 0x0CU, 0xA0U, false);
+        const std::vector<std::byte> record_overlap_payload
+            = make_flir_part_payload(record_overlap_stream, 0U, 0U);
+        const std::array<JpegFlirPart, 1> record_overlap_parts = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(record_overlap_payload) },
+        };
+        EXPECT_EQ(plan_jpeg_flir_redactions(record_overlap_parts, true, false,
+                                            &redactions),
+                  TransferStatus::Malformed);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 7U, 3U);
+
+        const std::vector<std::byte> valid_stream  = privacy_fff_stream(false);
+        const std::vector<std::byte> first_payload = make_flir_part_payload(
+            std::span<const std::byte>(valid_stream).first(0x100U), 0U, 1U);
+        const std::array<JpegFlirPart, 1> missing_part = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(first_payload) },
+        };
+        EXPECT_EQ(plan_jpeg_flir_redactions(missing_part, true, false,
+                                            &redactions),
+                  TransferStatus::Malformed);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 7U, 3U);
+
+        const std::vector<std::byte> second_payload = make_flir_part_payload(
+            std::span<const std::byte>(valid_stream).subspan(0x100U), 0U, 1U);
+        const std::array<JpegFlirPart, 2> duplicate_part = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(first_payload) },
+            JpegFlirPart { app1_offset + first_payload.size(),
+                           std::span<const std::byte>(second_payload) },
+        };
+        EXPECT_EQ(plan_jpeg_flir_redactions(duplicate_part, true, false,
+                                            &redactions),
+                  TransferStatus::Malformed);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 7U, 3U);
+
+        const std::vector<std::byte> indexed_second_payload
+            = make_flir_part_payload(
+                std::span<const std::byte>(valid_stream).subspan(0x100U), 1U,
+                1U);
+        const std::array<JpegFlirPart, 2> overlapping_parts = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(first_payload) },
+            JpegFlirPart { app1_offset + first_payload.size() - 1U,
+                           std::span<const std::byte>(indexed_second_payload) },
+        };
+        EXPECT_EQ(plan_jpeg_flir_redactions(overlapping_parts, true, false,
+                                            &redactions),
+                  TransferStatus::Malformed);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 7U, 3U);
+    }
+
+
+    TEST(FlirPrivacy, RefusesChecksummedGpsAndPersonalRedactions)
+    {
+        constexpr size_t app1_offset  = 1000U;
+        std::vector<std::byte> stream = privacy_fff_stream(false);
+        set_u32(&stream, 0x3CU, 1U, false);
+        const std::vector<std::byte> header_check_payload
+            = make_flir_part_payload(stream, 0U, 0U);
+        const std::array<JpegFlirPart, 1> header_check_parts = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(header_check_payload) },
+        };
+        std::vector<JpegFlirRedaction> redactions = { { 9U, 4U } };
+        EXPECT_EQ(plan_jpeg_flir_redactions(header_check_parts, true, false,
+                                            &redactions),
+                  TransferStatus::Unsupported);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 9U, 4U);
+
+        stream = privacy_fff_stream(false);
+        set_u32(&stream, 0x60U + 0x1CU, 1U, false);
+        const std::vector<std::byte> gps_check_payload
+            = make_flir_part_payload(stream, 0U, 0U);
+        const std::array<JpegFlirPart, 1> gps_check_parts = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(gps_check_payload) },
+        };
+        EXPECT_EQ(plan_jpeg_flir_redactions(gps_check_parts, true, false,
+                                            &redactions),
+                  TransferStatus::Unsupported);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 9U, 4U);
+
+        stream = privacy_fff_stream(false);
+        set_u32(&stream, 0x80U + 0x1CU, 1U, false);
+        const std::vector<std::byte> camera_check_payload
+            = make_flir_part_payload(stream, 0U, 0U);
+        const std::array<JpegFlirPart, 1> camera_check_parts = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(camera_check_payload) },
+        };
+        EXPECT_EQ(plan_jpeg_flir_redactions(camera_check_parts, false, true,
+                                            &redactions),
+                  TransferStatus::Unsupported);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 9U, 4U);
+
+        EXPECT_EQ(plan_jpeg_flir_redactions(camera_check_parts, true, false,
+                                            &redactions),
+                  TransferStatus::Ok);
+        ASSERT_EQ(redactions.size(), 2U);
+        expect_redaction(redactions[0], app1_file_offset(app1_offset, 0x60U),
+                         0x20U);
+        expect_redaction(redactions[1], app1_file_offset(app1_offset, 0xC0U),
+                         8U);
+    }
+
+
+    TEST(FlirPrivacy, RefusesNonzeroTruncatedSerialButAcceptsZeroPrefix)
+    {
+        constexpr size_t app1_offset  = 1000U;
+        constexpr size_t camera_start = 0xE0U;
+        std::vector<std::byte> stream = privacy_fff_stream(false);
+        set_u32(&stream, 0x80U + 0x10U, 0x104U + 5U, false);
+        const std::vector<std::byte> nonzero_payload
+            = make_flir_part_payload(stream, 0U, 0U);
+        const std::array<JpegFlirPart, 1> nonzero_parts = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(nonzero_payload) },
+        };
+        std::vector<JpegFlirRedaction> redactions = { { 11U, 6U } };
+        EXPECT_EQ(plan_jpeg_flir_redactions(nonzero_parts, false, true,
+                                            &redactions),
+                  TransferStatus::Unsupported);
+        ASSERT_EQ(redactions.size(), 1U);
+        expect_redaction(redactions[0], 11U, 6U);
+
+        std::fill(stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_start + 0x104U),
+                  stream.begin()
+                      + static_cast<std::ptrdiff_t>(camera_start + 0x109U),
+                  std::byte { 0 });
+        const std::vector<std::byte> zero_payload
+            = make_flir_part_payload(stream, 0U, 0U);
+        const std::array<JpegFlirPart, 1> zero_parts = {
+            JpegFlirPart { app1_offset,
+                           std::span<const std::byte>(zero_payload) },
+        };
+        EXPECT_EQ(plan_jpeg_flir_redactions(zero_parts, false, true,
+                                            &redactions),
+                  TransferStatus::Ok);
+        EXPECT_TRUE(redactions.empty());
     }
 
 

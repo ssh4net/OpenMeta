@@ -809,6 +809,10 @@ struct PreparedTransferBundle final {
     /// an edit.
     bool remove_existing_exif = false;
     bool remove_existing_xmp  = false;
+    /// Apply the selected privacy filters to existing FLIR APP1 records
+    /// during JPEG edits. Fresh output has no destination records to edit.
+    bool redact_jpeg_flir_gps     = false;
+    bool redact_jpeg_flir_serials = false;
 };
 
 /// One opt-in raw source carrier captured next to a decoded snapshot.
@@ -1135,11 +1139,13 @@ struct PrepareTransferRequest final {
     /// supply native text.
     bool xmp_sync_descriptive_to_native = false;
     /// Omit known GPS fields from regenerated metadata, including EXR
-    /// projection and EXIF/XMP aliases.
+    /// projection and EXIF/XMP aliases. With JPEG EXIF enabled, also
+    /// remove recognized GPS records from retained FLIR APP1 data.
     bool omit_gps = false;
     /// Omit recognized creator, copyright, owner, contact and serial fields
-    /// from regenerated metadata. Free-form text and retained target data
-    /// remain under the caller's policy.
+    /// from regenerated metadata. With JPEG EXIF enabled, also clear
+    /// FLIR camera, lens and filter serials in the destination. Review
+    /// free-form text and other retained target data separately.
     bool omit_personal = false;
     TransferExrMode exr_mode = TransferExrMode::FlatText;
     /// Destination part for projected camera facts. Native keys retain their part.
@@ -1254,6 +1260,8 @@ struct JpegEditPlan final {
     /// Whole APP1 carriers selected for replacement, including in-place edits.
     uint32_t replaced_exif_carriers = 0U;
     uint32_t replaced_xmp_carriers  = 0U;
+    /// Number of bytes cleared in retained FLIR APP1 segments.
+    uint32_t redacted_flir_bytes = 0U;
 };
 
 /// Options for TIFF edit planning.

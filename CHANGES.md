@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Apply JPEG privacy filters to recognized GPS and serial fields inside
+  retained FLIR thermal data when EXIF is enabled. Preserve thermal images
+  and reject unverified changes to checksummed records before writing.
+
 - Keep an unchanged JPEG MakerNote at its decoded TIFF offset in the
   original byte order. Retain supported private values outside the note
   without copying old EXIF padding. Reject conflicting placements.
