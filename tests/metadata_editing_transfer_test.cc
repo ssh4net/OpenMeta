@@ -231,7 +231,8 @@ namespace {
 
     static MetaStore make_rw2_rendered_transfer_source(bool standard_iso,
                                                        bool remove_iso,
-                                                       bool include_preview)
+                                                       bool include_preview,
+                                                       bool deleted_raw = false)
     {
         MetaStore source;
         const BlockId raw_ifd0 = source.add_block(BlockInfo {});
@@ -283,6 +284,20 @@ namespace {
                           static_cast<uint32_t>(raw_preview.size()), raw_order++),
                       kInvalidEntryId);
         }
+        if (deleted_raw) {
+            EXPECT_NE(add_transfer_test_exif_entry(&source, raw_ifd0, "ifd0",
+                                                   0x0010U, make_u16(3U), 3U,
+                                                   1U, raw_order++,
+                                                   EntryFlags::Dirty
+                                                       | EntryFlags::Deleted),
+                      kInvalidEntryId);
+            // EXR projection retains explicit EXIF deletions to suppress
+            // fallback from other providers during transfer.
+            Entry exr;
+            exr.key   = make_exr_attribute_key(source.arena(), 0U, "isoSpeed");
+            exr.value = make_u32(160U);
+            EXPECT_NE(source.add_entry(exr), kInvalidEntryId);
+        }
         const std::string_view make = "Panasonic";
         EXPECT_NE(add_transfer_test_exif_entry(
                       &source, raw_ifd0, "ifd0", 0x010FU,
@@ -330,6 +345,27 @@ namespace {
         }
         source.finalize();
         return source;
+    }
+
+    TEST(MetadataEditingTransfer, RawFilterDoesNotCountDeletedRw2Entries)
+    {
+        const auto source = make_rw2_rendered_transfer_source(true, false, true,
+                                                              true);
+        PrepareTransferRequest request;
+        request.profile.safety = TransferSafetyMode::RenderedImage;
+        const auto audit
+            = transfer_safety_audit_from_store(source, request.profile.safety);
+        ASSERT_EQ(audit.filtered_raw_color_calibration, 8U);
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        uint32_t filtered = 0U;
+        for (const auto& decision : bundle.policy_decisions) {
+            if (decision.subject == TransferPolicySubject::RawColorCalibration)
+                filtered += decision.matched_entries;
+        }
+        EXPECT_EQ(filtered, audit.filtered_raw_color_calibration);
     }
 
     TEST(MetadataEditingTransfer,

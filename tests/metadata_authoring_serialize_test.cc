@@ -683,6 +683,171 @@ namespace {
                   ExifTiffSerializeStatus::InvalidOptions);
     }
 
+    TEST(ExifTiffSerialize, SkipsPointersWithoutCopyingSourceOffsets)
+    {
+        MetaStore source;
+        Entry entry;
+        entry.key   = make_exif_tag_key(source.arena(), "ifd0", 0x0112U);
+        entry.value = make_u16(6U);
+        ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        // Only a page and a SubIFD survive. Their offsets are regenerated.
+        for (const auto ifd : { "ifd1", "subifd4" }) {
+            entry.key   = make_exif_tag_key(source.arena(), ifd, 0x0100U);
+            entry.value = make_u32(240U);
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        }
+        struct Pointer {
+            std::string_view ifd;
+            uint16_t tag;
+        };
+        constexpr std::array pointers {
+            Pointer { "ifd0", 0xA005U },    Pointer { "ifd0", 0x8290U },
+            Pointer { "ifd1", 0x014AU },    Pointer { "ifd1", 0x8769U },
+            Pointer { "subifd4", 0x8825U }, Pointer { "gpsifd", 0x8769U },
+            Pointer { "exififd", 0x8825U }, Pointer { "interopifd", 0xA005U },
+        };
+        for (const auto& pointer : pointers) {
+            entry.key   = make_exif_tag_key(source.arena(), pointer.ifd,
+                                            pointer.tag);
+            entry.value = make_u32(4800U);
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        }
+        source.finalize();
+        ExifTiffSerializeOptions options;
+        options.validate        = false;
+        options.include_subifds = true;
+        std::array<std::byte, 512> bytes {};
+        const auto result = serialize_exif_tiff(source, bytes, options);
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(result.entries_serialized, 3U);
+        EXPECT_EQ(result.entries_skipped, pointers.size());
+        MetaStore decoded;
+        ASSERT_EQ(decode_exif_tiff(std::span(bytes).first(result.written),
+                                   decoded, {}, {})
+                      .status,
+                  ExifDecodeStatus::Ok);
+        decoded.finalize();
+        EXPECT_EQ(decoded.entries().size(), 4U);
+        EXPECT_EQ(
+            decoded.find_all(make_exif_tag_key_view("ifd0", 0x014AU)).size(),
+            1U);
+        EXPECT_EQ(
+            decoded.find_all(make_exif_tag_key_view("ifd1", 0x0100U)).size(),
+            1U);
+        EXPECT_EQ(
+            decoded.find_all(make_exif_tag_key_view("subifd0", 0x0100U)).size(),
+            1U);
+    }
+
+    TEST(ExifTiffSerialize, SparseDirectoriesMatchTheirCompactNumericOrder)
+    {
+        // Missing ordinal numbers do not create empty pages. The final two
+        // values belong to the same large page and stay in one directory.
+        constexpr std::array<std::string_view, 5> sparse { "subifd4294967295",
+                                                           "ifd7", "subifd2",
+                                                           "ifd4294967295",
+                                                           "ifd4294967295" };
+        constexpr std::array<std::string_view, 5> compact { "subifd1", "ifd1",
+                                                            "subifd0", "ifd2",
+                                                            "ifd2" };
+        ExifTiffSerializeOptions options;
+        options.validate         = false;
+        options.include_subifds  = true;
+        options.max_output_bytes = 256U;
+        std::array<std::byte, 256> reference {};
+        for (const auto& names : { compact, sparse }) {
+            MetaStore source;
+            for (uint32_t i = 0U; i < names.size(); ++i) {
+                Entry entry;
+                entry.key   = make_exif_tag_key(source.arena(), names[i],
+                                              i == 4U ? 0x0101U : 0x0100U);
+                entry.value = make_u32(100U + i);
+                ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            }
+            source.finalize();
+            std::array<std::byte, 256> actual {};
+            const auto result = serialize_exif_tiff(source, actual, options);
+            ASSERT_TRUE(result.ok());
+            EXPECT_EQ(result.entries_serialized, 5U);
+            EXPECT_EQ(result.entries_skipped, 0U);
+            if (names == compact)
+                reference = actual;
+            else
+                EXPECT_EQ(actual, reference);
+        }
+    }
+
+    TEST(ExifTiffSerialize, SerializedEmptyDatesAreNotSkipped)
+    {
+        MetaStore source;
+        for (const auto ifd : { "ifd0", "ifd1" }) {
+            Entry entry;
+            entry.key   = make_exif_tag_key(source.arena(), ifd, 0x0132U);
+            entry.value = make_bytes(source.arena(), {});
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        }
+        source.finalize();
+        ExifTiffSerializeOptions options;
+        options.validate = false;
+        std::array<std::byte, 96> bytes {};
+        const auto result = serialize_exif_tiff(source, bytes, options);
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(result.entries_serialized, 2U);
+        EXPECT_EQ(result.entries_skipped, 0U);
+    }
+
+    TEST(ExifTiffSerialize, JpegHonorsIfd0MakerNoteWithDecodedFields)
+    {
+        constexpr std::array note { std::byte { 'N' }, std::byte { 'O' },
+                                    std::byte { 'T' }, std::byte { 'E' },
+                                    std::byte { 1U },  std::byte { 2U } };
+        MetaStore source;
+        Entry entry;
+        entry.key   = make_exif_tag_key(source.arena(), "ifd0", 0x927CU);
+        entry.value = make_bytes(source.arena(), note);
+        ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        entry.key   = make_exif_tag_key(source.arena(), "mk_example", 0x0001U);
+        entry.value = make_u16(7U);
+        ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        entry.key   = make_exif_tag_key(source.arena(), "ifd0", 0x010FU);
+        entry.value = make_text(source.arena(), "Example", TextEncoding::Ascii);
+        ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        source.finalize();
+        const auto safety = transfer_safety_audit_from_store(
+            source, TransferSafetyMode::CompatibleFile);
+        EXPECT_EQ(safety.source_makernotes, 1U);
+        EXPECT_EQ(makernote_layout_transfer_audit_from_store(source)
+                      .raw_payload_count,
+                  0U);
+        for (const bool keep : { false, true }) {
+            PrepareTransferRequest request;
+            request.include_xmp_app1  = false;
+            request.profile.makernote = keep ? TransferPolicyAction::Keep
+                                             : TransferPolicyAction::Drop;
+            PreparedTransferBundle bundle;
+            ASSERT_EQ(
+                prepare_metadata_for_target(source, request, &bundle).status,
+                TransferStatus::Ok);
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            MetaStore decoded;
+            ASSERT_EQ(decode_exif_tiff(
+                          std::span(bundle.blocks[0].payload).subspan(6U),
+                          decoded, {}, {})
+                          .status,
+                      ExifDecodeStatus::Ok);
+            decoded.finalize();
+            const auto ids = decoded.find_all(
+                make_exif_tag_key_view("ifd0", 0x927CU));
+            ASSERT_EQ(ids.size(), keep ? 1U : 0U);
+            if (keep) {
+                const auto raw = decoded.arena().span(
+                    decoded.entry(ids[0]).value.data.span);
+                EXPECT_TRUE(std::equal(raw.begin(), raw.end(), note.begin(),
+                                       note.end()));
+            }
+        }
+    }
+
     TEST(ExifTiffSerialize, AppliesOpaqueMakerNotePolicyAndOutputLimit)
     {
         const std::array<std::byte, 6> maker_note = {

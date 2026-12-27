@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Pack sparse TIFF pages and SubIFDs in numeric order and discard source
+  directory pointers that cannot be regenerated. Count written dates once
+  and exclude deleted Panasonic RAW fields from transfer counts. Honor
+  MakerNote preservation for an opaque note in IFD0.
+
 - Remove stale JPEG metadata after deleting the last EXIF, IPTC or
   ICC entry and when privacy filters empty EXIF, IPTC or XMP. Cover EXIF 3
   photographer and editor fields, thumbnail credits, camera owner names

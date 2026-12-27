@@ -284,6 +284,12 @@ are dropped by default. `PreserveOpaque` retains only an existing raw MakerNote
 value; it does not reconstruct decoded vendor tables, relocate vendor-private
 offsets, or repair checksums.
 
+Indexed pages and SubIFDs use numeric order. Gaps in the indices consume no
+directory space. The writer builds links to the emitted directories. It
+skips misplaced directory pointers and the unmaterialized Kodak DCS IFD
+instead of copying source byte positions. The skipped count excludes values
+that were written but do not have an editable timestamp slot.
+
 `include_subifds` and `inject_minimal_dng_version` are explicit because they are
 RAW/DNG-oriented choices. A syntactically valid payload can still contain
 image-dependent metadata that is wrong for the destination. Build and validate

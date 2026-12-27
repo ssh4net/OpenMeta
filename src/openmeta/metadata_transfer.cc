@@ -662,8 +662,10 @@ namespace {
     };
 
     struct SerializedIfd final {
-        bool present        = false;
+        bool present         = false;
+        bool page            = false;
         uint32_t dir_offset = 0;
+        uint32_t next_offset = 0;
         std::vector<SerializedIfdEntry> entries;
     };
 
@@ -3860,17 +3862,27 @@ namespace {
                || transfer_target_is_tiff_family(target_format);
     }
 
-    static uint32_t count_makernote_entries(const MetaStore& store) noexcept
+    // Nonstandard IFD0 notes can be copied as opaque values. Only ExifIFD
+    // notes qualify as evidence for the vendor/layout trust audits.
+    static bool is_primary_makernote(const MetaStore& store,
+                                     const Entry& entry, bool include_ifd0) noexcept
+    {
+        if (entry.key.kind != MetaKeyKind::ExifTag
+            || entry.key.data.exif_tag.tag != 0x927CU) {
+            return false;
+        }
+        const auto ifd = arena_string(store.arena(),
+                                      entry.key.data.exif_tag.ifd);
+        return ifd == "exififd" || (include_ifd0 && ifd == "ifd0");
+    }
+
+    static uint32_t count_makernote_entries(const MetaStore& store,
+                                             bool include_ifd0) noexcept
     {
         uint32_t count = 0U;
         for (const Entry& e : store.entries()) {
-            if (any(e.flags, EntryFlags::Deleted)
-                || e.key.kind != MetaKeyKind::ExifTag) {
-                continue;
-            }
-            if (e.key.data.exif_tag.tag == 0x927CU
-                && arena_string(store.arena(), e.key.data.exif_tag.ifd)
-                       == "exififd") {
+            if (!any(e.flags, EntryFlags::Deleted)
+                && is_primary_makernote(store, e, include_ifd0)) {
                 count += 1U;
             }
         }
@@ -7052,6 +7064,12 @@ namespace {
         return nullptr;
     }
 
+    static bool is_standard_tiff_ifd_pointer_tag(uint16_t tag) noexcept
+    {
+        return tag == 0x014AU || tag == 0x8769U || tag == 0x8825U
+               || tag == 0xA005U;
+    }
+
     static bool is_regenerated_pointer_tag(ExifIfdSlot slot,
                                            uint16_t tag) noexcept
     {
@@ -7071,6 +7089,7 @@ namespace {
             return false;
         }
         return tag == 0x0190U      // GlobalParametersIFD
+               || tag == 0x8290U   // Kodak DCS private directory
                || tag == 0xC6F5U;  // ExtraCameraProfiles
     }
 
@@ -7619,8 +7638,10 @@ namespace {
         SerializedIfd exififd {};
         SerializedIfd gpsifd {};
         SerializedIfd interopifd {};
-        std::vector<SerializedIfd> page_ifds;
-        std::vector<SerializedIfd> subifds;
+        // Numeric suffixes determine order. Allocate only for directories
+        // with encodable entries, independently of the largest suffix.
+        std::map<uint32_t, SerializedIfd> page_ifds;
+        std::map<uint32_t, SerializedIfd> subifds;
         bool saw_dng_version = false;
 
         const std::span<const Entry> source_entries = store.entries();
@@ -7714,13 +7735,15 @@ namespace {
                 && is_regenerated_pointer_tag(ifd_ref.slot, tag)) {
                 continue;
             }
-            if (!ifd_ref.is_page && !ifd_ref.is_subifd
-                && is_unmaterialized_ifd_pointer_tag(ifd_ref.slot, tag)) {
+            // A directory offset belongs to the source TIFF. Only the
+            // links regenerated above have a destination representation.
+            if (is_standard_tiff_ifd_pointer_tag(tag)
+                || is_unmaterialized_ifd_pointer_tag(ifd_ref.slot, tag)) {
                 mark(Outcome::Unmapped);
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
-            if (!ifd_ref.is_page && !ifd_ref.is_subifd && tag == 0x927CU
+            if (tag == 0x927CU
                 && makernote_policy == TransferPolicyAction::Drop) {
                 continue;
             }
@@ -7774,22 +7797,13 @@ namespace {
 
             SerializedIfd* dst = nullptr;
             if (ifd_ref.is_page) {
-                const size_t need_size = static_cast<size_t>(
-                    ifd_ref.page_index);
-                if (page_ifds.size() < need_size) {
-                    page_ifds.resize(need_size);
-                }
-                dst = &page_ifds[ifd_ref.page_index - 1U];
+                dst       = &page_ifds[ifd_ref.page_index];
+                dst->page = true;
             } else if (ifd_ref.is_subifd) {
                 if (!include_subifds) {
                     mark(Outcome::Unmapped);
                     note_exif_pack_skip(ifd_name, &out);
                     continue;
-                }
-                const size_t need_size
-                    = static_cast<size_t>(ifd_ref.subifd_index) + 1U;
-                if (subifds.size() < need_size) {
-                    subifds.resize(need_size);
                 }
                 dst = &subifds[ifd_ref.subifd_index];
             } else {
@@ -7823,20 +7837,8 @@ namespace {
         if (interopifd.present) {
             exififd.present = true;
         }
-        bool have_page = false;
-        for (size_t i = 0; i < page_ifds.size(); ++i) {
-            if (page_ifds[i].present) {
-                have_page = true;
-                break;
-            }
-        }
-        bool have_subifd = false;
-        for (size_t i = 0; i < subifds.size(); ++i) {
-            if (subifds[i].present) {
-                have_subifd = true;
-                break;
-            }
-        }
+        const bool have_page   = !page_ifds.empty();
+        const bool have_subifd = !subifds.empty();
         if (have_page || exififd.present || gpsifd.present || have_subifd) {
             ifd0.present = true;
         }
@@ -7863,29 +7865,26 @@ namespace {
             ifd0.entries.push_back(std::move(e));
         }
 
-        sort_ifd_entries(&ifd0);
-        sort_ifd_entries(&exififd);
-        sort_ifd_entries(&gpsifd);
-        sort_ifd_entries(&interopifd);
-        for (size_t i = 0; i < page_ifds.size(); ++i) {
-            sort_ifd_entries(&page_ifds[i]);
+        std::array<SerializedIfd*, 4> primary { &ifd0, &exififd, &gpsifd,
+                                                &interopifd };
+        std::span<SerializedIfd*> order = primary;
+        std::vector<SerializedIfd*> expanded;
+        if (have_page || have_subifd) {
+            expanded.reserve(primary.size() + page_ifds.size()
+                             + subifds.size());
+            expanded.insert(expanded.end(), primary.begin(), primary.end());
+            for (auto& page : page_ifds)
+                expanded.push_back(&page.second);
+            for (auto& child : subifds)
+                expanded.push_back(&child.second);
+            order = expanded;
         }
-        for (size_t i = 0; i < subifds.size(); ++i) {
-            sort_ifd_entries(&subifds[i]);
-        }
-
-        std::array<SerializedIfd*, 4> order = {
-            &ifd0,
-            &exififd,
-            &gpsifd,
-            &interopifd,
-        };
-
         uint32_t cursor = 8U;  // TIFF header
         for (SerializedIfd* ifd : order) {
             if (!ifd->present) {
                 continue;
             }
+            sort_ifd_entries(ifd);
             uint32_t dir_size = 0U;
             if (!ifd_directory_size_bytes_checked(*ifd, &dir_size)) {
                 return out;
@@ -7895,33 +7894,10 @@ namespace {
                 return out;
             }
         }
-        for (size_t i = 0; i < page_ifds.size(); ++i) {
-            SerializedIfd& ifd = page_ifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-            uint32_t dir_size = 0U;
-            if (!ifd_directory_size_bytes_checked(ifd, &dir_size)) {
-                return out;
-            }
-            ifd.dir_offset = cursor;
-            if (!checked_u32_add(cursor, dir_size, &cursor)) {
-                return out;
-            }
-        }
-        for (size_t i = 0; i < subifds.size(); ++i) {
-            SerializedIfd& ifd = subifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-            uint32_t dir_size = 0U;
-            if (!ifd_directory_size_bytes_checked(ifd, &dir_size)) {
-                return out;
-            }
-            ifd.dir_offset = cursor;
-            if (!checked_u32_add(cursor, dir_size, &cursor)) {
-                return out;
-            }
+        SerializedIfd* previous = &ifd0;
+        for (auto& page : page_ifds) {
+            previous->next_offset = page.second.dir_offset;
+            previous              = &page.second;
         }
 
         if (exififd.present) {
@@ -7942,12 +7918,8 @@ namespace {
                 e.type  = 4U;
                 e.count = 0U;
                 e.value.clear();
-                for (size_t i = 0; i < subifds.size(); ++i) {
-                    const SerializedIfd& ifd = subifds[i];
-                    if (!ifd.present) {
-                        continue;
-                    }
-                    append_u32le(&e.value, ifd.dir_offset);
+                for (const auto& child : subifds) {
+                    append_u32le(&e.value, child.second.dir_offset);
                     if (!checked_u32_add(e.count, 1U, &e.count)) {
                         return out;
                     }
@@ -7969,58 +7941,6 @@ namespace {
                     e.inline_value = true;
                     for (uint32_t i = 0; i < e.value.size(); ++i) {
                         e.inline_bytes[i] = e.value[i];
-                    }
-                    continue;
-                }
-                if (!checked_align_to_2(data_cursor, &data_cursor)) {
-                    return out;
-                }
-                e.value_offset = data_cursor;
-                if (!checked_u32_add_size(data_cursor, e.value.size(),
-                                          &data_cursor)) {
-                    return out;
-                }
-            }
-        }
-        for (size_t i = 0; i < page_ifds.size(); ++i) {
-            SerializedIfd& ifd = page_ifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-            for (SerializedIfdEntry& e : ifd.entries) {
-                e.inline_value = false;
-                e.inline_bytes = { std::byte { 0x00 }, std::byte { 0x00 },
-                                   std::byte { 0x00 }, std::byte { 0x00 } };
-                if (e.value.size() <= 4U) {
-                    e.inline_value = true;
-                    for (uint32_t j = 0; j < e.value.size(); ++j) {
-                        e.inline_bytes[j] = e.value[j];
-                    }
-                    continue;
-                }
-                if (!checked_align_to_2(data_cursor, &data_cursor)) {
-                    return out;
-                }
-                e.value_offset = data_cursor;
-                if (!checked_u32_add_size(data_cursor, e.value.size(),
-                                          &data_cursor)) {
-                    return out;
-                }
-            }
-        }
-        for (size_t i = 0; i < subifds.size(); ++i) {
-            SerializedIfd& ifd = subifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-            for (SerializedIfdEntry& e : ifd.entries) {
-                e.inline_value = false;
-                e.inline_bytes = { std::byte { 0x00 }, std::byte { 0x00 },
-                                   std::byte { 0x00 }, std::byte { 0x00 } };
-                if (e.value.size() <= 4U) {
-                    e.inline_value = true;
-                    for (uint32_t j = 0; j < e.value.size(); ++j) {
-                        e.inline_bytes[j] = e.value[j];
                     }
                     continue;
                 }
@@ -8060,6 +7980,8 @@ namespace {
                 slot = ExifIfdSlot::GpsIfd;
             } else if (ifd == &interopifd) {
                 slot = ExifIfdSlot::InteropIfd;
+            } else if (ifd->page) {
+                slot = ExifIfdSlot::IfdPage;
             }
 
             uint32_t p = ifd->dir_offset;
@@ -8099,8 +8021,6 @@ namespace {
                         slot_desc.byte_offset = patch_offset;
                         slot_desc.width = static_cast<uint16_t>(patch_width);
                         out.time_patch_map.push_back(slot_desc);
-                    } else {
-                        out.skipped_count += 1U;
                     }
                 }
                 if (collect_patch_source_slots) {
@@ -8109,108 +8029,7 @@ namespace {
                 }
                 p += 12U;
             }
-            uint32_t next_ifd_offset = 0U;
-            if (ifd == &ifd0) {
-                for (size_t i = 0; i < page_ifds.size(); ++i) {
-                    if (page_ifds[i].present) {
-                        next_ifd_offset = page_ifds[i].dir_offset;
-                        break;
-                    }
-                }
-            }
-            put_u32le(&tiff_bytes, p, next_ifd_offset);
-        }
-        for (size_t i = 0; i < page_ifds.size(); ++i) {
-            SerializedIfd& ifd = page_ifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-
-            uint32_t p = ifd.dir_offset;
-            put_u16le(&tiff_bytes, p,
-                      static_cast<uint16_t>(ifd.entries.size()));
-            p += 2U;
-            for (const SerializedIfdEntry& e : ifd.entries) {
-                put_u16le(&tiff_bytes, p + 0U, e.tag);
-                put_u16le(&tiff_bytes, p + 2U, e.type);
-                put_u32le(&tiff_bytes, p + 4U, e.count);
-                if (e.inline_value) {
-                    for (uint32_t j = 0; j < 4U; ++j) {
-                        tiff_bytes[p + 8U + j] = e.inline_bytes[j];
-                    }
-                } else {
-                    put_u32le(&tiff_bytes, p + 8U, e.value_offset);
-                }
-
-                TimePatchField patch_field = TimePatchField::DateTime;
-                if (time_patch_field_for_exif_tag(ExifIfdSlot::IfdPage, e.tag,
-                                                  &patch_field)) {
-                    uint32_t patch_offset = 0U;
-                    if (e.inline_value) {
-                        patch_offset = p + 8U;
-                    } else {
-                        patch_offset = e.value_offset;
-                    }
-                    const uint32_t patch_width = static_cast<uint32_t>(
-                        e.value.size());
-                    if (patch_width > 0U && patch_offset <= tiff_bytes.size()
-                        && patch_width
-                               <= tiff_bytes.size()
-                                      - static_cast<size_t>(patch_offset)
-                        && patch_width <= static_cast<uint32_t>(UINT16_MAX)) {
-                        TimePatchSlot slot_desc;
-                        slot_desc.field       = patch_field;
-                        slot_desc.block_index = 0U;
-                        slot_desc.byte_offset = patch_offset;
-                        slot_desc.width = static_cast<uint16_t>(patch_width);
-                        out.time_patch_map.push_back(slot_desc);
-                    } else {
-                        out.skipped_count += 1U;
-                    }
-                }
-                if (collect_patch_source_slots) {
-                    record_exif_patch_source_slot(e, p + 8U, tiff_bytes.size(),
-                                                  &out);
-                }
-                p += 12U;
-            }
-            uint32_t next_ifd_offset = 0U;
-            for (size_t j = i + 1U; j < page_ifds.size(); ++j) {
-                if (page_ifds[j].present) {
-                    next_ifd_offset = page_ifds[j].dir_offset;
-                    break;
-                }
-            }
-            put_u32le(&tiff_bytes, p, next_ifd_offset);
-        }
-        for (size_t i = 0; i < subifds.size(); ++i) {
-            SerializedIfd& ifd = subifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-
-            uint32_t p = ifd.dir_offset;
-            put_u16le(&tiff_bytes, p,
-                      static_cast<uint16_t>(ifd.entries.size()));
-            p += 2U;
-            for (const SerializedIfdEntry& e : ifd.entries) {
-                put_u16le(&tiff_bytes, p + 0U, e.tag);
-                put_u16le(&tiff_bytes, p + 2U, e.type);
-                put_u32le(&tiff_bytes, p + 4U, e.count);
-                if (e.inline_value) {
-                    for (uint32_t j = 0; j < 4U; ++j) {
-                        tiff_bytes[p + 8U + j] = e.inline_bytes[j];
-                    }
-                } else {
-                    put_u32le(&tiff_bytes, p + 8U, e.value_offset);
-                }
-                if (collect_patch_source_slots) {
-                    record_exif_patch_source_slot(e, p + 8U, tiff_bytes.size(),
-                                                  &out);
-                }
-                p += 12U;
-            }
-            put_u32le(&tiff_bytes, p, 0U);
+            put_u32le(&tiff_bytes, p, ifd->next_offset);
         }
 
         for (SerializedIfd* ifd : order) {
@@ -8218,46 +8037,6 @@ namespace {
                 continue;
             }
             for (const SerializedIfdEntry& e : ifd->entries) {
-                if (e.inline_value || e.value.empty()) {
-                    continue;
-                }
-                if (e.value_offset > tiff_bytes.size()
-                    || e.value.size()
-                           > tiff_bytes.size()
-                                 - static_cast<size_t>(e.value_offset)) {
-                    out.skipped_count += 1U;
-                    continue;
-                }
-                std::memcpy(tiff_bytes.data() + e.value_offset, e.value.data(),
-                            e.value.size());
-            }
-        }
-        for (size_t i = 0; i < page_ifds.size(); ++i) {
-            const SerializedIfd& ifd = page_ifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-            for (const SerializedIfdEntry& e : ifd.entries) {
-                if (e.inline_value || e.value.empty()) {
-                    continue;
-                }
-                if (e.value_offset > tiff_bytes.size()
-                    || e.value.size()
-                           > tiff_bytes.size()
-                                 - static_cast<size_t>(e.value_offset)) {
-                    out.skipped_count += 1U;
-                    continue;
-                }
-                std::memcpy(tiff_bytes.data() + e.value_offset, e.value.data(),
-                            e.value.size());
-            }
-        }
-        for (size_t i = 0; i < subifds.size(); ++i) {
-            const SerializedIfd& ifd = subifds[i];
-            if (!ifd.present) {
-                continue;
-            }
-            for (const SerializedIfdEntry& e : ifd.entries) {
                 if (e.inline_value || e.value.empty()) {
                     continue;
                 }
@@ -11828,12 +11607,6 @@ namespace {
                                        const TiffLayout& layout,
                                        uint64_t* out) noexcept;
 
-    static bool is_standard_tiff_ifd_pointer_tag(uint16_t tag) noexcept
-    {
-        return tag == 0x014AU || tag == 0x8769U || tag == 0x8825U
-               || tag == 0xA005U;
-    }
-
     static bool
     transfer_safety_mode_is_rendered(TransferSafetyMode mode) noexcept
     {
@@ -12478,7 +12251,8 @@ namespace {
             const Entry& entry = entries[i];
             const BlockId block = entry.origin.block;
             if (block >= signatures.size()
-                || entry.key.kind != MetaKeyKind::ExifTag) {
+                || entry.key.kind != MetaKeyKind::ExifTag
+                || any(entry.flags, EntryFlags::Deleted)) {
                 continue;
             }
             const uint8_t signature = signatures[block];
@@ -17606,7 +17380,7 @@ prepare_metadata_for_target_impl(const MetaStore& store,
           && (!portable_image || bmp)
           && !transfer_safety_mode_is_rendered(effective_profile.safety);
     const uint32_t raw_makernote_count = count_makernote_entries(
-        prepared_store);
+        prepared_store, true);
     const uint32_t decoded_only_makernote_count
         = count_decoded_only_makernote_entries(prepared_store);
     const uint32_t makernote_count = raw_makernote_count
@@ -19773,7 +19547,7 @@ transfer_safety_audit_from_store(const MetaStore& store,
     out.source_icc_profiles          = count_kind_entries(store,
                                                           MetaKeyKind::IccHeaderField)
                               + count_kind_entries(store, MetaKeyKind::IccTag);
-    out.source_makernotes     = count_makernote_entries(store);
+    out.source_makernotes     = count_makernote_entries(store, true);
     out.source_non_c2pa_jumbf = count_jumbf_entries(store);
     out.source_c2pa           = count_c2pa_entries(store);
 
@@ -19877,7 +19651,7 @@ TransferMakerNoteAudit
 makernote_transfer_audit_from_store(const MetaStore& store) noexcept
 {
     TransferMakerNoteAudit out;
-    out.raw_payload_count        = count_makernote_entries(store);
+    out.raw_payload_count        = count_makernote_entries(store, false);
     out.decoded_only_entry_count = count_decoded_only_makernote_entries(store);
     out.opaque_payload_available = out.raw_payload_count > 0U;
     if (out.opaque_payload_available) {
@@ -19898,10 +19672,7 @@ makernote_layout_transfer_audit_from_store(const MetaStore& store) noexcept
 
     for (const Entry& entry : store.entries()) {
         if (any(entry.flags, EntryFlags::Deleted)
-            || entry.key.kind != MetaKeyKind::ExifTag
-            || entry.key.data.exif_tag.tag != 0x927CU
-            || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
-                   != "exififd") {
+            || !is_primary_makernote(store, entry, false)) {
             continue;
         }
 
