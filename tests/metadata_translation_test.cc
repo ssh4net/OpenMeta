@@ -4415,9 +4415,10 @@ namespace {
                 if (entry.key.kind == MetaKeyKind::IptcDataset
                     && !any(entry.flags, EntryFlags::Deleted)) {
                     EXPECT_EQ(entry.origin.block, native ? second : first);
-                    if (entry.key.data.iptc_dataset.record == 2U)
+                    if (entry.key.data.iptc_dataset.record == 2U) {
                         EXPECT_EQ(entry.origin.order_in_block,
                                   native ? 23U : 0U);
+                    }
                 }
             }
             const auto repeated

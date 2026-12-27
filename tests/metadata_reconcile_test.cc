@@ -980,8 +980,9 @@ namespace {
             ASSERT_NE(artist, kInvalidEntryId);
             EXPECT_EQ(any(output.entry(artist).flags, EntryFlags::Deleted),
                       !include_live_artist);
-            if (include_live_artist)
+            if (include_live_artist) {
                 EXPECT_EQ(entry_text(output, output.entry(artist)), "Alice");
+            }
 
             const size_t entries_after_first = output.entries().size();
             const MetadataReconcileResult repeated
