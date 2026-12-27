@@ -16063,8 +16063,9 @@ TEST(MakerNoteDecode, RelocatesOnlyFullyPackedPrivateRationals)
                 EXPECT_EQ(value->origin.maker_note_offset,
                           middle == 8U ? root + payload + middle
                                        : first + middle);
-                if (middle == 8U)
+                if (middle == 8U) {
                     EXPECT_EQ(value->value.data.ur.denom, 51U);
+                }
             }
         }
     }

@@ -1038,10 +1038,14 @@ TEST(MetadataIccRemoval, SnapshotPreparationSuppressesRawSourceProfile)
     EXPECT_TRUE(prepared.remove_existing_icc);
     EXPECT_TRUE(prepared.blocks.empty());
     EXPECT_TRUE(prepared.generated_xmp_sidecar.empty());
+    bool saw_jumbf = false;
     for (const auto& decision : prepared.policy_decisions) {
-        if (decision.subject == TransferPolicySubject::Jumbf)
+        if (decision.subject == TransferPolicySubject::Jumbf) {
+            saw_jumbf = true;
             EXPECT_EQ(decision.reason, TransferPolicyReason::NotPresent);
+        }
     }
+    EXPECT_TRUE(saw_jumbf);
 }
 
 TEST(MetadataIccRemoval, TiffRemovalChangesOnlyPrimaryCarrierAndNoCarrierIsNoop)
