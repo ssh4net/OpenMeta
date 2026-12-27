@@ -2176,6 +2176,16 @@ namespace {
     }
 
 
+    // Panasonic records an absent serial number as a 16-byte UNDEFINED
+    // entry with no value address. Preserve the entry, not the TIFF header.
+    static bool panasonic_null_serial(std::string_view name, uint16_t tag,
+                                      uint16_t type, uint64_t size,
+                                      uint64_t offset) noexcept
+    {
+        return offset == 0U && tag == 0x0025U && type == 7U && size == 16U
+               && name == "mk_panasonic0";
+    }
+
     static void decode_classic_ifd_no_header(
         const TiffConfig& cfg, std::span<const std::byte> bytes,
         uint64_t ifd_off, std::string_view ifd_name, MetaStore& store,
@@ -2281,6 +2291,9 @@ namespace {
 
             if (value_bytes > options.limits.max_value_bytes) {
                 entry.flags |= EntryFlags::Truncated;
+            } else if (panasonic_null_serial(ifd_name, tag, type, value_bytes,
+                                             value_off)) {
+                entry.flags |= EntryFlags::Unreadable;
             } else if (!span_contains_bytes(bytes, value_off, value_bytes)) {
                 if (status_out) {
                     update_status(status_out, ExifDecodeStatus::Malformed);
@@ -6377,10 +6390,15 @@ namespace exif_internal {
                   && canon_value_overlaps_ifd(ref.value_off, ref.value_bytes,
                                               offsets.out_of_line_excluded_begin,
                                               offsets.out_of_line_excluded_size);
-            if (structural_overlap
-                || (!ref.inline_value
-                    && !source_tiff_contains(*source, ref.value_off,
-                                             ref.value_bytes))) {
+            if (ref.value_bytes <= options.limits.max_value_bytes
+                && panasonic_null_serial(ifd_name, ifd_entry.tag,
+                                         ifd_entry.type, ref.value_bytes,
+                                         ref.value_off)) {
+                unreadable_value = true;
+            } else if (structural_overlap
+                       || (!ref.inline_value
+                           && !source_tiff_contains(*source, ref.value_off,
+                                                    ref.value_bytes))) {
                 update_status(status_out, ExifDecodeStatus::Malformed);
                 unreadable_value = true;
             } else if (ref.value_bytes <= options.limits.max_value_bytes) {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "exif_tiff_decode_internal.h"
+#include "packed_makernote_internal.h"
 
 #include <array>
 #include <cstring>
@@ -643,8 +644,16 @@ decode_panasonic_makernote(const TiffConfig& parent_cfg,
     best_cfg.le      = best.le;
     best_cfg.bigtiff = false;
 
-    decode_classic_ifd_no_header(best_cfg, tiff_bytes, best.offset, mk_ifd0,
-                                 store, options, status_out, EntryFlags::None);
+    const uint64_t base
+        = packed_makernote_base(PackedMakerNote::Panasonic, best_cfg, mn_decl,
+                                maker_note_off, best.offset - maker_note_off,
+                                options.limits, status_out);
+    if (status_out && status_out->status == ExifDecodeStatus::LimitExceeded)
+        return true;
+    decode_classic_ifd_no_header(best_cfg,
+                                 tiff_bytes.subspan(static_cast<size_t>(base)),
+                                 best.offset - base, mk_ifd0, store, options,
+                                 status_out, EntryFlags::None, base);
     decode_panasonic_binary_subdirs(mk_ifd0, best_cfg.le, store, options,
                                     status_out);
     return true;
@@ -677,7 +686,13 @@ decode_panasonic_makernote_from_source(
     TiffConfig best_cfg;
     best_cfg.le      = best.le;
     best_cfg.bigtiff = false;
-    const OffsetPolicy offsets;
+    OffsetPolicy offsets;
+    offsets.out_of_line_base
+        = packed_makernote_base(PackedMakerNote::Panasonic, best_cfg,
+                                maker_note, maker_note_off, best.offset,
+                                options.limits, status_out);
+    if (status_out && status_out->status == ExifDecodeStatus::LimitExceeded)
+        return true;
     if (!decode_classic_ifd_from_source(source, best_cfg,
                                         maker_note_off + best.offset, offsets,
                                         mk_ifd0, store, options, status_out,

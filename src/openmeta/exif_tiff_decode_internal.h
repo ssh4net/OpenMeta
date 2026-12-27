@@ -163,10 +163,11 @@ namespace exif_internal {
                                               uint64_t base = 0U) noexcept
     {
         constexpr uint32_t limit = UINT16_MAX - 8U;
-        if (cfg.bigtiff || base > limit - 12U || record < 8U
-            || record > limit - base - 12U || offset < 8U
-            || offset > limit - base || bytes > limit - base - offset
-            || bytes == 0U)
+        // The TIFF header occupies the first eight bytes of the outer
+        // stream. A nested directory's first record can be at local +2.
+        if (cfg.bigtiff || base > limit - 12U || record > limit - base - 12U
+            || base + record < 8U || offset > limit - base || base + offset < 8U
+            || bytes > limit - base - offset || bytes == 0U)
             return;
         entry.maker_note_record        = static_cast<uint16_t>(base + record);
         entry.origin.maker_note_offset = static_cast<uint16_t>(base + offset);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "exif_tiff_decode_internal.h"
+#include "packed_makernote_internal.h"
 
 #include <array>
 #include <cstdint>
@@ -937,8 +938,17 @@ decode_flir_makernote(const TiffConfig& parent_cfg,
     best_cfg.le      = best.le;
     best_cfg.bigtiff = false;
 
-    decode_classic_ifd_no_header(best_cfg, tiff_bytes, maker_note_off, mk_ifd0,
-                                 store, options, status_out, EntryFlags::None);
+    const uint64_t base = packed_makernote_base(
+        PackedMakerNote::Flir, best_cfg,
+        tiff_bytes.subspan(static_cast<size_t>(maker_note_off),
+                           static_cast<size_t>(maker_note_bytes)),
+        maker_note_off, 0U, options.limits, status_out);
+    if (status_out && status_out->status == ExifDecodeStatus::LimitExceeded)
+        return true;
+    decode_classic_ifd_no_header(best_cfg,
+                                 tiff_bytes.subspan(static_cast<size_t>(base)),
+                                 maker_note_off - base, mk_ifd0, store, options,
+                                 status_out, EntryFlags::None, base);
     return true;
 }
 
@@ -994,6 +1004,11 @@ decode_flir_makernote_from_source(SourceTiffReader* source,
     }
 
     OffsetPolicy offsets;
+    offsets.out_of_line_base
+        = packed_makernote_base(PackedMakerNote::Flir, best_cfg, maker_note,
+                                maker_note_off, 0U, options.limits, status_out);
+    if (status_out && status_out->status == ExifDecodeStatus::LimitExceeded)
+        return true;
     return decode_classic_ifd_from_source(source, best_cfg, maker_note_off,
                                           offsets, mk_ifd0, store, options,
                                           status_out, EntryFlags::None, true);

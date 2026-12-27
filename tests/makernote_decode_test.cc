@@ -13015,6 +13015,10 @@ TEST(MakerNoteDecode, KodakMarkedChildRequiresPackedLocalValues)
                           ExifDecodeStatus::Ok);
             }
             store.finalize();
+            const Entry* first = find_entry(store, "mk_kodak_subifd4_0", 1U);
+            ASSERT_NE(first, nullptr);
+            EXPECT_EQ(first->maker_note_record, child + 4U);
+            EXPECT_EQ(first->origin.maker_note_offset, child + 40U);
             const auto key = exif_key("mk_kodak_subifd4_0", 3U);
             const auto ids = store.find_all(key);
             ASSERT_EQ(ids.size(), 1U);
@@ -16004,6 +16008,115 @@ TEST(MakerNoteDecode, DecodesAppleMakerNoteWithMixedValueKinds)
         EXPECT_EQ(v, "HELLO");
     }
 }
+
+TEST(MakerNoteDecode, RelocatesOnlyFullyPackedPrivateRationals)
+{
+    // A directory, its optional next link, then three rationals. The
+    // directory stores them out of order. The middle value must abut
+    // its neighbors. A gap or an overlap defeats local reconstruction.
+    for (const uint32_t prefix : { 0U, 8U, 12U }) {
+        SCOPED_TRACE(prefix);
+        const std::string_view make = prefix == 0U ? "FLIR" : "Panasonic";
+        const std::string_view name = prefix == 0U ? "mk_flir0"
+                                                   : "mk_panasonic0";
+        std::vector<std::byte> note;
+        if (prefix)
+            append_bytes(&note, prefix == 8U ? "LEICA" : "Panasonic");
+        note.resize(prefix);
+        append_u16le(&note, 3U);
+        for (uint16_t tag = 0x0311U; tag <= 0x0313U; ++tag)
+            append_classic_ifd_entry_le(&note, tag, 5U, 1U, 0U);
+        if (prefix != 12U)
+            append_u32le(&note, 0U);
+        const auto payload = static_cast<uint32_t>(note.size());
+        for (uint32_t i = 0U; i < 3U; ++i) {
+            append_u32le(&note, i + 1U);
+            append_u32le(&note, 50U + i);
+        }
+        auto tiff            = make_test_tiff_with_makernote(make, note);
+        const auto root      = static_cast<uint32_t>(tiff.size() - note.size());
+        const uint32_t first = prefix == 8U ? payload - prefix : root - 12U;
+        write_u32le_at(&tiff, root + prefix + 22U, first);
+        write_u32le_at(&tiff, root + prefix + 34U, first + 16U);
+        for (const uint32_t middle : { 8U, 6U, 10U }) {
+            SCOPED_TRACE(middle);
+            write_u32le_at(&tiff, root + prefix + 10U, first + middle);
+            for (const bool callback : { false, true }) {
+                SCOPED_TRACE(callback);
+                MetaStore store;
+                ExifDecodeOptions opts;
+                opts.decode_makernote = true;
+                if (callback) {
+                    const auto result
+                        = decode_makernote_callback_with_poisoned_scratch(tiff,
+                                                                          store);
+                    ASSERT_TRUE(result.complete());
+                    ASSERT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+                } else {
+                    ASSERT_EQ(decode_exif_tiff(tiff, store, {}, opts).status,
+                              ExifDecodeStatus::Ok);
+                }
+                store.finalize();
+                const Entry* value = find_entry(store, name, 0x0311U);
+                ASSERT_NE(value, nullptr);
+                EXPECT_EQ(value->maker_note_record, root + prefix + 2U);
+                EXPECT_EQ(value->origin.maker_note_offset,
+                          middle == 8U ? root + payload + middle
+                                       : first + middle);
+                if (middle == 8U)
+                    EXPECT_EQ(value->value.data.ur.denom, 51U);
+            }
+        }
+    }
+}
+
+
+TEST(MakerNoteDecode, PanasonicNullSerialNeverUsesOuterTiffHeader)
+{
+    std::vector<std::byte> note;
+    append_bytes(&note, "Panasonic");
+    note.resize(12U);
+    append_u16le(&note, 3U);
+    append_classic_ifd_entry_le(&note, 0x0001U, 3U, 1U, 0U);
+    append_classic_ifd_entry_le(&note, 0x0025U, 7U, 16U, 0U);
+    append_classic_ifd_entry_le(&note, 0x0033U, 3U, 1U, 1U);
+    append_u32le(&note, 0U);
+    auto tiff         = make_test_tiff_with_makernote("Panasonic", note);
+    const auto root   = tiff.size() - note.size();
+    const auto serial = static_cast<uint32_t>(tiff.size());
+    append_bytes(&tiff, "0123456789ABCDEF");
+    for (const uint32_t off : { 0U, serial }) {
+        SCOPED_TRACE(off);
+        write_u32le_at(&tiff, root + 34U, off);
+        for (const bool callback : { false, true }) {
+            MetaStore store;
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            if (callback) {
+                const auto result
+                    = decode_makernote_callback_with_poisoned_scratch(tiff,
+                                                                      store);
+                ASSERT_TRUE(result.complete());
+                ASSERT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+            } else {
+                ASSERT_EQ(decode_exif_tiff(tiff, store, {}, options).status,
+                          ExifDecodeStatus::Ok);
+            }
+            store.finalize();
+            const Entry* field = find_entry(store, "mk_panasonic0", 0x0025U);
+            ASSERT_NE(field, nullptr);
+            EXPECT_EQ(any(field->flags, EntryFlags::Unreadable), off == 0U);
+            EXPECT_EQ(field->origin.wire_count, 16U);
+            EXPECT_EQ(field->origin.maker_note_offset, off);
+            EXPECT_EQ(field->value.count, off ? 16U : 0U);
+            const Entry* scalar = find_entry(store, "mk_panasonic0", 1U);
+            ASSERT_NE(scalar, nullptr);
+            EXPECT_EQ(scalar->value.kind, MetaValueKind::Scalar);
+            EXPECT_EQ(scalar->value.data.u64, 0U);
+        }
+    }
+}
+
 
 TEST(MakerNoteDecode, DecodesFlirMakerNoteClassicIfd)
 {
