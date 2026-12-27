@@ -494,6 +494,9 @@ decode_casio_makernote(const TiffConfig& parent_cfg,
                 }
                 entry.flags |= EntryFlags::Unreadable;
             } else {
+                record_private_value_location(entry, maker_note_off + eoff,
+                                              value_off, value_bytes,
+                                              parent_cfg);
                 entry.value = decode_tiff_value(parent_cfg, tiff_bytes, e.type,
                                                 uint64_t(e.count32), value_off,
                                                 value_bytes, store.arena(),

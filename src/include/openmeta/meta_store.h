@@ -97,6 +97,10 @@ struct Origin final {
     ByteSpan wire_type_name;
     EntryNameContextKind name_context_kind = EntryNameContextKind::None;
     uint8_t name_context_variant           = 0;
+    /// Original TIFF-relative value position for a MakerNote or its
+    /// parent-relative private field. Zero means absent or not usable in
+    /// JPEG. A packing hint only, never a file read address.
+    uint16_t maker_note_offset = 0;
 };
 
 /**
@@ -109,6 +113,9 @@ struct Entry final {
     MetaValue value;
     Origin origin;
     EntryFlags flags = EntryFlags::None;
+    /// Original TIFF-relative position of a decoded private directory record.
+    /// Zero unless the entry represents a bounded MakerNote value.
+    uint16_t maker_note_record = 0;
 };
 
 /// Container-block identity used to associate \ref Entry::origin with a source block.

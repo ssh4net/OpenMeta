@@ -2291,6 +2291,9 @@ namespace {
                                                 value_off, value_bytes,
                                                 store.arena(), options.limits,
                                                 status_out);
+                exif_internal::record_private_value_location(entry, eoff,
+                                                             value_off,
+                                                             value_bytes, cfg);
                 if (status_out
                     && status_out->status == ExifDecodeStatus::LimitExceeded) {
                     return;
@@ -3099,6 +3102,24 @@ namespace {
         return tmp_len;
     }
 
+
+    static void record_maker_note_layout(Entry& entry, std::string_view ifd,
+                                         const TiffConfig& cfg, uint64_t offset,
+                                         uint64_t bytes) noexcept
+    {
+        if (entry.key.data.exif_tag.tag != 0x927CU
+            || (ifd != "ifd0" && ifd != "exififd")
+            || any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
+            return;
+        if (!cfg.le)
+            entry.flags |= EntryFlags::ValueBigEndian;
+        // JPEG length and Exif signature take eight bytes of the 16-bit
+        // envelope. Retain only bounded external positions in classic TIFF.
+        constexpr uint32_t limit = UINT16_MAX - 8U;
+        if (!cfg.bigtiff && bytes > 4U && offset >= 8U && offset <= limit
+            && bytes <= limit - offset)
+            entry.origin.maker_note_offset = static_cast<uint16_t>(offset);
+    }
 
     static std::string_view ifd_token(const ExifIfdTokenPolicy& tokens,
                                       ExifIfdKind kind, uint32_t index,
@@ -5155,7 +5176,8 @@ source_decode_sony_root_private(exif_internal::SourceTiffReader* source,
 static ExifDecodeResult
 decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                             MetaStore& store, std::span<ExifIfdRef> out_ifds,
-                            const ExifDecodeOptions& options) noexcept
+                            const ExifDecodeOptions& options,
+                            uint64_t maker_tiff_base = 0U) noexcept
 {
     IfdSink sink;
     sink.out = out_ifds.data();
@@ -5585,6 +5607,14 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                     || detail::structured_capture_tag(tag))
                 && type == 7U && !cfg.le)
                 entry.flags |= EntryFlags::ValueBigEndian;
+            if (tag == 0x927CU)
+                record_maker_note_layout(entry, ifd_name, cfg, value_off,
+                                         value_bytes);
+            else if (maker_tiff_base != 0U && value_bytes > 4U)
+                exif_internal::record_private_value_location(entry, eoff,
+                                                             value_off,
+                                                             value_bytes, cfg,
+                                                             maker_tiff_base);
             maybe_mark_contextual_name(ifd_name, tag, store, &entry,
                                        &name_context);
             if (store.add_entry(entry) == kInvalidEntryId) {
@@ -5899,7 +5929,7 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                         break;
                     }
                     const ExifDecodeResult nested = decode_exif_tiff_contiguous(
-                        hdr_bytes, store, {}, embedded_options);
+                        hdr_bytes, store, {}, embedded_options, hdr_abs);
                     merge_nested_decode_result(
                         &sink.result, private_source.private_ifds_visited,
                         nested, options.limits, hdr_abs, 0x927CU);
@@ -6405,6 +6435,11 @@ namespace exif_internal {
                 entry.value                 = decode_tiff_value_unaccounted(
                     value_cfg, value_raw, ifd_entry.type, ifd_entry.count32, 0U,
                     ref.value_bytes, store.arena(), options.limits, status_out);
+                if (ref.inline_value
+                    || ref.value_off == ifd_entry.value_or_off32)
+                    record_private_value_location(entry, entry_off,
+                                                  ref.value_off,
+                                                  ref.value_bytes, value_cfg);
                 if (status_out
                     && status_out->status == ExifDecodeStatus::LimitExceeded) {
                     return true;
@@ -6459,11 +6494,12 @@ namespace exif_internal {
 }  // namespace exif_internal
 
 static ExifRandomAccessDecodeResult
-decode_exif_tiff_callback(
-    const RandomAccessSourceRange& tiff, MetaStore& store,
-    std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
-    const ExifDecodeOptions& options,
-    const RandomAccessReadLimits& read_limits) noexcept;
+decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
+                          std::span<ExifIfdRef> out_ifds,
+                          const ExifRandomAccessScratch& scratch,
+                          const ExifDecodeOptions& options,
+                          const RandomAccessReadLimits& read_limits,
+                          uint64_t maker_tiff_base = 0U) noexcept;
 
 namespace {
 
@@ -6939,7 +6975,8 @@ namespace {
         }
         const ExifRandomAccessDecodeResult nested
             = decode_exif_tiff_callback(nested_range, store, {}, nested_scratch,
-                                        nested_options, nested_limits);
+                                        nested_options, nested_limits,
+                                        header_offset);
         merge_nested_decode_result(&result->decode, source->private_ifds_visited,
                                    nested.decode, options.limits, header_offset,
                                    0x927CU);
@@ -7425,11 +7462,12 @@ namespace {
 
 
 static ExifRandomAccessDecodeResult
-decode_exif_tiff_callback(
-    const RandomAccessSourceRange& tiff, MetaStore& store,
-    std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
-    const ExifDecodeOptions& options,
-    const RandomAccessReadLimits& read_limits) noexcept
+decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
+                          std::span<ExifIfdRef> out_ifds,
+                          const ExifRandomAccessScratch& scratch,
+                          const ExifDecodeOptions& options,
+                          const RandomAccessReadLimits& read_limits,
+                          uint64_t maker_tiff_base) noexcept
 {
     ExifRandomAccessDecodeResult result;
     IfdSink sink;
@@ -7812,6 +7850,15 @@ decode_exif_tiff_callback(
                     || detail::structured_capture_tag(tag))
                 && type == 7U && !cfg.le)
                 entry.flags |= EntryFlags::ValueBigEndian;
+            if (tag == 0x927CU && have_value)
+                record_maker_note_layout(entry, ifd_name, cfg, value_offset,
+                                         value_bytes);
+            else if (maker_tiff_base != 0U && have_value && value_bytes > 4U)
+                exif_internal::record_private_value_location(entry,
+                                                             entry_offset,
+                                                             value_offset,
+                                                             value_bytes, cfg,
+                                                             maker_tiff_base);
             maybe_mark_contextual_name(ifd_name, tag, store, &entry,
                                        &name_context);
             if (store.add_entry(entry) == kInvalidEntryId) {

@@ -371,9 +371,10 @@ namespace {
 
     static void decode_ricoh_main_ifd_with_fallback_offsets(
         const TiffConfig& cfg, std::span<const std::byte> tiff_bytes,
-        std::span<const std::byte> mn, uint64_t ifd_off, uint64_t base,
-        std::string_view ifd_name, MetaStore& store,
-        const ExifDecodeOptions& options, ExifDecodeResult* status_out) noexcept
+        std::span<const std::byte> mn, uint64_t maker_note_off,
+        uint64_t ifd_off, uint64_t base, std::string_view ifd_name,
+        MetaStore& store, const ExifDecodeOptions& options,
+        ExifDecodeResult* status_out) noexcept
     {
         if (ifd_name.empty()) {
             return;
@@ -511,6 +512,10 @@ namespace {
                                                 options.limits, status_out);
                         decoded = true;
                     } else if (have_abs) {
+                        record_private_value_location(entry,
+                                                      maker_note_off + eoff,
+                                                      off_rel, value_bytes,
+                                                      cfg);
                         entry.value = decode_tiff_value(
                             cfg, tiff_bytes, type, count, off_rel, value_bytes,
                             store.arena(), options.limits, status_out);
@@ -535,6 +540,8 @@ namespace {
                 }
 
                 if (!decoded && have_abs) {
+                    record_private_value_location(entry, maker_note_off + eoff,
+                                                  off_rel, value_bytes, cfg);
                     entry.value = decode_tiff_value(cfg, tiff_bytes, type,
                                                     count, off_rel, value_bytes,
                                                     store.arena(),
@@ -1125,8 +1132,9 @@ decode_ricoh_makernote(const TiffConfig& parent_cfg,
     cfg.bigtiff = false;
     cfg.le      = best.le;
     decode_ricoh_main_ifd_with_fallback_offsets(cfg, tiff_bytes, mn,
-                                                best.offset, base, mk_ifd0,
-                                                store, options, status_out);
+                                                maker_note_off, best.offset,
+                                                base, mk_ifd0, store, options,
+                                                status_out);
     if (status_out->status == ExifDecodeStatus::LimitExceeded) {
         return true;
     }
@@ -1656,6 +1664,10 @@ namespace {
                                                          : absolute_source);
                     std::span<const std::byte> raw;
                     if (source_tiff_value(source, selected, value_bytes, &raw)) {
+                        if (choice == Choice::Absolute)
+                            record_private_value_location(entry, entry_source,
+                                                          selected, value_bytes,
+                                                          cfg);
                         entry.value
                             = decode_tiff_value(cfg, raw, ifd_entry.type,
                                                 ifd_entry.count32, 0U,

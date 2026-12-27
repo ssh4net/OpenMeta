@@ -1094,6 +1094,9 @@ decode_pentax_makernote(std::span<const std::byte> maker_note_bytes,
             }
         }
 
+        if (native_aoc && value_bytes > inline_cap)
+            record_private_value_location(entry, maker_note_off + eoff,
+                                          value_off, value_bytes, cfg);
         if (pentax_main_0062_placeholder && tag == 0x0062U) {
             entry.flags |= EntryFlags::ContextualName;
             entry.origin.name_context_kind

@@ -686,6 +686,7 @@ namespace {
         uint32_t skipped_count                        = 0;
         uint32_t decoded_only_makernote_skipped_count = 0;
         uint32_t preserved_raw_makernote_count        = 0;
+        uint32_t anchored_makernote_count             = 0U;
         std::vector<std::byte> tiff_payload;
         std::vector<TimePatchSlot> time_patch_map;
         struct PatchSourceSlot final {
@@ -3883,6 +3884,7 @@ namespace {
             copied.value  = copy_meta_value_for_store(entry.value, src.arena(),
                                                       dst->arena());
             copied.origin = entry.origin;
+            copied.maker_note_record     = entry.maker_note_record;
             copied.origin.block          = entry.origin.block;
             copied.origin.order_in_block = entry.origin.order_in_block;
             if (entry.origin.block != kInvalidBlockId
@@ -3940,6 +3942,7 @@ namespace {
             copied.value  = copy_meta_value_for_store(entry.value, src.arena(),
                                                       dst->arena());
             copied.origin = entry.origin;
+            copied.maker_note_record     = entry.maker_note_record;
             copied.origin.block          = block;
             copied.origin.order_in_block = order;
             if (entry.origin.wire_type_name.size > 0U) {
@@ -7320,27 +7323,26 @@ namespace {
         out->push_back(static_cast<std::byte>((v >> 0) & 0xFFU));
     }
 
-    static void put_u16le(std::vector<std::byte>* out, uint32_t off,
-                          uint16_t v) noexcept
-    {
-        if (!out || off + 2U > out->size()) {
-            return;
-        }
-        (*out)[off + 0U] = static_cast<std::byte>((v >> 0) & 0xFFU);
-        (*out)[off + 1U] = static_cast<std::byte>((v >> 8) & 0xFFU);
-    }
+    enum class TiffEndian : uint8_t {
+        Little,
+        Big,
+    };
 
-    static void put_u32le(std::vector<std::byte>* out, uint32_t off,
-                          uint32_t v) noexcept
-    {
-        if (!out || off + 4U > out->size()) {
-            return;
-        }
-        (*out)[off + 0U] = static_cast<std::byte>((v >> 0) & 0xFFU);
-        (*out)[off + 1U] = static_cast<std::byte>((v >> 8) & 0xFFU);
-        (*out)[off + 2U] = static_cast<std::byte>((v >> 16) & 0xFFU);
-        (*out)[off + 3U] = static_cast<std::byte>((v >> 24) & 0xFFU);
-    }
+    static void write_u16_tiff(std::vector<std::byte>* out, size_t off,
+                               uint16_t v, TiffEndian endian) noexcept;
+    static void write_u32_tiff(std::vector<std::byte>* out, size_t off,
+                               uint32_t v, TiffEndian endian) noexcept;
+    static uint16_t read_u16_tiff(std::span<const std::byte> b, size_t off,
+                                  TiffEndian endian) noexcept;
+    static uint32_t read_u32_tiff(std::span<const std::byte> b, size_t off,
+                                  TiffEndian endian) noexcept;
+
+    static bool convert_ifd_value_endian(std::vector<std::byte>& payload,
+                                         uint16_t tag, uint16_t type,
+                                         uint64_t count, bool composite,
+                                         uint32_t version, bool version_valid,
+                                         TiffEndian from,
+                                         TiffEndian to) noexcept;
 
     static uint16_t tiff_type_from_elem(MetaElementType elem) noexcept
     {
@@ -8042,6 +8044,259 @@ namespace {
         out->patch_source_slots.push_back(slot);
     }
 
+    // A vendor IFD may store offsets relative to the original outer TIFF.
+    // Reserve each note first, then fit whole directories and external values
+    // into the remaining gaps. No original padding is copied.
+    struct ExifLayout final {
+        struct Interval final {
+            uint32_t begin;
+            uint32_t end;
+        };
+        std::vector<Interval> intervals;
+        std::map<uint32_t, std::vector<std::byte>> external;
+        std::span<const std::byte> note;
+        uint32_t note_offset  = 0U;
+        TiffEndian endian     = TiffEndian::Little;
+        bool have_endian      = false;
+        uint32_t size         = 8U;
+        uint32_t minimum_size = 8U;
+
+        void finish_note() noexcept
+        {
+            note        = {};
+            note_offset = 0U;
+        }
+
+        bool reserve_note(const MetaStore& store, const Entry& entry,
+                          SerializedIfdEntry* encoded) noexcept
+        {
+            const TiffEndian order = any(entry.flags,
+                                         EntryFlags::ValueBigEndian)
+                                         ? TiffEndian::Big
+                                         : TiffEndian::Little;
+            if (have_endian && endian != order)
+                return false;
+            endian                = order;
+            have_endian           = true;
+            const uint32_t offset = entry.origin.maker_note_offset;
+            if (offset == 0U)
+                return true;
+            if (encoded->value.size() <= 4U)
+                return false;
+            uint32_t end = 0U;
+            if (offset < 8U
+                || !checked_u32_add_size(offset, encoded->value.size(), &end)
+                || end > kMaxJpegExifTiffBytes)
+                return false;
+            intervals.push_back({ offset, end });
+            encoded->value_offset = offset;
+            if (entry.value.kind == MetaValueKind::Bytes) {
+                note_offset = offset;
+                note        = store.arena().span(entry.value.data.span);
+            }
+            return true;
+        }
+
+        // The available prefix of a private directory may itself be in
+        // an out-of-line value retained by a previous record.
+        std::span<const std::byte> known_bytes(uint32_t position) const noexcept
+        {
+            if (position >= note_offset && position - note_offset < note.size())
+                return note.subspan(position - note_offset);
+            auto it = external.upper_bound(position);
+            if (it == external.begin())
+                return {};
+            --it;
+            const uint32_t delta = position - it->first;
+            if (delta >= it->second.size())
+                return {};
+            return std::span(it->second).subspan(delta);
+        }
+
+        bool keep_bytes(uint32_t position,
+                        std::vector<std::byte>&& bytes) noexcept
+        {
+            if (position < note_offset || position > kMaxJpegExifTiffBytes
+                || bytes.size() > kMaxJpegExifTiffBytes - position)
+                return false;
+            const uint32_t end = position + static_cast<uint32_t>(bytes.size());
+            size_t consumed    = 0U;
+            while (position < end) {
+                const auto known = known_bytes(position);
+                if (known.empty())
+                    break;
+                const size_t overlap = std::min(known.size(),
+                                                bytes.size() - consumed);
+                if (std::memcmp(known.data(), bytes.data() + consumed, overlap)
+                    != 0)
+                    return false;
+                consumed += overlap;
+                position += static_cast<uint32_t>(overlap);
+            }
+            if (position == end)
+                return true;
+            const auto next = external.lower_bound(position);
+            if (next != external.end() && next->first < end)
+                return false;
+            intervals.push_back({ position, end });
+            if (consumed == 0U)
+                external.emplace_hint(next, position, std::move(bytes));
+            else {
+                const auto suffix = std::span(bytes).subspan(consumed);
+                external.emplace_hint(next, position,
+                                      std::vector<std::byte>(suffix.begin(),
+                                                             suffix.end()));
+            }
+            return true;
+        }
+
+        bool matches_value_offset(uint32_t raw, uint32_t offset,
+                                  TiffEndian order) const noexcept
+        {
+            if (raw == offset)
+                return true;
+            // Nikon type 3 offsets are relative to the embedded TIFF.
+            if (raw > offset || offset - raw < note_offset)
+                return false;
+            const uint32_t header = offset - raw - note_offset;
+            if (header > 128U || header > note.size()
+                || note.size() - header < 8U)
+                return false;
+            return has_prefix(note.subspan(header),
+                              order == TiffEndian::Little ? "II*\0" : "MM\0*",
+                              4U);
+        }
+
+        // Only write a value whose original record belongs to a directory
+        // rooted in this note. Never preserve an entire TIFF or its padding.
+        bool reserve_private_value(const MetaStore& store,
+                                   const Entry& entry) noexcept
+        {
+            const uint32_t record = entry.maker_note_record;
+            const uint32_t offset = entry.origin.maker_note_offset;
+            const uint32_t index  = entry.origin.order_in_block;
+            if (note.empty() || record < note_offset + 2U
+                || offset < note_offset || offset > kMaxJpegExifTiffBytes
+                || index > (record - note_offset - 2U) / 12U
+                || any(entry.flags, EntryFlags::Dirty | EntryFlags::Derived
+                                        | EntryFlags::Truncated
+                                        | EntryFlags::Unreadable)
+                || entry.origin.wire_type.family != WireFamily::Tiff)
+                return true;
+            const uint16_t type  = entry.origin.wire_type.code;
+            const uint32_t count = entry.origin.wire_count;
+            const uint64_t bytes = uint64_t(tiff_type_size(type)) * count;
+            if (bytes == 0U || bytes > kMaxJpegExifTiffBytes - offset)
+                return true;
+            const uint32_t note_end = note_offset
+                                      + static_cast<uint32_t>(note.size());
+            if (offset + bytes <= note_end && record + 12U <= note_end)
+                return true;
+            const uint32_t directory_offset = record - 2U - index * 12U;
+            const auto directory            = known_bytes(directory_offset);
+            if (directory.size() < 2U)
+                return true;
+            const uint16_t tag = entry.key.data.exif_tag.tag;
+            auto prefix        = known_bytes(record);
+            std::array<std::byte, 12> joined {};
+            if (!prefix.empty() && prefix.size() < joined.size()) {
+                const auto tail = known_bytes(
+                    record + static_cast<uint32_t>(prefix.size()));
+                if (tail.size() >= joined.size() - prefix.size()) {
+                    std::memcpy(joined.data(), prefix.data(), prefix.size());
+                    std::memcpy(joined.data() + prefix.size(), tail.data(),
+                                joined.size() - prefix.size());
+                    prefix = joined;
+                }
+            }
+            const auto value_order = any(entry.flags,
+                                         EntryFlags::ValueBigEndian)
+                                         ? TiffEndian::Big
+                                         : TiffEndian::Little;
+            TiffEndian order       = value_order;
+            if (prefix.size() >= 4U && read_u16_tiff(prefix, 2U, order) != type)
+                order = order == TiffEndian::Little ? TiffEndian::Big
+                                                    : TiffEndian::Little;
+            const uint32_t length = read_u16_tiff(directory, 0U, order);
+            if (length <= index
+                || length
+                       > (kMaxJpegExifTiffBytes - directory_offset - 2U) / 12U)
+                return true;
+            if (prefix.size() >= 12U
+                && (read_u16_tiff(prefix, 0U, order) != tag
+                    || read_u16_tiff(prefix, 2U, order) != type
+                    || read_u32_tiff(prefix, 4U, order) != count
+                    || (bytes > 4U
+                        && !matches_value_offset(
+                            read_u32_tiff(prefix, 8U, order), offset, order))))
+                return true;
+            SerializedIfdEntry encoded;
+            if (!encode_tiff_value(store, entry, true, &encoded))
+                return true;
+            if (type == 2U && encoded.type == 2U
+                && encoded.value.size() == bytes + 1U) {
+                encoded.value.pop_back();
+                encoded.count = count;
+            }
+            if (encoded.value.size() != bytes || encoded.count != count
+                || (encoded.type != type && !(type == 2U && encoded.type == 7U))
+                || !convert_ifd_value_endian(encoded.value, tag, type, count,
+                                             false, 0U, false,
+                                             TiffEndian::Little, value_order))
+                return true;
+            if (prefix.size() < 12U) {
+                // Some cameras count just the directory records and omit
+                // the count or trailing records from the declared length.
+                std::vector<std::byte> row(12U);
+                write_u16_tiff(&row, 0U, tag, order);
+                write_u16_tiff(&row, 2U, type, order);
+                write_u32_tiff(&row, 4U, count, order);
+                if (bytes <= 4U)
+                    std::memcpy(row.data() + 8U, encoded.value.data(),
+                                encoded.value.size());
+                else
+                    write_u32_tiff(&row, 8U, offset, order);
+                if (!keep_bytes(record, std::move(row)))
+                    return false;
+            }
+            // A classic directory also includes the four-byte next-IFD
+            // slot. A record ending at the very end of APP1 is incomplete.
+            if (index + 1U == length && record <= kMaxJpegExifTiffBytes - 16U)
+                minimum_size = std::max(minimum_size, record + 16U);
+            return bytes <= 4U || keep_bytes(offset, std::move(encoded.value));
+        }
+
+        bool start_layout() noexcept
+        {
+            std::sort(intervals.begin(), intervals.end(),
+                      [](Interval a, Interval b) { return a.begin < b.begin; });
+            size_t gaps = 0U;
+            for (const Interval occupied : intervals) {
+                if (occupied.begin < size)
+                    return false;
+                if (occupied.begin > size)
+                    intervals[gaps++] = { size, occupied.begin };
+                size = occupied.end;
+            }
+            intervals.resize(gaps);
+            return true;
+        }
+
+        bool place(size_t bytes, uint32_t* offset) noexcept
+        {
+            for (Interval& gap : intervals) {
+                uint32_t start = 0U;
+                if (checked_align_to_2(gap.begin, &start) && start <= gap.end
+                    && bytes <= gap.end - start) {
+                    *offset = start;
+                    return checked_u32_add_size(start, bytes, &gap.begin);
+                }
+            }
+            return checked_align_to_2(size, offset)
+                   && checked_u32_add_size(*offset, bytes, &size);
+        }
+    };
+
     static ExifPackBuild build_exif_tiff_payload(
         const MetaStore& store, TransferPolicyAction makernote_policy,
         bool include_subifds, bool inject_minimal_dng_version,
@@ -8053,9 +8308,11 @@ namespace {
         bool skip_clean_dng_version                   = false,
         const TransferTargetFormat* rendered_target   = nullptr,
         bool suppress_ifd0_icc_tag                    = false,
-        std::span<detail::ProjectionOutcome> outcomes = {}) noexcept
+        std::span<detail::ProjectionOutcome> outcomes = {},
+        bool preserve_jpeg_maker_note_layout          = false) noexcept
     {
         ExifPackBuild out;
+        ExifLayout layout;
 
         SerializedIfd ifd0 {};
         SerializedIfd exififd {};
@@ -8072,10 +8329,12 @@ namespace {
              source_entry < static_cast<EntryId>(source_entries.size());
              ++source_entry) {
             const Entry& e = source_entries[source_entry];
-            if (any(e.flags, EntryFlags::Deleted)
-                || e.key.kind != MetaKeyKind::ExifTag) {
+            if (e.key.kind != MetaKeyKind::ExifTag)
                 continue;
-            }
+            if (!layout.note.empty() && is_primary_makernote(store, e, true))
+                layout.finish_note();
+            if (any(e.flags, EntryFlags::Deleted))
+                continue;
             out.source_count += 1U;
             using Outcome   = detail::ProjectionOutcome;
             const auto mark = [&](Outcome state) noexcept {
@@ -8095,11 +8354,18 @@ namespace {
             const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd_name);
             if (ifd_ref.slot == ExifIfdSlot::Unsupported && !ifd_ref.is_page
                 && !ifd_ref.is_subifd) {
+                if (!layout.note.empty() && e.origin.maker_note_offset != 0U
+                    && is_decoded_makernote_ifd_name(ifd_name)
+                    && !layout.reserve_private_value(store, e))
+                    return out;
                 mark(Outcome::Unmapped);
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
 
+            // Decoders append private entries immediately after their
+            // owning note. Do not attach a later block to that owner.
+            layout.finish_note();
             const uint16_t tag = e.key.data.exif_tag.tag;
             if (suppress_ifd0_icc_tag
                 && ifd_ref.slot == ExifIfdSlot::Ifd0 && tag == 34675U) {
@@ -8214,8 +8480,16 @@ namespace {
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
-            if (!ifd_ref.is_page && !ifd_ref.is_subifd && tag == 0x927CU) {
+            if (is_primary_makernote(store, e, true)) {
                 out.preserved_raw_makernote_count += 1U;
+                if (preserve_jpeg_maker_note_layout
+                    && !any(e.flags, EntryFlags::Dirty)
+                    && e.origin.wire_type.family == WireFamily::Tiff) {
+                    if (e.origin.maker_note_offset != 0U)
+                        ++out.anchored_makernote_count;
+                    if (!layout.reserve_note(store, e, &encoded))
+                        return out;
+                }
             }
 
             SerializedIfd* dst = nullptr;
@@ -8302,7 +8576,8 @@ namespace {
                 expanded.push_back(&child.second);
             order = expanded;
         }
-        uint32_t cursor = 8U;  // TIFF header
+        if (!layout.start_layout())
+            return out;
         for (SerializedIfd* ifd : order) {
             if (!ifd->present) {
                 continue;
@@ -8312,8 +8587,7 @@ namespace {
             if (!ifd_directory_size_bytes_checked(*ifd, &dir_size)) {
                 return out;
             }
-            ifd->dir_offset = cursor;
-            if (!checked_u32_add(cursor, dir_size, &cursor)) {
+            if (!layout.place(dir_size, &ifd->dir_offset)) {
                 return out;
             }
         }
@@ -8351,15 +8625,23 @@ namespace {
             }
         }
 
-        uint32_t data_cursor = cursor;
+        const TiffEndian endian = layout.endian;
+        uint32_t version        = 0U;
+        const bool version_valid
+            = endian == TiffEndian::Little
+              || detail::exif_store_version(store.arena(), store.entries(),
+                                            &version);
         for (SerializedIfd* ifd : order) {
             if (!ifd->present) {
                 continue;
             }
             for (SerializedIfdEntry& e : ifd->entries) {
-                e.inline_value = false;
-                e.inline_bytes = { std::byte { 0x00 }, std::byte { 0x00 },
-                                   std::byte { 0x00 }, std::byte { 0x00 } };
+                if (endian != TiffEndian::Little
+                    && !convert_ifd_value_endian(e.value, e.tag, e.type,
+                                                 e.count, ifd == &exififd,
+                                                 version, version_valid,
+                                                 TiffEndian::Little, endian))
+                    return out;
                 if (e.value.size() <= 4U) {
                     e.inline_value = true;
                     for (uint32_t i = 0; i < e.value.size(); ++i) {
@@ -8367,27 +8649,27 @@ namespace {
                     }
                     continue;
                 }
-                if (!checked_align_to_2(data_cursor, &data_cursor)) {
+                if (e.value_offset == 0U
+                    && !layout.place(e.value.size(), &e.value_offset))
                     return out;
-                }
-                e.value_offset = data_cursor;
-                if (!checked_u32_add_size(data_cursor, e.value.size(),
-                                          &data_cursor)) {
-                    return out;
-                }
             }
         }
 
-        if (data_cursor > max_output_bytes) {
+        layout.size = std::max(layout.size, layout.minimum_size);
+        if (layout.size > max_output_bytes) {
             out.limit_exceeded = true;
             return out;
         }
 
-        std::vector<std::byte> tiff_bytes(data_cursor, std::byte { 0x00 });
-        tiff_bytes[0] = std::byte { 'I' };
-        tiff_bytes[1] = std::byte { 'I' };
-        put_u16le(&tiff_bytes, 2U, 42U);
-        put_u32le(&tiff_bytes, 4U, ifd0.dir_offset);
+        std::vector<std::byte> tiff_bytes(layout.size, std::byte { 0x00 });
+        for (const auto& value : layout.external)
+            std::memcpy(tiff_bytes.data() + value.first, value.second.data(),
+                        value.second.size());
+        tiff_bytes[0] = endian == TiffEndian::Little ? std::byte { 'I' }
+                                                     : std::byte { 'M' };
+        tiff_bytes[1] = tiff_bytes[0];
+        write_u16_tiff(&tiff_bytes, 2U, 42U, endian);
+        write_u32_tiff(&tiff_bytes, 4U, ifd0.dir_offset, endian);
 
         for (SerializedIfd* ifd : order) {
             if (!ifd->present) {
@@ -8408,19 +8690,19 @@ namespace {
             }
 
             uint32_t p = ifd->dir_offset;
-            put_u16le(&tiff_bytes, p,
-                      static_cast<uint16_t>(ifd->entries.size()));
+            write_u16_tiff(&tiff_bytes, p,
+                           static_cast<uint16_t>(ifd->entries.size()), endian);
             p += 2U;
             for (const SerializedIfdEntry& e : ifd->entries) {
-                put_u16le(&tiff_bytes, p + 0U, e.tag);
-                put_u16le(&tiff_bytes, p + 2U, e.type);
-                put_u32le(&tiff_bytes, p + 4U, e.count);
+                write_u16_tiff(&tiff_bytes, p + 0U, e.tag, endian);
+                write_u16_tiff(&tiff_bytes, p + 2U, e.type, endian);
+                write_u32_tiff(&tiff_bytes, p + 4U, e.count, endian);
                 if (e.inline_value) {
                     for (uint32_t i = 0; i < 4U; ++i) {
                         tiff_bytes[p + 8U + i] = e.inline_bytes[i];
                     }
                 } else {
-                    put_u32le(&tiff_bytes, p + 8U, e.value_offset);
+                    write_u32_tiff(&tiff_bytes, p + 8U, e.value_offset, endian);
                 }
 
                 TimePatchField patch_field = TimePatchField::DateTime;
@@ -8452,7 +8734,7 @@ namespace {
                 }
                 p += 12U;
             }
-            put_u32le(&tiff_bytes, p, ifd->next_offset);
+            write_u32_tiff(&tiff_bytes, p, ifd->next_offset, endian);
         }
 
         for (SerializedIfd* ifd : order) {
@@ -9242,11 +9524,6 @@ namespace {
         return out;
     }
 
-    enum class TiffEndian : uint8_t {
-        Little,
-        Big,
-    };
-
     struct TiffTagUpdate final {
         uint16_t tag   = 0U;
         uint16_t type  = 7U;  // UNDEFINED
@@ -9789,6 +10066,33 @@ namespace {
         }
     }
 
+    static bool convert_ifd_value_endian(std::vector<std::byte>& payload,
+                                         uint16_t tag, uint16_t type,
+                                         uint64_t count, bool composite,
+                                         uint32_t version, bool version_valid,
+                                         TiffEndian from,
+                                         TiffEndian to) noexcept
+    {
+        if (from == to)
+            return true;
+        if (composite && type == 7U) {
+            const bool little = from == TiffEndian::Little;
+            if (tag == detail::kLearningOptOutInTag)
+                return detail::learning_opt_out_in_swap_words(
+                    payload, little, to == TiffEndian::Little);
+            if (tag == 0x9286U && payload.size() >= 8U
+                && std::memcmp(payload.data(), "UNICODE\0", 8U) == 0)
+                return version_valid
+                       && detail::user_comment_swap(payload, version, little);
+            if (detail::structured_capture_tag(tag))
+                return detail::structured_capture_swap(payload, tag, little);
+            if (tag == 0xa462U)
+                return detail::composite_swap_bytes(payload, little);
+        }
+        return convert_tiff_payload_endian_inplace(&payload, type, count, from,
+                                                   to);
+    }
+
     static bool convert_parsed_ifd_endian(ParsedTiffIfd* ifd,
                                           TiffEndian from_endian,
                                           TiffEndian to_endian,
@@ -9812,47 +10116,10 @@ namespace {
         }
         for (size_t i = 0; i < ifd->entries.size(); ++i) {
             ParsedTiffIfdEntry& e = ifd->entries[i];
-            if (composite && e.tag == detail::kLearningOptOutInTag
-                && e.type == 7U && from_endian != to_endian) {
-                if (!detail::learning_opt_out_in_swap_words(
-                        std::span<std::byte>(e.payload.data(), e.payload.size()),
-                        from_endian == TiffEndian::Little,
-                        to_endian == TiffEndian::Little)) {
-                    return false;
-                }
-                continue;
-            }
-            if (composite && e.tag == 0x9286U && e.type == 7U
-                && from_endian != to_endian && e.payload.size() >= 8U
-                && std::memcmp(e.payload.data(), "UNICODE\0", 8U) == 0) {
-                if (!version_valid
-                    || !detail::user_comment_swap(e.payload, version,
-                                                  from_endian
-                                                      == TiffEndian::Little))
-                    return false;
-                continue;
-            }
-            if (composite && detail::structured_capture_tag(e.tag)
-                && e.type == 7U && from_endian != to_endian) {
-                if (!detail::structured_capture_swap(e.payload, e.tag,
-                                                     from_endian
-                                                         == TiffEndian::Little))
-                    return false;
-                continue;
-            }
-            if (composite && e.tag == 0xa462U && e.type == 7U
-                && from_endian != to_endian) {
-                if (!detail::composite_swap_bytes(e.payload,
-                                                  from_endian
-                                                      == TiffEndian::Little))
-                    return false;
-                continue;
-            }
-            if (!convert_tiff_payload_endian_inplace(&e.payload, e.type,
-                                                     e.count, from_endian,
-                                                     to_endian)) {
+            if (!convert_ifd_value_endian(e.payload, e.tag, e.type, e.count,
+                                          composite, version, version_valid,
+                                          from_endian, to_endian))
                 return false;
-            }
         }
         return true;
     }
@@ -13209,6 +13476,7 @@ namespace {
             copied.key    = copy_meta_key_for_store(entry.key, src.arena(),
                                                     dst->arena());
             copied.origin = entry.origin;
+            copied.maker_note_record = entry.maker_note_record;
             const MetaValue identity = normalize_projected_identity
                 ? padded_camera_identity_value(src, entry)
                 : MetaValue {};
@@ -18477,7 +18745,31 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 ? &request.target_format
                 : nullptr,
             psd || request.target_format == TransferTargetFormat::Jp2,
-            trace.native);
+            trace.native, jpeg);
+        if (exif_build.anchored_makernote_count != 0U) {
+            if (!exif_build.produced) {
+                r.status = exif_build.limit_exceeded
+                               ? TransferStatus::LimitExceeded
+                               : TransferStatus::Unsupported;
+                r.code   = PrepareTransferCode::ExifPackFailed;
+                r.errors = 1U;
+                r.message
+                    = "cannot retain the original JPEG MakerNote position and TIFF byte order";
+                *out_bundle = {};
+                return r;
+            }
+            auto* decision
+                = find_policy_decision(&bundle,
+                                       TransferPolicySubject::MakerNote);
+            if (decision) {
+                decision->message
+                    = "retained original TIFF byte order and MakerNote offsets for "
+                      + std::to_string(exif_build.anchored_makernote_count)
+                      + " of "
+                      + std::to_string(exif_build.preserved_raw_makernote_count)
+                      + " notes without vendor offset relocation, checksum repair or semantic validation";
+            }
+        }
         if (request.exif_requirements.version
             && (!exif_build.produced || exif_build.tiff_payload.empty())) {
             r.status = exif_build.limit_exceeded ? TransferStatus::LimitExceeded
@@ -30218,6 +30510,7 @@ namespace {
                                                       destination.arena(),
                                                       candidate.arena());
             copied.origin = entry.origin;
+            copied.maker_note_record = entry.maker_note_record;
             if (entry.origin.block != kInvalidBlockId
                 && entry.origin.block < block_map.size()) {
                 BlockId& mapped = block_map[entry.origin.block];
@@ -30278,6 +30571,7 @@ namespace {
                                                       source.arena(),
                                                       candidate.arena());
             copied.origin = entry.origin;
+            copied.maker_note_record = entry.maker_note_record;
             if (entry.origin.block != kInvalidBlockId
                 && entry.origin.block < block_map.size()) {
                 copied.origin.block = block_map[entry.origin.block];

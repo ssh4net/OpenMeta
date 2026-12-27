@@ -2,11 +2,13 @@
 
 #include "openmeta/exif_tiff_decode.h"
 
-#include "openmeta/byte_arena.h"
-#include "openmeta/simple_meta.h"
-#include "openmeta/vendor_raw_processing.h"
 #include "../src/openmeta/exif_tiff_decode_internal.h"
 #include "../src/openmeta/raf_decode_internal.h"
+#include "openmeta/byte_arena.h"
+#include "openmeta/meta_edit.h"
+#include "openmeta/metadata_transfer.h"
+#include "openmeta/simple_meta.h"
+#include "openmeta/vendor_raw_processing.h"
 
 #include <gtest/gtest.h>
 
@@ -1193,6 +1195,259 @@ TEST(ExifTiffDecode, MinoltaMakerNoteValuesUseParentTiffOffsetBase)
     EXPECT_LT(callback.max_request, tiff.size());
     callback_store.finalize();
     expect_minolta_parent_tiff_values(callback_store);
+}
+
+namespace {
+    static void read_for_maker_note_transfer(std::span<const std::byte> tiff,
+                                             bool positional, MetaStore* out)
+    {
+        MetaStore& store = *out;
+        ExifDecodeOptions options;
+        options.decode_makernote = true;
+        std::array<ExifIfdRef, 8> ifds {};
+        if (positional) {
+            TiffCallbackState callback { tiff };
+            const auto source
+                = make_callback_random_access_source(tiff.size(), &callback,
+                                                     tiff_read_at);
+            std::array<std::byte, 64> window {};
+            std::array<std::byte, 128> value {};
+            ExifRandomAccessScratch scratch;
+            scratch.read_window = window;
+            scratch.value       = value;
+            const auto read     = decode_exif_tiff_random_access(
+                make_random_access_source_range(source), store, ifds, scratch,
+                options);
+            ASSERT_TRUE(read.complete());
+            ASSERT_EQ(read.decode.status, ExifDecodeStatus::Ok);
+        } else {
+            ASSERT_EQ(decode_exif_tiff(tiff, store, ifds, options).status,
+                      ExifDecodeStatus::Ok);
+        }
+        store.finalize();
+    }
+}  // namespace
+
+TEST(ExifTiffDecode, JpegKeepRetainsParentRelativeValuesWithoutOldPadding)
+{
+    auto tiff  = make_minolta_parent_tiff(160U);
+    tiff[150U] = std::byte { 0xD1U };
+    ExifDecodeOptions options;
+    options.decode_makernote = true;
+    for (const bool split_record : { false, true }) {
+        // The older Nikon layout uses the parent TIFF for the entire
+        // directory. Place the end of its declared note inside the last row.
+        if (split_record) {
+            std::memcpy(tiff.data() + 38U, "NIKON\0\0", 8U);
+            write_u32le_at(&tiff, 52U, 60U);
+        }
+        SCOPED_TRACE(split_record);
+        const auto check = [&](const MetaStore& decoded) {
+            if (split_record)
+                ASSERT_EQ(
+                    decoded.find_all(exif_key("mk_nikon0", 0x0114U)).size(),
+                    1U);
+            else
+                expect_minolta_parent_tiff_values(decoded);
+        };
+        for (const bool positional : { false, true }) {
+            SCOPED_TRACE(positional);
+            MetaStore store;
+            std::array<ExifIfdRef, 8> ifds {};
+            ASSERT_NO_FATAL_FAILURE(
+                read_for_maker_note_transfer(tiff, positional, &store));
+            ASSERT_NO_FATAL_FAILURE(check(store));
+            PrepareTransferRequest request;
+            request.include_xmp_app1 = false;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(store, request,
+                                                            &bundle);
+            ASSERT_EQ(result.status, TransferStatus::Ok);
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            const auto& payload = bundle.blocks[0].payload;
+            ASSERT_GE(payload.size(), 6U + 166U);
+            const auto packed = std::span(payload).subspan(6U);
+            EXPECT_EQ(packed[150U], std::byte {});
+            EXPECT_LT(packed.size(), 224U);
+            EXPECT_EQ(std::memcmp(packed.data() + 64U, tiff.data() + 64U, 66U),
+                      0);
+            EXPECT_EQ(std::memcmp(packed.data() + 160U, tiff.data() + 160U, 6U),
+                      0);
+            MetaStore readback;
+            ASSERT_EQ(decode_exif_tiff(packed, readback, ifds, options).status,
+                      ExifDecodeStatus::Ok);
+            readback.finalize();
+            ASSERT_NO_FATAL_FAILURE(check(readback));
+        }
+    }
+}
+
+TEST(ExifTiffDecode, DeletedMakerNoteCannotRestorePrivateSettings)
+{
+    const auto tiff = make_minolta_parent_tiff(160U);
+    MetaStore decoded;
+    ASSERT_NO_FATAL_FAILURE(
+        read_for_maker_note_transfer(tiff, false, &decoded));
+    const auto ids = decoded.find_all(exif_key("exififd", 0x927CU));
+    ASSERT_EQ(ids.size(), 1U);
+    MetaEdit edit;
+    edit.tombstone(ids.front());
+    const MetaStore edited = commit(decoded,
+                                    std::span<const MetaEdit>(&edit, 1U));
+    ASSERT_FALSE(edited.find_all(exif_key("mk_minolta0", 0x0114U)).empty());
+    PrepareTransferRequest request;
+    request.include_xmp_app1 = false;
+    PreparedTransferBundle bundle;
+    ASSERT_EQ(prepare_metadata_for_target(edited, request, &bundle).status,
+              TransferStatus::Ok);
+    ASSERT_EQ(bundle.blocks.size(), 1U);
+    const auto& payload = bundle.blocks.front().payload;
+    ASSERT_GE(payload.size(), 14U);
+    EXPECT_LT(payload.size(), 6U + 64U);
+    MetaStore result;
+    ASSERT_NO_FATAL_FAILURE(
+        read_for_maker_note_transfer(std::span(payload).subspan(6U), false,
+                                     &result));
+    EXPECT_TRUE(result.find_all(exif_key("exififd", 0x927CU)).empty());
+    EXPECT_TRUE(result.find_all(exif_key("mk_minolta0", 0x0114U)).empty());
+}
+
+TEST(ExifTiffDecode, JpegKeepPreservesValueAcrossEmbeddedTiffBoundary)
+{
+    auto tiff = make_minolta_parent_tiff(160U);
+    std::memcpy(tiff.data() + 38U, "NIKON\0\0", 8U);
+    write_u32le_at(&tiff, 52U, 40U);
+    tiff.resize(64U);
+    append_bytes(&tiff, std::string_view("Nikon\0\2\0\0\0", 10U));
+    append_bytes(&tiff, "MM");
+    append_u16be(&tiff, 42U);
+    append_u32be(&tiff, 8U);
+    append_u16be(&tiff, 1U);
+    append_u16be(&tiff, 0x0E22U);
+    append_u16be(&tiff, 3U);
+    append_u32be(&tiff, 4U);
+    append_u32be(&tiff, 26U);
+    append_u32be(&tiff, 0U);
+    for (uint16_t v : std::array<uint16_t, 4> { 1U, 2U, 512U, 0x9876U })
+        append_u16be(&tiff, v);
+    ASSERT_EQ(tiff.size(), 108U);
+    tiff.resize(160U, std::byte { 0xDE });
+    for (const bool positional : { false, true }) {
+        SCOPED_TRACE(positional);
+        MetaStore store;
+        ASSERT_NO_FATAL_FAILURE(
+            read_for_maker_note_transfer(tiff, positional, &store));
+        const auto values = store.find_all(exif_key("mk_nikon0", 0x0E22U));
+        ASSERT_EQ(values.size(), 1U);
+        const auto& value = store.entry(values.front());
+        EXPECT_EQ(value.origin.maker_note_offset, 100U);
+        EXPECT_TRUE(any(value.flags, EntryFlags::ValueBigEndian));
+        PrepareTransferRequest request;
+        request.include_xmp_app1 = false;
+        PreparedTransferBundle bundle;
+        ASSERT_EQ(prepare_metadata_for_target(store, request, &bundle).status,
+                  TransferStatus::Ok);
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        const auto& payload = bundle.blocks[0].payload;
+        ASSERT_GE(payload.size(), 6U + 108U);
+        EXPECT_LT(payload.size(), 6U + tiff.size());
+        EXPECT_EQ(std::memcmp(payload.data() + 6U + 64U, tiff.data() + 64U, 44U),
+                  0);
+        MetaStore result;
+        ASSERT_NO_FATAL_FAILURE(
+            read_for_maker_note_transfer(std::span(payload).subspan(6U),
+                                         positional, &result));
+        const auto fields = result.find_all(exif_key("mk_nikon0", 0x0E22U));
+        ASSERT_EQ(fields.size(), 1U);
+        EXPECT_EQ(result.entry(fields.front()).value.count, 4U);
+    }
+}
+
+TEST(ExifTiffDecode, JpegKeepPreservesBigEndianNotesBeforeDirectories)
+{
+    std::vector<std::byte> tiff;
+    append_bytes(&tiff, "MM");
+    append_u16be(&tiff, 42U);
+    append_u32be(&tiff, 20U);
+    append_bytes(&tiff, "opaque");
+    for (uint16_t word : std::array<uint16_t, 3> { 256U, 512U, 0xABCDU })
+        append_u16be(&tiff, word);
+    const auto field = [&](uint16_t tag, uint16_t type, uint32_t count,
+                           uint32_t value) {
+        append_u16be(&tiff, tag);
+        append_u16be(&tiff, type);
+        append_u32be(&tiff, count);
+        append_u32be(&tiff, value);
+    };
+    append_u16be(&tiff, 3U);
+    field(0x0112U, 3U, 1U, 6U << 16U);
+    field(0x8769U, 4U, 1U, 62U);
+    field(0x927CU, 7U, 6U, 8U);
+    append_u32be(&tiff, 0U);
+    append_u16be(&tiff, 2U);
+    field(0x927CU, 3U, 3U, 14U);
+    field(0xA001U, 3U, 1U, 1U << 16U);
+    append_u32be(&tiff, 0U);
+    MetaStore input;
+    ASSERT_EQ(decode_exif_tiff(tiff, input, {}, {}).status,
+              ExifDecodeStatus::Ok);
+    input.finalize();
+    for (const bool privacy : { false, true }) {
+        PrepareTransferRequest request;
+        request.omit_personal                          = privacy;
+        request.include_xmp_app1                       = false;
+        request.target_image_spec.has_orientation      = true;
+        request.target_image_spec.orientation          = 6U;
+        request.target_image_spec.has_exif_color_space = true;
+        request.target_image_spec.exif_color_space     = 1U;
+        PreparedTransferBundle bundle;
+        ASSERT_EQ(prepare_metadata_for_target(input, request, &bundle).status,
+                  TransferStatus::Ok);
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        const auto& payload = bundle.blocks[0].payload;
+        ASSERT_GE(payload.size(), 6U + 20U);
+        const auto packed = std::span(payload).subspan(6U);
+        if (!privacy) {
+            EXPECT_EQ(packed[0U], std::byte { 'M' });
+            EXPECT_EQ(std::memcmp(packed.data() + 8U, tiff.data() + 8U, 12U),
+                      0);
+        }
+        MetaStore decoded;
+        ASSERT_EQ(decode_exif_tiff(packed, decoded, {}, {}).status,
+                  ExifDecodeStatus::Ok);
+        decoded.finalize();
+        const auto orientation = decoded.find_all(exif_key("ifd0", 0x0112U));
+        ASSERT_EQ(orientation.size(), 1U);
+        EXPECT_EQ(decoded.entry(orientation.front()).value.data.u64, 6U);
+        const auto color = decoded.find_all(exif_key("exififd", 0xA001U));
+        ASSERT_EQ(color.size(), 1U);
+        EXPECT_EQ(decoded.entry(color.front()).value.data.u64, 1U);
+        for (const auto ifd : { "ifd0", "exififd" }) {
+            const auto notes = decoded.find_all(exif_key(ifd, 0x927CU));
+            ASSERT_EQ(notes.size(), privacy ? 0U : 1U);
+            if (!privacy) {
+                const auto& note = decoded.entry(notes.front());
+                EXPECT_TRUE(any(note.flags, EntryFlags::ValueBigEndian));
+                EXPECT_EQ(note.origin.maker_note_offset,
+                          std::string_view(ifd) == "ifd0" ? 8U : 14U);
+            }
+        }
+    }
+    // The second source value now overlaps the first note. A layout
+    // conflict must not silently move either note or publish a partial edit.
+    tiff[75U] = std::byte { 12U };
+    MetaStore conflict;
+    ASSERT_EQ(decode_exif_tiff(tiff, conflict, {}, {}).status,
+              ExifDecodeStatus::Ok);
+    conflict.finalize();
+    PrepareTransferRequest request;
+    request.include_xmp_app1 = false;
+    PreparedTransferBundle failed;
+    const auto prepared = prepare_metadata_for_target(conflict, request,
+                                                      &failed);
+    EXPECT_EQ(prepared.status, TransferStatus::Unsupported);
+    EXPECT_EQ(prepared.code, PrepareTransferCode::ExifPackFailed);
+    EXPECT_TRUE(failed.blocks.empty());
 }
 
 TEST(ExifTiffDecode, CallbackReportsNestedMakerNoteScratchRequirement)

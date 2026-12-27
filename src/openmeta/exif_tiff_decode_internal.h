@@ -154,6 +154,26 @@ namespace exif_internal {
         OffsetPolicy offsets;
     };
 
+    // Some private directories extend beyond the declared note. These
+    // Record positions relative to the outer TIFF, including values that
+    // use a nested TIFF header as their base. They never authorize a read.
+    inline void record_private_value_location(Entry& entry, uint64_t record,
+                                              uint64_t offset, uint64_t bytes,
+                                              const TiffConfig& cfg,
+                                              uint64_t base = 0U) noexcept
+    {
+        constexpr uint32_t limit = UINT16_MAX - 8U;
+        if (cfg.bigtiff || base > limit - 12U || record < 8U
+            || record > limit - base - 12U || offset < 8U
+            || offset > limit - base || bytes > limit - base - offset
+            || bytes == 0U)
+            return;
+        entry.maker_note_record        = static_cast<uint16_t>(base + record);
+        entry.origin.maker_note_offset = static_cast<uint16_t>(base + offset);
+        if (!cfg.le)
+            entry.flags |= EntryFlags::ValueBigEndian;
+    }
+
     struct ClassicIfdValueRef final {
         uint64_t value_off   = 0;
         uint64_t value_bytes = 0;

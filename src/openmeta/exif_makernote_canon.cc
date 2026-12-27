@@ -5184,6 +5184,9 @@ decode_canon_makernote(const TiffConfig& cfg,
         entry.origin.order_in_block = i;
         entry.origin.wire_type      = WireType { WireFamily::Tiff, type };
         entry.origin.wire_count     = static_cast<uint32_t>(count);
+        if (ref.inline_value || abs_value_off == ifd_entry.value_or_off32)
+            record_private_value_location(entry, eoff, abs_value_off,
+                                          value_bytes, mk_cfg);
         entry.value = decode_tiff_value(mk_cfg, tiff_bytes, type, count,
                                         abs_value_off, value_bytes,
                                         store.arena(), options.limits,
