@@ -40,6 +40,43 @@ unchanged. The reader verifies the complete extension before exposing its
 properties. For a large Python property value, pass a sufficient
 ``max_bytes`` to ``Entry.value()``.
 
+Camera MakerNotes in JPEG
+-------------------------
+
+When an EXIF block is rebuilt, the same MakerNote bytes can refer to
+different data. Some cameras store their private values outside tag
+``0x927C``. For the best available coverage, set
+``ExifDecodeOptions::decode_makernote`` before reading the source.
+Keep the original entries and their locations together through preparation.
+
+With ``request.profile.makernote`` set to ``TransferPolicyAction::Keep``,
+OpenMeta retains an unchanged note at its recorded TIFF offset and in
+its original byte order when it has those locations. It can also place
+supported external values, including Kodak and Ricoh data, and verified
+Olympus and OM System child directories. If the retained positions
+conflict, preparation fails.
+
+A private entry can still be unreadable. For example, the camera can
+supply a null address for a Canon table or a Panasonic serial number.
+OpenMeta keeps the entry with ``EntryFlags::Unreadable``. Do not use
+the TIFF header as its value. When using the callback reader, check
+``ExifRandomAccessDecodeResult::complete()`` as well as ``decode.status``.
+A skipped vendor table can leave the outer EXIF readable.
+
+Inspect ``PrepareTransferResult::message`` and the MakerNote policy decision.
+OpenMeta warns about recognized references to earlier TIFF data, missing
+external directories and unreadable external values in older Olympus and
+Epson directories. Copying the original TIFF prefix could restore a field
+that the user removed. The writer leaves that prefix out. A standalone
+Kodak ``0x8290`` directory link is separate from ``0x927C``. OpenMeta
+reports the omitted link instead of copying its old address.
+
+``TransferLossPolicy::Exact`` checks the selected property projections.
+It provides no guarantee for private offsets, vendor checksums or derived
+preview fields. If those fields matter to the application, read the output
+back and compare the required values. To leave the source note out of
+rebuilt EXIF, set ``request.profile.makernote`` to ``TransferPolicyAction::Drop``.
+
 Repeated TIFF and DNG edits
 ---------------------------
 

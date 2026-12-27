@@ -7,7 +7,8 @@
   now identifies missing or overridden primary image fields and
   reindexed flat XMP arrays. The new `Exact` policy refuses these
   changes before publishing a bundle. `Strict` keeps its existing
-  policy for filtered properties.
+  policy for filtered properties. Both transfer commands accept
+  `--loss-policy exact` and `--max-omission-details`.
 - Skip empty automatic portable XMP packets. Keep explicit empty packets,
   carrier removals and privacy decisions. Allow an ICC-only snapshot
   removal when no JUMBF carrier exists.
@@ -15,6 +16,19 @@
   `exif:DateTimeDigitized` from their native camera fields. Keep authored
   `xmp:CreateDate` independent. Emit denominators for integral Standard
   XMP rational properties. Compatibility output keeps its older spellings.
+  The Python command now accepts `--xmp-profile` and `--emit-empty-xmp`.
+
+- Preserve verified Olympus and OM System child directories and external
+  Kodak and Ricoh values during JPEG transfer. Warn when older Olympus
+  or Epson references were unreadable. Keep earlier TIFF data out of
+  the rebuilt EXIF block.
+- Correct offset selection for packed Canon, Panasonic, Leica, FLIR and
+  Ricoh data. Treat absent Canon tables and Panasonic serial numbers as
+  unreadable entries. Avoid decoding a Ricoh directory twice when the
+  marker and a tag identify the same address.
+- Keep distinct Olympus FE directories separate. Honor embedded TIFF
+  headers in the generic callback reader and exclude padding from the
+  Panasonic and Leica directory search.
 
 - Refuse JPEG privacy edits when an enabled destination carrier has
   neither a replacement nor a removal request. Both filters cover EXIF

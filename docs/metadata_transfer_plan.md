@@ -900,6 +900,20 @@ Preserving a destination MakerNote while editing unrelated target metadata is a
 different operation from moving a source MakerNote into newly serialized EXIF.
 The former can retain the target's established layout; the latter may invalidate
 outer-TIFF-relative offsets even when the `0x927C` payload bytes are unchanged.
+For JPEG output, 0.8.44 can reconstruct verified Olympus and OM System
+child directories beyond a declared note using the original records and
+their typed values. It preserves confirmed Kodak and Ricoh value tails.
+The readers also recognize specific packed Canon, Panasonic, Leica, FLIR
+and Ricoh layouts. They keep repeated Olympus FE directories separate.
+The callback reader checks for an embedded TIFF header before it guesses
+the position of a generic directory. Inspect `complete()` and the decode
+status independently when using that reader.
+
+Preparation reports missing directories and recognized unreadable external
+references in older Olympus and Epson notes. Earlier TIFF data remains
+excluded. A separate Kodak `0x8290` link still needs a directory writer.
+Do not copy its old offset into the new header.
+
 Synthetic JPEG/TIFF transfer tests now prove byte-identical type 3 payload
 preservation and selected Nikon field readability after repacking. Remaining
 work is the broader vendor/version-specific offset-base and integrity inventory,
