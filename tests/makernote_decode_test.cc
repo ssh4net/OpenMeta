@@ -12964,6 +12964,91 @@ TEST(MakerNoteDecode, RandomAccessDecodesKodakOuterTiffValue)
 }
 
 
+TEST(MakerNoteDecode, KodakMarkedChildRequiresPackedLocalValues)
+{
+    // Only the last half of the last rational lies outside 0x927C.
+    for (const bool local : { false, true }) {
+        SCOPED_TRACE(local);
+        std::vector<std::byte> mn;
+        append_u16le(&mn, 4U);
+        append_classic_ifd_entry_le(&mn, 0x0104U, 3U, 1U, 9U);
+        append_classic_ifd_entry_le(&mn, 0x0200U, 3U, 1U, 1U);
+        append_classic_ifd_entry_le(&mn, 0x0203U, 3U, 1U, 2U);
+        append_classic_ifd_entry_le(&mn, 0xFC04U, 4U, 1U, 0U);
+        append_u32le(&mn, 0U);
+        const auto relative = static_cast<uint32_t>(mn.size());
+        append_bytes(&mn, "II");
+        append_u16le(&mn, 3U);
+        for (uint16_t tag = 1U; tag <= 3U; ++tag)
+            append_classic_ifd_entry_le(&mn, tag, 5U, 1U, 0U);
+        for (uint32_t i = 0; i < 3U; ++i) {
+            append_u32le(&mn, i + 1U);
+            if (i != 2U)
+                append_u32le(&mn, 125U);
+        }
+
+        auto tiff = make_test_tiff_with_makernote_and_model(
+            "KODAK", "KODAK P712 ZOOM DIGITAL CAMERA", mn);
+        const auto root      = static_cast<uint32_t>(tiff.size() - mn.size());
+        const uint32_t child = root + relative;
+        write_u32le_at(&tiff, root + 46U, child);
+        for (uint32_t i = 0; i < 3U; ++i) {
+            const uint32_t raw = (local ? 0U : child) + 40U + i * 8U;
+            write_u32le_at(&tiff, child + 12U + i * 12U, raw);
+        }
+        append_u32le(&tiff, 250U);
+        const size_t end = tiff.size();
+        append_bytes(&tiff, "unrelated suffix");
+        for (const bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            MetaStore store;
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            if (callback) {
+                const auto result
+                    = decode_makernote_callback_with_poisoned_scratch(tiff,
+                                                                      store);
+                ASSERT_TRUE(result.complete());
+                ASSERT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+            } else {
+                ASSERT_EQ(decode_exif_tiff(tiff, store, {}, options).status,
+                          ExifDecodeStatus::Ok);
+            }
+            store.finalize();
+            const auto key = exif_key("mk_kodak_subifd4_0", 3U);
+            const auto ids = store.find_all(key);
+            ASSERT_EQ(ids.size(), 1U);
+            const Entry& last = store.entry(ids.front());
+            EXPECT_EQ(last.maker_note_record, child + 28U);
+            EXPECT_EQ(last.origin.maker_note_offset, child + 56U);
+            EXPECT_EQ(last.value.data.ur.denom, 250U);
+
+            PrepareTransferRequest request;
+            request.include_xmp_app1   = false;
+            request.include_iptc_app13 = false;
+            request.include_icc_app2   = false;
+            PreparedTransferBundle bundle;
+            const auto prepared = prepare_metadata_for_target(store, request,
+                                                              &bundle);
+            ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            const auto payload
+                = std::span(bundle.blocks.front().payload).subspan(6U);
+            ASSERT_EQ(payload.size(), end);
+            EXPECT_TRUE(std::equal(payload.begin() + root, payload.end(),
+                                   tiff.begin() + root));
+            MetaStore reread;
+            ASSERT_EQ(decode_exif_tiff(payload, reread, {}, options).status,
+                      ExifDecodeStatus::Ok);
+            reread.finalize();
+            const auto again = reread.find_all(key);
+            ASSERT_EQ(again.size(), 1U);
+            EXPECT_EQ(reread.entry(again.front()).value.data.ur.denom, 250U);
+        }
+    }
+}
+
+
 TEST(MakerNoteDecode, RandomAccessKodakNearbyIfdRejectsInvalidTypeDecoy)
 {
     std::vector<std::byte> mn;

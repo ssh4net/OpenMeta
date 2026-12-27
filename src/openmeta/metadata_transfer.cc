@@ -8297,15 +8297,33 @@ namespace {
             return true;
         }
 
-        bool matches_value_offset(uint32_t raw, uint32_t offset,
+        bool matches_value_offset(const MetaStore& store, const Entry& entry,
+                                  uint32_t directory, uint32_t raw,
+                                  uint32_t offset,
                                   TiffEndian order) const noexcept
         {
             if (raw == offset)
                 return true;
-            // Nikon type 3 offsets are relative to the embedded TIFF.
             if (raw > offset || offset - raw < note_offset)
                 return false;
             const uint32_t header = offset - raw - note_offset;
+            // Kodak Type 8 child offsets can start at the marker exactly
+            // two bytes before the decoded directory. Check the original
+            // row and recorded child, even when only a value tail is external.
+            if (directory >= 2U && offset - raw == directory - 2U
+                && header < note.size() && note.size() - header >= 4U
+                && has_prefix(note.subspan(header),
+                              order == TiffEndian::Little ? "II" : "MM", 2U)) {
+                constexpr std::string_view prefix = "mk_kodak_subifd";
+                std::string_view name;
+                if (ifd_name_for_entry(store, entry, &name)
+                    && name.starts_with(prefix)
+                    && name.size() == prefix.size() + 3U
+                    && name[prefix.size()] >= '1' && name[prefix.size()] <= '6'
+                    && name.ends_with("_0"))
+                    return true;
+            }
+            // Nikon type 3 offsets are relative to the embedded TIFF.
             if (header > 128U || header > note.size()
                 || note.size() - header < 8U)
                 return false;
@@ -8493,6 +8511,7 @@ namespace {
                     || read_u32_tiff(prefix, 4U, order) != count
                     || (bytes > 4U
                         && !matches_value_offset(
+                            store, entry, directory_offset,
                             read_u32_tiff(prefix, 8U, order), offset, order))))
                 return true;
             if (offset < note_offset) {
