@@ -38321,13 +38321,16 @@ TEST(MetadataTransferApi, PlanJpegEditAutoSelectsInPlaceWhenPossible)
     EXPECT_TRUE(plan.in_place_possible);
     EXPECT_EQ(plan.output_size, input.size());
 
-    // An in-place update consumes one occurrence. A metadata rewrite
-    // replaces every matching APP1 segment, including duplicates.
+    // In-place replacement would leave a second copy of the old EXIF.
+    // Auto must replace both occurrences in a single rewrite.
     auto duplicate = input;
     duplicate.insert(duplicate.begin() + 2, input.begin() + 2, input.end() - 2);
     auto repeated = openmeta::plan_prepared_bundle_jpeg_edit(duplicate, bundle);
-    ASSERT_EQ(repeated.selected_mode, openmeta::JpegEditMode::InPlace);
-    EXPECT_EQ(repeated.replaced_exif_carriers, 1U);
+    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok);
+    EXPECT_EQ(repeated.selected_mode, openmeta::JpegEditMode::MetadataRewrite);
+    EXPECT_FALSE(repeated.in_place_possible);
+    EXPECT_EQ(repeated.replaced_exif_carriers, 2U);
+    EXPECT_EQ(repeated.output_size, input.size());
     openmeta::PlanJpegEditOptions rewrite;
     rewrite.mode = openmeta::JpegEditMode::MetadataRewrite;
     repeated     = openmeta::plan_prepared_bundle_jpeg_edit(duplicate, bundle,

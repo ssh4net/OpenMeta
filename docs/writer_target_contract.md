@@ -241,7 +241,7 @@ stage or validate the host's descriptor against a codestream.
 
 | Target | Managed embedded carriers | Preserve/replace rule | Main limits |
 | --- | --- | --- | --- |
-| `JPEG` | APP1 EXIF, APP1 XMP, APP2 ICC, APP13 IPTC/IRB, bounded APP11 JUMBF/C2PA | Replace matching recognized leading metadata segments; preserve unknown leading segments and image scan data | Not a general JPEG marker editor |
+| `JPEG` | APP1 EXIF, APP1 XMP, APP2 ICC, APP13 IPTC/IRB, bounded APP11 JUMBF/C2PA | Replace matching segments in the primary image, including those between scans. Preserve unrelated markers and image data | Secondary images have their own metadata |
 | `TIFF` | root TIFF tags, EXIF/GPS/Interop IFDs, bounded page/SubIFD chains, XMP tag 700, IPTC 33723, ICC 34675 | Rewrite bounded IFD structures and append new metadata tail data; preserve unrelated root tags and bounded downstream tails | Not arbitrary nested-IFD graph rewrite |
 | `DNG` | same as TIFF plus DNG target-mode policy and minimal `DNGVersion` synthesis | Uses the TIFF-family rewrite contract; preserves DNG core target tags when merging non-DNG source metadata into an existing DNG target | Not a full DNG-specific rewrite engine |
 | `PNG` | `eXIf`, XMP `iTXt`, `iCCP` | Insert prepared chunks after `IHDR`; replace matching managed chunks; preserve unrelated chunks | Requires valid PNG with terminal `IEND` |
@@ -283,22 +283,25 @@ arbitrary private namespaces, image content or disabled carriers. When a
 privacy filter is active, descriptive synchronization uses regenerated EXIF
 so the target's original bytes cannot restore omitted fields.
 
-The JPEG edit path finds metadata marker segments, including segments after
-image tables or scans. Replacement or stripping removes selected XMP segments
-and preserves all other bytes. Ambiguous or truncated layouts fail before an
-edit is published.
+JPEG editing selects every matching marker in the primary image, including
+markers after image tables and between scans. It recognizes the EXIF
+padding variants accepted by the reader, standard and extended XMP and
+APP1 packets with a recognized XML prefix in the first 512 bytes.
+Sidecar-only writeback can strip these XMP markers. An in-place edit
+requires a same-size leading replacement for every selected segment.
+Extra copies force a rewrite. Forced in-place mode then fails before writing.
 
-OpenMeta replaces a leading segment when:
-- the segment route matches a prepared block route
-- sidecar-only writeback requests embedded XMP stripping and the segment is
-  APP1 XMP
-- JUMBF or C2PA policy resolves to removal for matching APP11 carriers
+APP11 fragments with the same JPEG box number and repeated box header
+belong to one group. Removing a C2PA manifest removes its continuations.
+Replacing metadata or actually removing XMP or ordinary JUMBF invalidates
+the existing manifest. An empty transfer preserves the input.
 
-Unknown APP/COM segments, frame headers and entropy-coded scan data are
-preserved. If same-size replacements are available, OpenMeta can use the
-in-place edit plan. Otherwise it performs a metadata rewrite while preserving
-the image data range. The edit selects both ordinary and extension APP1 XMP
-segments. An empty transfer leaves the input untouched.
+The marker walk stops at the first end-of-image marker. Unknown segments,
+frame headers, compressed image data and the bytes of any following images
+are preserved. Apply privacy policies separately to those images. An edit
+can copy an opaque scan tail when it contains no possible metadata markers.
+If locating a later marker requires walking a malformed layout, the edit
+fails before writing. A successful edit does not validate the pixel stream.
 
 ## TIFF And DNG
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Replace or remove matching JPEG metadata throughout the primary image,
+  including duplicate EXIF, camera-specific EXIF padding and
+  XMP packets without the Adobe identifier. Remove all fragments of an
+  invalidated C2PA manifest when an edit strips XMP or JUMBF, even when
+  it adds no new metadata.
+
 - Retain IPTC keyword and creator order across repeated XMP translations.
   Keep the UTF-8 marker with the text and treat repeated XMP deletions as
   one request during descriptive reconciliation.

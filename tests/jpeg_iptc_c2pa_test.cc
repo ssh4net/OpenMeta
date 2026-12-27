@@ -89,7 +89,7 @@ append_box(std::vector<std::byte>* out, std::array<char, 4U> type,
 
 
 static std::vector<std::byte>
-make_app11_c2pa_payload()
+make_app11_payload(std::string_view label, uint16_t box_number)
 {
     constexpr std::array<std::byte, 4U> cbor_payload
         = { std::byte { 0xA1U }, std::byte { 0x61U }, std::byte { 0x61U },
@@ -98,16 +98,51 @@ make_app11_c2pa_payload()
     constexpr std::array<char, 4U> cbor_type = { 'c', 'b', 'o', 'r' };
     constexpr std::array<char, 4U> jumb_type = { 'j', 'u', 'm', 'b' };
 
-    const auto jumd_payload = openmeta::jumbf_test::cbor_description("c2pa");
+    const auto jumd_payload = openmeta::jumbf_test::cbor_description(label);
     std::vector<std::byte> jumb_payload;
     append_box(&jumb_payload, jumd_type, jumd_payload);
     append_box(&jumb_payload, cbor_type, cbor_payload);
 
-    std::vector<std::byte> out = { std::byte { 'J' }, std::byte { 'P' },
-                                   std::byte { 0U }, std::byte { 0U } };
+    std::vector<std::byte> out = { std::byte { 'J' }, std::byte { 'P' } };
+    append_u16be(&out, box_number);
     append_u32be(&out, 1U);
     append_box(&out, jumb_type, jumb_payload);
     return out;
+}
+
+
+static std::vector<std::byte>
+make_app11_c2pa_payload()
+{
+    return make_app11_payload("c2pa", 0U);
+}
+
+
+static std::vector<std::vector<std::byte>>
+make_app11_segments(std::string_view label, uint16_t box_number)
+{
+    const std::vector<std::byte> complete = make_app11_payload(label,
+                                                               box_number);
+    const std::span<const std::byte> box(complete.data() + 8U,
+                                         complete.size() - 8U);
+    const std::span<const std::byte> box_header = box.first(8U);
+    const std::span<const std::byte> body       = box.subspan(8U);
+    const size_t split                          = body.size() - 1U;
+    std::vector<std::vector<std::byte>> segments;
+    segments.reserve(2U);
+    for (uint32_t part = 0U; part < 2U; ++part) {
+        std::vector<std::byte> payload = { std::byte { 'J' },
+                                           std::byte { 'P' } };
+        append_u16be(&payload, box_number);
+        append_u32be(&payload, part + 1U);
+        payload.insert(payload.end(), box_header.begin(), box_header.end());
+        const std::span<const std::byte> fragment = part == 0U
+                                                        ? body.first(split)
+                                                        : body.subspan(split);
+        payload.insert(payload.end(), fragment.begin(), fragment.end());
+        segments.push_back(std::move(payload));
+    }
+    return segments;
 }
 
 
@@ -694,4 +729,116 @@ TEST(JpegIptcC2pa, RemovalOnlyBindsExactResidualAndRejectsChangedIntent)
               TransferStatus::Ok);
     // Binding materialization retains its existing clear-on-error contract.
     EXPECT_TRUE(untouched.empty());
+}
+
+TEST(JpegIptcC2pa, RemovesBoxNumberOneC2paGroupIncludingLaterSegments)
+{
+    using namespace openmeta;
+    const auto c2pa_segments = make_app11_segments("c2pa", 1U);
+    ASSERT_EQ(c2pa_segments.size(), 2U);
+    std::vector<std::byte> input = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+    constexpr std::array<std::byte, 2U> dqt_payload = {
+        std::byte { 0x11U },
+        std::byte { 0x12U },
+    };
+    append_jpeg_segment(&input, 0xEBU, c2pa_segments.front());
+    append_jpeg_segment(&input, 0xDBU, dqt_payload);
+    append_jpeg_segment(&input, 0xEBU, c2pa_segments.back());
+    constexpr std::array<std::byte, 6U> scan_tail = {
+        std::byte { 0xFFU }, std::byte { 0xDAU }, std::byte { 0U },
+        std::byte { 2U },    std::byte { 0x43U }, std::byte { 0xFFU },
+    };
+    input.insert(input.end(), scan_tail.begin(), scan_tail.end());
+    input.push_back(std::byte { 0xD9U });
+
+    PreparedTransferBundle bundle;
+    PreparedTransferPolicyDecision decision;
+    decision.subject         = TransferPolicySubject::C2pa;
+    decision.effective       = TransferPolicyAction::Drop;
+    decision.matched_entries = 1U;
+    bundle.policy_decisions.push_back(decision);
+    const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(input, bundle);
+    ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+    EXPECT_EQ(plan.removed_existing_c2pa_segments, 2U);
+    EXPECT_EQ(plan.removed_existing_segments, 2U);
+
+    std::vector<std::byte> expected = { std::byte { 0xFFU },
+                                        std::byte { 0xD8U } };
+    append_jpeg_segment(&expected, 0xDBU, dqt_payload);
+    expected.insert(expected.end(), scan_tail.begin(), scan_tail.end());
+    expected.push_back(std::byte { 0xD9U });
+    std::vector<std::byte> output;
+    const EmitTransferResult applied
+        = apply_prepared_bundle_jpeg_edit(input, bundle, plan, &output);
+    ASSERT_EQ(applied.status, TransferStatus::Ok) << applied.message;
+    EXPECT_EQ(output, expected);
+}
+
+TEST(JpegIptcC2pa, RemovingXmpOrJumbfAlsoRemovesContentBoundC2pa)
+{
+    using namespace openmeta;
+    const auto c2pa_segments = make_app11_segments("c2pa", 0U);
+    const auto generic_jumbf = make_app11_payload("vendor", 0U);
+    const std::array<std::byte, 7U> scan_tail = {
+        std::byte { 0xFFU }, std::byte { 0xDAU }, std::byte { 0U },
+        std::byte { 2U },    std::byte { 0x44U }, std::byte { 0xFFU },
+        std::byte { 0xD9U },
+    };
+
+    std::vector<std::byte> xmp_input = { std::byte { 0xFFU },
+                                         std::byte { 0xD8U } };
+    for (const auto& payload : c2pa_segments) {
+        append_jpeg_segment(&xmp_input, 0xEBU, payload);
+    }
+    constexpr char xmp_text[] = "http://ns.adobe.com/xap/1.0/\0<x:xmpmeta/>";
+    const std::span<const char> xmp_chars(xmp_text, sizeof(xmp_text) - 1U);
+    const auto xmp_bytes = std::as_bytes(xmp_chars);
+    const std::vector<std::byte> xmp_marker(xmp_bytes.begin(), xmp_bytes.end());
+    append_jpeg_segment(&xmp_input, 0xE1U, xmp_marker);
+    xmp_input.insert(xmp_input.end(), scan_tail.begin(), scan_tail.end());
+
+    PreparedTransferBundle empty;
+    PlanJpegEditOptions strip_xmp;
+    strip_xmp.strip_existing_xmp = true;
+    const JpegEditPlan xmp_plan
+        = plan_prepared_bundle_jpeg_edit(xmp_input, empty, strip_xmp);
+    ASSERT_EQ(xmp_plan.status, TransferStatus::Ok) << xmp_plan.message;
+    EXPECT_EQ(xmp_plan.removed_existing_c2pa_segments, 2U);
+    EXPECT_EQ(xmp_plan.removed_existing_segments, 3U);
+    std::vector<std::byte> expected = { std::byte { 0xFFU },
+                                        std::byte { 0xD8U } };
+    expected.insert(expected.end(), scan_tail.begin(), scan_tail.end());
+    std::vector<std::byte> xmp_output;
+    const EmitTransferResult xmp_applied
+        = apply_prepared_bundle_jpeg_edit(xmp_input, empty, xmp_plan,
+                                          &xmp_output);
+    ASSERT_EQ(xmp_applied.status, TransferStatus::Ok) << xmp_applied.message;
+    EXPECT_EQ(xmp_output, expected);
+
+    std::vector<std::byte> jumbf_input = { std::byte { 0xFFU },
+                                           std::byte { 0xD8U } };
+    append_jpeg_segment(&jumbf_input, 0xEBU, generic_jumbf);
+    for (const auto& payload : c2pa_segments) {
+        append_jpeg_segment(&jumbf_input, 0xEBU, payload);
+    }
+    jumbf_input.insert(jumbf_input.end(), scan_tail.begin(), scan_tail.end());
+    PreparedTransferBundle drop_jumbf;
+    PreparedTransferPolicyDecision decision;
+    decision.subject         = TransferPolicySubject::Jumbf;
+    decision.effective       = TransferPolicyAction::Drop;
+    decision.matched_entries = 1U;
+    drop_jumbf.policy_decisions.push_back(decision);
+    const JpegEditPlan jumbf_plan = plan_prepared_bundle_jpeg_edit(jumbf_input,
+                                                                   drop_jumbf);
+    ASSERT_EQ(jumbf_plan.status, TransferStatus::Ok) << jumbf_plan.message;
+    EXPECT_EQ(jumbf_plan.removed_existing_jumbf_segments, 1U);
+    EXPECT_EQ(jumbf_plan.removed_existing_c2pa_segments, 2U);
+    EXPECT_EQ(jumbf_plan.removed_existing_segments, 3U);
+    std::vector<std::byte> jumbf_output;
+    const EmitTransferResult jumbf_applied
+        = apply_prepared_bundle_jpeg_edit(jumbf_input, drop_jumbf, jumbf_plan,
+                                          &jumbf_output);
+    ASSERT_EQ(jumbf_applied.status, TransferStatus::Ok)
+        << jumbf_applied.message;
+    EXPECT_EQ(jumbf_output, expected);
 }

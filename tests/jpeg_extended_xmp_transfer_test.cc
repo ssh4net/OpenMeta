@@ -95,6 +95,41 @@ namespace {
         ASSERT_FALSE(bundle->blocks.empty());
     }
 
+    static Bytes make_exif_payload(bool big_endian, uint8_t terminator = 0U)
+    {
+        Bytes payload
+            = { std::byte { 'E' }, std::byte { 'x' },
+                std::byte { 'i' }, std::byte { 'f' },
+                std::byte { 0U },  static_cast<std::byte>(terminator) };
+        if (big_endian) {
+            payload.insert(payload.end(),
+                           { std::byte { 'M' }, std::byte { 'M' },
+                             std::byte { 0U }, std::byte { 42U },
+                             std::byte { 0U }, std::byte { 0U },
+                             std::byte { 0U }, std::byte { 8U } });
+        } else {
+            payload.insert(payload.end(),
+                           { std::byte { 'I' }, std::byte { 'I' },
+                             std::byte { 42U }, std::byte { 0U },
+                             std::byte { 8U }, std::byte { 0U },
+                             std::byte { 0U }, std::byte { 0U } });
+        }
+        return payload;
+    }
+
+    static PreparedTransferBundle
+    make_exif_bundle(std::span<const std::byte> payload)
+    {
+        PreparedTransferBundle bundle;
+        bundle.target_format = TransferTargetFormat::Jpeg;
+        bundle.blocks.emplace_back();
+        PreparedTransferBlock& block = bundle.blocks.back();
+        block.kind                   = TransferBlockKind::Exif;
+        block.route                  = "jpeg:app1-exif";
+        block.payload.assign(payload.begin(), payload.end());
+        return bundle;
+    }
+
     static void edit_all(const Bytes& source,
                          const PreparedTransferBundle& bundle,
                          const JpegEditPlan& plan, Bytes* output)
@@ -399,6 +434,305 @@ namespace {
             edit_all(clean, small, plan_prepared_bundle_jpeg_edit(clean, small),
                      &reference));
         EXPECT_EQ(output, reference);
+    }
+
+    TEST(JpegExtendedXmpTransfer,
+         ReplacesSecondaryExifByteAndForcesRewriteForDuplicateExif)
+    {
+        const Bytes old_secondary = make_exif_payload(false, 1U);
+        const Bytes old_standard  = make_exif_payload(false);
+        const Bytes new_exif      = make_exif_payload(true);
+        const auto vendor         = bytes("Vendor APP1 metadata");
+        const Bytes scan_tail
+            = { std::byte { 0xFFU }, std::byte { 0xDAU }, std::byte { 0U },
+                std::byte { 2U },    std::byte { 0x31U }, std::byte { 0xFFU },
+                std::byte { 0x00U }, std::byte { 0xE1U }, std::byte { 0U },
+                std::byte { 0xFEU }, std::byte { 0xFFU }, std::byte { 0xD9U } };
+        Bytes input = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&input, 0xE1U, old_secondary);
+        segment(&input, 0xE1U, vendor);
+        segment(&input, 0xE1U, old_standard);
+        append_bytes(&input, scan_tail);
+
+        Bytes expected = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&expected, 0xE1U, new_exif);
+        segment(&expected, 0xE1U, vendor);
+        append_bytes(&expected, scan_tail);
+
+        const PreparedTransferBundle bundle = make_exif_bundle(new_exif);
+        const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(input, bundle);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_FALSE(plan.in_place_possible);
+        EXPECT_EQ(plan.selected_mode, JpegEditMode::MetadataRewrite);
+        EXPECT_EQ(plan.removed_existing_segments, 2U);
+
+        PlanJpegEditOptions forced_in_place;
+        forced_in_place.mode = JpegEditMode::InPlace;
+        const JpegEditPlan rejected
+            = plan_prepared_bundle_jpeg_edit(input, bundle, forced_in_place);
+        EXPECT_EQ(rejected.status, TransferStatus::Unsupported);
+        std::vector<std::byte> untouched = { std::byte { 0xA5U } };
+        const auto failed_apply = apply_prepared_bundle_jpeg_edit(input, bundle,
+                                                                  rejected,
+                                                                  &untouched);
+        EXPECT_EQ(failed_apply.status, TransferStatus::InvalidArgument);
+        EXPECT_EQ(untouched, std::vector<std::byte> { std::byte { 0xA5U } });
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, bundle, plan, &output));
+        EXPECT_EQ(output, expected);
+    }
+
+    TEST(JpegExtendedXmpTransfer, ReplacingSingleProfileRemovesExtraIccChunks)
+    {
+        const auto old   = bytes(std::string_view("ICC_PROFILE\0\1\2old", 17U));
+        const auto extra = bytes(std::string_view("ICC_PROFILE\0\2\2end", 17U));
+        const auto current = bytes(
+            std::string_view("ICC_PROFILE\0\1\1new", 17U));
+        const Bytes eoi = { std::byte { 0xFF }, std::byte { 0xD9 } };
+        Bytes input     = { std::byte { 0xFF }, std::byte { 0xD8 } };
+        Bytes expected  = input;
+        segment(&input, 0xE2U, old);
+        segment(&input, 0xE2U, extra);
+        append_bytes(&input, eoi);
+        segment(&expected, 0xE2U, current);
+        append_bytes(&expected, eoi);
+        PreparedTransferBundle bundle;
+        PreparedTransferBlock icc;
+        icc.route = "jpeg:app2-icc";
+        icc.payload.assign(current.begin(), current.end());
+        bundle.blocks.push_back(icc);
+        const auto plan = plan_prepared_bundle_jpeg_edit(input, bundle);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_FALSE(plan.in_place_possible);
+        EXPECT_EQ(plan.removed_existing_segments, 2U);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, bundle, plan, &output));
+        EXPECT_EQ(output, expected);
+    }
+
+    TEST(JpegExtendedXmpTransfer, ReplacesShortAndNonstandardLegacyExifPrefixes)
+    {
+        const Bytes short_prefix = { std::byte { 'E' }, std::byte { 'x' },
+                                     std::byte { 'i' }, std::byte { 'f' },
+                                     std::byte { 0U },  std::byte { 0U } };
+        Bytes nonstandard        = short_prefix;
+        append_bytes(&nonstandard, bytes("not a TIFF payload"));
+        const Bytes new_exif  = make_exif_payload(true);
+        const auto vendor     = bytes("Vendor APP1 metadata");
+        const Bytes scan_tail = { std::byte { 0xFFU }, std::byte { 0xDAU },
+                                  std::byte { 0U },    std::byte { 2U },
+                                  std::byte { 0x31U }, std::byte { 0xFFU },
+                                  std::byte { 0xD9U } };
+        Bytes input           = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&input, 0xE1U, short_prefix);
+        segment(&input, 0xE1U, vendor);
+        segment(&input, 0xE1U, nonstandard);
+        append_bytes(&input, scan_tail);
+
+        Bytes expected = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&expected, 0xE1U, new_exif);
+        segment(&expected, 0xE1U, vendor);
+        append_bytes(&expected, scan_tail);
+
+        const PreparedTransferBundle bundle = make_exif_bundle(new_exif);
+        const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(input, bundle);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_EQ(plan.selected_mode, JpegEditMode::MetadataRewrite);
+        EXPECT_EQ(plan.removed_existing_segments, 2U);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, bundle, plan, &output));
+        EXPECT_EQ(output, expected);
+    }
+
+    TEST(JpegExtendedXmpTransfer, ReplacesExifAfterTableMarker)
+    {
+        const Bytes old_exif  = make_exif_payload(false);
+        const Bytes new_exif  = make_exif_payload(true);
+        const auto table      = bytes("quantization table");
+        const Bytes scan_tail = { std::byte { 0xFFU }, std::byte { 0xDAU },
+                                  std::byte { 0U },    std::byte { 2U },
+                                  std::byte { 0x22U }, std::byte { 0xFFU },
+                                  std::byte { 0xD9U } };
+        Bytes input           = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&input, 0xDBU, table);
+        segment(&input, 0xE1U, old_exif);
+        append_bytes(&input, scan_tail);
+
+        Bytes expected = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&expected, 0xE1U, new_exif);
+        segment(&expected, 0xDBU, table);
+        append_bytes(&expected, scan_tail);
+
+        const PreparedTransferBundle bundle = make_exif_bundle(new_exif);
+        const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(input, bundle);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_EQ(plan.removed_existing_segments, 1U);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, bundle, plan, &output));
+        EXPECT_EQ(output, expected);
+    }
+
+    TEST(JpegExtendedXmpTransfer, RemovesSignaturelessXmpAfterTablesAndScans)
+    {
+        const auto xmp_before_scan = bytes("<?xpacket begin='x'?>");
+        const auto xmp_after_scan  = bytes("<x:xmpmeta xmlns:x='x'/>");
+        const auto vendor          = bytes("ordinary vendor APP1");
+        const auto quantization    = bytes("table bytes");
+        const Bytes scan_start
+            = { std::byte { 0xFFU }, std::byte { 0xDAU }, std::byte { 0U },
+                std::byte { 2U },    std::byte { 0x18U }, std::byte { 0xFFU },
+                std::byte { 0U },    std::byte { 0xE1U }, std::byte { 0U },
+                std::byte { 0x08U }, std::byte { 0xFFU }, std::byte { 0xE1U } };
+        const Bytes end = { std::byte { 0xFFU }, std::byte { 0xD9U } };
+
+        Bytes input = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&input, 0xDBU, quantization);
+        segment(&input, 0xE1U, xmp_before_scan);
+        append_bytes(&input, std::span<const std::byte>(scan_start).first(10U));
+        segment(&input, 0xE1U, vendor);
+        segment(&input, 0xE1U, xmp_after_scan);
+        append_bytes(&input, end);
+
+        Bytes expected = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&expected, 0xDBU, quantization);
+        append_bytes(&expected,
+                     std::span<const std::byte>(scan_start).first(10U));
+        segment(&expected, 0xE1U, vendor);
+        append_bytes(&expected, end);
+
+        PreparedTransferBundle empty;
+        PlanJpegEditOptions strip;
+        strip.strip_existing_xmp = true;
+        const JpegEditPlan plan  = plan_prepared_bundle_jpeg_edit(input, empty,
+                                                                  strip);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_EQ(plan.removed_existing_segments, 2U);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, empty, plan, &output));
+        EXPECT_EQ(output, expected);
+    }
+
+    TEST(JpegExtendedXmpTransfer, ExplicitRemovalClearsLatePrivateCarriers)
+    {
+        Bytes clean = { std::byte { 0xFF }, std::byte { 0xD8 } };
+        segment(&clean, 0xDBU, bytes("table"));
+        segment(&clean, 0xE1U, bytes("Vendor APP1"));
+        Bytes input = clean;
+        segment(&input, 0xE1U, make_exif_payload(false, 0x8EU));
+        segment(&input, 0xE1U, bytes("<rdf:RDF>old creator</rdf:RDF>"));
+        const Bytes end = { std::byte { 0xFF }, std::byte { 0xD9 } };
+        append_bytes(&input, end);
+        append_bytes(&clean, end);
+
+        PreparedTransferBundle removal;
+        removal.remove_existing_exif = true;
+        removal.remove_existing_xmp  = true;
+        const auto plan = plan_prepared_bundle_jpeg_edit(input, removal);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_EQ(plan.removed_existing_segments, 2U);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, removal, plan, &output));
+        EXPECT_EQ(output, clean);
+    }
+
+    TEST(JpegExtendedXmpTransfer, OpaqueScanTailRequiresNoImageDecode)
+    {
+        Bytes input = { std::byte { 0xFF }, std::byte { 0xD8 } };
+        segment(&input, 0xE1U, make_exif_payload(false));
+        const Bytes tail = { std::byte { 0xFF }, std::byte { 0xDA },
+                             std::byte { 0 },    std::byte { 2 },
+                             std::byte { 0x42 }, std::byte { 0x24 } };
+        append_bytes(&input, tail);
+        PreparedTransferBundle removal;
+        removal.remove_existing_exif = true;
+        const auto plan = plan_prepared_bundle_jpeg_edit(input, removal);
+        ASSERT_EQ(plan.status, TransferStatus::Ok);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, removal, plan, &output));
+        Bytes expected = { std::byte { 0xFF }, std::byte { 0xD8 } };
+        append_bytes(&expected, tail);
+        EXPECT_EQ(output, expected);
+
+        input.push_back(std::byte { 0xFF });
+        input.push_back(std::byte { 0xE1 });
+        EXPECT_EQ(plan_prepared_bundle_jpeg_edit(input, removal).status,
+                  TransferStatus::Malformed);
+    }
+
+    TEST(JpegExtendedXmpTransfer, StopsAtFirstEoiAndPreservesTrailingImage)
+    {
+        const auto xmp         = bytes("<?xpacket begin='x'?>");
+        const auto table       = bytes("quantization table");
+        const Bytes first_scan = { std::byte { 0xFFU }, std::byte { 0xDAU },
+                                   std::byte { 0U },    std::byte { 2U },
+                                   std::byte { 0x31U }, std::byte { 0xFFU },
+                                   std::byte { 0xD9U } };
+        Bytes second_image     = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&second_image, 0xE1U, xmp);
+        segment(&second_image, 0xDBU, table);
+        append_bytes(&second_image, first_scan);
+
+        Bytes input = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&input, 0xE1U, xmp);
+        segment(&input, 0xDBU, table);
+        append_bytes(&input, first_scan);
+        append_bytes(&input, second_image);
+
+        Bytes expected = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&expected, 0xDBU, table);
+        append_bytes(&expected, first_scan);
+        append_bytes(&expected, second_image);
+
+        PreparedTransferBundle empty;
+        PlanJpegEditOptions strip;
+        strip.strip_existing_xmp = true;
+        const JpegEditPlan plan  = plan_prepared_bundle_jpeg_edit(input, empty,
+                                                                  strip);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_EQ(plan.removed_existing_segments, 1U);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, empty, plan, &output));
+        EXPECT_EQ(output, expected);
+    }
+
+    TEST(JpegExtendedXmpTransfer,
+         DnlKeepsEntropyScanActiveAcrossStuffingAndInterScanMetadata)
+    {
+        const auto table       = bytes("quantization table");
+        const auto xmp         = bytes("<x:xmpmeta xmlns:x='x'/>");
+        const Bytes before_xmp = {
+            std::byte { 0xFFU }, std::byte { 0xDAU }, std::byte { 0U },
+            std::byte { 2U },    std::byte { 0x11U }, std::byte { 0xFFU },
+            std::byte { 0x00U }, std::byte { 0xE1U }, std::byte { 0x22U },
+            std::byte { 0xFFU }, std::byte { 0xDCU }, std::byte { 0U },
+            std::byte { 4U },    std::byte { 0U },    std::byte { 0x10U },
+            std::byte { 0x33U },
+        };
+        const Bytes after_xmp = { std::byte { 0xFFU }, std::byte { 0xDAU },
+                                  std::byte { 0U },    std::byte { 2U },
+                                  std::byte { 0x44U }, std::byte { 0xFFU },
+                                  std::byte { 0xD9U } };
+        Bytes input           = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&input, 0xDBU, table);
+        append_bytes(&input, before_xmp);
+        segment(&input, 0xE1U, xmp);
+        append_bytes(&input, after_xmp);
+
+        Bytes expected = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+        segment(&expected, 0xDBU, table);
+        append_bytes(&expected, before_xmp);
+        append_bytes(&expected, after_xmp);
+
+        PreparedTransferBundle empty;
+        PlanJpegEditOptions strip;
+        strip.strip_existing_xmp = true;
+        const JpegEditPlan plan  = plan_prepared_bundle_jpeg_edit(input, empty,
+                                                                  strip);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        EXPECT_EQ(plan.removed_existing_segments, 1U);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(edit_all(input, empty, plan, &output));
+        EXPECT_EQ(output, expected);
     }
 
 #if OPENMETA_HAS_EXPAT

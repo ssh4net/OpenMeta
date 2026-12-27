@@ -1340,24 +1340,30 @@ namespace {
     struct ExistingJpegSegment final {
         uint8_t marker     = 0;
         size_t marker_off  = 0;
+        size_t segment_size = 0U;
         size_t payload_off = 0;
         size_t payload_len = 0;
         std::string route;
         bool route_known        = false;
         bool preserve_photoshop = false;
+        uint16_t jumbf_box_number = 0U;
+        uint8_t jumbf_header_size = 0U;
+        std::array<std::byte, 16U> jumbf_header {};
         std::vector<std::byte> photoshop_residual;
     };
 
-    struct JpegXmpRange final {
-        size_t offset;
-        size_t size;
+    struct JpegSegmentRange final {
+        size_t offset = 0U;
+        size_t size   = 0U;
+        std::span<const std::byte> residual_payload;
     };
 
     struct JpegScanResult final {
         TransferStatus status = TransferStatus::Ok;
         size_t scan_end       = 0;
+        size_t eoi_end        = 0;
         std::vector<ExistingJpegSegment> leading_segments;
-        std::vector<JpegXmpRange> later_xmp;
+        std::vector<ExistingJpegSegment> later_segments;
         std::string message;
     };
 
@@ -1394,26 +1400,73 @@ namespace {
 
     static bool is_jpeg_xmp_payload(std::span<const std::byte> payload) noexcept
     {
-        return has_prefix(payload, "http://ns.adobe.com/xap/1.0/\0", 29U)
-               || has_prefix(payload, "http://ns.adobe.com/xmp/extension/\0",
-                             35U);
+        if (has_prefix(payload, "http://ns.adobe.com/xap/1.0/\0", 29U)
+            || has_prefix(payload, "http://ns.adobe.com/xmp/extension/\0",
+                          35U)) {
+            return true;
+        }
+        const size_t probe_size = std::min(payload.size(), size_t { 512U });
+        const std::string_view probe(reinterpret_cast<const char*>(
+                                         payload.data()),
+                                     probe_size);
+        return probe.find("<?xpacket") != std::string_view::npos
+               || probe.find("<x:xmpmeta") != std::string_view::npos
+               || probe.find("<xmp:xmpmeta") != std::string_view::npos
+               || probe.find("<rdf:RDF") != std::string_view::npos;
     }
 
-    static std::string
-    detect_existing_jpeg_route(uint8_t marker,
-                               std::span<const std::byte> payload,
-                               bool* out_known) noexcept
+    static bool is_jpeg_exif_payload(std::span<const std::byte> payload) noexcept
+    {
+        if (has_prefix(payload, "Exif\0\0", 6U)) {
+            return true;
+        }
+        if (payload.size() < 10U || !has_prefix(payload, "Exif\0", 5U)) {
+            return false;
+        }
+        const uint8_t a          = std::to_integer<uint8_t>(payload[6U]);
+        const uint8_t b          = std::to_integer<uint8_t>(payload[7U]);
+        const uint8_t c          = std::to_integer<uint8_t>(payload[8U]);
+        const uint8_t d          = std::to_integer<uint8_t>(payload[9U]);
+        const bool little_endian = a == 'I' && b == 'I' && c == 0x2AU
+                                   && d == 0U;
+        const bool big_endian = a == 'M' && b == 'M' && c == 0U && d == 0x2AU;
+        return little_endian || big_endian;
+    }
+
+    static bool parse_bmff_box_header(std::span<const std::byte> bytes,
+                                      uint32_t* out_header_len,
+                                      uint32_t* out_type) noexcept;
+
+    static bool parse_jpeg_jumbf_envelope(std::span<const std::byte> payload,
+                                          ExistingJpegSegment* segment) noexcept
+    {
+        if (payload.size() < 16U || !has_prefix(payload, "JP", 2U))
+            return false;
+        const auto box       = payload.subspan(8U);
+        uint32_t header_size = 0U;
+        uint32_t type        = 0U;
+        if (!parse_bmff_box_header(box, &header_size, &type))
+            return false;
+        segment->jumbf_box_number  = read_u16be(payload, 2U);
+        segment->jumbf_header_size = static_cast<uint8_t>(header_size);
+        std::memcpy(segment->jumbf_header.data(), box.data(), header_size);
+        return true;
+    }
+
+    static std::string detect_existing_jpeg_route(
+        uint8_t marker, std::span<const std::byte> payload, bool* out_known,
+        ExistingJpegSegment* out_segment) noexcept
     {
         bool known = false;
         std::string route;
-        if (marker == 0xE1U && has_prefix(payload, "Exif\0\0", 6U)) {
+        if (marker == 0xE1U && is_jpeg_exif_payload(payload)) {
             known = true;
             route = "jpeg:app1-exif";
         } else if (marker == 0xE1U && is_jpeg_xmp_payload(payload)) {
             known = true;
             route = "jpeg:app1-xmp";
-        } else if (marker == 0xEBU && has_prefix(payload, "JP\0\0", 4U)
-                   && payload.size() >= 8U) {
+        } else if (marker == 0xEBU
+                   && parse_jpeg_jumbf_envelope(payload, out_segment)) {
             known = true;
             route = is_c2pa_jumbf_payload(payload.subspan(8U))
                         ? "jpeg:app11-c2pa"
@@ -1440,81 +1493,222 @@ namespace {
         return route;
     }
 
-    // Extended chunks can be separated by quantization tables or scans.
-    // Only a real APP1 marker can select a range for removal. Leave thumbnail
-    // data, unrelated APP1 segments and entropy-coded bytes alone.
-    static void scan_later_jpeg_xmp(std::span<const std::byte> input,
-                                    JpegScanResult* scan) noexcept
-    {
-        const auto tail = input.subspan(scan->scan_end);
-        const std::string_view text(reinterpret_cast<const char*>(tail.data()),
-                                    tail.size());
-        // A URI in image data or an unrelated vendor field does not
-        // require a second marker walk. Look for a possible APP1 envelope
-        // first, then let the JPEG scanner validate its physical location.
-        size_t candidate = 4U;
-        for (;;) {
-            candidate = text.find("http://ns.adobe.com/x", candidate);
-            if (candidate == std::string_view::npos)
-                return;
-            if (text[candidate - 4U] == '\xFF' && text[candidate - 3U] == '\xE1'
-                && is_jpeg_xmp_payload(tail.subspan(candidate)))
-                break;
-            ++candidate;
+    // APP11 repeats the box header and instance on continuation markers.
+    // Only the beginning normally contains the C2PA description.
+    struct JpegJumbfSegmentPointerLess final {
+        bool operator()(const ExistingJpegSegment* left,
+                        const ExistingJpegSegment* right) const noexcept
+        {
+            if (left->jumbf_box_number != right->jumbf_box_number) {
+                return left->jumbf_box_number < right->jumbf_box_number;
+            }
+            if (left->jumbf_header_size != right->jumbf_header_size) {
+                return left->jumbf_header_size < right->jumbf_header_size;
+            }
+            return left->jumbf_header < right->jumbf_header;
         }
+    };
 
-        std::array<ContainerBlockRef, 32> local {};
-        std::vector<ContainerBlockRef> expanded;
-        std::span<ContainerBlockRef> blocks = local;
-        auto result = detail::scan_editable_metadata(ContainerFormat::Jpeg,
-                                                     input, blocks);
-        if (result.status == ScanStatus::OutputTruncated
-            && result.needed <= 4096U) {
-            expanded.resize(result.needed);
-            blocks = expanded;
-            result = detail::scan_editable_metadata(ContainerFormat::Jpeg,
-                                                    input, blocks);
-        }
-        if (result.status != ScanStatus::Ok) {
-            scan->status = (result.status == ScanStatus::OutputTruncated
-                            || result.status == ScanStatus::LimitExceeded)
-                               ? TransferStatus::LimitExceeded
-                               : TransferStatus::Malformed;
-            scan->message
-                = "could not bound JPEG XMP markers after leading metadata";
+    static bool same_jpeg_jumbf_group(const ExistingJpegSegment& left,
+                                      const ExistingJpegSegment& right) noexcept
+    {
+        return left.jumbf_box_number == right.jumbf_box_number
+               && left.jumbf_header_size == right.jumbf_header_size
+               && left.jumbf_header == right.jumbf_header;
+    }
+
+    static void propagate_jpeg_c2pa_group_routes(JpegScanResult* scan)
+    {
+        if (!scan) {
             return;
         }
-        for (const auto& b : blocks.first(result.written)) {
-            if (b.outer_offset < scan->scan_end || b.id != 0xFFE1U
-                || (b.kind != ContainerBlockKind::Xmp
-                    && b.kind != ContainerBlockKind::XmpExtended))
-                continue;
-            const size_t start = static_cast<size_t>(b.outer_offset);
-            const size_t size  = static_cast<size_t>(b.outer_size);
-            if (size >= 4U
-                && is_jpeg_xmp_payload(input.subspan(start + 4U, size - 4U)))
-                scan->later_xmp.push_back({ start, size });
+        std::vector<ExistingJpegSegment*> segments;
+        for (ExistingJpegSegment& segment : scan->leading_segments) {
+            if (segment.jumbf_header_size != 0U) {
+                segments.push_back(&segment);
+            }
+        }
+        for (ExistingJpegSegment& segment : scan->later_segments) {
+            if (segment.jumbf_header_size != 0U) {
+                segments.push_back(&segment);
+            }
+        }
+        std::sort(segments.begin(), segments.end(),
+                  JpegJumbfSegmentPointerLess {});
+        size_t begin = 0U;
+        while (begin < segments.size()) {
+            size_t end = begin + 1U;
+            while (end < segments.size()
+                   && same_jpeg_jumbf_group(*segments[begin], *segments[end])) {
+                ++end;
+            }
+            bool group_is_c2pa = false;
+            for (size_t i = begin; i < end; ++i) {
+                group_is_c2pa = group_is_c2pa
+                                || segments[i]->route == "jpeg:app11-c2pa";
+            }
+            if (group_is_c2pa) {
+                for (size_t i = begin; i < end; ++i) {
+                    segments[i]->route       = "jpeg:app11-c2pa";
+                    segments[i]->route_known = true;
+                }
+            }
+            begin = end;
         }
     }
 
-    // Reuse precisely the same kept ranges for vector, package and binding.
-    template<class Append>
-    static void append_jpeg_tail(const JpegScanResult& scan, size_t input_size,
-                                 Append append)
+    static bool jpeg_route_is_removable_carrier(std::string_view route) noexcept
+    {
+        return route == "jpeg:app1-exif" || route == "jpeg:app1-xmp"
+               || route == "jpeg:app2-icc" || route == "jpeg:app11-jumbf"
+               || route == "jpeg:app11-c2pa" || route == "jpeg:app13-iptc"
+               || route == "jpeg:com";
+    }
+
+    // Leave an unrelated image tail opaque, as the leading-segment editor
+    // historically did. A marker candidate only requests a real marker walk.
+    // It is never, by itself, evidence that any bytes can be removed.
+    static bool jpeg_tail_needs_walk(std::span<const std::byte> tail,
+                                     bool need_eoi) noexcept
+    {
+        while (tail.size() >= 2U) {
+            const auto* marker = static_cast<const std::byte*>(
+                std::memchr(tail.data(), 0xFF, tail.size() - 1U));
+            if (!marker)
+                return false;
+            const auto code = std::to_integer<uint8_t>(marker[1]);
+            if ((code >= 0xE0U && code <= 0xEFU) || code == 0xFEU
+                || (need_eoi && code == 0xD9U))
+                return true;
+            tail = tail.subspan(static_cast<size_t>(marker - tail.data()) + 1U);
+        }
+        return false;
+    }
+
+    static void scan_later_jpeg_metadata(std::span<const std::byte> input,
+                                         JpegScanResult* scan) noexcept
+    {
+        if (!scan) {
+            return;
+        }
+        size_t pos   = scan->scan_end;
+        bool in_scan = false;
+        while (pos < input.size()) {
+            const bool marker_from_scan = in_scan;
+            size_t marker_off           = pos;
+            if (in_scan) {
+                while (pos < input.size()
+                       && input[pos] != std::byte { 0xFFU }) {
+                    ++pos;
+                }
+                if (pos == input.size()) {
+                    break;
+                }
+                marker_off = pos;
+            } else if (input[pos] != std::byte { 0xFFU }) {
+                scan->status  = TransferStatus::Malformed;
+                scan->message = "JPEG marker prefix is missing";
+                return;
+            }
+
+            while (pos < input.size() && input[pos] == std::byte { 0xFFU }) {
+                ++pos;
+            }
+            if (pos >= input.size()) {
+                scan->status  = TransferStatus::Malformed;
+                scan->message = "JPEG marker code is truncated";
+                return;
+            }
+            const uint8_t marker = std::to_integer<uint8_t>(input[pos]);
+            ++pos;
+            if (in_scan
+                && (marker == 0x00U || marker == 0x01U
+                    || (marker >= 0xD0U && marker <= 0xD7U))) {
+                continue;
+            }
+            in_scan = false;
+            if (marker == 0xD9U) {
+                scan->eoi_end = pos;
+                break;
+            }
+            if (marker == 0xD8U || marker == 0x01U
+                || (marker >= 0xD0U && marker <= 0xD7U)) {
+                continue;
+            }
+            if (input.size() - pos < 2U) {
+                scan->status  = TransferStatus::Malformed;
+                scan->message = "JPEG marker length is truncated";
+                return;
+            }
+            const uint16_t segment_length = read_u16be(input, pos);
+            if (segment_length < 2U) {
+                scan->status  = TransferStatus::Malformed;
+                scan->message = "JPEG marker length is invalid";
+                return;
+            }
+            const size_t segment_size = static_cast<size_t>(segment_length);
+            if (segment_size > input.size() - pos) {
+                scan->status  = TransferStatus::Malformed;
+                scan->message = "JPEG marker payload is truncated";
+                return;
+            }
+            const size_t payload_off = pos + 2U;
+            const size_t payload_len = static_cast<size_t>(segment_length) - 2U;
+            const bool is_app        = marker >= 0xE0U && marker <= 0xEFU;
+            if (is_app || marker == 0xFEU) {
+                ExistingJpegSegment segment;
+                segment.marker       = marker;
+                segment.marker_off   = marker_off;
+                segment.payload_off  = payload_off;
+                segment.payload_len  = payload_len;
+                segment.segment_size = payload_off + payload_len - marker_off;
+                segment.route        = detect_existing_jpeg_route(
+                    marker, input.subspan(payload_off, payload_len),
+                    &segment.route_known, &segment);
+                if (segment.route_known
+                    && jpeg_route_is_removable_carrier(segment.route)) {
+                    if (scan->later_segments.size() >= 4096U) {
+                        scan->status = TransferStatus::LimitExceeded;
+                        scan->message
+                            = "JPEG metadata marker count exceeds limit";
+                        return;
+                    }
+                    scan->later_segments.push_back(std::move(segment));
+                }
+            }
+            pos += segment_size;
+            in_scan = marker == 0xDAU || (marker_from_scan && marker == 0xDCU);
+        }
+        if (scan->eoi_end == 0U) {
+            scan->status  = TransferStatus::Malformed;
+            scan->message = "JPEG EOI is missing after metadata markers";
+            return;
+        }
+        propagate_jpeg_c2pa_group_routes(scan);
+    }
+
+    template<class AppendSource, class AppendResidual>
+    static void
+    append_jpeg_tail(const JpegScanResult& scan,
+                     std::span<const JpegSegmentRange> removed_segments,
+                     size_t input_size, AppendSource append_source,
+                     AppendResidual append_residual)
     {
         size_t cursor = scan.scan_end;
-        for (const auto& range : scan.later_xmp) {
+        for (const JpegSegmentRange& range : removed_segments) {
             if (cursor < range.offset)
-                append(cursor, range.offset - cursor);
+                append_source(cursor, range.offset - cursor);
+            if (!range.residual_payload.empty())
+                append_residual(range);
             cursor = range.offset + range.size;
         }
         if (cursor < input_size)
-            append(cursor, input_size - cursor);
+            append_source(cursor, input_size - cursor);
     }
 
     static JpegScanResult
     scan_leading_jpeg_segments(std::span<const std::byte> input,
-                               bool manage_xmp = false) noexcept
+                               bool manage_later_metadata = false) noexcept
     {
         JpegScanResult out;
         if (input.size() < 2U) {
@@ -1566,11 +1760,12 @@ namespace {
             seg.marker_off  = pos;
             seg.payload_off = pos + 4U;
             seg.payload_len = static_cast<size_t>(seg_len) - 2U;
+            seg.segment_size = 4U + seg.payload_len;
 
             const std::span<const std::byte> payload
                 = input.subspan(seg.payload_off, seg.payload_len);
             seg.route = detect_existing_jpeg_route(marker, payload,
-                                                   &seg.route_known);
+                                                   &seg.route_known, &seg);
             out.leading_segments.push_back(std::move(seg));
 
             pos += seg_total;
@@ -1583,8 +1778,12 @@ namespace {
         }
         out.scan_end = pos;
         out.status   = TransferStatus::Ok;
-        if (manage_xmp)
-            scan_later_jpeg_xmp(input, &out);
+        if (manage_later_metadata
+            && jpeg_tail_needs_walk(input.subspan(pos), false)) {
+            scan_later_jpeg_metadata(input, &out);
+        } else {
+            propagate_jpeg_c2pa_group_routes(&out);
+        }
         return out;
     }
 
@@ -1725,6 +1924,31 @@ namespace {
         return "prepared primary carrier removal target or payload conflict is invalid";
     }
 
+    static bool
+    prepare_jpeg_iptc_existing_segment(std::span<const std::byte> input,
+                                       ExistingJpegSegment* segment,
+                                       std::string* message) noexcept
+    {
+        if (!segment || !message) {
+            return false;
+        }
+        const std::span<const std::byte> payload
+            = input.subspan(segment->payload_off, segment->payload_len);
+        detail::JpegPhotoshopIptcInfo info;
+        if (!detail::inspect_jpeg_photoshop_iptc(payload, &info)) {
+            *message
+                = "existing IPTC APP13 is not a complete Photoshop resource stream";
+            return false;
+        }
+        segment->preserve_photoshop = info.iptc_resources == 0U;
+        if (info.iptc_resources != 0U && info.other_resources != 0U) {
+            segment->photoshop_residual.resize(info.retained_payload_size);
+            detail::copy_jpeg_photoshop_without_iptc(
+                payload, segment->photoshop_residual);
+        }
+        return true;
+    }
+
     static TransferStatus
     prepare_jpeg_iptc_resources(std::span<const std::byte> input,
                                 const std::vector<PlannedJpegSegment>& desired,
@@ -1755,22 +1979,17 @@ namespace {
             }
         }
         for (ExistingJpegSegment& segment : scan->leading_segments) {
-            if (segment.route != "jpeg:app13-iptc") {
-                continue;
-            }
-            const std::span<const std::byte> payload
-                = input.subspan(segment.payload_off, segment.payload_len);
-            detail::JpegPhotoshopIptcInfo info;
-            if (!detail::inspect_jpeg_photoshop_iptc(payload, &info)) {
-                *message
-                    = "existing IPTC APP13 is not a complete Photoshop resource stream";
+            if (segment.route == "jpeg:app13-iptc"
+                && !prepare_jpeg_iptc_existing_segment(input, &segment,
+                                                       message)) {
                 return TransferStatus::Malformed;
             }
-            segment.preserve_photoshop = info.iptc_resources == 0U;
-            if (info.iptc_resources != 0U && info.other_resources != 0U) {
-                segment.photoshop_residual.resize(info.retained_payload_size);
-                detail::copy_jpeg_photoshop_without_iptc(
-                    payload, segment.photoshop_residual);
+        }
+        for (ExistingJpegSegment& segment : scan->later_segments) {
+            if (segment.route == "jpeg:app13-iptc"
+                && !prepare_jpeg_iptc_existing_segment(input, &segment,
+                                                       message)) {
+                return TransferStatus::Malformed;
             }
         }
         return TransferStatus::Ok;
@@ -1788,11 +2007,74 @@ namespace {
         return nullptr;
     }
 
+    static bool jpeg_scan_has_route(const JpegScanResult& scan,
+                                    std::string_view route) noexcept
+    {
+        for (size_t i = 0U; i < scan.leading_segments.size(); ++i) {
+            if (scan.leading_segments[i].route == route
+                && !scan.leading_segments[i].preserve_photoshop) {
+                return true;
+            }
+        }
+        for (size_t i = 0U; i < scan.later_segments.size(); ++i) {
+            if (scan.later_segments[i].route == route
+                && !scan.later_segments[i].preserve_photoshop) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool jpeg_later_metadata_management_requested(
+        const PreparedTransferBundle& bundle,
+        const std::vector<PlannedJpegSegment>& desired,
+        bool strip_existing_xmp) noexcept
+    {
+        if (!desired.empty() || strip_existing_xmp
+            || has_carrier_removal(bundle)) {
+            return true;
+        }
+        const PreparedTransferPolicyDecision* jumbf_decision
+            = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
+        const PreparedTransferPolicyDecision* c2pa_decision
+            = find_policy_decision(bundle, TransferPolicySubject::C2pa);
+        return (jumbf_decision
+                && jumbf_decision->effective == TransferPolicyAction::Drop
+                && jumbf_decision->matched_entries > 0U)
+               || (c2pa_decision
+                   && c2pa_decision->effective == TransferPolicyAction::Drop
+                   && c2pa_decision->matched_entries > 0U);
+    }
+
+    static bool jpeg_existing_change_invalidates_c2pa(
+        const PreparedTransferBundle& bundle,
+        const std::vector<PlannedJpegSegment>& desired,
+        const JpegScanResult& scan, bool strip_existing_xmp) noexcept
+    {
+        if (!desired.empty())
+            return true;
+        if ((bundle.remove_existing_exif
+             && jpeg_scan_has_route(scan, "jpeg:app1-exif"))
+            || ((strip_existing_xmp || bundle.remove_existing_xmp)
+                && jpeg_scan_has_route(scan, "jpeg:app1-xmp"))
+            || (bundle.remove_existing_iptc
+                && jpeg_scan_has_route(scan, "jpeg:app13-iptc"))
+            || (bundle.remove_existing_icc
+                && jpeg_scan_has_route(scan, "jpeg:app2-icc")))
+            return true;
+        const PreparedTransferPolicyDecision* jumbf_decision
+            = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
+        return jumbf_decision
+               && jumbf_decision->effective == TransferPolicyAction::Drop
+               && jumbf_decision->matched_entries > 0U
+               && jpeg_scan_has_route(scan, "jpeg:app11-jumbf");
+    }
+
     static bool should_strip_existing_jpeg_segment(
         const PreparedTransferBundle& bundle,
         const ExistingJpegSegment& existing,
-        const std::vector<PlannedJpegSegment>& desired,
-        bool strip_existing_xmp) noexcept
+        const std::vector<PlannedJpegSegment>& desired, bool strip_existing_xmp,
+        bool invalidate_existing_c2pa) noexcept
     {
         if (!existing.route_known || existing.preserve_photoshop) {
             return false;
@@ -1821,7 +2103,7 @@ namespace {
                    && decision->matched_entries > 0U;
         }
         if (existing.route == "jpeg:app11-c2pa") {
-            if (!desired.empty() || has_carrier_removal(bundle)) {
+            if (invalidate_existing_c2pa) {
                 return true;
             }
             const PreparedTransferPolicyDecision* decision
@@ -1830,6 +2112,33 @@ namespace {
                    && decision->matched_entries > 0U;
         }
         return false;
+    }
+
+    static void collect_jpeg_later_removals(
+        const PreparedTransferBundle& bundle,
+        const std::vector<PlannedJpegSegment>& desired,
+        const JpegScanResult& scan, bool strip_existing_xmp,
+        bool invalidate_existing_c2pa, std::vector<JpegSegmentRange>* out)
+    {
+        if (!out) {
+            return;
+        }
+        out->clear();
+        out->reserve(scan.later_segments.size());
+        for (const ExistingJpegSegment& segment : scan.later_segments) {
+            if (!should_strip_existing_jpeg_segment(bundle, segment, desired,
+                                                    strip_existing_xmp,
+                                                    invalidate_existing_c2pa)) {
+                continue;
+            }
+            JpegSegmentRange range;
+            range.offset = segment.marker_off;
+            range.size   = segment.segment_size;
+            range.residual_payload
+                = std::span<const std::byte>(segment.photoshop_residual.data(),
+                                             segment.photoshop_residual.size());
+            out->push_back(range);
+        }
     }
 
     static void describe_carrier_replacement(uint32_t exif, uint32_t xmp,
@@ -1859,14 +2168,18 @@ namespace {
         plan.leading_scan_end   = scan.scan_end;
         plan.strip_existing_xmp = options.strip_existing_xmp;
         if (desired.size() > UINT32_MAX
+            || scan.later_segments.size() > UINT32_MAX
             || scan.leading_segments.size()
-                   > UINT32_MAX - scan.later_xmp.size()) {
+                   > UINT32_MAX - scan.later_segments.size()) {
             plan.status  = TransferStatus::LimitExceeded;
             plan.message = "jpeg segment count exceeds limit";
             return plan;
         }
         plan.emitted_segments   = static_cast<uint32_t>(desired.size());
-        bool in_place_possible  = scan.later_xmp.empty();
+        const bool invalidate_existing_c2pa
+            = jpeg_existing_change_invalidates_c2pa(bundle, desired, scan,
+                                                    options.strip_existing_xmp);
+        bool in_place_possible  = true;
         uint32_t in_place_count = 0;
         uint64_t replaced_bytes = 0;
         for (size_t i = 0; i < desired.size(); ++i) {
@@ -1887,38 +2200,28 @@ namespace {
             }
             in_place_count += 1U;
         }
+        // Every requested segment has a distinct matching leading slot.
+        // An extra selected slot would leave stale bytes in the destination.
         if (in_place_possible) {
-            for (size_t i = 0; i < scan.leading_segments.size(); ++i) {
-                if (!should_strip_existing_jpeg_segment(
-                        bundle, scan.leading_segments[i], desired,
-                        options.strip_existing_xmp)) {
-                    continue;
+            size_t selected_slots = 0U;
+            for (const ExistingJpegSegment& segment : scan.leading_segments) {
+                if (should_strip_existing_jpeg_segment(
+                        bundle, segment, desired, options.strip_existing_xmp,
+                        invalidate_existing_c2pa)) {
+                    ++selected_slots;
                 }
-                if (!route_in_desired(scan.leading_segments[i].route, desired)) {
+            }
+            in_place_possible = selected_slots == desired.size();
+        }
+        if (in_place_possible) {
+            for (const ExistingJpegSegment& segment : scan.later_segments) {
+                if (should_strip_existing_jpeg_segment(
+                        bundle, segment, desired, options.strip_existing_xmp,
+                        invalidate_existing_c2pa)) {
                     in_place_possible = false;
                     break;
                 }
             }
-        }
-        size_t desired_iptc  = 0U;
-        size_t existing_iptc = 0U;
-        size_t desired_xmp   = 0U;
-        size_t existing_xmp  = 0U;
-        for (const PlannedJpegSegment& segment : desired) {
-            desired_iptc += segment.route == "jpeg:app13-iptc" ? 1U : 0U;
-            desired_xmp += segment.route == "jpeg:app1-xmp" ? 1U : 0U;
-        }
-        for (const ExistingJpegSegment& segment : scan.leading_segments) {
-            existing_xmp += segment.route == "jpeg:app1-xmp" ? 1U : 0U;
-            existing_iptc += segment.route == "jpeg:app13-iptc"
-                                     && !segment.preserve_photoshop
-                                 ? 1U
-                                 : 0U;
-        }
-        // A same-size main packet can still leave obsolete extension chunks.
-        if ((desired_xmp && desired_xmp != existing_xmp)
-            || (desired_iptc && desired_iptc != existing_iptc)) {
-            in_place_possible = false;
         }
         plan.in_place_possible = in_place_possible;
 
@@ -1962,41 +2265,38 @@ namespace {
             return plan;
         }
 
-        const bool replace_xmp          = desired_xmp != 0U;
+        const bool replace_xmp = route_in_desired("jpeg:app1-xmp", desired);
         uint32_t residual_segments      = 0U;
         uint64_t residual_bytes         = 0U;
         uint32_t replaced_segments      = 0;
         uint32_t removed_jumbf_segments = 0;
         uint32_t removed_c2pa_segments  = 0;
-        for (size_t i = 0; i < scan.leading_segments.size(); ++i) {
-            const ExistingJpegSegment& e = scan.leading_segments[i];
-            if (!should_strip_existing_jpeg_segment(
-                    bundle, e, desired, options.strip_existing_xmp)) {
-                continue;
+        const auto count_removed        = [&](const ExistingJpegSegment& e) {
+            if (!should_strip_existing_jpeg_segment(bundle, e, desired,
+                                                           options.strip_existing_xmp,
+                                                           invalidate_existing_c2pa)) {
+                return;
             }
-            replaced_segments += 1U;
+            ++replaced_segments;
             if (e.route == "jpeg:app1-exif") {
                 ++plan.replaced_exif_carriers;
             } else if (e.route == "jpeg:app1-xmp" && replace_xmp) {
                 ++plan.replaced_xmp_carriers;
             } else if (e.route == "jpeg:app11-jumbf") {
-                removed_jumbf_segments += 1U;
+                ++removed_jumbf_segments;
             } else if (e.route == "jpeg:app11-c2pa") {
-                removed_c2pa_segments += 1U;
+                ++removed_c2pa_segments;
             }
-            replaced_bytes += static_cast<uint64_t>(4U + e.payload_len);
+            replaced_bytes += static_cast<uint64_t>(e.segment_size);
             if (!e.photoshop_residual.empty()) {
                 ++residual_segments;
                 residual_bytes += 4U + e.photoshop_residual.size();
             }
-        }
-
-        for (const auto& range : scan.later_xmp) {
-            ++replaced_segments;
-            if (replace_xmp)
-                ++plan.replaced_xmp_carriers;
-            replaced_bytes += range.size;
-        }
+        };
+        for (const ExistingJpegSegment& e : scan.leading_segments)
+            count_removed(e);
+        for (const ExistingJpegSegment& e : scan.later_segments)
+            count_removed(e);
         uint64_t added_bytes = residual_bytes;
         for (size_t i = 0; i < desired.size(); ++i) {
             added_bytes += static_cast<uint64_t>(4U
@@ -2239,9 +2539,7 @@ namespace {
             desired_ops.push_back(op);
         }
 
-        JpegScanResult scan = scan_leading_jpeg_segments(
-            input_jpeg, bundle.remove_existing_xmp
-                            || route_in_desired("jpeg:app1-xmp", desired));
+        JpegScanResult scan = scan_leading_jpeg_segments(input_jpeg, true);
         if (scan.status != TransferStatus::Ok) {
             if (failure_status) {
                 *failure_status = scan.status;
@@ -2267,13 +2565,21 @@ namespace {
             return false;
         }
 
+        const bool invalidate_existing_c2pa
+            = jpeg_existing_change_invalidates_c2pa(bundle, desired, scan,
+                                                    false);
+        std::vector<JpegSegmentRange> later_removals;
+        collect_jpeg_later_removals(bundle, desired, scan, false,
+                                    invalidate_existing_c2pa, &later_removals);
+
         append_c2pa_rewrite_source_chunk(rewrite, 0U, 2U);
 
         bool inserted = false;
         for (size_t i = 0; i < scan.leading_segments.size(); ++i) {
             const ExistingJpegSegment& e = scan.leading_segments[i];
             const bool replaced
-                = should_strip_existing_jpeg_segment(bundle, e, desired, false);
+                = should_strip_existing_jpeg_segment(bundle, e, desired, false,
+                                                     invalidate_existing_c2pa);
             if (replaced) {
                 if (!inserted) {
                     for (size_t oi = 0; oi < desired_ops.size(); ++oi) {
@@ -2334,11 +2640,21 @@ namespace {
             }
             return false;
         }
-        append_jpeg_tail(scan, input_jpeg.size(),
-                         [&](size_t start, size_t size) {
-                             append_c2pa_rewrite_source_chunk(rewrite, start,
-                                                              size);
-                         });
+        append_jpeg_tail(
+            scan, later_removals, input_jpeg.size(),
+            [&](size_t start, size_t size) {
+                append_c2pa_rewrite_source_chunk(rewrite, start, size);
+            },
+            [&](const JpegSegmentRange& range) {
+                PreparedTransferC2paRewriteChunk residual;
+                residual.kind = TransferC2paRewriteChunkKind::
+                    PreservedJpegPhotoshopResources;
+                residual.source_offset    = range.offset;
+                residual.size             = 4U + range.residual_payload.size();
+                residual.jpeg_marker_code = 0xEDU;
+                rewrite->content_binding_chunks.push_back(residual);
+                rewrite->content_binding_bytes += residual.size;
+            });
         if (failure_status) {
             *failure_status = TransferStatus::Ok;
         }
@@ -4852,6 +5168,8 @@ namespace {
                 count += 1U;
             }
         }
+        for (const auto& segment : scan.later_segments)
+            count += segment.route == route ? 1U : 0U;
         return count;
     }
 
@@ -25739,9 +26057,11 @@ plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     }
     plan.emitted_segments = static_cast<uint32_t>(desired.size());
 
-    JpegScanResult scan = scan_leading_jpeg_segments(
-        input_jpeg, options.strip_existing_xmp || bundle.remove_existing_xmp
-                        || route_in_desired("jpeg:app1-xmp", desired));
+    const bool manage_later_metadata
+        = jpeg_later_metadata_management_requested(bundle, desired,
+                                                   options.strip_existing_xmp);
+    JpegScanResult scan     = scan_leading_jpeg_segments(input_jpeg,
+                                                         manage_later_metadata);
     plan.leading_scan_end   = static_cast<uint64_t>(scan.scan_end);
     plan.strip_existing_xmp = options.strip_existing_xmp;
     if (scan.status != TransferStatus::Ok) {
@@ -25809,9 +26129,11 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         return desired_status;
     }
 
-    JpegScanResult scan = scan_leading_jpeg_segments(
-        input_jpeg, plan.strip_existing_xmp || bundle.remove_existing_xmp
-                        || route_in_desired("jpeg:app1-xmp", desired));
+    const bool manage_later_metadata
+        = jpeg_later_metadata_management_requested(bundle, desired,
+                                                   plan.strip_existing_xmp);
+    JpegScanResult scan = scan_leading_jpeg_segments(input_jpeg,
+                                                     manage_later_metadata);
     if (scan.status != TransferStatus::Ok) {
         out.status  = scan.status;
         out.code    = EmitTransferCode::InvalidArgument;
@@ -25902,11 +26224,18 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     staged.push_back(input_jpeg[1]);
 
     bool inserted = false;
+    const bool invalidate_existing_c2pa
+        = jpeg_existing_change_invalidates_c2pa(bundle, desired, scan,
+                                                plan.strip_existing_xmp);
+    std::vector<JpegSegmentRange> later_removals;
+    collect_jpeg_later_removals(bundle, desired, scan, plan.strip_existing_xmp,
+                                invalidate_existing_c2pa, &later_removals);
     for (size_t i = 0; i < scan.leading_segments.size(); ++i) {
         const ExistingJpegSegment& e = scan.leading_segments[i];
         const bool replaced
             = should_strip_existing_jpeg_segment(bundle, e, desired,
-                                                 plan.strip_existing_xmp);
+                                                 plan.strip_existing_xmp,
+                                                 invalidate_existing_c2pa);
         if (replaced) {
             if (!inserted) {
                 for (size_t si = 0; si < desired.size(); ++si) {
@@ -25947,11 +26276,16 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         out.emitted = static_cast<uint32_t>(desired.size());
     }
 
-    append_jpeg_tail(scan, input_jpeg.size(), [&](size_t start, size_t size) {
-        const auto kept = input_jpeg.subspan(start, size);
-        staged.insert(staged.end(), kept.begin(), kept.end());
-    });
-    out.skipped += static_cast<uint32_t>(scan.later_xmp.size());
+    append_jpeg_tail(
+        scan, later_removals, input_jpeg.size(),
+        [&](size_t start, size_t size) {
+            const auto kept = input_jpeg.subspan(start, size);
+            staged.insert(staged.end(), kept.begin(), kept.end());
+        },
+        [&](const JpegSegmentRange& range) {
+            append_jpeg_segment(&staged, 0xEDU, range.residual_payload);
+        });
+    out.skipped += static_cast<uint32_t>(later_removals.size());
 
     *out_jpeg  = std::move(staged);
     out.status = TransferStatus::Ok;
@@ -26526,9 +26860,11 @@ build_prepared_bundle_jpeg_package(
         desired_ops.push_back(op);
     }
 
-    JpegScanResult scan = scan_leading_jpeg_segments(
-        input_jpeg, plan.strip_existing_xmp || bundle.remove_existing_xmp
-                        || route_in_desired("jpeg:app1-xmp", desired));
+    const bool manage_later_metadata
+        = jpeg_later_metadata_management_requested(bundle, desired,
+                                                   plan.strip_existing_xmp);
+    JpegScanResult scan = scan_leading_jpeg_segments(input_jpeg,
+                                                     manage_later_metadata);
     if (scan.status != TransferStatus::Ok) {
         out.status  = scan.status;
         out.code    = EmitTransferCode::InvalidArgument;
@@ -26643,11 +26979,18 @@ build_prepared_bundle_jpeg_package(
     append_package_source_chunk(destination, 0U, 2U);
 
     bool inserted = false;
+    const bool invalidate_existing_c2pa
+        = jpeg_existing_change_invalidates_c2pa(bundle, desired, scan,
+                                                plan.strip_existing_xmp);
+    std::vector<JpegSegmentRange> later_removals;
+    collect_jpeg_later_removals(bundle, desired, scan, plan.strip_existing_xmp,
+                                invalidate_existing_c2pa, &later_removals);
     for (size_t i = 0; i < scan.leading_segments.size(); ++i) {
         const ExistingJpegSegment& e = scan.leading_segments[i];
         const bool replaced
             = should_strip_existing_jpeg_segment(bundle, e, desired,
-                                                 plan.strip_existing_xmp);
+                                                 plan.strip_existing_xmp,
+                                                 invalidate_existing_c2pa);
         if (replaced) {
             if (!inserted) {
                 for (size_t si = 0; si < desired.size(); ++si) {
@@ -26694,9 +27037,17 @@ build_prepared_bundle_jpeg_package(
         out.message = "jpeg rewrite scan end is out of range";
         return out;
     }
-    append_jpeg_tail(scan, input_jpeg.size(), [&](size_t start, size_t size) {
-        append_package_source_chunk(destination, start, size);
-    });
+    append_jpeg_tail(
+        scan, later_removals, input_jpeg.size(),
+        [&](size_t start, size_t size) {
+            append_package_source_chunk(destination, start, size);
+        },
+        [&](const JpegSegmentRange& range) {
+            std::vector<std::byte> residual;
+            residual.reserve(4U + range.residual_payload.size());
+            append_jpeg_segment(&residual, 0xEDU, range.residual_payload);
+            append_package_inline_chunk(destination, residual);
+        });
 
     *out_plan             = std::move(staged);
     out_plan->output_size = plan.output_size;
@@ -30731,8 +31082,8 @@ prepare_metadata_for_target_file_impl(
     }
 
     if (options.prepare.target_format == TransferTargetFormat::Jpeg) {
-        const JpegScanResult jpeg_scan = scan_leading_jpeg_segments(
-            mapped.bytes());
+        const JpegScanResult jpeg_scan
+            = scan_leading_jpeg_segments(mapped.bytes(), true);
         if (jpeg_scan.status == TransferStatus::Ok) {
             out.bundle.c2pa_rewrite.existing_carrier_segments
                 = count_existing_jpeg_segments_by_route(jpeg_scan,
