@@ -32,6 +32,9 @@ transfer_omission_reason_name(TransferOmissionReason reason) noexcept
     case TransferOmissionReason::Ambiguous: return "ambiguous";
     case TransferOmissionReason::Conflict: return "conflict";
     case TransferOmissionReason::Unrepresentable: return "unrepresentable";
+    case TransferOmissionReason::TargetImage: return "target_image";
+    case TransferOmissionReason::TargetOverride: return "target_override";
+    case TransferOmissionReason::Reindexed: return "reindexed";
     }
     return "unknown";
 }
@@ -91,7 +94,8 @@ namespace {
         dst->append(digits, result.ptr);
     }
 
-    std::string display_key(const MetaStore& store, const Entry& entry) noexcept
+    std::string display_key(const MetaStore& store, const Entry& entry,
+                            uint32_t position = 0U) noexcept
     {
         const auto& data = entry.key.data;
         std::string out;
@@ -112,7 +116,16 @@ namespace {
             out += '{';
             append_display(&out, text(store, data.xmp_property.schema_ns));
             out += '}';
-            append_display(&out, text(store, data.xmp_property.property_path));
+            if (position == 0U)
+                append_display(&out,
+                               text(store, data.xmp_property.property_path));
+            else {
+                const auto path = text(store, data.xmp_property.property_path);
+                append_display(&out, path.substr(0U, path.rfind('[')));
+                out += '[';
+                append_number(&out, position);
+                out += ']';
+            }
             break;
         case MetaKeyKind::ExrAttribute:
             out += "part/";
@@ -133,11 +146,194 @@ namespace {
         }
         return out;
     }
+
+    // These primary-image fields have encoder-owned counterparts. Page data,
+    // offsets and storage bytes are outside the projection contract.
+    struct ImageFact final {
+        uint16_t tag;
+        std::string_view name;
+        std::string_view alias;
+    };
+    constexpr ImageFact kTiffFacts[]
+        = { { 0x0100U, "ImageWidth", {} },
+            { 0x0101U, "ImageLength", "ImageHeight" },
+            { 0x0102U, "BitsPerSample", {} },
+            { 0x0103U, "Compression", {} },
+            { 0x0106U, "PhotometricInterpretation", {} },
+            { 0x0112U, "Orientation", {} },
+            { 0x0115U, "SamplesPerPixel", {} },
+            { 0x011CU, "PlanarConfiguration", {} },
+            { 0x0153U, "SampleFormat", {} },
+            { 0x0212U, "YCbCrSubSampling", {} },
+            { 0x0213U, "YCbCrPositioning", {} } };
+    constexpr ImageFact kExifFacts[]
+        = { { 0xA001U, "ColorSpace", {} },
+            { 0xA002U, "PixelXDimension", "ExifImageWidth" },
+            { 0xA003U, "PixelYDimension", "ExifImageHeight" } };
+
+    uint16_t image_fact(const MetaStore& store, const Entry& entry) noexcept
+    {
+        std::span<const ImageFact> facts;
+        if (entry.key.kind == MetaKeyKind::ExifTag) {
+            const auto& key = entry.key.data.exif_tag;
+            const auto ifd  = text(store, key.ifd);
+            if (ifd == "ifd0")
+                facts = kTiffFacts;
+            else if (ifd == "exififd")
+                facts = kExifFacts;
+            for (const ImageFact& fact : facts) {
+                if (fact.tag == key.tag)
+                    return key.tag;
+            }
+        } else if (entry.key.kind == MetaKeyKind::XmpProperty) {
+            const auto& key = entry.key.data.xmp_property;
+            const auto ns   = text(store, key.schema_ns);
+            if (ns == "http://ns.adobe.com/tiff/1.0/")
+                facts = kTiffFacts;
+            else if (ns == "http://ns.adobe.com/exif/1.0/")
+                facts = kExifFacts;
+            const auto path = text(store, key.property_path);
+            for (const ImageFact& fact : facts) {
+                if (path == fact.name
+                    || (!fact.alias.empty() && path == fact.alias))
+                    return fact.tag;
+            }
+        }
+        return 0U;
+    }
+
+    bool same_image_fact(const MetaStore& source, const Entry& original,
+                         const MetaStore& store,
+                         const Entry& generated) noexcept
+    {
+        const MetaValue& a = original.value;
+        const MetaValue& b = generated.value;
+        if (b.kind == MetaValueKind::Array) {
+            if (a.kind != b.kind || a.elem_type != b.elem_type
+                || a.count != b.count)
+                return false;
+            const auto x = source.arena().span(a.data.span);
+            const auto y = store.arena().span(b.data.span);
+            return !x.empty() && x.size() == y.size()
+                   && std::equal(x.begin(), x.end(), y.begin());
+        }
+        if (b.kind != MetaValueKind::Scalar)
+            return false;
+        if (a.kind == MetaValueKind::Text
+            && original.key.kind == MetaKeyKind::XmpProperty) {
+            const std::string_view digits = text(source, a.data.span);
+            if (digits.empty())
+                return false;
+            uint64_t value    = 0U;
+            const char* end   = digits.data() + digits.size();
+            const auto parsed = std::from_chars(digits.data(), end, value);
+            return parsed.ec == std::errc {} && parsed.ptr == end
+                   && value == b.data.u64;
+        }
+        return a.kind == MetaValueKind::Scalar && a.count == 1U
+               && (a.elem_type == MetaElementType::U8
+                   || a.elem_type == MetaElementType::U16
+                   || a.elem_type == MetaElementType::U32
+                   || a.elem_type == MetaElementType::U64)
+               && a.data.u64 == b.data.u64;
+    }
+
+    void record_change(TransferPropertyReport& report, uint32_t limit,
+                       const MetaStore& source, EntryId id, Route route,
+                       Reason reason, bool retained,
+                       uint32_t position = 0U) noexcept
+    {
+        if (reason != Reason::Reindexed) {
+            ++report.omitted;
+            if (reason == Reason::TargetImage
+                || reason == Reason::TargetOverride) {
+                ++report.target_image;
+                ++report.filtered;
+            } else if (reason == Reason::Filtered) {
+                ++report.filtered;
+            }
+            if (retained)
+                ++report.retained_elsewhere;
+        }
+        if (report.details.size() >= limit) {
+            report.truncated = true;
+            return;
+        }
+        TransferPropertyOmission item;
+        item.source_entry       = id;
+        item.route              = route;
+        item.reason             = reason;
+        item.retained_elsewhere = retained;
+        const Entry& entry      = source.entries()[id];
+        item.key                = display_key(source, entry);
+        if (position != 0U)
+            item.output_key = display_key(source, entry, position);
+        report.details.push_back(std::move(item));
+    }
+
+    void report_image_facts(const detail::TransferProjectionTrace& trace,
+                            const MetaStore& source, const MetaStore& store,
+                            const PrepareTransferRequest& request,
+                            TransferPropertyReport& report) noexcept
+    {
+        const bool native
+            = request.include_exif_app1
+              && request.target_format != TransferTargetFormat::Bmp
+              && request.target_format != TransferTargetFormat::Netpbm;
+        const bool portable = request.include_xmp_app1 && request.xmp_portable;
+        for (const EntryId id : trace.image_ids) {
+            const Entry& original = source.entries()[id];
+            const bool exif       = original.key.kind == MetaKeyKind::ExifTag;
+            const bool to_exif    = exif && native;
+            const bool to_xmp     = portable
+                                && (exif ? request.xmp_project_exif
+                                         : request.xmp_include_existing);
+            if (!to_exif && !to_xmp)
+                continue;
+            const uint16_t tag = image_fact(source, original);
+            if (tag == 0U)
+                continue;
+            // This range contains only fields synthesized by the target
+            // encoder. It is bounded by the target spec, not the input size.
+            size_t slot = trace.target_begin;
+            while (slot < trace.target_end
+                   && store.entries()[slot].key.data.exif_tag.tag != tag)
+                ++slot;
+            const bool same = slot < trace.target_end
+                              && same_image_fact(source, original, store,
+                                                 store.entries()[slot]);
+            const bool native_written = slot < trace.target_end
+                                        && trace.native_exif
+                                        && represented(trace.native[slot]);
+            const bool portable_written = slot < trace.target_end
+                                          && request.xmp_project_exif
+                                          && !trace.iptc_only
+                                          && !trace.portable.empty()
+                                          && represented(trace.portable[slot]);
+            const bool lost_exif = to_exif && !(same && native_written);
+            const bool lost_xmp  = to_xmp && !(same && portable_written);
+            if (lost_exif)
+                record_change(report, request.max_omission_details, source, id,
+                              Route::Exif,
+                              native_written ? Reason::TargetOverride
+                                             : Reason::TargetImage,
+                              to_xmp && !lost_xmp);
+            if (lost_xmp)
+                record_change(report, request.max_omission_details, source, id,
+                              Route::Xmp,
+                              portable_written ? Reason::TargetOverride
+                                               : Reason::TargetImage,
+                              to_exif && !lost_exif);
+            if (lost_exif || lost_xmp)
+                ++report.affected_entries;
+        }
+    }
 }  // namespace
 
 bool
 detail::TransferProjectionTrace::finish(
-    const MetaStore& store, const PrepareTransferRequest& request,
+    const MetaStore& source, const MetaStore& store,
+    const PrepareTransferRequest& request,
     PrepareTransferResult* result) const noexcept
 {
     if (request.loss_policy == TransferLossPolicy::Ignore)
@@ -165,39 +361,37 @@ detail::TransferProjectionTrace::finish(
         const bool retained = (native_selected && represented(native[i]))
                               || (portable_selected
                                   && represented(portable[i]));
-        bool affected     = false;
-        const auto record = [&](Route route, Outcome outcome) noexcept {
-            if (represented(outcome))
-                return;
-            affected = true;
-            ++report.omitted;
-            if (outcome == Outcome::Filtered)
-                ++report.filtered;
-            if (retained)
-                ++report.retained_elsewhere;
-            if (report.details.size() >= request.max_omission_details) {
-                report.truncated = true;
-                return;
-            }
-            TransferPropertyOmission item;
-            item.source_entry       = copied ? source_ids[i]
-                                             : static_cast<EntryId>(i);
-            item.route              = route;
-            item.reason             = omission_reason(outcome);
-            item.retained_elsewhere = retained;
-            item.key                = display_key(store, entry);
-            report.details.push_back(std::move(item));
-        };
-        if (!exr.empty())
-            record(Route::Exr, exr[i]);
-        if (native_selected)
-            record(exif ? Route::Exif : Route::Iptc, native[i]);
-        if (portable_selected)
-            record(Route::Xmp, portable[i]);
-        if (affected)
+        const EntryId id = copied ? source_ids[i] : static_cast<EntryId>(i);
+        const uint64_t before = report.omitted;
+        if (!exr.empty() && !represented(exr[i]))
+            record_change(report, request.max_omission_details, source, id,
+                          Route::Exr, omission_reason(exr[i]), false);
+        if (native_selected && !represented(native[i]))
+            record_change(report, request.max_omission_details, source, id,
+                          exif ? Route::Exif : Route::Iptc,
+                          omission_reason(native[i]), retained);
+        if (portable_selected && !represented(portable[i]))
+            record_change(report, request.max_omission_details, source, id,
+                          Route::Xmp, omission_reason(portable[i]), retained);
+        if (report.omitted != before)
             ++report.affected_entries;
     }
-    if (!report.omitted)
+    report_image_facts(*this, source, store, request, report);
+    // A flat XMP item is emitted once, and has no native projection. Keep
+    // the bounded remap sample separate from counts and prioritize losses.
+    report.reindexed = indices.total;
+    report.affected_entries += indices.total;
+    if (indices.total > indices.details.size())
+        report.truncated = true;
+    for (const auto& change : indices.details) {
+        if (change.entry >= count)
+            continue;
+        const EntryId id = copied ? source_ids[change.entry] : change.entry;
+        record_change(report, request.max_omission_details, source, id,
+                      Route::Xmp, Reason::Reindexed, false,
+                      change.output_index);
+    }
+    if (!report.omitted && !report.reindexed)
         return true;
     // One bounded aggregate warning, even if every source entry was dropped.
     // Existing serializer warnings already cover unsuccessful carrier builds.
@@ -206,6 +400,8 @@ detail::TransferProjectionTrace::finish(
     if (!result->message.empty())
         result->message += ". ";
     result->message += "metadata omissions=" + std::to_string(report.omitted);
+    if (report.reindexed)
+        result->message += " reindexed=" + std::to_string(report.reindexed);
     for (size_t i = 0; i < std::min<size_t>(report.details.size(), 4U); ++i) {
         const auto& item = report.details[i];
         result->message += " [";
@@ -214,10 +410,14 @@ detail::TransferProjectionTrace::finish(
         result->message += item.key;
         result->message += ' ';
         result->message += transfer_omission_reason_name(item.reason);
+        if (!item.output_key.empty())
+            result->message += " to " + item.output_key;
         result->message += ']';
     }
-    if (request.loss_policy == TransferLossPolicy::Strict
-        && report.omitted > report.filtered) {
+    const bool exact = request.loss_policy == TransferLossPolicy::Exact;
+    if (((request.loss_policy == TransferLossPolicy::Strict || exact)
+         && report.omitted > report.filtered)
+        || (exact && (report.target_image || report.reindexed))) {
         result->status = TransferStatus::Unsupported;
         result->code   = PrepareTransferCode::PropertyLoss;
         ++result->errors;

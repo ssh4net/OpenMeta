@@ -5,7 +5,25 @@ Choose a representation for each destination. The default EXR mode
 produces flat text for existing host writers. Portable XMP defaults to
 the compatibility spellings. Both choices are independent of the
 per-property report. Rebuild consumers with matching headers and binaries
-within development ABI 4.
+within development ABI 4. The report fields and the exact-output policy
+on this page require OpenMeta 0.8.44 or later.
+
+Choosing the input scan
+-----------------------
+
+Byte and file snapshot reads (``ReadTransferSourceSnapshotOptions`` and
+``ReadTransferSourceSnapshotFileOptions``) and file preparation
+(``PrepareTransferFileOptions``) enable ``decode_embedded_containers`` by
+default. The positional reader (``ReadTransferSourceSnapshotRandomAccessOptions``)
+and ``ExifDecodeOptions`` default to disabled.
+
+Leave the option enabled to find metadata embedded inside another block.
+For a large TIFF, the additional XMP search can scan a large part of the
+input even if the file has no embedded packet. When the required fields
+are all in the outer directories, set the option to ``false`` to skip that
+search. This can omit embedded metadata. It does not make a whole-file
+read positional. For limited I/O, use the positional reader and check
+its completion and residual counts.
 
 Typed EXR attributes
 --------------------
@@ -151,6 +169,8 @@ An ordered ``exif:ISOSpeedRatings`` array keeps its array structure.
 The writer reports an invalid or out-of-range scalar without guessing
 the sensitivity measure.
 
+For generated Standard XMP, TIFF ``Software`` supplies ``xmp:CreatorTool``.
+The writer does not also generate ``tiff:Software`` or ``tiff:DateTime``.
 The three local times use their corresponding EXIF companions.
 
 .. list-table::
@@ -167,7 +187,12 @@ The three local times use their corresponding EXIF companions.
      - ``exif:DateTimeOriginal``
    * - DateTimeDigitized
      - SubSecTimeDigitized, OffsetTimeDigitized
-     - ``xmp:CreateDate``
+     - ``exif:DateTimeDigitized``
+
+An independently authored ``xmp:CreateDate`` remains separate. The
+Compatibility profile retains its older aliases. These generated
+mappings follow `CIPA DC-010-2026, Tables 5 and 12
+<https://www.cipa.jp/std/documents/download_e.html?CIPA_DC-010-2026=>`_.
 
 For example, a fraction of ``0042`` and an offset of ``+09:00`` produce
 ``2026-12-25T11:00:00.0042+09:00``. A missing zone remains unspecified.
@@ -177,8 +202,19 @@ alias before it can supply a fraction or offset for that alias. A
 different date edited by the host keeps its own time. Standalone
 companions that cannot be joined appear in the transfer omission report.
 
+Standard writes rational properties as ``numerator/denominator``, including
+``/1``. An input pair can be reduced. Compare rational values numerically.
 The profile covers selected camera properties. It makes no general claim
 of full XMP or EXIF specification conformance.
+
+.. note::
+
+   OpenImageIO 3.2.1.3 and 3.2.3.0 read ``SubjectDistance`` of ``13/2``
+   as 13 in tested JPEG and TIFF files with matching native EXIF and XMP.
+   Both read 6.5 from PNG and from native-only controls. ExifTool 12.76
+   read 6.5 from both carriers. If you ship either OpenImageIO version,
+   consider setting ``xmp_project_exif`` to ``false`` for fresh output and
+   check your reader. Existing XMP can still supply that property.
 
 Fresh EXIF
 ----------
@@ -188,6 +224,28 @@ carrier. The version-only option requests the four bytes ``0300`` or
 ``0310``. Conflicting source versions fail. To assemble and validate
 a fresh JPEG or uncompressed TIFF profile also select the profile and
 supply the encoder facts. A zero-initialized request leaves assembly off.
+
+To carry EXIF 2.32, leave the version and profile requests unset and
+author tag ``0x9000`` as four bytes. A request for version 232 is
+unsupported. Text and a fifth terminating byte are invalid for this tag.
+
+.. code-block:: cpp
+
+   constexpr std::string_view version = "0232";
+   const openmeta::MetadataAuthoringEntry entry {
+       openmeta::make_exif_tag_key_view("exififd", 0x9000U),
+       openmeta::make_value_view_bytes(std::as_bytes(std::span(version)))
+   };
+
+To project a newly authored fractional ``xmp:CreateDate`` into native
+EXIF, call ``translate_xmp_creation_dates`` on the created store. Set
+``MetadataDateTranslationOptions::create_date_to_iptc_digital_creation``
+to ``false``. The translation can then supply ``DateTimeDigitized``,
+``SubSecTimeDigitized`` and ``OffsetTimeDigitized``. The simultaneous
+IPTC mapping returns ``UnsupportedPrecision`` for fractional seconds.
+Check the translation status before preparing the translated store.
+
+The next example requests fresh JPEG EXIF 3.00.
 
 .. code-block:: python
 
@@ -210,8 +268,11 @@ Supply ``target_image_spec=spec`` and ``projection=options`` to
 a three-component YCbCr JPEG, centred chroma and sRGB. JPEG assembly
 sets ComponentsConfiguration, YCbCrPositioning, the EXIF pixel dimensions
 and ColorSpace. The JPEG frame retains authority over sample layout.
-For TIFF, supply the actual bits per sample, compression, photometric
-interpretation and applicable planar layout. YCbCr TIFF also needs
+For uncompressed RGB TIFF, select ``ExifTiffRgbChunky`` and supply the
+actual bits per sample, compression, photometric interpretation and
+applicable planar layout. This profile uses ``ImageWidth`` and ``ImageLength``.
+``ExifJpeg`` uses ``PixelXDimension`` and ``PixelYDimension``. Supplying
+dimensions without a profile can generate both pairs. YCbCr TIFF also needs
 positioning and subsampling of ``(2, 1)`` or ``(2, 2)``.
 See :doc:`target_profile_validation` for the exact rule subset.
 
@@ -232,6 +293,20 @@ on another selected route. For example, a private EXIF tag can survive
 in EXIF and have no portable XMP mapping. A duplicate with an equivalent
 value can be represented once.
 
+``target_image`` counts the subset of ``filtered`` omissions that concern
+encoder-owned primary image fields. These include dimensions, sample
+layout, orientation and EXIF color space. ``target_image`` as a reason
+means the selected output lacks the supplied field. ``target_override``
+means the encoder supplied a different value. A matching generated field
+on that route counts as represented. Set ``target_image_spec`` from the
+output encoder and check it against the actual target.
+
+``reindexed`` counts explicit flat XMP array items whose positions changed.
+They count toward ``affected_entries`` and stay out of ``omitted``.
+For example, a single ``dc:creator[3]`` becomes ``dc:creator[1]``. The
+writer keeps the value and adds no empty creators. The detail includes
+the original ``key`` and the new ``output_key``.
+
 Each detail gives a source entry ID, a bounded display key, a route and
 a reason. Values stay out of diagnostics. Display keys can contain custom
 names. Treat keys as untrusted when logging. ``max_omission_details``
@@ -243,16 +318,29 @@ defaults to 64 and accepts 0 through 4096. Totals remain available after
   route when another retained the value. The preparation code is
   ``PropertyLoss`` and no partial bundle or edited output is published.
   Explicit policy filtering is counted separately and is allowed.
+* ``Exact`` applies ``Strict`` and also refuses the target image omissions,
+  overrides and flat array changes above. An exact request can still
+  apply explicit privacy filters. It does not require identical packet
+  bytes or a particular serialization of rational values.
 * ``Ignore`` skips reporting without changing which values can be emitted.
+
+Use ``request.loss_policy = TransferLossPolicy::Exact`` in C++ or
+``options.loss_policy = om.TransferLossPolicy.Exact`` in Python. Both
+transfer CLIs accept ``--loss-policy exact``. Detail limits never relax
+a refusal. If no properties are projected, automatic portable output
+leaves an existing destination packet alone. Use ``emit_empty_xmp`` for
+a deliberate empty packet. Explicit removals and privacy edits retain
+their own replacement rules.
 
 The CLI options ``--loss-policy strict`` and ``--max-omission-details 0``
 reject unplanned omissions and keep only the totals. Omit the second
 option to see which fields failed.
 
 The report covers selected regenerated EXIF, IPTC-IIM, portable XMP and
-EXR output. It describes preparation after source safety and privacy
-filters. It excludes host-generated facts, disabled routes and raw
-carrier copies. It does not measure every property in the original file,
+EXR output. It describes preparation after privacy filtering and
+includes the primary image facts withheld by the output policy.
+It excludes fields generated solely by the host, disabled routes,
+file offsets and raw carrier copies. It does not measure every property in the original file,
 guarantee removal of arbitrary private data or verify a host writer.
 Check the preparation, edit plan and final apply status separately.
 

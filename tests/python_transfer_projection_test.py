@@ -269,6 +269,56 @@ def test_profile_and_files(directory):
     assert any(a["part_index"] == 4 for a in result["exr_attribute_summary"])
 
 
+def test_exact_projection(directory):
+    options = om.TransferProjectionOptions()
+    options.xmp_portable_profile = standard
+    options.loss_policy = om.TransferLossPolicy.Exact
+    doc = om.create_metadata_store([
+        entry(exif("exififd", 0xA002), scalar(element.U32, 3)),
+        entry(om.metadata_typed_xmp_key("http://purl.org/dc/elements/1.1/", "creator[3]"),
+              om.metadata_typed_text("unpublished-creator")),
+    ])
+    snapshot = doc.build_transfer_source_snapshot()
+    dest = directory / "exact.jpg"
+    dest.write_bytes(b"existing")
+    failed = om.transfer_snapshot_file(
+        snapshot, target_bytes=jpeg_header(), edit_target_path="memory.jpg",
+        output_path=str(dest), overwrite_output=True, projection=options, xmp_include_existing=True,
+    )
+    assert failed["prepare_code"] == om.PrepareTransferCode.PropertyLoss, failed
+    report = failed["prepare_property_report"]
+    assert report["target_image"] == report["omitted"] == report["filtered"] == 2, report
+    assert report["reindexed"] == 1 and report["affected_entries"] == 2
+    assert report["details"][0]["reason"] == "target_image"
+    assert report["details"][1]["route"] == "xmp"
+    change = report["details"][2]
+    assert change["source_entry"] == 1 and change["reason"] == "reindexed"
+    assert change["key"].endswith("creator[3]") and change["output_key"].endswith("creator[1]")
+    assert "unpublished-creator" not in repr(report) + failed["prepare_message"]
+    assert dest.read_bytes() == b"existing" and not dest.with_suffix(".xmp").exists()
+
+    options.max_omission_details = 0
+    spec = om.TransferTargetImageSpec()
+    spec.has_dimensions, spec.width, spec.height = True, 3, 2
+    failed = om.transfer_snapshot_probe(
+        snapshot, target_image_spec=spec, projection=options, xmp_include_existing=True
+    )
+    assert failed["prepare_code"] == om.PrepareTransferCode.PropertyLoss, failed
+    report = failed["prepare_property_report"]
+    assert report["target_image"] == report["omitted"] == 0
+    assert report["reindexed"] == 1 and report["truncated"] and not report["details"]
+    # Disabled XMP input has no selected array path to preserve.
+    exif_only = om.transfer_snapshot_probe(
+        snapshot, target_image_spec=spec, projection=options, xmp_include_existing=False
+    )
+    assert exif_only["prepare_status"] == om.TransferStatus.Ok, exif_only
+    options.loss_policy = om.TransferLossPolicy.Strict
+    ok = om.transfer_snapshot_probe(
+        snapshot, target_image_spec=spec, projection=options, xmp_include_existing=True
+    )
+    assert ok["prepare_status"] == om.TransferStatus.Ok and ok["prepare_property_report"]["reindexed"] == 1
+
+
 def test_loss(directory):
     entries = [
         entry(
@@ -329,3 +379,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         test_profile_and_files(Path(temp))
         test_loss(Path(temp))
+        test_exact_projection(Path(temp))

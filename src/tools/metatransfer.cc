@@ -68,7 +68,7 @@ namespace {
             "  --xmp-prefix <prefix=URI>  preferred custom namespace (repeatable)\n"
             "  --jpeg-extended-xmp-max-bytes N  allow Extended XMP and cap portable JPEG XML (1..67108864)\n"
             "  --emit-empty-xmp          generate a packet even with no source fields\n"
-            "  --loss-policy <ignore|report|strict>\n"
+            "  --loss-policy <ignore|report|strict|exact>\n"
             "  --max-omission-details N  Limit the list of omitted keys (0..4096)\n"
             "  --xmp-include-existing Include existing decoded XMP in generated XMP\n"
             "  --xmp-existing-namespace-policy <known_portable_only|preserve_custom>\n"
@@ -456,6 +456,8 @@ namespace {
                 request->loss_policy = TransferLossPolicy::Report;
             else if (v == "strict")
                 request->loss_policy = TransferLossPolicy::Strict;
+            else if (v == "exact")
+                request->loss_policy = TransferLossPolicy::Exact;
             else
                 return ProjectionArgument::Invalid;
         } else if (arg == "--max-omission-details") {
@@ -4601,21 +4603,33 @@ main(int argc, char** argv)
             prepared.prepare.warnings, prepared.prepare.errors,
             prepared.bundle.remove_existing_iptc ? "yes" : "no");
         const auto& report = prepared.prepare.property_report;
-        if (report.omitted) {
+        if (report.omitted || report.reindexed) {
             std::printf(
-                "  projection: omitted=%llu affected_entries=%u filtered=%llu retained_elsewhere=%llu truncated=%s\n",
+                "  projection: omitted=%llu affected_entries=%u filtered=%llu retained_elsewhere=%llu truncated=%s target_image=%llu reindexed=%llu\n",
                 static_cast<unsigned long long>(report.omitted),
                 report.affected_entries,
                 static_cast<unsigned long long>(report.filtered),
                 static_cast<unsigned long long>(report.retained_elsewhere),
-                report.truncated ? "yes" : "no");
-            for (const auto& item : report.details)
+                report.truncated ? "yes" : "no",
+                static_cast<unsigned long long>(report.target_image),
+                static_cast<unsigned long long>(report.reindexed));
+            for (const auto& item : report.details) {
+                if (item.reason == TransferOmissionReason::Reindexed) {
+                    std::printf(
+                        "  remap: route=%s reason=%s entry=%u key=%s output_key=%s\n",
+                        transfer_property_route_name(item.route),
+                        transfer_omission_reason_name(item.reason),
+                        item.source_entry, item.key.c_str(),
+                        item.output_key.c_str());
+                    continue;
+                }
                 std::printf(
                     "  omission: route=%s reason=%s entry=%u retained_elsewhere=%s key=%s\n",
                     transfer_property_route_name(item.route),
                     transfer_omission_reason_name(item.reason),
                     item.source_entry, item.retained_elsewhere ? "yes" : "no",
                     item.key.c_str());
+            }
         }
         if (!prepared.prepare.message.empty()) {
             std::printf("  prepare_message=%s\n",

@@ -1036,7 +1036,12 @@ TEST(MetadataIccRemoval, SnapshotPreparationSuppressesRawSourceProfile)
                   .status,
               TransferStatus::Ok);
     EXPECT_TRUE(prepared.remove_existing_icc);
-    EXPECT_FALSE(bundle_has_route(prepared, "jpeg:app2-icc"));
+    EXPECT_TRUE(prepared.blocks.empty());
+    EXPECT_TRUE(prepared.generated_xmp_sidecar.empty());
+    for (const auto& decision : prepared.policy_decisions) {
+        if (decision.subject == TransferPolicySubject::Jumbf)
+            EXPECT_EQ(decision.reason, TransferPolicyReason::NotPresent);
+    }
 }
 
 TEST(MetadataIccRemoval, TiffRemovalChangesOnlyPrimaryCarrierAndNoCarrierIsNoop)

@@ -11,6 +11,14 @@ repeated TIFF and DNG edits, preferred custom XMP prefixes and logical
 lens, subject, source and timestamp fields. The changes use development
 ABI 4 and require a rebuild of C++ callers.
 
+## Projection reporting (0.8.44)
+
+The [projection guide](sphinx/transfer_projection.rst) covers the
+`Exact` policy, primary image overrides, compacted array positions,
+generated Standard XMP names and rational formatting. A selected
+projection can preserve an item at a new position. Those items have
+their own count, separate from omissions.
+
 ## Portable BMP and Netpbm transfer (0.8.43)
 
 The existing raster supplies the facts for a BMP, PBM, PGM, PPM or PAM

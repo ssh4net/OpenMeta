@@ -295,3 +295,25 @@ ordinary JPEG XMP packet. Readers validate the linked extension before
 exposing its values. Portable XMP now declares supported nested prefixes and
 retains RDF property attributes. Rebuild C++ clients with the matching
 0.8.43 headers and library under development ABI 4.
+
+Transfer reporting in 0.8.44
+----------------------------
+
+Rebuild C++ applications, plugins and Python bindings with the same
+0.8.44 headers and library. The development ABI label remains 4.
+``TransferPropertyOmission`` gains ``output_key``. ``TransferPropertyReport``
+gains ``target_image`` and ``reindexed``. Update exhaustive switches for
+``TargetImage``, ``TargetOverride``, ``Reindexed`` and ``TransferLossPolicy::Exact``.
+
+Existing ``Report`` and ``Strict`` calls can now return more diagnostics.
+``Strict`` still permits intentional image filtering and array compaction.
+Choose ``Exact`` to reject those changes. Supply output dimensions and
+color space from the encoder with ``target_image_spec``. To deliberately
+replace a destination packet with an empty one, set ``emit_empty_xmp``.
+
+Standard projection writes ``xmp:CreatorTool``, ``xmp:ModifyDate`` and
+``exif:DateTimeDigitized``. It keeps an authored ``xmp:CreateDate`` separate.
+Rational properties can now include ``/1`` where the earlier writer
+produced an integer. Compatibility remains the default.
+
+See :doc:`transfer_projection` for examples.

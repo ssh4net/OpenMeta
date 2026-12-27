@@ -497,6 +497,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--xmp-include-existing-destination-embedded", action="store_true", help="include existing embedded XMP from the edit target in generated transfer XMP")
     ap.add_argument("--xmp-existing-destination-embedded-precedence", choices=["destination_wins", "source_wins"], default="destination_wins", help="conflict precedence between existing destination embedded XMP and source-embedded existing XMP")
     ap.add_argument("--xmp-existing-destination-carrier-precedence", choices=["sidecar_wins", "embedded_wins"], default="sidecar_wins", help="conflict precedence between an existing destination sidecar and existing destination embedded XMP")
+    ap.add_argument("--loss-policy", choices=("ignore", "report", "strict", "exact"),
+                    help="report or refuse projection losses, including image and array changes in exact mode")
+    ap.add_argument("--max-omission-details", type=int, metavar="N",
+                    help="keep up to N property details (0 to 4096)")
     ap.add_argument("--xmp-no-exif-projection", action="store_true", help="do not mirror EXIF-derived properties into generated XMP")
     ap.add_argument("--xmp-no-iptc-projection", action="store_true", help="do not mirror IPTC-derived properties into generated XMP")
     ap.add_argument("--xmp-conflict-policy", choices=["current", "existing_wins", "generated_wins"], default="current", help="conflict policy between existing decoded XMP and generated portable EXIF/IPTC XMP")
@@ -730,6 +734,11 @@ def main(argv: list[str]) -> int:
         target_image_spec = _build_target_image_spec(args)
     except ValueError as ex:
         ap.error(str(ex))
+    if args.max_omission_details is not None and not 0 <= args.max_omission_details <= 4096:
+        ap.error("--max-omission-details must be between 0 and 4096")
+    reporting = args.loss_policy is not None or args.max_omission_details is not None
+    if inspect_mode_count > 0 and reporting:
+        ap.error("loss reporting options require a transfer or edit")
     if inspect_mode_count > 0 and target_image_spec is not None:
         ap.error("target image spec options are transfer/edit options")
     if (
@@ -1180,8 +1189,12 @@ def main(argv: list[str]) -> int:
         dng_target_mode = openmeta.DngTargetMode.TemplateTarget
 
     projection = None
-    if args.omit_gps or args.omit_personal or args.jpeg_remove_missing:
+    if reporting or args.omit_gps or args.omit_personal or args.jpeg_remove_missing:
         projection = openmeta.TransferProjectionOptions()
+        if args.loss_policy:
+            projection.loss_policy = getattr(openmeta.TransferLossPolicy, args.loss_policy.capitalize())
+        if args.max_omission_details is not None:
+            projection.max_omission_details = args.max_omission_details
         projection.omit_gps = bool(args.omit_gps)
         projection.omit_personal = bool(args.omit_personal)
         projection.jpeg_remove_missing_exif = "exif" in args.jpeg_remove_missing
@@ -1356,6 +1369,22 @@ def main(argv: list[str]) -> int:
         _console_print(
             f"  overall: status={probe['overall_status_name']} stage={probe['error_stage']} code={probe['error_code']}"
         )
+        report = probe["prepare_property_report"]
+        if report["omitted"] or report["reindexed"]:
+            _console_print(
+                f"  projection: omitted={report['omitted']} affected_entries={report['affected_entries']} "
+                f"filtered={report['filtered']} retained_elsewhere={report['retained_elsewhere']} "
+                f"truncated={'yes' if report['truncated'] else 'no'} target_image={report['target_image']} "
+                f"reindexed={report['reindexed']}"
+            )
+            for item in report["details"]:
+                kind = "remap" if item["output_key"] else "omission"
+                label = f"  {kind}: route={item['route']} reason={item['reason']} entry={item['source_entry']}"
+                if item["output_key"]:
+                    _console_print(f"{label} key={item['key']} output_key={item['output_key']}")
+                else:
+                    retained = "yes" if item["retained_elsewhere"] else "no"
+                    _console_print(f"{label} retained_elsewhere={retained} key={item['key']}")
         if probe["prepare_message"]:
             _console_print(f"  prepare_message={probe['prepare_message']}")
         for decision in probe["policy_decisions"]:

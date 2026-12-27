@@ -253,6 +253,7 @@ namespace {
         std::span<const PortableExplicitStructuredLookup>
             explicit_structured_children;
         std::span<detail::ProjectionOutcome> projection_outcomes;
+        detail::XmpIndexChanges* index_changes = nullptr;
         XmpPortableProfile profile = XmpPortableProfile::Compatibility;
 
         void record_projection(size_t entry,
@@ -6074,6 +6075,7 @@ namespace {
         uint32_t order         = 0U;
         const MetaValue* value = nullptr;
         Container container    = Container::Seq;
+        bool explicit_index    = false;
     };
 
     struct PortableLangAltProperty final {
@@ -8924,6 +8926,7 @@ namespace {
             }
 
             PortableIndexedProperty item;
+            item.explicit_index = true;
             item.prefix = prefix;
             item.base   = portable_base;
             item.index  = index;
@@ -12912,6 +12915,7 @@ namespace {
                       ? "<rdf:Bag>\n"
                       : "<rdf:Seq>\n");
 
+        uint32_t position = 0U;
         for (size_t i = 0; i < items.size(); ++i) {
             if (!items[i].value
                 || !portable_scalar_like_value_supported(arena,
@@ -12923,6 +12927,14 @@ namespace {
             w->append("<rdf:li>");
             (void)emit_portable_value_inline(arena, *items[i].value, w);
             w->append("</rdf:li>\n");
+            ++position;
+            if (w->index_changes && items[i].explicit_index
+                && items[i].index != position) {
+                detail::XmpIndexChanges& changes = *w->index_changes;
+                ++changes.total;
+                if (changes.details.size() < changes.limit)
+                    changes.details.push_back({ items[i].order, position });
+            }
             w->record_projection(items[i].order,
                                  detail::ProjectionOutcome::Emitted);
         }
@@ -12950,6 +12962,9 @@ namespace {
             return;
         }
 
+        if (w->index_changes)
+            w->index_changes->details.reserve(
+                std::min<size_t>(indexed->size(), w->index_changes->limit));
         std::stable_sort(indexed->begin(), indexed->end(),
                          portable_indexed_property_less);
 
@@ -16183,8 +16198,8 @@ static XmpDumpResult
 dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
                        const XmpPortableOptions& options,
                        std::span<detail::XmpScalarPatchSlot> patch_slots,
-                       std::span<detail::ProjectionOutcome> outcomes
-                       = {}) noexcept
+                       std::span<detail::ProjectionOutcome> outcomes = {},
+                       detail::XmpIndexChanges* indices = nullptr) noexcept
 {
     XmpDumpResult r;
     if (detail::validate_xmp_namespace_prefixes(options.preferred_prefixes)) {
@@ -16204,6 +16219,7 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     SpanWriter w(out, options.limits.max_output_bytes);
     w.projection_outcomes = outcomes;
     w.profile             = options.profile;
+    w.index_changes       = indices;
 
     std::vector<EntryId> structure_entry_ids;
     structure_entry_ids.reserve(structure_tree.nodes.size());
@@ -17280,7 +17296,8 @@ detail::dump_xmp_portable_for_patch(const MetaStore& store,
 static XmpDumpResult
 dump_xmp_sidecar_impl(const MetaStore& store, std::vector<std::byte>* out,
                       const XmpSidecarOptions& options,
-                      std::span<detail::ProjectionOutcome> outcomes) noexcept
+                      std::span<detail::ProjectionOutcome> outcomes,
+                      detail::XmpIndexChanges* indices = nullptr) noexcept
 {
     XmpDumpResult r;
     if (!out) {
@@ -17326,13 +17343,19 @@ dump_xmp_sidecar_impl(const MetaStore& store, std::vector<std::byte>* out,
         staged_outcomes.resize(outcomes.size(),
                                detail::ProjectionOutcome::Unmapped);
 
+    detail::XmpIndexChanges changes;
+    if (indices)
+        changes.limit = indices->limit;
     for (;;) {
         const std::span<std::byte> span(staged.data(), staged.size());
         if (options.format == XmpSidecarFormat::Portable) {
+            changes.total = 0U;
+            changes.details.clear();
             r = dump_xmp_portable_impl(
                 store, span, options.portable, {},
                 std::span<detail::ProjectionOutcome>(staged_outcomes.data(),
-                                                     staged_outcomes.size()));
+                                                     staged_outcomes.size()),
+                indices ? &changes : nullptr);
         } else {
             r = dump_xmp_lossless(store, span, options.lossless);
             if (!staged_outcomes.empty()) {
@@ -17367,6 +17390,8 @@ dump_xmp_sidecar_impl(const MetaStore& store, std::vector<std::byte>* out,
     }
     if (r.status == XmpDumpStatus::Ok && r.written <= staged.size()) {
         staged.resize(static_cast<size_t>(r.written));
+        if (indices)
+            *indices = std::move(changes);
         if (!outcomes.empty())
             std::copy(staged_outcomes.begin(), staged_outcomes.end(),
                       outcomes.begin());
@@ -17445,10 +17470,11 @@ dump_xmp_sidecar(const MetaStore& store, std::vector<std::byte>* out,
 }
 
 XmpDumpResult
-detail::dump_xmp_sidecar_tracked(
-    const MetaStore& store, std::vector<std::byte>* out,
-    const XmpSidecarRequest& request,
-    std::span<detail::ProjectionOutcome> outcomes) noexcept
+detail::dump_xmp_sidecar_tracked(const MetaStore& store,
+                                 std::vector<std::byte>* out,
+                                 const XmpSidecarRequest& request,
+                                 std::span<detail::ProjectionOutcome> outcomes,
+                                 XmpIndexChanges* indices) noexcept
 {
     if (!out) {
         XmpDumpResult r;
@@ -17468,7 +17494,7 @@ detail::dump_xmp_sidecar_tracked(
         return r;
     }
     const XmpSidecarOptions options = make_xmp_sidecar_options(request);
-    return dump_xmp_sidecar_impl(store, out, options, outcomes);
+    return dump_xmp_sidecar_impl(store, out, options, outcomes, indices);
 }
 
 }  // namespace openmeta

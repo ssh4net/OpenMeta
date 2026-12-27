@@ -807,7 +807,8 @@ struct PreparedTransferBundle final {
     /// all header fields and tags are gone and a native ICC entry was
     /// explicitly deleted. Fresh emit and non-edit consumers reject this intent.
     bool remove_existing_icc = false;
-    /// Source had no entries or requested target facts. An edit with no
+    /// Source was empty or contained only excluded image properties, with
+    /// no requested target facts. An edit with no
     /// remaining operations preserves a validated destination. This does
     /// not authorize ignoring a block, a removal or a signing request.
     bool empty_source = false;
@@ -1051,6 +1052,9 @@ enum class TransferLossPolicy : uint8_t {
     Ignore,  ///< Skip diagnostics. Output selection is unchanged.
     Report,  ///< Report omitted properties while allowing partial output.
     Strict,  ///< Refuse unplanned omissions before publishing a bundle.
+    /// Also refuse missing or overridden output image facts and reindexed
+    /// flat XMP array items. Explicit privacy filters still take precedence.
+    Exact,
 };
 
 enum class TransferPropertyRoute : uint8_t { Exif, Xmp, Exr, Iptc };
@@ -1061,9 +1065,12 @@ enum class TransferOmissionReason : uint8_t {
     Ambiguous,
     Conflict,
     Unrepresentable,
+    TargetImage,     ///< An image fact was withheld for the target encoder.
+    TargetOverride,  ///< The encoder supplied a different value.
+    Reindexed,       ///< An indexed XMP value survived at another position.
 };
 
-/// One lost contribution. Entry ids refer to the resolved input to preparation.
+/// One omission or change of array position. Entry ids refer to the resolved input to preparation.
 struct TransferPropertyOmission final {
     EntryId source_entry          = kInvalidEntryId;
     TransferPropertyRoute route   = TransferPropertyRoute::Xmp;
@@ -1072,9 +1079,11 @@ struct TransferPropertyOmission final {
     bool retained_elsewhere = false;
     /// Bounded display key only. Never includes the property value.
     std::string key;
+    /// Bounded destination key for Reindexed. Empty for omissions.
+    std::string output_key;
 };
 
-/// Counts include omissions beyond the detail limit. A value lost on two
+/// Counts include omissions and index changes beyond the detail limit. A value lost on two
 /// selected routes contributes two omissions and one affected entry.
 struct TransferPropertyReport final {
     uint64_t omitted            = 0U;
@@ -1083,6 +1092,10 @@ struct TransferPropertyReport final {
     uint32_t affected_entries   = 0U;
     bool truncated              = false;
     std::vector<TransferPropertyOmission> details;
+    /// Subset of filtered omissions involving target-owned image facts.
+    uint64_t target_image = 0U;
+    /// XMP array items retained at a different index. Excluded from omitted.
+    uint64_t reindexed = 0U;
 };
 
 const char*
@@ -1177,7 +1190,7 @@ struct PrepareTransferRequest final {
     bool exr_focal_length_is_pinhole        = false;
     XmpPortableProfile xmp_portable_profile = XmpPortableProfile::Compatibility;
     TransferLossPolicy loss_policy          = TransferLossPolicy::Report;
-    /// Zero requests totals only. Values above 4096 are invalid.
+    /// Shared detail limit for omissions and index changes. Zero requests totals only. Maximum 4096.
     uint32_t max_omission_details = 64U;
     TransferExifRequirements exif_requirements;
     /// Request a packet even for an empty source. Explicit sidecar writeback

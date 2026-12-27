@@ -754,6 +754,7 @@ namespace {
     };
 
     struct SourceJumbfAppendResult final {
+        bool saw_jumbf          = false;
         uint32_t emitted_blocks = 0;
         uint32_t emitted_jumbf  = 0;
         uint32_t emitted_c2pa   = 0;
@@ -9499,6 +9500,7 @@ namespace {
 
     struct NativeCarrierStates final {
         bool exif_deleted = false;
+        bool xmp_deleted  = false;
         NativeCarrierState iptc;
         NativeCarrierState icc;
     };
@@ -9515,6 +9517,10 @@ namespace {
             case MetaKeyKind::ExifTag:
                 states.exif_deleted |= any(entry.flags, EntryFlags::Deleted)
                                        && any(entry.flags, EntryFlags::Dirty);
+                continue;
+            case MetaKeyKind::XmpProperty:
+                states.xmp_deleted |= any(entry.flags, EntryFlags::Deleted)
+                                      && any(entry.flags, EntryFlags::Dirty);
                 continue;
             case MetaKeyKind::IptcDataset: state = &states.iptc; break;
             case MetaKeyKind::IccHeaderField:
@@ -13739,7 +13745,7 @@ namespace {
         TransferSafetyFilterCounts* out_counts, const DngBackingIdentity* dng,
         bool project_exr_capture, bool normalize_projected_identity,
         const PrepareTransferRequest& request,
-        std::vector<EntryId>* source_ids) noexcept
+        detail::TransferProjectionTrace* trace) noexcept
     {
         if (!dst) {
             return false;
@@ -13792,6 +13798,8 @@ namespace {
                 if (out_counts) {
                     out_counts->image_properties += 1U;
                 }
+                if (trace && request.target_format != TransferTargetFormat::Exr)
+                    trace->image_ids.push_back(static_cast<EntryId>(i));
                 continue;
             }
             if (embedded_image_entry(src, entry)
@@ -13849,8 +13857,8 @@ namespace {
             if (dst->add_entry(copied) == kInvalidEntryId) {
                 return false;
             }
-            if (source_ids)
-                source_ids->push_back(static_cast<EntryId>(i));
+            if (trace)
+                trace->source_ids.push_back(static_cast<EntryId>(i));
         }
 
         if (!panasonic_rw2_raw_entries.empty()
@@ -18431,7 +18439,7 @@ prepare_metadata_for_target_impl(
     PreparedTransferBundle bundle;
     detail::TransferProjectionTrace trace;
     const bool tracking = request.loss_policy != TransferLossPolicy::Ignore;
-    if (request.loss_policy > TransferLossPolicy::Strict
+    if (request.loss_policy > TransferLossPolicy::Exact
         || request.max_omission_details > 4096U
         || request.exr_mode > TransferExrMode::StandardWithText
         || (request.exr_mode != TransferExrMode::FlatText
@@ -18657,13 +18665,18 @@ prepare_metadata_for_target_impl(
         || request.omit_personal) {
         TransferSafetyFilterCounts built_filter_counts;
         trace.copied = true;
+        if (tracking) {
+            trace.source_ids.reserve(store.entries().size());
+            if (request.target_format != TransferTargetFormat::Exr)
+                trace.image_ids.reserve(filter_counts.image_properties);
+        }
         if (!build_target_safe_transfer_store(
                 store, raster_safety, source_raw_descriptor,
                 raw_inapplicable_entries, panasonic_rw2_raw_entries,
                 &target_safe_store, &built_filter_counts,
                 backing_dng ? &identity : nullptr, project_exr_capture,
                 normalize_projected_identity, request,
-                tracking ? &trace.source_ids : nullptr)) {
+                tracking ? &trace : nullptr)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -18671,6 +18684,7 @@ prepare_metadata_for_target_impl(
             *out_bundle = std::move(bundle);
             return r;
         }
+        trace.target_begin = target_safe_store.entries().size();
         if (!skip_inferred_facts
             && !append_transfer_target_image_spec(&target_safe_store,
                                                   request.target_image_spec,
@@ -18683,6 +18697,7 @@ prepare_metadata_for_target_impl(
             *out_bundle = std::move(bundle);
             return r;
         }
+        trace.target_end = target_safe_store.entries().size();
         if (project_exr_capture
             && !append_exr_capture_metadata(store, 0U, &target_safe_store,
                                             request.omit_gps,
@@ -19247,7 +19262,7 @@ prepare_metadata_for_target_impl(
     }
 
     const auto finish_projection = [&]() noexcept {
-        if (trace.finish(prepared_store, request, &r))
+        if (trace.finish(store, prepared_store, request, &r))
             return true;
         *out_bundle = {};
         return false;
@@ -19555,9 +19570,15 @@ prepare_metadata_for_target_impl(
         }
     }
 
-    bundle.empty_source = store.entries().empty()
+    bundle.empty_source = (store.entries().empty()
+                           || filter_counts.image_properties
+                                  == store.entries().size())
                           && prepared_store.entries().empty()
                           && !has_target_image_spec && !add_version;
+    // A dirty input ColorSpace alone cannot authorize a TIFF merge after
+    // the encoder-owned properties have all been removed from the store.
+    if (bundle.empty_source)
+        bundle.tiff_merge_existing_exif = false;
     if (request.include_xmp_app1
         && (!bundle.empty_source || request.emit_empty_xmp
             || !request.xmp_portable)) {
@@ -19590,14 +19611,17 @@ prepare_metadata_for_target_impl(
             *out_bundle = {};
             return r;
         }
-        if (tracking && request.xmp_portable)
+        if (tracking && request.xmp_portable) {
             trace.portable.resize(prepared_store.entries().size());
+            trace.indices.limit = request.max_omission_details;
+        }
         const XmpDumpResult xr
             = trace.portable.empty()
                   ? dump_xmp_sidecar(prepared_store, &xmp_packet, xmp_req)
                   : detail::dump_xmp_sidecar_tracked(prepared_store,
                                                      &xmp_packet, xmp_req,
-                                                     trace.portable);
+                                                     trace.portable,
+                                                     &trace.indices);
         // A portable dump can contain an RDF envelope with zero properties.
         // A deliberate empty packet is still available through emit_empty_xmp.
         if (jpeg && xr.status == XmpDumpStatus::Ok && xr.entries == 0U
@@ -19615,6 +19639,13 @@ prepare_metadata_for_target_impl(
                                              || (request.xmp_project_iptc
                                                  && filter_counts.omitted_iptc);
         }
+        // An empty projection must not erase an unrelated destination packet.
+        // Explicit deletions and privacy edits still need their replacement.
+        if (xr.status == XmpDumpStatus::Ok && request.xmp_portable
+            && xr.entries == 0U && !request.emit_empty_xmp && !request.omit_gps
+            && !request.omit_personal && !carriers.xmp_deleted
+            && !carriers.exif_deleted && !carriers.iptc.removed())
+            xmp_packet.clear();
         if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()
             && !bundle.remove_existing_xmp) {
             if (xr.text_sanitized) {
@@ -20449,6 +20480,8 @@ append_snapshot_raw_jumbf_blocks(const TransferSourceSnapshot& snapshot,
     for (size_t i = 0; i < audit.decisions.size(); ++i) {
         const TransferRawCarrierPassthroughDecision& decision
             = audit.decisions[i];
+        if (decision.semantic_kind == TransferBlockKind::Jumbf)
+            out.saw_jumbf = true;
         if (!decision.eligible
             || decision.carrier_index >= snapshot.raw_carriers.size()) {
             continue;
@@ -20538,8 +20571,12 @@ apply_snapshot_raw_jumbf_append_result(
 
     PreparedTransferPolicyDecision* jumbf_decision
         = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
+    // A removal-only bundle needs no replacement blocks. Keep is also the
+    // default for an absent kind, even when the snapshot only contained ICC.
     if (jumbf_decision
         && jumbf_decision->effective == TransferPolicyAction::Keep
+        && (jumbf_decision->reason != TransferPolicyReason::NotPresent
+            || append_jumbf.saw_jumbf)
         && append_jumbf.emitted_jumbf == 0U) {
         jumbf_decision->effective = TransferPolicyAction::Drop;
         jumbf_decision->reason

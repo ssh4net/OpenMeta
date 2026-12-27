@@ -91,6 +91,8 @@ property_report_to_python(const TransferPropertyReport& report)
     out["omitted"]            = nb::int_(report.omitted);
     out["affected_entries"]   = nb::int_(report.affected_entries);
     out["filtered"]           = nb::int_(report.filtered);
+    out["target_image"]       = nb::int_(report.target_image);
+    out["reindexed"]          = nb::int_(report.reindexed);
     out["retained_elsewhere"] = nb::int_(report.retained_elsewhere);
     out["truncated"]          = nb::bool_(report.truncated);
     nb::list details;
@@ -100,6 +102,8 @@ property_report_to_python(const TransferPropertyReport& report)
         one["route"]        = nb::str(transfer_property_route_name(item.route));
         one["reason"] = nb::str(transfer_omission_reason_name(item.reason));
         one["key"]    = nb::str(item.key.data(), item.key.size());
+        one["output_key"] = nb::str(item.output_key.data(),
+                                    item.output_key.size());
         one["retained_elsewhere"] = nb::bool_(item.retained_elsewhere);
         details.append(std::move(one));
     }
@@ -188,7 +192,8 @@ bind_projection_options(nb::module_& m)
     nb::enum_<TransferLossPolicy>(m, "TransferLossPolicy")
         .value("Ignore", TransferLossPolicy::Ignore)
         .value("Report", TransferLossPolicy::Report)
-        .value("Strict", TransferLossPolicy::Strict);
+        .value("Strict", TransferLossPolicy::Strict)
+        .value("Exact", TransferLossPolicy::Exact);
     nb::enum_<XmpPortableProfile>(m, "XmpPortableProfile")
         .value("Compatibility", XmpPortableProfile::Compatibility)
         .value("Standard", XmpPortableProfile::Standard);

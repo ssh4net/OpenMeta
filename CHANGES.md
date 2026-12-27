@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- OpenMeta 0.8.44 keeps development ABI 4. Rebuild clients and Python
+  bindings with matching headers and libraries. The transfer report
+  now identifies missing or overridden primary image fields and
+  reindexed flat XMP arrays. The new `Exact` policy refuses these
+  changes before publishing a bundle. `Strict` keeps its existing
+  policy for filtered properties.
+- Skip empty automatic portable XMP packets. Keep explicit empty packets,
+  carrier removals and privacy decisions. Allow an ICC-only snapshot
+  removal when no JUMBF carrier exists.
+- Generate Standard XMP `CreatorTool`, `ModifyDate` and
+  `exif:DateTimeDigitized` from their native camera fields. Keep authored
+  `xmp:CreateDate` independent. Emit denominators for integral Standard
+  XMP rational properties. Compatibility output keeps its older spellings.
+
 - Refuse JPEG privacy edits when an enabled destination carrier has
   neither a replacement nor a removal request. Both filters cover EXIF
   and XMP. Personal filtering also covers IPTC. Disabled carriers and
