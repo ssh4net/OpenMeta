@@ -36,10 +36,12 @@ is_tiff_image_layout_tag(uint16_t tag) noexcept
     case 0x0116U:  // RowsPerStrip
     case 0x011CU:  // PlanarConfiguration
     case 0x013DU:  // Predictor
+    case 0x0140U:  // ColorMap
     case 0x0142U:  // TileWidth
     case 0x0143U:  // TileLength
     case 0x0152U:  // ExtraSamples
     case 0x0153U:  // SampleFormat
+    case 0x015BU:  // JPEGTables
     case 0x0211U:  // YCbCrCoefficients
     case 0x0212U:  // YCbCrSubSampling
     case 0x0213U:  // YCbCrPositioning

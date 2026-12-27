@@ -23281,7 +23281,7 @@ TEST(MetadataTransferApi,
     }
 }
 
-TEST(MetadataTransferApi, TiffGpsOmissionAndExplicitRemovalAreDistinct)
+TEST(MetadataTransferApi, TiffCaptureReplacementAndSelectiveGpsEditsAreDistinct)
 {
     for (const bool bigtiff : { false, true }) {
         const auto input = bigtiff ? make_minimal_gpsifd_bigtiff_little_endian()
@@ -23290,8 +23290,8 @@ TEST(MetadataTransferApi, TiffGpsOmissionAndExplicitRemovalAreDistinct)
             SCOPED_TRACE(bigtiff);
             SCOPED_TRACE(mode);
             openmeta::MetaStore source;
-            // Omission and clean tombstones preserve target GPS; dirty tag edits
-            // affect only their selected destination entries.
+            // A new camera replaces the old capture. An explicit merge keeps
+            // unspecified fields even when the source has a clean tombstone.
             if (mode != 2U) {
                 openmeta::Entry camera;
                 camera.key = openmeta::make_exif_tag_key(source.arena(), "ifd0",
@@ -23334,6 +23334,9 @@ TEST(MetadataTransferApi, TiffGpsOmissionAndExplicitRemovalAreDistinct)
                                                             &bundle)
                           .status,
                       openmeta::TransferStatus::Ok);
+            if (mode == 1U || mode == 3U) {
+                bundle.tiff_merge_existing_gps = true;
+            }
             openmeta::ExecutePreparedTransferOptions options;
             options.edit_requested = true;
             options.edit_apply     = true;
@@ -23343,7 +23346,14 @@ TEST(MetadataTransferApi, TiffGpsOmissionAndExplicitRemovalAreDistinct)
             openmeta::MetaStore decoded;
             ASSERT_TRUE(decode_transfer_roundtrip_store(result.edited_output,
                                                         &decoded));
-            if (mode == 2U) {
+            if (mode == 0U) {
+                EXPECT_TRUE(
+                    decoded.find_all(exif_key_view("ifd0", 0x8825U)).empty());
+                EXPECT_TRUE(
+                    decoded.find_all(exif_key_view("gpsifd", 1U)).empty());
+                EXPECT_TRUE(store_has_any_text_entry(
+                    decoded, exif_key_view("ifd0", 0x010fU), "Kept camera"));
+            } else if (mode == 2U) {
                 EXPECT_FALSE(
                     decoded.find_all(exif_key_view("ifd0", 0x8825U)).empty());
                 EXPECT_TRUE(
@@ -45608,6 +45618,7 @@ TEST(MetadataTransferApi,
 
         openmeta::ExecutePreparedTransferFileOptions options;
         options.prepare.prepare.target_format      = kCases[i].format;
+        options.prepare.prepare.include_exif_app1  = false;
         options.prepare.prepare.include_icc_app2   = false;
         options.prepare.prepare.include_iptc_app13 = false;
         options.edit_target_path                   = target_path;
@@ -45774,6 +45785,7 @@ TEST(MetadataTransferApi,
 
     openmeta::ExecutePreparedTransferFileOptions options;
     options.prepare.prepare.target_format = openmeta::TransferTargetFormat::Tiff;
+    options.prepare.prepare.include_exif_app1  = false;
     options.prepare.prepare.include_icc_app2   = false;
     options.prepare.prepare.include_iptc_app13 = false;
     options.edit_target_path                   = target_path;
@@ -45840,6 +45852,7 @@ TEST(MetadataTransferApi,
 
         openmeta::ExecutePreparedTransferFileOptions options;
         options.prepare.prepare.target_format      = kCases[i].format;
+        options.prepare.prepare.include_exif_app1  = false;
         options.prepare.prepare.include_icc_app2   = false;
         options.prepare.prepare.include_iptc_app13 = false;
         options.edit_target_path                   = target_path;
@@ -45915,6 +45928,7 @@ TEST(MetadataTransferApi,
 
     openmeta::ExecutePreparedTransferFileOptions options;
     options.prepare.prepare.target_format = openmeta::TransferTargetFormat::Tiff;
+    options.prepare.prepare.include_exif_app1  = false;
     options.prepare.prepare.include_icc_app2   = false;
     options.prepare.prepare.include_iptc_app13 = false;
     options.edit_target_path                   = target_path;
@@ -45962,7 +45976,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileTiffFamilyEmbeddedOnlyReplacesDestinationExifIfdXmpAndPreservesMakerNote)
+     ExecutePreparedTransferFileTiffFamilyEmbeddedOnlyReplacesDestinationExifIfdXmpAndAppliesCapturePolicy)
 {
     struct Case final {
         openmeta::TransferTargetFormat format;
@@ -46027,10 +46041,11 @@ TEST(MetadataTransferApi,
             std::span<const std::byte>(result.execute.edited_output.data(),
                                        result.execute.edited_output.size()),
             &edited_store));
-        EXPECT_TRUE(store_has_u8_array_entry(
-            edited_store, exif_key_view("exififd", 0x927CU),
-            std::span<const uint8_t>(kTestMakerNoteBytes.data(),
-                                     kTestMakerNoteBytes.size())));
+        EXPECT_EQ(store_has_u8_array_entry(
+                      edited_store, exif_key_view("exififd", 0x927CU),
+                      std::span<const uint8_t>(kTestMakerNoteBytes.data(),
+                                               kTestMakerNoteBytes.size())),
+                  kCases[i].format == openmeta::TransferTargetFormat::Dng);
         EXPECT_TRUE(
             store_has_text_entry(edited_store,
                                  xmp_key_view("http://ns.adobe.com/xap/1.0/",
@@ -46045,7 +46060,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileTiffFamilyEmbeddedOnlyCanMergeExistingDestinationExifIfdXmpAndPreserveMakerNote)
+     ExecutePreparedTransferFileTiffFamilyEmbeddedOnlyCanMergeExistingDestinationExifIfdXmpAndApplyCapturePolicy)
 {
     struct Case final {
         openmeta::TransferTargetFormat format;
@@ -46119,10 +46134,11 @@ TEST(MetadataTransferApi,
             std::span<const std::byte>(result.execute.edited_output.data(),
                                        result.execute.edited_output.size()),
             &edited_store));
-        EXPECT_TRUE(store_has_u8_array_entry(
-            edited_store, exif_key_view("exififd", 0x927CU),
-            std::span<const uint8_t>(kTestMakerNoteBytes.data(),
-                                     kTestMakerNoteBytes.size())));
+        EXPECT_EQ(store_has_u8_array_entry(
+                      edited_store, exif_key_view("exififd", 0x927CU),
+                      std::span<const uint8_t>(kTestMakerNoteBytes.data(),
+                                               kTestMakerNoteBytes.size())),
+                  kCases[i].format == openmeta::TransferTargetFormat::Dng);
         EXPECT_TRUE(
             store_has_text_entry(edited_store,
                                  xmp_key_view("http://ns.adobe.com/xap/1.0/",
@@ -46137,7 +46153,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileBigTiffEmbeddedOnlyReplacesDestinationExifIfdXmpAndPreservesMakerNote)
+     ExecutePreparedTransferFileBigTiffEmbeddedOnlyReplacesDestinationExifIfdXmpAndAppliesCapturePolicy)
 {
     std::vector<std::byte> source_jpeg;
     ASSERT_TRUE(build_test_transfer_source_jpeg_bytes(&source_jpeg));
@@ -46186,10 +46202,8 @@ TEST(MetadataTransferApi,
         std::span<const std::byte>(result.execute.edited_output.data(),
                                    result.execute.edited_output.size()),
         &edited_store));
-    EXPECT_TRUE(store_has_u8_array_entry(
-        edited_store, exif_key_view("exififd", 0x927CU),
-        std::span<const uint8_t>(kTestMakerNoteBytes.data(),
-                                 kTestMakerNoteBytes.size())));
+    EXPECT_TRUE(
+        edited_store.find_all(exif_key_view("exififd", 0x927CU)).empty());
     EXPECT_TRUE(
         store_has_text_entry(edited_store,
                              xmp_key_view("http://ns.adobe.com/xap/1.0/",
@@ -46203,7 +46217,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileBigTiffEmbeddedOnlyCanMergeExistingDestinationExifIfdXmpAndPreserveMakerNote)
+     ExecutePreparedTransferFileBigTiffEmbeddedOnlyCanMergeExistingDestinationExifIfdXmpAndApplyCapturePolicy)
 {
     std::vector<std::byte> source_jpeg;
     ASSERT_TRUE(build_test_transfer_source_jpeg_bytes(&source_jpeg));
@@ -46261,10 +46275,8 @@ TEST(MetadataTransferApi,
         std::span<const std::byte>(result.execute.edited_output.data(),
                                    result.execute.edited_output.size()),
         &edited_store));
-    EXPECT_TRUE(store_has_u8_array_entry(
-        edited_store, exif_key_view("exififd", 0x927CU),
-        std::span<const uint8_t>(kTestMakerNoteBytes.data(),
-                                 kTestMakerNoteBytes.size())));
+    EXPECT_TRUE(
+        edited_store.find_all(exif_key_view("exififd", 0x927CU)).empty());
     EXPECT_TRUE(
         store_has_text_entry(edited_store,
                              xmp_key_view("http://ns.adobe.com/xap/1.0/",
@@ -63358,13 +63370,14 @@ TEST(MetadataTransferApi, EmptyExifIfdRemovalIsExplicitAndSurvivesXmpStripping)
                 SCOPED_TRACE(clear);
                 SCOPED_TRACE(strip);
                 openmeta::MetaStore source;
-                openmeta::Entry camera;
-                camera.key = openmeta::make_exif_tag_key(source.arena(), "ifd0",
-                                                         0x010fU);
-                camera.value
-                    = openmeta::make_text(source.arena(), "Retained camera",
+                openmeta::Entry software;
+                software.key = openmeta::make_exif_tag_key(source.arena(),
+                                                           "ifd0", 0x0131U);
+                software.value
+                    = openmeta::make_text(source.arena(), "Updated software",
                                           openmeta::TextEncoding::Ascii);
-                ASSERT_NE(source.add_entry(camera), openmeta::kInvalidEntryId);
+                ASSERT_NE(source.add_entry(software),
+                          openmeta::kInvalidEntryId);
                 if (clear) {
                     openmeta::Entry removed;
                     // Keep this whole-Exif clear witness outside the bounded
@@ -63415,8 +63428,8 @@ TEST(MetadataTransferApi, EmptyExifIfdRemovalIsExplicitAndSurvivesXmpStripping)
                     clear);
                 EXPECT_TRUE(
                     store_has_any_text_entry(decoded,
-                                             exif_key_view("ifd0", 0x010fU),
-                                             "Retained camera"));
+                                             exif_key_view("ifd0", 0x0131U),
+                                             "Updated software"));
                 if (clear) {
                     EXPECT_TRUE(decoded.find_all(exif_key_view("exififd", 700U))
                                     .empty());
@@ -67160,9 +67173,12 @@ TEST(MetadataTransferApi,
                       TransferStatus::Ok);
             ASSERT_NO_FATAL_FAILURE(expect_dng_text_target_core(
                 deleted_target, 0x00000201U));
-            ASSERT_NO_FATAL_FAILURE(
-                expect_b20_development_learning_tiff_fields_absent(
-                    deleted_target, false, false));
+            // These were the only ExifIFD fields on the target.
+            const auto root = read_tiff_test_unsigned(deleted_target, 4U, 4U,
+                                                      false);
+            EXPECT_FALSE(find_tiff_test_entry(deleted_target, root, 0x8769U,
+                                              false, false, nullptr, nullptr,
+                                              nullptr));
 
             ExecutePreparedTransferSnapshotOptions snapshot_options;
             snapshot_options.prepare = request;
@@ -67186,11 +67202,7 @@ TEST(MetadataTransferApi,
                           &repeated_deleted)
                           .status,
                       TransferStatus::Ok);
-            ASSERT_NO_FATAL_FAILURE(expect_dng_text_target_core(
-                repeated_deleted, 0x00000201U));
-            ASSERT_NO_FATAL_FAILURE(
-                expect_b20_development_learning_tiff_fields_absent(
-                    repeated_deleted, false, false));
+            EXPECT_EQ(repeated_deleted, deleted_target);
         }
     }
 }

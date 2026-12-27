@@ -496,9 +496,11 @@ profile, use `--bmp-remove-icc`.
 ```
 
 `--omit-gps` and `--omit-personal` filter recognized fields from
-generated metadata. Apply independent review to free text, unmanaged
-resources and retained destination metadata when publishing sensitive
-files.
+generated metadata. Keep EXIF enabled to remove the selected fields
+from TIFF and DNG camera records and retained JPEG FLIR records.
+Either filter drops opaque MakerNotes and DNGPrivateData in TIFF and
+DNG edits. Check free text, unmanaged resources, disabled carriers and
+earlier revisions before publishing sensitive files.
 
 ### Read Once And Reuse Later
 

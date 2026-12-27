@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Apply GPS and personal field filters to enabled TIFF and DNG destination
+  EXIF records. Retire stale camera directories on TIFF capture replacement,
+  remove empty EXIF pointers and clear superseded Photoshop IPTC copies.
+  Skip damaged structured capture values in TIFF edits and omit source
+  palette and JPEG tables from portable XMP.
+
 - Keep TIFF and BigTIFF destination pages, SubIFDs, palettes, JPEG tables,
   georeferencing and private image data when transferring metadata. Omit
   donor DNG declarations, remove stale links to replaced XMP and allow

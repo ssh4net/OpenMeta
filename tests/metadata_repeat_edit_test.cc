@@ -242,6 +242,340 @@ namespace {
                   1U);
     }
 
+    TEST(MetadataRepeatEdit, TiffReplacementAndSelectiveEditsHaveDifferentScope)
+    {
+        constexpr std::string_view note = "old camera information";
+        const auto opaque = std::as_bytes(std::span(note.data(), note.size()));
+        const std::array<MetadataAuthoringEntry, 4> entries { {
+            { make_exif_tag_key_view("ifd0", 0x010FU),
+              make_value_view_text("Old camera", TextEncoding::Ascii) },
+            { make_exif_tag_key_view("exififd", 0x829DU),
+              make_value_view_urational(35U, 10U) },
+            { make_exif_tag_key_view("exififd", 0x927CU),
+              make_value_view_bytes(opaque),
+              { WireFamily::Tiff, 7U },
+              static_cast<uint32_t>(note.size()) },
+            { make_exif_tag_key_view("gpsifd", 1U),
+              make_value_view_text("N", TextEncoding::Ascii) },
+        } };
+        MetaStore source;
+        ASSERT_TRUE(create_metadata_store(entries, &source).ok());
+        ExifTiffSerializeOptions options;
+        options.makernote_policy = ExifTiffMakerNotePolicy::PreserveOpaque;
+        const auto size          = serialize_exif_tiff(source, {}, options);
+        ASSERT_EQ(size.status, ExifTiffSerializeStatus::OutputTruncated);
+        Bytes target(static_cast<size_t>(size.needed));
+        ASSERT_EQ(serialize_exif_tiff(source, target, options).status,
+                  ExifTiffSerializeStatus::Ok);
+        ASSERT_NE(std::search(target.begin(), target.end(), opaque.begin(),
+                              opaque.end()),
+                  target.end());
+        const std::array<MetadataAuthoringEntry, 1> replacement { {
+            { make_exif_tag_key_view("ifd0", 0x010FU),
+              make_value_view_text("New camera", TextEncoding::Ascii) },
+        } };
+        MetaStore donor;
+        ASSERT_TRUE(create_metadata_store(replacement, &donor).ok());
+        for (const bool selective : { false, true }) {
+            PrepareTransferRequest request;
+            request.target_format    = TransferTargetFormat::Tiff;
+            request.include_xmp_app1 = false;
+            PreparedTransferBundle bundle;
+            ASSERT_EQ(
+                prepare_metadata_for_target(donor, request, &bundle).status,
+                TransferStatus::Ok);
+            bundle.tiff_merge_existing_exif = selective;
+            bundle.tiff_merge_existing_gps  = selective;
+            Bytes output;
+            ASSERT_NO_FATAL_FAILURE(expect_change(target, bundle, &output));
+            MetaStore decoded;
+            ASSERT_EQ(decode_exif_tiff(output, decoded, {}, {}).status,
+                      ExifDecodeStatus::Ok);
+            decoded.finalize();
+            const auto has = [&](std::string_view ifd, uint16_t tag) {
+                return !decoded.find_all(make_exif_tag_key_view(ifd, tag))
+                            .empty();
+            };
+            EXPECT_TRUE(has("ifd0", 0x010FU));
+            EXPECT_EQ(has("ifd0", 0x8769U), selective);
+            EXPECT_EQ(has("ifd0", 0x8825U), selective);
+            EXPECT_EQ(has("gpsifd", 1U), selective);
+            EXPECT_EQ(has("exififd", 0x829DU), selective);
+            EXPECT_EQ(has("exififd", 0x927CU), selective);
+            EXPECT_EQ(std::search(output.begin(), output.end(), opaque.begin(),
+                                  opaque.end())
+                          != output.end(),
+                      selective);
+        }
+    }
+
+    TEST(MetadataRepeatEdit, TiffPrivacyEditsCanRedactTheDestinationAlone)
+    {
+        constexpr std::string_view note = "opaque-maker-record";
+        const auto opaque = std::as_bytes(std::span(note.data(), note.size()));
+        const auto text   = [](std::string_view ifd, uint16_t tag,
+                             std::string_view value) {
+            return MetadataAuthoringEntry {
+                make_exif_tag_key_view(ifd, tag),
+                make_value_view_text(value, TextEncoding::Ascii)
+            };
+        };
+        const std::array fields {
+            text("ifd0", 0x010FU, "Keep camera"),
+            text("ifd0", 0x013BU, "old-artist"),
+            text("ifd0", 0xC62FU, "old-serial"),
+            tiff_data(0xC612U, std::string_view("\x01\x04\0\0", 4U), 1U),
+            tiff_data(0xC634U, "opaque-private-record", 1U),
+            text("exififd", 0x9003U, "2026:12:24 11:22:33"),
+            text("exififd", 0xA430U, "old-owner"),
+            text("exififd", 0xA431U, "old-body"),
+            text("exififd", 0xA435U, "old-lens"),
+            MetadataAuthoringEntry { make_exif_tag_key_view("exififd", 0x927CU),
+                                     make_value_view_bytes(opaque),
+                                     { WireFamily::Tiff, 7U },
+                                     static_cast<uint32_t>(note.size()) },
+            text("gpsifd", 1U, "N"),
+            text("gpsifd", 0x12U, "old-datum"),
+        };
+        MetaStore original;
+        ASSERT_TRUE(create_metadata_store(fields, &original).ok());
+        ExifTiffSerializeOptions options;
+        options.makernote_policy = ExifTiffMakerNotePolicy::PreserveOpaque;
+        const auto size          = serialize_exif_tiff(original, {}, options);
+        ASSERT_EQ(size.status, ExifTiffSerializeStatus::OutputTruncated);
+        Bytes target(static_cast<size_t>(size.needed));
+        ASSERT_EQ(serialize_exif_tiff(original, target, options).status,
+                  ExifTiffSerializeStatus::Ok);
+        const auto contains = [](const Bytes& bytes, std::string_view text) {
+            return std::string_view(reinterpret_cast<const char*>(bytes.data()),
+                                    bytes.size())
+                       .find(text)
+                   != std::string_view::npos;
+        };
+        ASSERT_TRUE(contains(target, note));
+        ASSERT_TRUE(contains(target, "opaque-private-record"));
+        MetaStore empty;
+        for (const auto format :
+             { TransferTargetFormat::Tiff, TransferTargetFormat::Dng }) {
+            for (unsigned mask : { 1U, 2U, 3U }) {
+                SCOPED_TRACE(mask);
+                PrepareTransferRequest request;
+                request.target_format    = format;
+                request.dng_target_mode  = DngTargetMode::ExistingTarget;
+                request.omit_gps         = (mask & 1U) != 0U;
+                request.omit_personal    = (mask & 2U) != 0U;
+                request.include_xmp_app1 = false;
+                PreparedTransferBundle bundle;
+                const auto prep = prepare_metadata_for_target(empty, request,
+                                                              &bundle);
+                ASSERT_EQ(prep.status, TransferStatus::Ok) << prep.message;
+                EXPECT_EQ(bundle.redact_tiff_gps, request.omit_gps);
+                EXPECT_EQ(bundle.redact_tiff_personal, request.omit_personal);
+                Bytes out;
+                ASSERT_NO_FATAL_FAILURE(expect_change(target, bundle, &out));
+                EXPECT_FALSE(contains(out, note));
+                EXPECT_FALSE(contains(out, "opaque-private-record"));
+                EXPECT_EQ(contains(out, "old-datum"), !request.omit_gps);
+                for (const auto value : { "old-artist", "old-serial",
+                                          "old-owner", "old-body", "old-lens" })
+                    EXPECT_EQ(contains(out, value), !request.omit_personal)
+                        << value;
+                MetaStore decoded;
+                ASSERT_EQ(decode_exif_tiff(out, decoded, {}, {}).status,
+                          ExifDecodeStatus::Ok);
+                decoded.finalize();
+                const auto has = [&](std::string_view ifd, uint16_t tag) {
+                    return !decoded.find_all(make_exif_tag_key_view(ifd, tag))
+                                .empty();
+                };
+                EXPECT_TRUE(has("ifd0", 0x010FU));
+                EXPECT_TRUE(has("ifd0", 0xC612U));
+                EXPECT_TRUE(has("exififd", 0x9003U));
+                EXPECT_FALSE(has("ifd0", 0xC634U));
+                EXPECT_FALSE(has("exififd", 0x927CU));
+                EXPECT_EQ(has("ifd0", 0x8825U), !request.omit_gps);
+                EXPECT_EQ(has("gpsifd", 1U), !request.omit_gps);
+                EXPECT_EQ(has("ifd0", 0xC62FU), !request.omit_personal);
+                EXPECT_EQ(has("exififd", 0xA430U), !request.omit_personal);
+                if (mask == 3U) {
+                    PreparedTransferBundle remove;
+                    remove.target_format      = format;
+                    remove.dng_target_mode    = request.dng_target_mode;
+                    remove.tiff_exif_removals = { 0x9003U };
+                    Bytes erased;
+                    ASSERT_NO_FATAL_FAILURE(
+                        expect_change(out, remove, &erased));
+                    MetaStore reread;
+                    ASSERT_EQ(decode_exif_tiff(erased, reread, {}, {}).status,
+                              ExifDecodeStatus::Ok);
+                    reread.finalize();
+                    EXPECT_TRUE(
+                        reread.find_all(make_exif_tag_key_view("ifd0", 0x8769U))
+                            .empty());
+                    request.include_exif_app1 = false;
+                    PreparedTransferBundle disabled;
+                    ASSERT_EQ(prepare_metadata_for_target(empty, request,
+                                                          &disabled)
+                                  .status,
+                              TransferStatus::Ok);
+                    EXPECT_FALSE(disabled.redact_tiff_gps
+                                 || disabled.redact_tiff_personal);
+                }
+            }
+        }
+    }
+
+    TEST(MetadataRepeatEdit, TiffIptcUpdatesRetirePhotoshopCopiesOnly)
+    {
+        using namespace std::string_view_literals;
+        constexpr auto old     = "\x1C\x02\x19\0\x03Old"sv;
+        constexpr auto current = "\x1C\x02\x19\0\x03New"sv;
+        constexpr auto iim     = "8BIM\x04\x04\0\0\0\0\0\x08"sv;
+        constexpr auto other   = "8BIM\x04\x05\x02"
+                                 "ab\xA1\0\0\0\x03XYZ\xD1"sv;
+        for (const bool mixed : { false, true }) {
+            std::string resources(iim);
+            resources += old;
+            if (mixed) {
+                resources += other;
+                resources += iim;
+                resources += old;
+                resources.append(2U, '\0');
+            }
+            const std::array entries {
+                tiff_data(0x8649U, resources,
+                          mixed ? uint16_t { 1U } : uint16_t { 7U }),
+                tiff_data(0x83BBU, old, 7U),
+            };
+            MetaStore store;
+            ASSERT_TRUE(create_metadata_store(entries, &store).ok());
+            const auto size = serialize_exif_tiff(store, {});
+            ASSERT_EQ(size.status, ExifTiffSerializeStatus::OutputTruncated);
+            Bytes input(static_cast<size_t>(size.needed));
+            ASSERT_EQ(serialize_exif_tiff(store, input).status,
+                      ExifTiffSerializeStatus::Ok);
+            const auto bytes = [](std::string_view data) {
+                return std::as_bytes(std::span(data.data(), data.size()));
+            };
+            const auto irb = bytes(resources);
+            const auto at = std::search(input.begin(), input.end(), irb.begin(),
+                                        irb.end());
+            ASSERT_NE(at, input.end());
+            for (const bool remove : { false, true }) {
+                PreparedTransferBundle bundle;
+                bundle.target_format        = TransferTargetFormat::Tiff;
+                bundle.remove_existing_iptc = remove;
+                if (!remove) {
+                    PreparedTransferBlock block;
+                    block.kind         = TransferBlockKind::IptcIim;
+                    block.route        = "tiff:tag-33723-iptc";
+                    const auto payload = bytes(current);
+                    block.payload.assign(payload.begin(), payload.end());
+                    bundle.blocks.push_back(std::move(block));
+                }
+                Bytes output;
+                ASSERT_NO_FATAL_FAILURE(expect_change(input, bundle, &output));
+                const auto obsolete = bytes(old);
+                EXPECT_EQ(std::search(output.begin(), output.end(),
+                                      obsolete.begin(), obsolete.end()),
+                          output.end());
+                MetaStore decoded;
+                ASSERT_EQ(decode_exif_tiff(output, decoded, {}, {}).status,
+                          ExifDecodeStatus::Ok);
+                decoded.finalize();
+                const auto expect_tag = [&](uint16_t tag,
+                                            std::string_view expected) {
+                    const auto found = decoded.find_all(
+                        make_exif_tag_key_view("ifd0", tag));
+                    ASSERT_EQ(found.size(), expected.empty() ? 0U : 1U);
+                    if (!expected.empty()) {
+                        const auto& val = decoded.entry(found.front()).value;
+                        ASSERT_TRUE(val.kind == MetaValueKind::Bytes
+                                    || val.kind == MetaValueKind::Array);
+                        const auto value = decoded.arena().span(val.data.span);
+                        EXPECT_TRUE(std::ranges::equal(value, bytes(expected)));
+                    }
+                };
+                expect_tag(0x8649U, mixed ? other : ""sv);
+                expect_tag(0x83BBU, remove ? ""sv : current);
+                Bytes truncated = input;
+                truncated[static_cast<size_t>(at - input.begin()) + 8U]
+                    = std::byte { 0x7FU };
+                EXPECT_NE(
+                    plan_prepared_bundle_tiff_edit(truncated, bundle).status,
+                    TransferStatus::Ok);
+            }
+        }
+    }
+
+    TEST(MetadataRepeatEdit, TiffSkipsDamagedStructuredFieldsBeforeConversion)
+    {
+        using namespace container_test;
+        // Construct the prepacked block directly. Normal preparation already
+        // checks these fields when it receives typed metadata.
+        for (const bool be : { false, true }) {
+            const TiffFixtureVariant layout { false, be, false };
+            for (const bool include_valid : { true, false }) {
+                PreparedTransferBundle bundle;
+                bundle.target_format = TransferTargetFormat::Tiff;
+                auto& block          = bundle.blocks.emplace_back();
+                block.kind           = TransferBlockKind::Exif;
+                block.route          = "tiff:ifd-exif-app1";
+                Bytes& raw           = block.payload;
+                const char prefix[]  = "Exif\0";
+                append_bytes(&raw, std::as_bytes(std::span(prefix)));
+                append_tiff_uint(&raw, 2U, be ? 0x4D4DU : 0x4949U, be);
+                append_tiff_uint(&raw, 2U, 42U, be);
+                append_tiff_uint(&raw, 4U, 8U, be);
+                append_tiff_uint(&raw, 2U, 1U, be);
+                const auto number = [&](uint16_t tag, uint16_t type,
+                                        uint32_t value, size_t width) {
+                    const auto encoded = encode_tiff_uint(value, width, be);
+                    append_tiff_entry(&raw, layout, tag, type, 1U,
+                                      std::span(encoded).first(width), 0U);
+                };
+                number(0x8769U, 4U, 26U, 4U);
+                append_tiff_uint(&raw, 4U, 0U, be);
+                append_tiff_uint(&raw, 2U, include_valid ? 5U : 4U, be);
+                if (include_valid)
+                    number(0x8822U, 3U, 3U, 2U);
+                const std::array<uint16_t, 4U> tags { 0x8828U, 0xA20CU, 0xA302U,
+                                                      0xA40BU };
+                for (const auto tag : tags)
+                    number(tag, 7U, 0U, 1U);
+                append_tiff_uint(&raw, 4U, 0U, be);
+                for (const bool big : { false, true }) {
+                    const auto target = make_tiff_fixture({ big, !be, false });
+                    const auto plan   = plan_prepared_bundle_tiff_edit(target,
+                                                                       bundle);
+                    ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+                    EXPECT_NE(plan.message.find("4 malformed structured"),
+                              std::string::npos);
+                    if (!include_valid) {
+                        EXPECT_EQ(plan.output_size, target.size());
+                        continue;
+                    }
+                    Bytes output;
+                    ASSERT_NO_FATAL_FAILURE(
+                        expect_change(target, bundle, &output));
+                    MetaStore store;
+                    ASSERT_EQ(decode_exif_tiff(output, store, {}, {}).status,
+                              ExifDecodeStatus::Ok);
+                    store.finalize();
+                    const auto exposure = store.find_all(
+                        make_exif_tag_key_view("exififd", 0x8822U));
+                    ASSERT_EQ(exposure.size(), 1U);
+                    EXPECT_EQ(store.entry(exposure.front()).value.data.u64, 3U);
+                    for (const auto tag : tags)
+                        EXPECT_TRUE(
+                            store
+                                .find_all(make_exif_tag_key_view("exififd", tag))
+                                .empty());
+                }
+            }
+        }
+    }
+
     TEST(MetadataRepeatEdit, CameraEditsPreservePixelsAcrossTiffLayouts)
     {
         using namespace container_test;

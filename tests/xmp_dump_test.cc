@@ -1224,11 +1224,29 @@ TEST(XmpDump, PortableNormalizesRationalAndSkipsXmlPacket)
     dng_private.origin.order_in_block = 4;
     (void)store.add_entry(dng_private);
 
+    const std::array<uint16_t, 6> colors { 0U, 65535U, 0U, 32000U, 0U, 1000U };
+    Entry palette;
+    palette.key          = make_exif_tag_key(store.arena(), "ifd0", 0x0140U);
+    palette.value        = make_u16_array(store.arena(), colors);
+    palette.origin.block = block;
+    palette.origin.order_in_block = 5U;
+    ASSERT_NE(store.add_entry(palette), kInvalidEntryId);
+
+    Entry tables;
+    tables.key                   = make_xmp_property_key(store.arena(),
+                                                         "http://ns.adobe.com/tiff/1.0/",
+                                                         "JPEGTables");
+    tables.value                 = make_text(store.arena(), "Old codec tables",
+                                             TextEncoding::Utf8);
+    tables.origin.block          = block;
+    tables.origin.order_in_block = 6U;
+    ASSERT_NE(store.add_entry(tables), kInvalidEntryId);
+
     store.finalize();
 
     XmpPortableOptions opts;
     opts.include_exif         = true;
-    opts.include_existing_xmp = false;
+    opts.include_existing_xmp = true;
 
     std::vector<std::byte> out(4096);
     const XmpDumpResult r
@@ -1246,6 +1264,8 @@ TEST(XmpDump, PortableNormalizesRationalAndSkipsXmlPacket)
     EXPECT_EQ(s.find("<tiff:XMLPacket>"), std::string_view::npos);
     EXPECT_EQ(s.find("<exif:MakerNote>"), std::string_view::npos);
     EXPECT_EQ(s.find("<tiff:DNGPrivateData>"), std::string_view::npos);
+    EXPECT_EQ(s.find("tiff:ColorMap"), std::string_view::npos);
+    EXPECT_EQ(s.find("tiff:JPEGTables"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortableNormalizesExifDateTagsToXmpDateTime)

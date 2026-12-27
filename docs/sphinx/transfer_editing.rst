@@ -59,6 +59,15 @@ When replacing primary XMP, OpenMeta drops page and direct SubIFD references
 to the same packet. It preserves independently stored packets unless the
 edit explicitly requests stripping them.
 
+A camera replacement in plain TIFF clears old EXIF and GPS directories
+when the source omits them. Use selective native edits for individual
+fields. A primary IPTC update removes old IPTC from Photoshop resources.
+
+Keep EXIF enabled when applying ``omit_gps`` or ``omit_personal`` to
+TIFF and DNG. These options also remove selected fields from retained
+camera records. Either option drops opaque MakerNotes and DNGPrivateData.
+Check separate packets, disabled carriers and user text before publication.
+
 A DNG containing a CFA or LinearRaw plane keeps the backing file's native
 camera and lens identity. A missing native lens field stays absent. A
 portable XMP packet can still describe the requested lens. An EXIF-only

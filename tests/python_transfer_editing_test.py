@@ -91,10 +91,26 @@ def test_thermal_privacy():
     assert result["overall_status"] == om.TransferStatus.Ok
     assert result["redact_jpeg_flir_gps"]
     assert not result["redact_jpeg_flir_serials"]
+    assert not result["redact_tiff_gps"] and not result["redact_tiff_personal"]
     stream[64:96] = bytes(32)
     stream[128:160] = bytes(32)
     assert marker + prefix + stream in result["edited_bytes"]
     assert payload not in result["edited_bytes"]
+
+    artist = b"Old artist\0"
+    target = b"II*\0" + struct.pack("<IHHHIII", 8, 1, 0x013B, 2, len(artist), 26, 0)
+    projection.omit_personal = True
+    result = om.unsafe_transfer_snapshot_probe(
+        snapshot,
+        target_format=om.TransferTargetFormat.Tiff,
+        target_bytes=target + artist,
+        include_edited_bytes=True,
+        projection=projection,
+    )
+    assert result["overall_status"] == om.TransferStatus.Ok
+    assert result["redact_tiff_gps"] and result["redact_tiff_personal"]
+    assert not result["redact_jpeg_flir_gps"]
+    assert artist not in result["edited_bytes"]
 
 
 def test_logical_fields():

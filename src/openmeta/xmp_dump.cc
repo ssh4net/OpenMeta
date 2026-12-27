@@ -1729,6 +1729,8 @@ namespace {
     static bool exif_tag_is_nonportable_blob(uint16_t tag) noexcept
     {
         switch (tag) {
+        case 0x0140:  // ColorMap
+        case 0x015B:  // JPEGTables
         case 0x02BC:  // XMLPacket
         case 0x83BB:  // IPTC
         case 0x8649:  // Photoshop
@@ -1754,7 +1756,8 @@ namespace {
         }
         if (prefix == "tiff"
             && (name == "IPTC" || name == "Photoshop" || name == "ICCProfile"
-                || name == "DNGPrivateData")) {
+                || name == "DNGPrivateData" || name == "ColorMap"
+                || name == "JPEGTables")) {
             return true;
         }
         return false;

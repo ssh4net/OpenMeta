@@ -3485,6 +3485,8 @@ namespace {
         out["redact_jpeg_flir_gps"] = prepared.bundle.redact_jpeg_flir_gps;
         out["redact_jpeg_flir_serials"]
             = prepared.bundle.redact_jpeg_flir_serials;
+        out["redact_tiff_gps"]      = prepared.bundle.redact_tiff_gps;
+        out["redact_tiff_personal"] = prepared.bundle.redact_tiff_personal;
         out["remove_existing_xmp"] = prepared.bundle.remove_existing_xmp;
         out["remove_existing_icc"] = prepared.bundle.remove_existing_icc;
         out["remove_existing_iptc"] = prepared.bundle.remove_existing_iptc;
@@ -4942,6 +4944,8 @@ namespace {
         out["redact_jpeg_flir_gps"] = prepared.bundle.redact_jpeg_flir_gps;
         out["redact_jpeg_flir_serials"]
             = prepared.bundle.redact_jpeg_flir_serials;
+        out["redact_tiff_gps"]      = prepared.bundle.redact_tiff_gps;
+        out["redact_tiff_personal"] = prepared.bundle.redact_tiff_personal;
         out["remove_existing_xmp"] = prepared.bundle.remove_existing_xmp;
         out["remove_existing_icc"] = prepared.bundle.remove_existing_icc;
         out["remove_existing_iptc"] = prepared.bundle.remove_existing_iptc;

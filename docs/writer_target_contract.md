@@ -356,8 +356,8 @@ manifest can still update the MPF index.
 
 TIFF-family editing supports classic TIFF and BigTIFF.
 
-The default planner accepts a prepared empty source and preserves the
-validated target. A manually constructed bundle without a TIFF update still
+An empty source preserves the validated target unless the request
+selects a destination change such as privacy filtering. A manually constructed bundle without a TIFF update still
 requires `PlanTiffEditOptions::require_updates = false`. A merge flag alone
 does not request a tag change.
 
@@ -403,6 +403,29 @@ tables, strip and tile storage, GeoTIFF fields, Photoshop image data and
 unknown private root fields. A DNG donor cannot turn an ordinary TIFF into a
 DNG by supplying `DNGVersion` or RAW calibration tags. Supply any explicit
 output raster facts through `target_image_spec`.
+
+A replacement camera record in plain TIFF clears the previous ExifIFD
+and GPS directory when the donor omits them. Camera identification,
+capture timestamps and non-layout EXIF or GPS values indicate a replacement.
+Software, Artist, XMP and target layout updates alone preserve the camera
+record. Use the destination merge flags for partial updates. Removing
+the final ExifIFD field also removes its pointer.
+
+With EXIF enabled, `omit_gps` and `omit_personal` also apply to the
+destination, even with an empty donor. The prepared flags
+`redact_tiff_gps` and `redact_tiff_personal` select the GPS directory
+and recognized author, rights, owner and serial fields respectively.
+Either flag removes opaque MakerNotes and DNGPrivateData. This covers
+the primary IFD, its ExifIFD and direct fields of inspected pages and
+immediate SubIFDs. Check other nested directories, retained packets,
+free text and earlier file revisions separately.
+
+Writing or removing primary IPTC also removes old IPTC resource 0x0404
+from the destination Photoshop tag. Unrelated resources keep their bytes.
+A malformed resource sequence prevents the edit. For separately packed
+EXIF, the plain TIFF editor skips individual malformed structured capture
+values and reports the count in the plan message and emission result.
+ColorMap and JPEGTables do not supply portable XMP metadata.
 
 A donor thumbnail or RAW SubIFD has no implied correspondence to a TIFF
 page. Preparation omits donor pages and SubIFDs. The edit path also ignores

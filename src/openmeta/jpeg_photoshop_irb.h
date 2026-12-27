@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace openmeta::detail {
 
@@ -23,5 +24,11 @@ inspect_jpeg_photoshop_iptc(std::span<const std::byte> payload,
 void
 copy_jpeg_photoshop_without_iptc(std::span<const std::byte> payload,
                                  std::span<std::byte> output) noexcept;
+
+// TIFF tag 34377 normally contains only the resource records. Retain all
+// other records verbatim. An empty replacement after removal drops the tag.
+bool
+filter_tiff_photoshop_iptc(std::span<const std::byte> payload, bool* removed,
+                           std::vector<std::byte>* replacement) noexcept;
 
 }  // namespace openmeta::detail

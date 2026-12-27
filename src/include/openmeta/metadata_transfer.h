@@ -813,6 +813,11 @@ struct PreparedTransferBundle final {
     /// during JPEG edits. Fresh output has no destination records to edit.
     bool redact_jpeg_flir_gps     = false;
     bool redact_jpeg_flir_serials = false;
+    /// Apply EXIF privacy filters to retained TIFF/DNG camera metadata.
+    /// Either flag also removes opaque MakerNote and DNGPrivateData values.
+    /// Fresh output has no destination records to redact.
+    bool redact_tiff_gps      = false;
+    bool redact_tiff_personal = false;
 };
 
 /// One opt-in raw source carrier captured next to a decoded snapshot.
@@ -1140,12 +1145,14 @@ struct PrepareTransferRequest final {
     bool xmp_sync_descriptive_to_native = false;
     /// Omit known GPS fields from regenerated metadata, including EXR
     /// projection and EXIF/XMP aliases. With JPEG EXIF enabled, also
-    /// remove recognized GPS records from retained FLIR APP1 data.
+    /// remove recognized GPS records from retained FLIR APP1 data. TIFF and
+    /// DNG EXIF edits remove the primary GPS directory and opaque notes.
     bool omit_gps = false;
     /// Omit recognized creator, copyright, owner, contact and serial fields
     /// from regenerated metadata. With JPEG EXIF enabled, also clear
-    /// FLIR camera, lens and filter serials in the destination. Review
-    /// free-form text and other retained target data separately.
+    /// FLIR camera, lens and filter serials in the destination. TIFF and
+    /// DNG EXIF edits clear recognized personal fields and opaque notes.
+    /// Review free-form text and other retained target data separately.
     bool omit_personal = false;
     TransferExrMode exr_mode = TransferExrMode::FlatText;
     /// Destination part for projected camera facts. Native keys retain their part.
