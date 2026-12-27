@@ -2,12 +2,13 @@
 
 #include "../openmeta/atomic_file_internal.h"
 #include "../openmeta/crt_file_compat.h"
-#include "cli_text_safety.h"
 #include "cli_parse.h"
+#include "cli_text_safety.h"
 #include "openmeta/build_info.h"
 #include "openmeta/console_format.h"
 #include "openmeta/dng_sdk_adapter.h"
 #include "openmeta/exr_adapter.h"
+#include "openmeta/image_quick_info.h"
 #include "openmeta/mapped_file.h"
 #include "openmeta/metadata_transfer.h"
 
@@ -193,6 +194,8 @@ namespace {
             "                         Public DNG transfer contract for --target-dng\n"
             "  --target-width N       Host-supplied output image width\n"
             "  --target-height N      Host-supplied output image height\n"
+            "                         JPEG edits infer missing dimensions, orientation\n"
+            "                         and ColorSpace from the target when EXIF is enabled.\n"
             "  --target-orientation N Host-supplied EXIF orientation (1..8)\n"
             "  --target-samples-per-pixel N\n"
             "                         Host-supplied output samples per pixel\n"
@@ -1829,6 +1832,100 @@ namespace {
                         marker_name(view.jpeg_marker_code).c_str());
         }
         std::printf("\n");
+    }
+
+    static void
+    merge_jpeg_target_image_spec(std::span<const std::byte> target_bytes,
+                                 const OpenMetaResourcePolicy& policy,
+                                 TransferTargetImageSpec* spec) noexcept
+    {
+        if (!spec || target_bytes.empty()) {
+            return;
+        }
+
+        const RandomAccessSource source = make_memory_random_access_source(
+            target_bytes);
+        const RandomAccessSourceRange range = make_random_access_source_range(
+            source);
+
+        if (!spec->has_dimensions) {
+            QuickInfoOptions header_options;
+            header_options.fields = QuickInfoFields::Dimensions;
+            header_options.mode   = QuickInfoMode::HeaderOnly;
+            const QuickInfoResult header
+                = read_image_quick_info(range, header_options);
+            if (header.ok() && header.info.header_dimensions.valid()) {
+                spec->has_dimensions = true;
+                spec->width          = header.info.header_dimensions.width;
+                spec->height         = header.info.header_dimensions.height;
+            }
+        }
+
+        if (spec->has_orientation && spec->has_exif_color_space)
+            return;
+
+        // An unrelated broken thumbnail or private IFD need not discard
+        // independently decoded IFD0 and ExifIFD scalars. A per-IFD
+        // skip leaves other entries valid. A terminal limit does not
+        // provide a complete set of candidate values.
+        SimpleMetaDecodeOptions options;
+        apply_resource_policy(policy, &options.exif, &options.payload);
+        apply_resource_policy(policy, &options.xmp, &options.exr,
+                              &options.jumbf, &options.icc, &options.iptc,
+                              &options.photoshop_irb);
+        options.exif.decode_makernote           = false;
+        options.exif.decode_embedded_containers = false;
+        options.payload.decompress              = false;
+        std::vector<ContainerBlockRef> blocks(32U);
+        std::vector<ExifIfdRef> ifds(16U);
+        std::vector<std::byte> payload;
+        std::vector<uint32_t> parts(256U);
+        MetaStore target;
+        const SimpleMetaResult read
+            = simple_meta_read_growing(target_bytes, target, blocks, ifds,
+                                       payload, parts, options);
+        // JPEG EXIF is a contiguous APP1. Multipart scratch exhaustion
+        // for other payloads does not truncate an already decoded scalar.
+        if (read.scan.status != ScanStatus::Ok
+            || read.payload.status == PayloadStatus::LimitExceeded
+            || (read.exif.status != ExifDecodeStatus::Ok
+                && read.exif.status != ExifDecodeStatus::Malformed)) {
+            return;
+        }
+        target.finalize();
+        // Accept a repeated scalar only when every occurrence agrees.
+        // Some cameras write LONG in place of SHORT for Orientation.
+        const auto scalar = [&](std::string_view ifd,
+                                uint16_t tag) -> uint16_t {
+            const auto matches = target.find_all(
+                make_exif_tag_key_view(ifd, tag));
+            uint16_t result = 0U;
+            for (EntryId id : matches) {
+                const MetaValue& value = target.entry(id).value;
+                if (value.kind != MetaValueKind::Scalar || value.count != 1U
+                    || (value.elem_type != MetaElementType::U16
+                        && value.elem_type != MetaElementType::U32)
+                    || value.data.u64 == 0U || value.data.u64 > UINT16_MAX
+                    || (result != 0U && value.data.u64 != result))
+                    return 0U;
+                result = static_cast<uint16_t>(value.data.u64);
+            }
+            return result;
+        };
+        if (!spec->has_orientation) {
+            const uint16_t orientation = scalar("ifd0", 0x0112U);
+            if (orientation >= 1U && orientation <= 8U) {
+                spec->has_orientation = true;
+                spec->orientation     = orientation;
+            }
+        }
+        if (!spec->has_exif_color_space) {
+            const uint16_t space = scalar("exififd", 0xA001U);
+            if (space == 1U || space == 2U || space == 65535U) {
+                spec->has_exif_color_space = true;
+                spec->exif_color_space     = space;
+            }
+        }
     }
 
 }  // namespace
@@ -3650,8 +3747,11 @@ main(int argc, char** argv)
         print_build_info_header();
     }
 
+    const TransferTargetImageSpec requested_target_image_spec
+        = options.prepare.target_image_spec;
     bool any_failed = false;
     for (size_t i = 0; i < input_paths.size(); ++i) {
+        options.prepare.target_image_spec = requested_target_image_spec;
         const std::string& job_path   = input_paths[i];
         const std::string source_path = source_meta_path.empty()
                                             ? job_path
@@ -3784,14 +3884,15 @@ main(int argc, char** argv)
             any_failed = true;
             continue;
         }
-        const TransferTargetImageSpec& image_spec
-            = options.prepare.target_image_spec;
+        TransferTargetImageSpec& image_spec = options.prepare.target_image_spec;
         const bool need_bmff_still_raster
             = need_bmff_edit
               && (options.prepare.target_format == TransferTargetFormat::Heif
                   || options.prepare.target_format
                          == TransferTargetFormat::Avif);
-        const bool has_raster_claim
+        const bool inspect_jpeg_target = need_jpeg_edit
+                                         && options.prepare.include_exif_app1;
+        const bool has_explicit_raster_claim
             = image_spec.has_dimensions || image_spec.has_samples_per_pixel
               || image_spec.bits_per_sample_count > 0U
               || image_spec.sample_format_count > 0U
@@ -3801,9 +3902,9 @@ main(int argc, char** argv)
               || ((need_jxl_edit || need_bmff_still_raster)
                   && (image_spec.has_orientation
                       || image_spec.has_exif_color_space));
-        const bool preflight_edit_target
+        bool preflight_edit_target
             = target_psd
-              || (has_raster_claim
+              || (has_explicit_raster_claim
                   && (need_jpeg_edit || need_png_edit || need_webp_edit
                       || need_jp2_edit || need_jxl_edit
                       || need_bmff_still_raster || need_tiff_edit));
@@ -3816,7 +3917,8 @@ main(int argc, char** argv)
                       && options.prepare.target_format
                              == TransferTargetFormat::Tiff));
         MappedFile mapped_edit_file;
-        if (preflight_edit_target || prepare_against_target) {
+        if (preflight_edit_target || inspect_jpeg_target
+            || prepare_against_target) {
             const MappedFileStatus map_status
                 = mapped_edit_file.open(target_path.c_str(),
                                         options.policy.max_file_bytes);
@@ -3825,6 +3927,13 @@ main(int argc, char** argv)
                              display_target.c_str());
                 any_failed = true;
                 continue;
+            }
+        }
+        if (inspect_jpeg_target) {
+            merge_jpeg_target_image_spec(mapped_edit_file.bytes(),
+                                         options.policy, &image_spec);
+            if (image_spec.has_dimensions) {
+                preflight_edit_target = true;
             }
         }
         if (preflight_edit_target) {
@@ -4351,7 +4460,8 @@ main(int argc, char** argv)
                 || append_jumbf_result.status == TransferStatus::Ok)) {
             std::span<const std::byte> edit_input;
             if (exec_options.edit_requested) {
-                if (!preflight_edit_target && !prepare_against_target) {
+                if (!preflight_edit_target && !inspect_jpeg_target
+                    && !prepare_against_target) {
                     const MappedFileStatus map_status
                         = mapped_edit_file.open(target_path.c_str(),
                                                 options.policy.max_file_bytes);

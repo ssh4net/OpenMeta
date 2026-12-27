@@ -23,6 +23,17 @@ set(_target_jpg_xmp "${WORK_DIR}/target_xmp.jpg")
 set(_dump_dir "${WORK_DIR}/payloads")
 set(_edited_jpg "${WORK_DIR}/edited.jpg")
 set(_target_spec_jpg "${WORK_DIR}/target_spec.jpg")
+set(_jpeg_facts_source "${WORK_DIR}/jpeg_facts_source.jpg")
+set(_jpeg_facts_target "${WORK_DIR}/jpeg_facts_target.jpg")
+set(_jpeg_orientation_target "${WORK_DIR}/jpeg_orientation_target.jpg")
+set(_jpeg_no_exif_target "${WORK_DIR}/jpeg_no_exif_target.jpg")
+set(_jpeg_equal_target "${WORK_DIR}/jpeg_equal_target.jpg")
+set(_jpeg_conflict_target "${WORK_DIR}/jpeg_conflict_target.jpg")
+set(_jpeg_thumbnail_target "${WORK_DIR}/jpeg_thumbnail_target.jpg")
+set(_jpeg_facts_output "${WORK_DIR}/jpeg_facts_output.jpg")
+set(_jpeg_orientation_output "${WORK_DIR}/jpeg_orientation_output.jpg")
+set(_jpeg_override_output "${WORK_DIR}/jpeg_override_output.jpg")
+set(_jpeg_no_exif_output "${WORK_DIR}/jpeg_no_exif_output.jpg")
 set(_target_spec_tif "${WORK_DIR}/target_spec.tif")
 set(_target_spec_dng "${WORK_DIR}/target_spec.dng")
 set(_dual_jpg "${WORK_DIR}/dual_write.jpg")
@@ -848,8 +859,15 @@ def expect(entries, tag, expected, where):
     if actual != expected:
         fail(f"{where}:0x{tag:04X} mismatch: {actual!r}")
 
-if len(sys.argv) != 2:
-    fail("usage: check_target_spec.py <jpeg-or-tiff>")
+def expect_optional(entries, tag, expected, where):
+    if expected is None:
+        if tag in entries:
+            fail(f"{where}:0x{tag:04X} should be absent")
+        return
+    expect(entries, tag, [expected], where)
+
+if len(sys.argv) not in (2, 6):
+    fail("usage: check_target_spec.py <jpeg-or-tiff> [width height orientation color_space]")
 
 tiff = exif_tiff_from_file(sys.argv[1])
 if len(tiff) < 8:
@@ -869,17 +887,29 @@ if not exif_ptr or exif_ptr[0] == 0:
     fail("missing ExifIFD pointer")
 exififd = parse_ifd(tiff, exif_ptr[0], endian)
 
-expect(ifd0, 0x0100, [320], "ifd0")
-expect(ifd0, 0x0101, [240], "ifd0")
-expect(exififd, 0xA002, [320], "exififd")
-expect(exififd, 0xA003, [240], "exififd")
-expect(ifd0, 0x0112, [1], "ifd0")
-expect(ifd0, 0x0115, [3], "ifd0")
-expect(ifd0, 0x0102, [8, 8, 8], "ifd0")
-expect(ifd0, 0x0153, [1, 1, 1], "ifd0")
-expect(ifd0, 0x0106, [2], "ifd0")
-expect(ifd0, 0x011C, [1], "ifd0")
-expect(exififd, 0xA001, [1], "exififd")
+if len(sys.argv) == 2:
+    expect(ifd0, 0x0100, [320], "ifd0")
+    expect(ifd0, 0x0101, [240], "ifd0")
+    expect(exififd, 0xA002, [320], "exififd")
+    expect(exififd, 0xA003, [240], "exififd")
+    expect(ifd0, 0x0112, [1], "ifd0")
+    expect(ifd0, 0x0115, [3], "ifd0")
+    expect(ifd0, 0x0102, [8, 8, 8], "ifd0")
+    expect(ifd0, 0x0153, [1, 1, 1], "ifd0")
+    expect(ifd0, 0x0106, [2], "ifd0")
+    expect(ifd0, 0x011C, [1], "ifd0")
+    expect(exififd, 0xA001, [1], "exififd")
+else:
+    width = int(sys.argv[2])
+    height = int(sys.argv[3])
+    orientation = None if sys.argv[4] == "-" else int(sys.argv[4])
+    color_space = None if sys.argv[5] == "-" else int(sys.argv[5])
+    expect(ifd0, 0x0100, [width], "ifd0")
+    expect(ifd0, 0x0101, [height], "ifd0")
+    expect(exififd, 0xA002, [width], "exififd")
+    expect(exififd, 0xA003, [height], "exififd")
+    expect_optional(ifd0, 0x0112, orientation, "ifd0")
+    expect_optional(exififd, 0xA001, color_space, "exififd")
 ]=])
 
 execute_process(
@@ -1662,6 +1692,115 @@ execute_process(
   COMMAND_ERROR_IS_FATAL ANY
 )
 
+set(_jpeg_facts_builder_py "${WORK_DIR}/build_jpeg_target_facts.py")
+file(WRITE "${_jpeg_facts_builder_py}" [=[
+from pathlib import Path
+import struct
+import sys
+
+
+def entry(tag, kind, value):
+    if kind == 3:
+        inline = struct.pack("<H", value) + b"\x00\x00"
+        count = 1
+    else:
+        inline = struct.pack("<I", value)
+        count = 1
+    return struct.pack("<HHI", tag, kind, count) + inline
+
+
+def exif_tiff(orientation=None, color_space=None,
+              ifd0_size=None, pixel_size=None, include_datetime=False,
+              duplicate=None, broken_thumbnail=False):
+    entries = []
+    if ifd0_size is not None:
+        entries.extend((entry(0x0100, 4, ifd0_size[0]),
+                        entry(0x0101, 4, ifd0_size[1])))
+    if orientation is not None:
+        entries.append(entry(0x0112, 3, orientation))
+    if duplicate is not None:
+        entries.append(entry(0x0112, 4, duplicate[0]))
+    date_time = b"2024:01:02 03:04:05\x00"
+    if include_datetime:
+        entries.append(struct.pack("<HHI", 0x0132, 2, len(date_time))
+                       + bytes(4))
+    has_exif_ifd = color_space is not None or pixel_size is not None
+    exif_entries = []
+    if color_space is not None:
+        exif_entries.append(entry(0xA001, 3, color_space))
+    if duplicate is not None:
+        exif_entries.append(entry(0xA001, 3, duplicate[1]))
+    if pixel_size is not None:
+        exif_entries.extend((entry(0xA002, 4, pixel_size[0]),
+                             entry(0xA003, 4, pixel_size[1])))
+    if has_exif_ifd:
+        exif_offset = 8 + 2 + (len(entries) + 1) * 12 + 4
+        entries.append(entry(0x8769, 4, exif_offset))
+    entries.sort(key=lambda row: int.from_bytes(row[:2], "little"))
+    exif_ifd_size = 2 + 12 * len(exif_entries) + 4 if has_exif_ifd else 0
+    date_time_offset = 8 + 2 + 12 * len(entries) + 4 + exif_ifd_size
+    if include_datetime:
+        entries = [
+            (struct.pack("<HHI", 0x0132, 2, len(date_time))
+             + struct.pack("<I", date_time_offset)) if int.from_bytes(row[:2], "little") == 0x0132 else row
+            for row in entries
+        ]
+    tiff = bytearray(b"II" + struct.pack("<HI", 42, 8))
+    tiff += struct.pack("<H", len(entries)) + b"".join(entries)
+    tiff += struct.pack("<I", 60000 if broken_thumbnail else 0)
+    if has_exif_ifd:
+        tiff += struct.pack("<H", len(exif_entries))
+        tiff += b"".join(exif_entries) + struct.pack("<I", 0)
+    if include_datetime:
+        tiff += date_time
+    return bytes(tiff)
+
+
+def jpeg_frame(width, height):
+    components = bytes((1, 0x11, 0, 2, 0x11, 0, 3, 0x11, 0))
+    frame = struct.pack(">BHHB", 8, height, width, 3) + components
+    scan = bytes((3, 1, 0, 2, 0, 3, 0, 0, 63, 0))
+    return (b"\xff\xd8\xff\xc0" + struct.pack(">H", len(frame) + 2)
+            + frame + b"\xff\xda" + struct.pack(">H", len(scan) + 2)
+            + scan + b"\xff\xd9")
+
+
+def with_exif(jpeg, tiff):
+    payload = b"Exif\x00\x00" + tiff
+    marker = b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+    return jpeg[:2] + marker + jpeg[2:]
+
+
+source = with_exif(jpeg_frame(640, 480), exif_tiff(
+    orientation=8, color_space=65535, ifd0_size=(640, 480),
+    pixel_size=(640, 480), include_datetime=True))
+target = with_exif(jpeg_frame(320, 240), exif_tiff(
+    orientation=6, color_space=1, ifd0_size=(640, 480),
+    pixel_size=(640, 480)))
+orientation_only = with_exif(jpeg_frame(320, 240), exif_tiff(orientation=6))
+no_exif = jpeg_frame(320, 240)
+equal = with_exif(no_exif, exif_tiff(orientation=6, color_space=2, duplicate=(6, 2)))
+conflict = with_exif(no_exif, exif_tiff(orientation=6, color_space=2, duplicate=(3, 1)))
+bad_thumb = with_exif(no_exif, exif_tiff(orientation=3, color_space=1, broken_thumbnail=True))
+
+for path, data in zip(sys.argv[1:],
+                      (source, target, orientation_only, no_exif, equal, conflict, bad_thumb)):
+    Path(path).write_bytes(data)
+]=])
+execute_process(
+  COMMAND "${_openmeta_test_python}" "${_jpeg_facts_builder_py}"
+          "${_jpeg_facts_source}" "${_jpeg_facts_target}"
+          "${_jpeg_orientation_target}" "${_jpeg_no_exif_target}"
+          "${_jpeg_equal_target}" "${_jpeg_conflict_target}" "${_jpeg_thumbnail_target}"
+  RESULT_VARIABLE _rv_jpeg_facts_fixtures
+  OUTPUT_VARIABLE _out_jpeg_facts_fixtures
+  ERROR_VARIABLE _err_jpeg_facts_fixtures
+)
+if(NOT _rv_jpeg_facts_fixtures EQUAL 0)
+  message(FATAL_ERROR
+    "failed to write JPEG target fact fixtures (${_rv_jpeg_facts_fixtures})\nstdout:\n${_out_jpeg_facts_fixtures}\nstderr:\n${_err_jpeg_facts_fixtures}")
+endif()
+
 file(WRITE "${_raster_codec_builder_py}" [=[
 from pathlib import Path
 import struct
@@ -1744,6 +1883,77 @@ execute_process(
 if(NOT _rv_target_spec_check EQUAL 0)
   message(FATAL_ERROR
     "metatransfer target-spec jpeg read-back check failed (${_rv_target_spec_check})\nstdout:\n${_out_target_spec}\nstderr:\n${_err_target_spec}\ncheck_stdout:\n${_out_target_spec_check}\ncheck_stderr:\n${_err_target_spec_check}")
+endif()
+
+function(check_jpeg_target_facts case_name target_path output_path
+         expected_orientation expected_color_space)
+  set(_target_options ${ARGN})
+  execute_process(
+    COMMAND "${METATRANSFER_BIN}" --no-build-info
+            --no-xmp --no-icc --no-iptc
+            --source-meta "${_jpeg_facts_source}"
+            --target-jpeg "${target_path}"
+            ${_target_options}
+            --output "${output_path}" --force
+    RESULT_VARIABLE _rv_edit
+    OUTPUT_VARIABLE _out_edit
+    ERROR_VARIABLE _err_edit
+  )
+  if(NOT _rv_edit EQUAL 0)
+    message(FATAL_ERROR
+      "metatransfer ${case_name} failed (${_rv_edit})\nstdout:\n${_out_edit}\nstderr:\n${_err_edit}")
+  endif()
+  execute_process(
+    COMMAND "${_openmeta_test_python}" "${_target_spec_checker_py}"
+            "${output_path}" 320 240 "${expected_orientation}"
+            "${expected_color_space}"
+    RESULT_VARIABLE _rv_check
+    OUTPUT_VARIABLE _out_check
+    ERROR_VARIABLE _err_check
+  )
+  if(NOT _rv_check EQUAL 0)
+    message(FATAL_ERROR
+      "metatransfer ${case_name} target facts mismatch (${_rv_check})\nstdout:\n${_out_check}\nstderr:\n${_err_check}")
+  endif()
+endfunction()
+
+check_jpeg_target_facts("target JPEG facts" "${_jpeg_facts_target}"
+                        "${_jpeg_facts_output}" 6 1)
+check_jpeg_target_facts("matching repeated JPEG fields" "${_jpeg_equal_target}"
+                        "${_jpeg_facts_output}" 6 2)
+check_jpeg_target_facts("conflicting repeated JPEG fields" "${_jpeg_conflict_target}"
+                        "${_jpeg_facts_output}" - -)
+check_jpeg_target_facts("independent JPEG fields with bad thumbnail" "${_jpeg_thumbnail_target}"
+                        "${_jpeg_facts_output}" 3 1)
+check_jpeg_target_facts("orientation-only target JPEG"
+                        "${_jpeg_orientation_target}"
+                        "${_jpeg_orientation_output}" 6 -)
+check_jpeg_target_facts("explicit target orientation override"
+                        "${_jpeg_facts_target}"
+                        "${_jpeg_override_output}" 1 1
+                        --target-orientation 1)
+check_jpeg_target_facts("explicit target color-space override"
+                        "${_jpeg_facts_target}"
+                        "${_jpeg_override_output}" 6 65535
+                        --target-exif-color-space 65535)
+check_jpeg_target_facts("target JPEG without EXIF"
+                        "${_jpeg_no_exif_target}"
+                        "${_jpeg_no_exif_output}" - -)
+
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --no-build-info
+          --no-xmp --no-icc --no-iptc --dry-run
+          "${_jpeg_facts_target}" "${_jpeg_facts_source}"
+  RESULT_VARIABLE _rv_jpeg_multi_target_facts
+  OUTPUT_VARIABLE _out_jpeg_multi_target_facts
+  ERROR_VARIABLE _err_jpeg_multi_target_facts
+)
+string(REGEX MATCHALL "== source=" _jpeg_multi_jobs
+       "${_out_jpeg_multi_target_facts}")
+list(LENGTH _jpeg_multi_jobs _jpeg_multi_job_count)
+if(NOT _rv_jpeg_multi_target_facts EQUAL 0 OR NOT _jpeg_multi_job_count EQUAL 2)
+  message(FATAL_ERROR
+    "metatransfer per-target JPEG facts failed (${_rv_jpeg_multi_target_facts}, jobs=${_jpeg_multi_job_count})\nstdout:\n${_out_jpeg_multi_target_facts}\nstderr:\n${_err_jpeg_multi_target_facts}")
 endif()
 
 set(_protected_output "${WORK_DIR}/protected_raster_output.jpg")

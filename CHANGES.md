@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Retain the JPEG target's orientation, ColorSpace and encoded dimensions
+  in `metatransfer` edits. Keep explicit options authoritative and omit
+  conflicting target values.
+
 - Apply JPEG privacy filters to recognized GPS and serial fields inside
   retained FLIR thermal data when EXIF is enabled. Preserve thermal images
   and reject unverified changes to checksummed records before writing.

@@ -619,7 +619,18 @@ The `--target-width`, `--target-height`, `--target-orientation`,
 `--target-planar-configuration`, `--target-compression`, and
 `--target-exif-color-space` flags populate
 `PrepareTransferRequest::target_image_spec`.
-Current v1 behavior is:
+
+During a JPEG edit with EXIF enabled, `metatransfer` fills missing
+dimensions from the target's validated frame header. It also reads IFD0
+Orientation and ExifIFD ColorSpace from the target. Orientation must be
+in the range 1 to 8. Recognized ColorSpace values are 1, 2 and 65535.
+Repeated values must agree. Missing or conflicting values stay unset.
+The tool evaluates each input separately and gives explicit options
+precedence. It still checks explicit dimensions against the encoded image.
+These defaults apply to the tool. A C++ host supplies the image facts
+when preparing a transfer before it has a destination stream.
+
+The following rules apply to v1 output.
 
 - JPEG edit output is streamed directly from the shared core path.
 - JPEG metadata-only emit can also stream marker bytes directly through the
