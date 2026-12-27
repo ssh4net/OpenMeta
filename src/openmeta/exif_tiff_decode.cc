@@ -2180,7 +2180,7 @@ namespace {
         const TiffConfig& cfg, std::span<const std::byte> bytes,
         uint64_t ifd_off, std::string_view ifd_name, MetaStore& store,
         const ExifDecodeOptions& options, ExifDecodeResult* status_out,
-        EntryFlags extra_flags) noexcept
+        EntryFlags extra_flags, uint64_t layout_base = 0U) noexcept
     {
         ExifDecodeResult local_status;
         if (!status_out) {
@@ -2293,7 +2293,8 @@ namespace {
                                                 status_out);
                 exif_internal::record_private_value_location(entry, eoff,
                                                              value_off,
-                                                             value_bytes, cfg);
+                                                             value_bytes, cfg,
+                                                             layout_base);
                 if (status_out
                     && status_out->status == ExifDecodeStatus::LimitExceeded) {
                     return;
@@ -4762,11 +4763,11 @@ namespace exif_internal {
         const TiffConfig& cfg, std::span<const std::byte> bytes,
         uint64_t ifd_off, std::string_view ifd_name, MetaStore& store,
         const ExifDecodeOptions& options, ExifDecodeResult* status_out,
-        EntryFlags extra_flags) noexcept
+        EntryFlags extra_flags, uint64_t layout_base) noexcept
     {
         ::openmeta::decode_classic_ifd_no_header(cfg, bytes, ifd_off, ifd_name,
                                                  store, options, status_out,
-                                                 extra_flags);
+                                                 extra_flags, layout_base);
     }
 
 }  // namespace exif_internal
@@ -6436,7 +6437,11 @@ namespace exif_internal {
                     value_cfg, value_raw, ifd_entry.type, ifd_entry.count32, 0U,
                     ref.value_bytes, store.arena(), options.limits, status_out);
                 if (ref.inline_value
-                    || ref.value_off == ifd_entry.value_or_off32)
+                    || ref.value_off == ifd_entry.value_or_off32
+                    || (!offsets.out_of_line_base_is_signed
+                        && ref.value_off >= offsets.out_of_line_base
+                        && ref.value_off - offsets.out_of_line_base
+                               == ifd_entry.value_or_off32))
                     record_private_value_location(entry, entry_off,
                                                   ref.value_off,
                                                   ref.value_bytes, value_cfg);

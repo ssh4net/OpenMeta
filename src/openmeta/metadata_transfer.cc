@@ -14,6 +14,7 @@
 #include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "netpbm_transfer_internal.h"
+#include "olympus_ifd_internal.h"
 #include "psd_edit_internal.h"
 
 #include "openmeta/metadata_transfer.h"
@@ -690,6 +691,7 @@ namespace {
         uint32_t preserved_raw_makernote_count        = 0;
         uint32_t anchored_makernote_count             = 0U;
         uint32_t preceding_makernote_values           = 0U;
+        uint32_t unresolved_makernote_directories     = 0U;
         std::vector<std::byte> tiff_payload;
         std::vector<TimePatchSlot> time_patch_map;
         struct PatchSourceSlot final {
@@ -8158,11 +8160,57 @@ namespace {
         uint32_t size         = 8U;
         uint32_t minimum_size = 8U;
         uint32_t preceding_values = 0U;
+        uint32_t unresolved_directories = 0U;
+        std::map<uint32_t, std::string_view> olympus_children;
+        TiffEndian olympus_order = TiffEndian::Little;
+        uint32_t olympus_next    = 0U;
 
         void finish_note() noexcept
         {
+            unresolved_directories += static_cast<uint32_t>(
+                olympus_children.size());
+            olympus_children.clear();
+            olympus_next = 0U;
             note        = {};
             note_offset = 0U;
+        }
+
+        // Only a declared, recognized child pointer can establish ownership
+        // outside an Olympus/OM System note. All positions here are TIFF-relative.
+        void inspect_olympus_root() noexcept
+        {
+            const uint32_t root = exif_internal::olympus_relative_root(note);
+            if (!root || note.size() < root + 6U)
+                return;
+            const auto marker = note.subspan(root - 4U);
+            if (has_prefix(marker, "II", 2U))
+                olympus_order = TiffEndian::Little;
+            else if (has_prefix(marker, "MM", 2U))
+                olympus_order = TiffEndian::Big;
+            else
+                return;
+            const uint32_t count = read_u16_tiff(note, root, olympus_order);
+            if (count > (note.size() - root - 6U) / 12U)
+                return;
+            olympus_next = note_offset + static_cast<uint32_t>(note.size());
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto row      = note.subspan(root + 2U + 12U * i, 12U);
+                const uint16_t type = read_u16_tiff(row, 2U, olympus_order);
+                if (!exif_internal::olympus_scalar_directory_pointer(
+                        type, read_u32_tiff(row, 4U, olympus_order),
+                        root == 16U))
+                    continue;
+                const auto child = exif_internal::olympus_main_subifd_table(
+                    read_u16_tiff(row, 0U, olympus_order));
+                const uint32_t relative = read_u32_tiff(row, 8U, olympus_order);
+                if (child.empty() || relative < note.size())
+                    continue;
+                if (relative > kMaxJpegExifTiffBytes - note_offset) {
+                    ++unresolved_directories;
+                    continue;
+                }
+                olympus_children.try_emplace(note_offset + relative, child);
+            }
         }
 
         bool reserve_note(const MetaStore& store, const Entry& entry,
@@ -8191,6 +8239,7 @@ namespace {
             if (entry.value.kind == MetaValueKind::Bytes) {
                 note_offset = offset;
                 note        = store.arena().span(entry.value.data.span);
+                inspect_olympus_root();
             }
             return true;
         }
@@ -8265,6 +8314,118 @@ namespace {
                               4U);
         }
 
+        static bool encode_private_value(const MetaStore& store,
+                                         const Entry& entry,
+                                         TiffEndian value_order, uint64_t bytes,
+                                         SerializedIfdEntry* output) noexcept
+        {
+            const uint16_t tag   = entry.key.data.exif_tag.tag;
+            const uint16_t type  = entry.origin.wire_type.code;
+            const uint32_t count = entry.origin.wire_count;
+            auto& encoded        = *output;
+            if (!encode_tiff_value(store, entry, true, &encoded))
+                return false;
+            if (type == 2U && encoded.type == 2U
+                && encoded.value.size() == bytes + 1U) {
+                encoded.value.pop_back();
+                encoded.count = count;
+            }
+            if (encoded.value.size() != bytes || encoded.count != count
+                || (encoded.type != type && !(type == 2U && encoded.type == 7U))
+                || !convert_ifd_value_endian(encoded.value, tag, type, count,
+                                             false, 0U, false,
+                                             TiffEndian::Little, value_order))
+                return false;
+            return true;
+        }
+
+        // The compact child layout has consecutive rows, a next-IFD slot
+        // and tightly packed external data. The first external address proves
+        // the row count independently of how many entries survived filtering.
+        // Build the entire directory in scratch before reserving any of it.
+        bool reserve_olympus_child(const MetaStore& store, const Entry& first,
+                                   uint32_t directory) noexcept
+        {
+            const auto child = olympus_children.find(directory);
+            if (child == olympus_children.end() || directory < olympus_next
+                || directory - olympus_next > (olympus_next & 1U)
+                || directory > kMaxJpegExifTiffBytes - 6U)
+                return true;
+            std::string_view name;
+            if (!ifd_name_for_entry(store, first, &name)
+                || !name.starts_with("mk_olympus_"))
+                return true;
+            auto label = name.substr(std::string_view("mk_olympus_").size());
+            if (!label.starts_with(child->second)
+                || !label.substr(child->second.size()).starts_with("_"))
+                return true;
+
+            const auto ids = store.entries_in_block(first.origin.block);
+            const uint32_t capacity = kMaxJpegExifTiffBytes - directory;
+            if (ids.empty() || ids.size() > (capacity - 6U) / 12U
+                || &store.entry(ids.front()) != &first)
+                return true;
+            const uint32_t directory_bytes
+                = 6U + static_cast<uint32_t>(ids.size()) * 12U;
+            std::vector<std::byte> bytes(directory_bytes);
+            write_u16_tiff(&bytes, 0U, static_cast<uint16_t>(ids.size()),
+                           olympus_order);
+            SerializedIfdEntry encoded;
+            for (uint32_t i = 0U; i < ids.size(); ++i) {
+                const Entry& e     = store.entry(ids[i]);
+                const uint32_t row = 2U + 12U * i;
+                std::string_view ifd;
+                if (e.origin.order_in_block != i
+                    || e.maker_note_record != directory + row
+                    || e.origin.wire_type.family != WireFamily::Tiff
+                    || any(e.flags, EntryFlags::Deleted | EntryFlags::Dirty
+                                        | EntryFlags::Derived
+                                        | EntryFlags::Truncated
+                                        | EntryFlags::Unreadable)
+                    || any(e.flags, EntryFlags::ValueBigEndian)
+                           != (olympus_order == TiffEndian::Big)
+                    || !ifd_name_for_entry(store, e, &ifd) || ifd != name)
+                    return true;
+                const uint16_t type   = e.origin.wire_type.code;
+                const uint32_t count  = e.origin.wire_count;
+                const uint64_t length = uint64_t(tiff_type_size(type)) * count;
+                const uint32_t offset = e.origin.maker_note_offset;
+                const uint16_t tag    = e.key.data.exif_tag.tag;
+                if (length == 0U || length > capacity || type == 13U
+                    || (child->second == "camerasettings"
+                        && (tag == 0x030AU || tag == 0x030BU))
+                    || !encode_private_value(store, e, olympus_order, length,
+                                             &encoded))
+                    return true;
+
+                write_u16_tiff(&bytes, row, tag, olympus_order);
+                write_u16_tiff(&bytes, row + 2U, type, olympus_order);
+                write_u32_tiff(&bytes, row + 4U, count, olympus_order);
+                if (length <= 4U) {
+                    if (offset != directory + row + 8U)
+                        return true;
+                    std::memcpy(bytes.data() + row + 8U, encoded.value.data(),
+                                encoded.value.size());
+                    continue;
+                }
+                if (offset < directory || offset - directory < bytes.size()
+                    || offset - directory > bytes.size() + (bytes.size() & 1U)
+                    || offset > kMaxJpegExifTiffBytes
+                    || length > kMaxJpegExifTiffBytes - offset)
+                    return true;
+                write_u32_tiff(&bytes, row + 8U, offset - note_offset,
+                               olympus_order);
+                bytes.resize(offset - directory);
+                bytes.insert(bytes.end(), encoded.value.begin(),
+                             encoded.value.end());
+            }
+            if (bytes.size() == directory_bytes)
+                return true;
+            olympus_next = directory + static_cast<uint32_t>(bytes.size());
+            olympus_children.erase(child);
+            return keep_bytes(directory, std::move(bytes));
+        }
+
         // Only write a value whose original record belongs to a directory
         // rooted in this note. Never preserve an entire TIFF or its padding.
         bool reserve_private_value(const MetaStore& store,
@@ -8292,6 +8453,11 @@ namespace {
                 && record + 12U <= note_end)
                 return true;
             const uint32_t directory_offset = record - 2U - index * 12U;
+            if (olympus_next != 0U && directory_offset >= note_end) {
+                if (index != 0U)
+                    return true;
+                return reserve_olympus_child(store, entry, directory_offset);
+            }
             const auto directory            = known_bytes(directory_offset);
             if (directory.size() < 2U)
                 return true;
@@ -8338,18 +8504,8 @@ namespace {
                 return true;
             }
             SerializedIfdEntry encoded;
-            if (!encode_tiff_value(store, entry, true, &encoded))
-                return true;
-            if (type == 2U && encoded.type == 2U
-                && encoded.value.size() == bytes + 1U) {
-                encoded.value.pop_back();
-                encoded.count = count;
-            }
-            if (encoded.value.size() != bytes || encoded.count != count
-                || (encoded.type != type && !(type == 2U && encoded.type == 7U))
-                || !convert_ifd_value_endian(encoded.value, tag, type, count,
-                                             false, 0U, false,
-                                             TiffEndian::Little, value_order))
+            if (!encode_private_value(store, entry, value_order, bytes,
+                                      &encoded))
                 return true;
             if (prefix.size() < 12U) {
                 // Some cameras count just the directory records and omit
@@ -8685,6 +8841,8 @@ namespace {
                 expanded.push_back(&child.second);
             order = expanded;
         }
+        layout.finish_note();
+        out.unresolved_makernote_directories = layout.unresolved_directories;
         out.preceding_makernote_values = layout.preceding_values;
         if (!layout.start_layout())
             return out;
@@ -19423,6 +19581,17 @@ prepare_metadata_for_target_impl(
                       + " of "
                       + std::to_string(exif_build.preserved_raw_makernote_count)
                       + " notes without vendor offset relocation, checksum repair or semantic validation";
+            }
+            if (exif_build.unresolved_makernote_directories != 0U) {
+                const std::string warning
+                    = "external JPEG MakerNote directories could not be reconstructed ("
+                      + std::to_string(
+                          exif_build.unresolved_makernote_directories)
+                      + ")";
+                ++r.warnings;
+                append_message(&r.message, warning);
+                if (decision)
+                    append_message(&decision->message, warning);
             }
             if (exif_build.preceding_makernote_values != 0U) {
                 const std::string warning

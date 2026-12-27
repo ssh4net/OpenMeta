@@ -434,7 +434,7 @@ namespace exif_internal {
         const TiffConfig& cfg, std::span<const std::byte> bytes,
         uint64_t ifd_off, std::string_view ifd_name, MetaStore& store,
         const ExifDecodeOptions& options, ExifDecodeResult* status_out,
-        EntryFlags extra_flags) noexcept;
+        EntryFlags extra_flags, uint64_t layout_base = 0U) noexcept;
 
     // Vendor MakerNote entry points (implemented in their own .cc files).
     bool decode_olympus_makernote(const TiffConfig& parent_cfg,

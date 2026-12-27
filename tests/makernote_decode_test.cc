@@ -16084,6 +16084,141 @@ TEST(MakerNoteDecode, RandomAccessDecodesOlympusRelativeSubIfd)
     EXPECT_EQ(store.entry(ids[0]).value.data.u64, 2U);
 }
 
+TEST(MakerNoteDecode, JpegRebuildsOnlyOwnedOlympusRelativeDirectories)
+{
+    // The value of 0x927c stops just before Equipment. The child rows,
+    // their external values and a trailing unrelated string share APP1.
+    for (const bool om_system : { false, true }) {
+        SCOPED_TRACE(om_system);
+        const auto put16 = om_system ? append_u16be : append_u16le;
+        const auto put32 = om_system ? append_u32be : append_u32le;
+        std::vector<std::byte> root;
+        append_bytes(&root, om_system ? "OM SYSTEM" : "OLYMPUS");
+        root.resize(om_system ? 12U : 8U);
+        append_bytes(&root, om_system ? "MM" : "II");
+        put16(&root, 3U);
+        const uint32_t relative = static_cast<uint32_t>(root.size()) + 18U;
+        put16(&root, 1U);
+        put16(&root, 0x2010U);
+        put16(&root, om_system ? 13U : 4U);
+        put32(&root, 1U);
+        put32(&root, relative);
+        put32(&root, 0U);
+        ASSERT_EQ(root.size(), relative);
+
+        for (const bool gap : { false, true }) {
+            SCOPED_TRACE(gap);
+            auto tiff          = make_test_tiff_with_makernote("OLYMPUS", root);
+            const size_t child = tiff.size();
+            put16(&tiff, 3U);
+            put16(&tiff, 0x0100U);
+            put16(&tiff, 2U);
+            put32(&tiff, 6U);
+            put32(&tiff, relative + (gap ? 44U : 42U));
+            put16(&tiff, 0x0101U);
+            put16(&tiff, 3U);
+            put32(&tiff, 1U);
+            put16(&tiff, 55U);
+            put16(&tiff, 0xCCCCU);  // untouched inline padding is private
+            put16(&tiff, 0x0103U);
+            put16(&tiff, 5U);
+            put32(&tiff, 1U);
+            put32(&tiff, relative + (gap ? 50U : 48U));
+            put32(&tiff, 0U);
+            if (gap)
+                put16(&tiff, 0xFFFFU);
+            append_bytes(&tiff, "ABCDE");
+            tiff.push_back(std::byte {});
+            put32(&tiff, 1U);
+            put32(&tiff, 125U);
+            const size_t end = tiff.size();
+            append_bytes(&tiff, "unrelated TIFF value");
+
+            for (const bool callback : { false, true }) {
+                SCOPED_TRACE(callback);
+                MetaStore store;
+                ExifDecodeOptions decode;
+                decode.decode_makernote = true;
+                if (callback) {
+                    const auto read
+                        = decode_makernote_callback_with_poisoned_scratch(tiff,
+                                                                          store);
+                    ASSERT_TRUE(read.complete());
+                    ASSERT_EQ(read.decode.status, ExifDecodeStatus::Ok);
+                } else {
+                    ASSERT_EQ(decode_exif_tiff(tiff, store, {}, decode).status,
+                              ExifDecodeStatus::Ok);
+                }
+                store.finalize();
+                constexpr std::string_view equipment = "mk_olympus_equipment_0";
+                const auto ids = store.find_all(exif_key(equipment, 0x0103U));
+                ASSERT_EQ(ids.size(), 1U);
+                const Entry& rational = store.entry(ids.front());
+                EXPECT_EQ(rational.maker_note_record, child + 26U);
+                EXPECT_EQ(rational.origin.maker_note_offset, end - 8U);
+                EXPECT_EQ(rational.value.data.ur.denom, 125U);
+
+                PrepareTransferRequest request;
+                request.include_xmp_app1   = false;
+                request.include_iptc_app13 = false;
+                request.include_icc_app2   = false;
+                PreparedTransferBundle bundle;
+                const auto prepared
+                    = prepare_metadata_for_target(store, request, &bundle);
+                ASSERT_EQ(prepared.status, TransferStatus::Ok)
+                    << prepared.message;
+                ASSERT_EQ(bundle.blocks.size(), 1U);
+                const auto payload
+                    = std::span(bundle.blocks.front().payload).subspan(6U);
+                EXPECT_EQ(prepared.message.find(
+                              "external JPEG MakerNote directories")
+                              != std::string::npos,
+                          gap);
+                ASSERT_GE(payload.size(), child);
+                EXPECT_TRUE(std::equal(root.begin(), root.end(),
+                                       payload.begin()
+                                           + static_cast<std::ptrdiff_t>(
+                                               child - relative)));
+                if (gap) {
+                    EXPECT_LT(payload.size(), end);
+                    continue;
+                }
+                ASSERT_EQ(payload.size(), end);
+                EXPECT_EQ(payload[child + 24U], std::byte {});
+                EXPECT_EQ(payload[child + 25U], std::byte {});
+                MetaStore reread;
+                ASSERT_EQ(decode_exif_tiff(payload, reread, {}, decode).status,
+                          ExifDecodeStatus::Ok);
+                reread.finalize();
+                const auto values = reread.find_all(
+                    exif_key(equipment, 0x0103U));
+                ASSERT_EQ(values.size(), 1U);
+                EXPECT_EQ(reread.entry(values[0]).value.data.ur.denom, 125U);
+                const auto text = reread.find_all(exif_key(equipment, 0x0100U));
+                ASSERT_EQ(text.size(), 1U);
+                EXPECT_TRUE(
+                    arena_string(reread.arena(), reread.entry(text[0]).value)
+                        .starts_with("ABCDE"));
+                const auto scalar = reread.find_all(
+                    exif_key(equipment, 0x0101U));
+                ASSERT_EQ(scalar.size(), 1U);
+                EXPECT_EQ(reread.entry(scalar[0]).value.data.u64, 55U);
+
+                request.omit_personal = true;
+                ASSERT_EQ(
+                    prepare_metadata_for_target(store, request, &bundle).status,
+                    TransferStatus::Ok);
+                for (const auto& block : bundle.blocks) {
+                    EXPECT_EQ(std::search(block.payload.begin(),
+                                          block.payload.end(), root.begin(),
+                                          root.end()),
+                              block.payload.end());
+                }
+            }
+        }
+    }
+}
+
 TEST(MakerNoteDecode, IgnoresOlympusSignatureSubIfdOffsetWithoutEntryCountBytes)
 {
     std::vector<std::byte> mn = make_olympus_makernote_olympus_signature();

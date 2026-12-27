@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "exif_tiff_decode_internal.h"
+#include "olympus_ifd_internal.h"
 
 #include <algorithm>
 #include <memory>
@@ -92,51 +93,28 @@ namespace {
                && status_out->status == ExifDecodeStatus::LimitExceeded;
     }
 
-    static std::string_view olympus_main_subifd_table(uint16_t tag) noexcept
-    {
-        switch (tag) {
-        case 0x2010: return "equipment";
-        case 0x2020: return "camerasettings";
-        case 0x2030: return "rawdevelopment";
-        case 0x2031: return "rawdevelopment2";
-        case 0x2040: return "imageprocessing";
-        case 0x2050: return "focusinfo";
-        case 0x2100: return "fetags";
-        case 0x2200: return "fetags";
-        case 0x2300: return "fetags";
-        case 0x2400: return "fetags";
-        case 0x2500: return "fetags";
-        case 0x2600: return "fetags";
-        case 0x2700: return "fetags";
-        case 0x2800: return "fetags";
-        case 0x2900: return "fetags";
-        case 0x3000: return "rawinfo";
-        case 0x4000: return "main";
-        case 0x5000: return "unknowninfo";
-        default: return {};
-        }
-    }
-
-
     static void olympus_decode_ifd(const TiffConfig& cfg,
                                    std::span<const std::byte> mn,
                                    uint64_t ifd_off, std::string_view ifd_token,
                                    MetaStore& store,
                                    const ExifDecodeOptions& options,
-                                   ExifDecodeResult* status_out) noexcept
+                                   ExifDecodeResult* status_out,
+                                   uint64_t layout_base = 0U) noexcept
     {
         if (!looks_like_classic_ifd(cfg, mn, ifd_off, options.limits)) {
             return;
         }
         decode_classic_ifd_no_header(cfg, mn, ifd_off, ifd_token, store,
-                                     options, status_out, EntryFlags::None);
+                                     options, status_out, EntryFlags::None,
+                                     layout_base);
     }
 
 
     static void olympus_decode_camerasettings_nested(
         const TiffConfig& cfg, std::span<const std::byte> mn, uint64_t ifd_off,
         std::string_view vendor_prefix, MetaStore& store,
-        const ExifDecodeOptions& options, ExifDecodeResult* status_out) noexcept
+        const ExifDecodeOptions& options, ExifDecodeResult* status_out,
+        uint64_t layout_base = 0U) noexcept
     {
         uint16_t entry_count = 0;
         if (!read_tiff_u16(cfg, mn, ifd_off, &entry_count)) {
@@ -223,7 +201,7 @@ namespace {
                 continue;
             }
             olympus_decode_ifd(cfg, mn, sub_ifd_off, ifd_token, store, options,
-                               status_out);
+                               status_out, layout_base);
             if (olympus_limit_reached(status_out)) {
                 return;
             }
@@ -278,7 +256,8 @@ namespace {
 
     static bool olympus_source_ifd_plausible(
         SourceTiffReader* source, const TiffConfig& cfg, uint64_t ifd_off,
-        const ExifDecodeLimits& limits, ExifDecodeResult* status_out) noexcept
+        const ExifDecodeLimits& limits, ExifDecodeResult* status_out,
+        const OffsetPolicy& offsets) noexcept
     {
         uint16_t entry_count = 0U;
         if (!olympus_source_entry_count(source, cfg, ifd_off, limits,
@@ -309,8 +288,11 @@ namespace {
                 continue;
             }
             if (value_bytes <= 4U
-                || source_tiff_contains(*source, entry.value_or_off32,
-                                        value_bytes)) {
+                || (offsets.out_of_line_base <= UINT64_MAX - entry.value_or_off32
+                    && source_tiff_contains(*source,
+                                            offsets.out_of_line_base
+                                                + entry.value_or_off32,
+                                            value_bytes))) {
                 valid += 1U;
             }
         }
@@ -323,7 +305,8 @@ namespace {
     static void olympus_decode_source_camerasettings_nested(
         SourceTiffReader* source, const TiffConfig& cfg, uint64_t ifd_off,
         std::string_view vendor_prefix, MetaStore& store,
-        const ExifDecodeOptions& options, ExifDecodeResult* status_out) noexcept
+        const ExifDecodeOptions& options, ExifDecodeResult* status_out,
+        const OffsetPolicy& offsets) noexcept
     {
         uint16_t entry_count = 0U;
         if (!olympus_source_entry_count(source, cfg, ifd_off, options.limits,
@@ -360,6 +343,10 @@ namespace {
             if (subtable.empty()) {
                 continue;
             }
+            if (offsets.out_of_line_base > UINT64_MAX - entry.value_or_off32)
+                continue;
+            const uint64_t child = offsets.out_of_line_base
+                                   + entry.value_or_off32;
             bool inserted = false;
             if (!seen_offsets.insert(entry.value_or_off32, options.limits,
                                      status_out, &inserted)) {
@@ -378,16 +365,14 @@ namespace {
                 continue;
             }
             const bool plausible = olympus_source_ifd_plausible(
-                source, cfg, entry.value_or_off32, options.limits, status_out);
+                source, cfg, child, options.limits, status_out, offsets);
             if (olympus_limit_reached(status_out)) {
                 return;
             }
             if (!plausible) {
                 continue;
             }
-            const OffsetPolicy offsets;
-            (void)decode_classic_ifd_from_source(source, cfg,
-                                                 entry.value_or_off32, offsets,
+            (void)decode_classic_ifd_from_source(source, cfg, child, offsets,
                                                  ifd_token, store, options,
                                                  status_out, EntryFlags::None);
             if (olympus_limit_reached(status_out)) {
@@ -400,7 +385,8 @@ namespace {
     static void olympus_decode_source_subifds(
         SourceTiffReader* source, const TiffConfig& cfg, uint64_t main_ifd_off,
         std::string_view vendor_prefix, MetaStore& store,
-        const ExifDecodeOptions& options, ExifDecodeResult* status_out) noexcept
+        const ExifDecodeOptions& options, ExifDecodeResult* status_out,
+        const OffsetPolicy& offsets, bool om_system) noexcept
     {
         uint16_t entry_count = 0U;
         if (!olympus_source_entry_count(source, cfg, main_ifd_off,
@@ -435,8 +421,9 @@ namespace {
             if (!classic_ifd_entry_value_bytes(entry, &value_bytes)) {
                 continue;
             }
-            const bool scalar_offset = (entry.type == 4U || entry.type == 13U)
-                                       && entry.count32 == 1U;
+            const bool scalar_offset
+                = olympus_scalar_directory_pointer(entry.type, entry.count32,
+                                                   om_system);
             if (!scalar_offset && value_bytes <= 4U) {
                 continue;
             }
@@ -446,7 +433,10 @@ namespace {
                 continue;
             }
 
-            const uint64_t sub_ifd_off = entry.value_or_off32;
+            if (offsets.out_of_line_base > UINT64_MAX - entry.value_or_off32)
+                continue;
+            const uint64_t sub_ifd_off = offsets.out_of_line_base
+                                         + entry.value_or_off32;
             bool inserted              = false;
             if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
                                      &inserted)) {
@@ -466,16 +456,14 @@ namespace {
                 continue;
             }
 
-            const bool plausible
-                = olympus_source_ifd_plausible(source, cfg, sub_ifd_off,
-                                               options.limits, status_out);
+            const bool plausible = olympus_source_ifd_plausible(
+                source, cfg, sub_ifd_off, options.limits, status_out, offsets);
             if (olympus_limit_reached(status_out)) {
                 return;
             }
             if (!plausible) {
                 continue;
             }
-            const OffsetPolicy offsets;
             if (!decode_classic_ifd_from_source(source, cfg, sub_ifd_off,
                                                 offsets, ifd_token, store,
                                                 options, status_out,
@@ -483,11 +471,9 @@ namespace {
                 continue;
             }
             if (table == "camerasettings") {
-                olympus_decode_source_camerasettings_nested(source, cfg,
-                                                            sub_ifd_off,
-                                                            vendor_prefix,
-                                                            store, options,
-                                                            status_out);
+                olympus_decode_source_camerasettings_nested(
+                    source, cfg, sub_ifd_off, vendor_prefix, store, options,
+                    status_out, offsets);
             }
             if (olympus_limit_reached(status_out)) {
                 return;
@@ -522,128 +508,6 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         static_cast<size_t>(maker_note_off));
     if (mn_decl.size() < 10) {
         return false;
-    }
-
-    // Newer OM System MakerNotes start with:
-    //   "OM SYSTEM" + 3x NUL + byte order marker + u16(version?) + classic IFD at +16
-    // where sub-IFD offsets (type=IFD) are relative to the MakerNote start.
-    if (mn_decl.size() >= 16 && match_bytes(mn_decl, 0, "OM SYSTEM", 9)) {
-        const uint8_t b0 = u8(mn_decl[12]);
-        const uint8_t b1 = u8(mn_decl[13]);
-
-        TiffConfig cfg;
-        if (b0 == 'I' && b1 == 'I') {
-            cfg.le = true;
-        } else if (b0 == 'M' && b1 == 'M') {
-            cfg.le = false;
-        } else {
-            return false;
-        }
-        cfg.bigtiff = false;
-
-        const uint64_t main_ifd_off = 16;
-        if (!looks_like_classic_ifd(cfg, mn, main_ifd_off, options.limits)) {
-            return false;
-        }
-
-        olympus_decode_ifd(cfg, mn, main_ifd_off, mk_ifd0, store, options,
-                           status_out);
-
-        uint16_t entry_count = 0;
-        if (!read_tiff_u16(cfg, mn, main_ifd_off, &entry_count)) {
-            return true;
-        }
-        if (entry_count > options.limits.max_entries_per_ifd) {
-            mark_part_skipped(status_out, ExifLimitReason::MaxEntriesPerIfd);
-            return true;
-        }
-        const uint64_t table_bytes = uint64_t(entry_count) * 12U;
-        if (!charge_decode_work(options.limits, status_out, 2U + table_bytes,
-                                main_ifd_off)) {
-            return true;
-        }
-        OlympusOffsetSet seen_offsets;
-        if (!seen_offsets.initialize(entry_count, options.limits, status_out,
-                                     main_ifd_off)) {
-            return true;
-        }
-
-        const std::string_view vendor_prefix = options.tokens.ifd_prefix;
-        uint32_t idx_fetags                  = 0;
-
-        const uint64_t entries_off = main_ifd_off + 2;
-        for (uint32_t i = 0; i < entry_count; ++i) {
-            const uint64_t eoff = entries_off + uint64_t(i) * 12ULL;
-
-            uint16_t tag            = 0;
-            uint16_t type           = 0;
-            uint32_t count          = 0;
-            uint32_t value_or_off32 = 0;
-            if (!read_tiff_u16(cfg, mn, eoff + 0, &tag)
-                || !read_tiff_u16(cfg, mn, eoff + 2, &type)
-                || !read_tiff_u32(cfg, mn, eoff + 4, &count)
-                || !read_tiff_u32(cfg, mn, eoff + 8, &value_or_off32)) {
-                break;
-            }
-
-            const std::string_view table = olympus_main_subifd_table(tag);
-            if (table.empty()) {
-                continue;
-            }
-
-            uint64_t sub_ifd_off = UINT64_MAX;
-            if (type == 13 && count == 1U) {
-                sub_ifd_off = value_or_off32;
-            } else {
-                const uint64_t unit = tiff_type_size(type);
-                if (unit == 0) {
-                    continue;
-                }
-                const uint64_t value_bytes = uint64_t(count) * unit;
-                if (value_bytes <= 4) {
-                    continue;
-                }
-                sub_ifd_off = value_or_off32;
-            }
-            if (sub_ifd_off >= mn.size()) {
-                continue;
-            }
-            bool inserted = false;
-            if (!seen_offsets.insert(sub_ifd_off, options.limits, status_out,
-                                     &inserted)) {
-                update_status(status_out, ExifDecodeStatus::LimitExceeded);
-                return true;
-            }
-            if (!inserted) {
-                continue;
-            }
-
-            char ifd_buf[96];
-            const uint32_t sub_idx = (table == "fetags") ? idx_fetags++ : 0;
-            const std::string_view sub_ifd_token
-                = make_mk_subtable_ifd_token(vendor_prefix, table, sub_idx,
-                                             std::span<char>(ifd_buf));
-            if (sub_ifd_token.empty()) {
-                continue;
-            }
-
-            olympus_decode_ifd(cfg, mn, sub_ifd_off, sub_ifd_token, store,
-                               options, status_out);
-            if (olympus_limit_reached(status_out)) {
-                return true;
-            }
-
-            if (table == "camerasettings") {
-                olympus_decode_camerasettings_nested(cfg, mn, sub_ifd_off,
-                                                     vendor_prefix, store,
-                                                     options, status_out);
-                if (olympus_limit_reached(status_out)) {
-                    return true;
-                }
-            }
-        }
-
-        return true;
     }
 
     // Olympus MakerNotes commonly start with:
@@ -890,18 +754,11 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         return true;
     }
 
-    // Newer Olympus MakerNotes start with:
-    //   "OLYMPUS\0" + byte order marker + u16(magic?) + classic IFD at +12
-    // where sub-IFD offsets (type=IFD) are relative to the MakerNote start.
-    if (!match_bytes(mn_decl, 0, "OLYMPUS\0", 8)) {
+    const uint32_t main_ifd_off = olympus_relative_root(mn_decl);
+    if (main_ifd_off == 0U)
         return false;
-    }
-    if (mn_decl.size() < 16) {
-        return false;
-    }
-
-    const uint8_t b0 = u8(mn_decl[8]);
-    const uint8_t b1 = u8(mn_decl[9]);
+    const uint8_t b0 = u8(mn_decl[main_ifd_off - 4U]);
+    const uint8_t b1 = u8(mn_decl[main_ifd_off - 3U]);
     TiffConfig cfg;
     if (b0 == 'I' && b1 == 'I') {
         cfg.le = true;
@@ -912,13 +769,12 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
     }
     cfg.bigtiff = false;
 
-    const uint64_t main_ifd_off = 12;
     if (!looks_like_classic_ifd(cfg, mn, main_ifd_off, options.limits)) {
         return false;
     }
 
     olympus_decode_ifd(cfg, mn, main_ifd_off, mk_ifd0, store, options,
-                       status_out);
+                       status_out, maker_note_off);
 
     uint16_t entry_count = 0;
     if (!read_tiff_u16(cfg, mn, main_ifd_off, &entry_count)) {
@@ -964,7 +820,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         }
 
         uint64_t sub_ifd_off = UINT64_MAX;
-        if ((type == 4 || type == 13) && count == 1U) {
+        if (olympus_scalar_directory_pointer(type, count, main_ifd_off == 16U)) {
             sub_ifd_off = value_or_off32;
         } else {
             const uint64_t unit = tiff_type_size(type);
@@ -1000,7 +856,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         }
 
         olympus_decode_ifd(cfg, mn, sub_ifd_off, sub_ifd_token, store, options,
-                           status_out);
+                           status_out, maker_note_off);
         if (olympus_limit_reached(status_out)) {
             return true;
         }
@@ -1010,7 +866,7 @@ decode_olympus_makernote(const TiffConfig& parent_cfg,
         if (table == "camerasettings") {
             olympus_decode_camerasettings_nested(cfg, mn, sub_ifd_off,
                                                  vendor_prefix, store, options,
-                                                 status_out);
+                                                 status_out, maker_note_off);
             if (olympus_limit_reached(status_out)) {
                 return true;
             }
@@ -1038,39 +894,43 @@ decode_olympus_makernote_from_source(SourceTiffReader* source,
         return false;
     }
 
-    if ((maker_note.size() >= 16U
-         && match_bytes(maker_note, 0U, "OM SYSTEM", 9U))
-        || (maker_note.size() >= 16U
-            && match_bytes(maker_note, 0U, "OLYMPUS\0", 8U))) {
-        return decode_olympus_makernote(parent_cfg, maker_note, 0U,
-                                        maker_note.size(), mk_ifd0, store,
-                                        options, status_out);
-    }
-
-    if (!match_bytes(maker_note, 0U, "OLYMP\0", 6U)
-        && !match_bytes(maker_note, 0U, "EPSON\0", 6U)
-        && !match_bytes(maker_note, 0U, "MINOL\0", 6U)
-        && !match_bytes(maker_note, 0U, "CAMER\0", 6U)) {
+    // A modern note can declare only the root. Follow its relative
+    // directory/value offsets in the containing TIFF, just like the span
+    // reader. Do not extend the retained opaque MakerNote payload.
+    const uint32_t relative_root = olympus_relative_root(maker_note);
+    const uint64_t header        = relative_root ? relative_root : 8U;
+    OffsetPolicy offsets;
+    TiffConfig cfg = parent_cfg;
+    if (relative_root) {
+        const size_t marker = static_cast<size_t>(header - 4U);
+        cfg.le              = match_bytes(maker_note, marker, "II", 2U);
+        if (!cfg.le && !match_bytes(maker_note, marker, "MM", 2U))
+            return false;
+        cfg.bigtiff              = false;
+        offsets.out_of_line_base = maker_note_off;
+    } else if (!match_bytes(maker_note, 0U, "OLYMP\0", 6U)
+               && !match_bytes(maker_note, 0U, "EPSON\0", 6U)
+               && !match_bytes(maker_note, 0U, "MINOL\0", 6U)
+               && !match_bytes(maker_note, 0U, "CAMER\0", 6U)) {
         return false;
     }
-    if (maker_note_off > UINT64_MAX - 8ULL) {
+    if (maker_note_off > UINT64_MAX - header) {
         update_status(status_out, ExifDecodeStatus::Malformed);
         return false;
     }
 
-    const uint64_t main_ifd_off = maker_note_off + 8ULL;
-    const OffsetPolicy offsets;
-    if (!decode_classic_ifd_from_source(source, parent_cfg, main_ifd_off,
-                                        offsets, mk_ifd0, store, options,
-                                        status_out, EntryFlags::None)) {
+    const uint64_t main_ifd_off = maker_note_off + header;
+    if (!decode_classic_ifd_from_source(source, cfg, main_ifd_off, offsets,
+                                        mk_ifd0, store, options, status_out,
+                                        EntryFlags::None)) {
         return false;
     }
     if (olympus_limit_reached(status_out)) {
         return true;
     }
-    olympus_decode_source_subifds(source, parent_cfg, main_ifd_off,
+    olympus_decode_source_subifds(source, cfg, main_ifd_off,
                                   options.tokens.ifd_prefix, store, options,
-                                  status_out);
+                                  status_out, offsets, relative_root == 16U);
     return true;
 }
 
