@@ -1726,6 +1726,17 @@ namespace {
         return false;
     }
 
+    static std::string_view
+    portable_exif_output_prefix(std::string_view prefix, uint16_t tag,
+                                XmpPortableProfile profile) noexcept
+    {
+        if (profile == XmpPortableProfile::Standard && prefix == "tiff"
+            && (tag == 0x0131U || tag == 0x0132U)) {
+            return "xmp";
+        }
+        return prefix;
+    }
+
     static bool exif_tag_is_nonportable_blob(uint16_t tag) noexcept
     {
         switch (tag) {
@@ -1868,14 +1879,20 @@ namespace {
         std::string_view fallback_name,
         XmpPortableProfile profile = XmpPortableProfile::Compatibility) noexcept
     {
+        if (profile == XmpPortableProfile::Standard && prefix == "xmp") {
+            if (tag == 0x0132U)
+                return "ModifyDate";
+            if (tag == 0x0131U)
+                return "CreatorTool";
+        }
         if (prefix == "exifEX" && ifd == "exififd" && tag == 0x8827U)
             return "PhotographicSensitivity";
         return canonical_portable_property_name(prefix, fallback_name, profile);
     }
 
     static std::string_view
-    portable_xmp_alias_name_for_exif_tag(std::string_view ifd,
-                                         uint16_t tag) noexcept
+    portable_xmp_alias_name_for_exif_tag(std::string_view ifd, uint16_t tag,
+                                         XmpPortableProfile profile) noexcept
     {
         const bool is_tiff_ifd = ifd.starts_with("ifd")
                                  || ifd.starts_with("subifd")
@@ -1884,10 +1901,12 @@ namespace {
         const bool is_exif_ifd = ifd == "exififd" || ifd.ends_with("_exififd");
 
         if (is_tiff_ifd && tag == 0x0132U) {
-            return "ModifyDate";
+            return profile == XmpPortableProfile::Standard ? std::string_view {}
+                                                           : "ModifyDate";
         }
         if (is_exif_ifd && tag == 0x9004U) {
-            return "CreateDate";
+            return profile == XmpPortableProfile::Standard ? std::string_view {}
+                                                           : "CreateDate";
         }
         return {};
     }
@@ -2415,7 +2434,8 @@ namespace {
         }
 
         if (prefix == "xmp") {
-            return name == "ModifyDate" || name == "CreateDate";
+            return name == "ModifyDate" || name == "CreateDate"
+                   || name == "CreatorTool";
         }
 
         if (prefix == "dc") {
@@ -3487,7 +3507,7 @@ namespace {
         const uint32_t rn  = r.numer / gcd;
         const uint32_t rd  = r.denom / gcd;
 
-        if (rd == 1U) {
+        if (rd == 1U && w->profile != XmpPortableProfile::Standard) {
             append_u64_dec(static_cast<uint64_t>(rn), w);
             return;
         }
@@ -3535,7 +3555,7 @@ namespace {
         const int64_t rn   = n / static_cast<int64_t>(gcd);
         const int64_t rd   = d / static_cast<int64_t>(gcd);
 
-        if (rd == 1) {
+        if (rd == 1 && w->profile != XmpPortableProfile::Standard) {
             append_i64_dec(rn, w);
             return;
         }
@@ -5954,6 +5974,10 @@ namespace {
             if (!first_valid_urational_value(arena, v, &altitude)) {
                 return true;
             }
+            if (w->profile == XmpPortableProfile::Standard)
+                return emit_portable_property(w, prefix, name, arena,
+                                              make_urational(altitude.numer,
+                                                             altitude.denom));
             double d = 0.0;
             std::string altitude_text;
             if (urational_to_double(altitude, &d) && std::isfinite(d)
@@ -8720,9 +8744,10 @@ namespace {
             }
             if (options.profile == XmpPortableProfile::Standard) {
                 for (const auto& field : kPortableDateFields) {
+                    const bool standard_alias = field.tag != 0x9004U;
                     if (!((ns == field.schema && name == field.property)
-                          || (ns == kXmpNsXmp && !field.alias.empty()
-                              && name == field.alias)))
+                          || (standard_alias && ns == kXmpNsXmp
+                              && !field.alias.empty() && name == field.alias)))
                         continue;
                     std::string date;
                     PortableDateSuffix date_suffix;
@@ -11529,7 +11554,8 @@ namespace {
     static bool process_portable_exif_entry(
         const ByteArena& arena, std::span<const Entry> entries, const Entry& e,
         bool exiftool_gpsdatetime_alias, XmpPortableProfile profile,
-        SpanWriter* w, PortablePropertyClaimMap* claims) noexcept
+        SpanWriter* w, PortablePropertyClaimMap* claims,
+        bool preserve_xmp_date_precision) noexcept
     {
         if (!w || !claims || e.key.kind != MetaKeyKind::ExifTag) {
             return false;
@@ -11557,6 +11583,7 @@ namespace {
                 || (tag == 0x8827U
                     && portable_has_sensitivity_type(arena, entries))))
             prefix = "exifEX";
+        prefix = portable_exif_output_prefix(prefix, tag, profile);
 
         const std::string_view tag_name = exif_tag_name(ifd, tag);
         if (tag_name.empty()) {
@@ -11578,7 +11605,8 @@ namespace {
                                               portable_tag_name,
                                               exiftool_gpsdatetime_alias,
                                               e.value, w, claims, e.flags,
-                                              e.origin.block, false);
+                                              e.origin.block,
+                                              preserve_xmp_date_precision);
     }
 
     static bool process_portable_exif_xmp_alias_entry(
@@ -11594,7 +11622,7 @@ namespace {
                                                   e.key.data.exif_tag.ifd);
         const uint16_t tag         = e.key.data.exif_tag.tag;
         const std::string_view alias_name
-            = portable_xmp_alias_name_for_exif_tag(ifd, tag);
+            = portable_xmp_alias_name_for_exif_tag(ifd, tag, w->profile);
         if (alias_name.empty()) {
             return false;
         }
@@ -12222,6 +12250,8 @@ namespace {
                         || (tag == 0x8827U
                             && portable_has_sensitivity_type(arena, entries))))
                     prefix = "exifEX";
+                prefix = portable_exif_output_prefix(prefix, tag,
+                                                     options.profile);
                 if ((ifd == "gpsifd" || ifd.ends_with("_gpsifd"))
                     && (has_invalid_urational_value(arena, e.value)
                         || has_invalid_srational_value(arena, e.value))) {
@@ -12281,7 +12311,8 @@ namespace {
                 }
 
                 const std::string_view xmp_alias_name
-                    = portable_xmp_alias_name_for_exif_tag(ifd, tag);
+                    = portable_xmp_alias_name_for_exif_tag(ifd, tag,
+                                                           options.profile);
                 if (!xmp_alias_name.empty()
                     && portable_exif_property_would_emit(
                         "xmp", ifd, tag, xmp_alias_name, arena, entries,
@@ -15505,7 +15536,10 @@ namespace {
                                                   : kInvalidEntryId;
                 if (process_portable_exif_entry(
                         arena, entries, e, options.exiftool_gpsdatetime_alias,
-                        options.profile, w, claims)) {
+                        options.profile, w, claims,
+                        options.include_existing_xmp
+                            && options.conflict_policy
+                                   == XmpConflictPolicy::CurrentBehavior)) {
                     *emitted += 1U;
                 }
                 record_if_serialized();
@@ -15542,6 +15576,8 @@ namespace {
                                         == XmpPortableProfile::Standard
                                     && tag == 0x8827U)))
                             prefix = "exifEX";
+                        prefix = portable_exif_output_prefix(prefix, tag,
+                                                             options.profile);
                         const std::string_view tag_name = exif_tag_name(ifd,
                                                                         tag);
                         const std::string_view portable_name

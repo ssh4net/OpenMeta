@@ -126,6 +126,30 @@ namespace {
                            static_cast<size_t>(result.written));
     }
 
+    static EntryId add_exif_text_entry(MetaStore& store, BlockId block,
+                                       std::string_view ifd, uint16_t tag,
+                                       std::string_view text,
+                                       TextEncoding encoding)
+    {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store.arena(), ifd, tag);
+        entry.value        = make_text(store.arena(), text, encoding);
+        entry.origin.block = block;
+        return store.add_entry(entry);
+    }
+
+    static EntryId add_xmp_text_entry(MetaStore& store, BlockId block,
+                                      std::string_view schema_ns,
+                                      std::string_view name,
+                                      std::string_view text)
+    {
+        Entry entry;
+        entry.key   = make_xmp_property_key(store.arena(), schema_ns, name);
+        entry.value = make_text(store.arena(), text, TextEncoding::Utf8);
+        entry.origin.block = block;
+        return store.add_entry(entry);
+    }
+
 }  // namespace
 
 TEST(XmpDump, EmitsValidPacketAndKey)
@@ -1518,11 +1542,12 @@ TEST(XmpDump, StandardProfileKeepsMorePreciseXmpDatesWithMatchingExifWallTime)
     EXPECT_NE(generated_xml.find(
                   "<xmp:ModifyDate>2024-02-29T03:04:05</xmp:ModifyDate>"),
               std::string_view::npos);
+    // CreateDate is independently authored. DateTimeDigitized no longer
+    // generates a competing xmp:CreateDate in the Standard profile.
     EXPECT_NE(generated_xml.find(
-                  "<xmp:CreateDate>2024-02-29T03:04:05</xmp:CreateDate>"),
+                  "<xmp:CreateDate>2024-02-29T03:04:05-04:00</xmp:CreateDate>"),
               std::string_view::npos);
     EXPECT_EQ(generated_xml.find(".789+09:00"), std::string_view::npos);
-    EXPECT_EQ(generated_xml.find("-04:00"), std::string_view::npos);
 
     options.conflict_policy = XmpConflictPolicy::ExistingWins;
     output.fill(std::byte {});
@@ -12818,9 +12843,7 @@ TEST(XmpDump, StandardProfileComposesScopedExifDateCompanions)
     ASSERT_EQ(result.status, XmpDumpStatus::Ok);
     const std::string_view xml(reinterpret_cast<const char*>(output.data()),
                                output.size());
-    EXPECT_NE(
-        xml.find("<tiff:DateTime>2010-11-14T16:25:16.789+09:00</tiff:DateTime>"),
-        std::string_view::npos);
+    EXPECT_EQ(xml.find("<tiff:DateTime>"), std::string_view::npos);
     EXPECT_NE(
         xml.find(
             "<xmp:ModifyDate>2010-11-14T16:25:16.789+09:00</xmp:ModifyDate>"),
@@ -12829,9 +12852,10 @@ TEST(XmpDump, StandardProfileComposesScopedExifDateCompanions)
         xml.find(
             "<exif:DateTimeOriginal>2015-02-03T04:05:06.0012</exif:DateTimeOriginal>"),
         std::string_view::npos);
-    EXPECT_NE(xml.find(
-                  "<xmp:CreateDate>2015-02-03T04:05:07+01:00</xmp:CreateDate>"),
+    EXPECT_NE(xml.find("<exif:DateTimeDigitized>2015-02-03T04:05:07+01:00"
+                       "</exif:DateTimeDigitized>"),
               std::string_view::npos);
+    EXPECT_EQ(xml.find("<xmp:CreateDate>"), std::string_view::npos);
     EXPECT_EQ(xml.find("<exif:OffsetTime>"), std::string_view::npos);
     EXPECT_EQ(xml.find("<exif:SubSecTime>"), std::string_view::npos);
 
@@ -12847,6 +12871,255 @@ TEST(XmpDump, StandardProfileComposesScopedExifDateCompanions)
     EXPECT_EQ(outcomes[invalid_digitized_subsecond],
               detail::ProjectionOutcome::Invalid);
     EXPECT_EQ(outcomes[digitized_offset], detail::ProjectionOutcome::Emitted);
+}
+
+TEST(XmpDump,
+     StandardProfileMapsSoftwareAndDatesWhilePreservingExplicitXmpConflicts)
+{
+    for (const XmpConflictPolicy policy :
+         { XmpConflictPolicy::ExistingWins, XmpConflictPolicy::GeneratedWins }) {
+        SCOPED_TRACE(static_cast<int>(policy));
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        const EntryId software = add_exif_text_entry(store, block, "ifd0",
+                                                     0x0131U, "Native software",
+                                                     TextEncoding::Ascii);
+        const EntryId artist   = add_exif_text_entry(store, block, "ifd0",
+                                                     0x013BU, "Native artist",
+                                                     TextEncoding::Ascii);
+        const EntryId modify_date
+            = add_exif_text_entry(store, block, "ifd0", 0x0132U,
+                                  "2010:11:14 16:25:16", TextEncoding::Ascii);
+        const EntryId digitized_date
+            = add_exif_text_entry(store, block, "exififd", 0x9004U,
+                                  "2015:02:03 04:05:07", TextEncoding::Ascii);
+        const EntryId digitized_fraction
+            = add_exif_text_entry(store, block, "exififd", 0x9292U, "0012",
+                                  TextEncoding::Ascii);
+        const EntryId digitized_offset
+            = add_exif_text_entry(store, block, "exififd", 0x9012U, "+01:00",
+                                  TextEncoding::Ascii);
+        const EntryId authored_creator
+            = add_xmp_text_entry(store, block, "http://ns.adobe.com/xap/1.0/",
+                                 "CreatorTool", "Authored renderer");
+        const EntryId authored_modify
+            = add_xmp_text_entry(store, block, "http://ns.adobe.com/xap/1.0/",
+                                 "ModifyDate", "2021-06-07T08:09:10Z");
+        const EntryId authored_create
+            = add_xmp_text_entry(store, block, "http://ns.adobe.com/xap/1.0/",
+                                 "CreateDate", "1998-07-06T05:04:03Z");
+        for (const EntryId id :
+             { software, artist, modify_date, digitized_date,
+               digitized_fraction, digitized_offset, authored_creator,
+               authored_modify, authored_create })
+            ASSERT_NE(id, kInvalidEntryId);
+        store.finalize();
+
+        XmpSidecarRequest request;
+        request.format                   = XmpSidecarFormat::Portable;
+        request.portable_profile         = XmpPortableProfile::Standard;
+        request.include_existing_xmp     = true;
+        request.portable_conflict_policy = policy;
+        std::vector<std::byte> output;
+        std::vector<detail::ProjectionOutcome> outcomes(
+            store.entries().size(), detail::ProjectionOutcome::Unmapped);
+        const XmpDumpResult result
+            = detail::dump_xmp_sidecar_tracked(store, &output, request,
+                                               outcomes);
+        ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+        const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                                   output.size());
+
+        EXPECT_EQ(xml.find("<tiff:Software>"), std::string_view::npos);
+        EXPECT_NE(xml.find("<tiff:Artist>Native artist</tiff:Artist>"),
+                  std::string_view::npos);
+        EXPECT_EQ(xml.find("<xmp:CreatorTool>Native artist</xmp:CreatorTool>"),
+                  std::string_view::npos);
+        EXPECT_EQ(xml.find("<tiff:DateTime>"), std::string_view::npos);
+        EXPECT_NE(xml.find(
+                      "<exif:DateTimeDigitized>2015-02-03T04:05:07.0012+01:00"
+                      "</exif:DateTimeDigitized>"),
+                  std::string_view::npos);
+        EXPECT_NE(xml.find(
+                      "<xmp:CreateDate>1998-07-06T05:04:03Z</xmp:CreateDate>"),
+                  std::string_view::npos);
+
+        const bool generated_wins = policy == XmpConflictPolicy::GeneratedWins;
+        EXPECT_NE(
+            xml.find(
+                generated_wins
+                    ? "<xmp:CreatorTool>Native software</xmp:CreatorTool>"
+                    : "<xmp:CreatorTool>Authored renderer</xmp:CreatorTool>"),
+            std::string_view::npos);
+        EXPECT_NE(
+            xml.find(
+                generated_wins
+                    ? "<xmp:ModifyDate>2010-11-14T16:25:16</xmp:ModifyDate>"
+                    : "<xmp:ModifyDate>2021-06-07T08:09:10Z</xmp:ModifyDate>"),
+            std::string_view::npos);
+        EXPECT_EQ(outcomes[software],
+                  generated_wins ? detail::ProjectionOutcome::Emitted
+                                 : detail::ProjectionOutcome::Conflict);
+        EXPECT_EQ(outcomes[artist], detail::ProjectionOutcome::Emitted);
+        EXPECT_EQ(outcomes[authored_creator],
+                  generated_wins ? detail::ProjectionOutcome::Conflict
+                                 : detail::ProjectionOutcome::Emitted);
+        EXPECT_EQ(outcomes[modify_date],
+                  generated_wins ? detail::ProjectionOutcome::Emitted
+                                 : detail::ProjectionOutcome::Conflict);
+        EXPECT_EQ(outcomes[authored_modify],
+                  generated_wins ? detail::ProjectionOutcome::Conflict
+                                 : detail::ProjectionOutcome::Emitted);
+        EXPECT_EQ(outcomes[digitized_date], detail::ProjectionOutcome::Emitted);
+        EXPECT_EQ(outcomes[digitized_fraction],
+                  detail::ProjectionOutcome::Emitted);
+        EXPECT_EQ(outcomes[digitized_offset],
+                  detail::ProjectionOutcome::Emitted);
+        EXPECT_EQ(outcomes[authored_create],
+                  detail::ProjectionOutcome::Emitted);
+    }
+}
+
+TEST(XmpDump, CompatibilityKeepsSoftwareAndAuthoredCreatorToolIndependent)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const EntryId software = add_exif_text_entry(store, block, "ifd0", 0x0131U,
+                                                 "Compatibility software",
+                                                 TextEncoding::Ascii);
+    const EntryId artist   = add_exif_text_entry(store, block, "ifd0", 0x013BU,
+                                                 "Compatibility artist",
+                                                 TextEncoding::Ascii);
+    const EntryId creator
+        = add_xmp_text_entry(store, block, "http://ns.adobe.com/xap/1.0/",
+                             "CreatorTool", "Authored compatibility tool");
+    ASSERT_NE(software, kInvalidEntryId);
+    ASSERT_NE(artist, kInvalidEntryId);
+    ASSERT_NE(creator, kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.profile              = XmpPortableProfile::Compatibility;
+    options.include_existing_xmp = true;
+    options.existing_standard_namespace_policy
+        = XmpExistingStandardNamespacePolicy::CanonicalizeManaged;
+    options.conflict_policy = XmpConflictPolicy::GeneratedWins;
+    std::array<std::byte, 4096U> output {};
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_NE(xml.find("<tiff:Software>Compatibility software</tiff:Software>"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<tiff:Artist>Compatibility artist</tiff:Artist>"),
+              std::string_view::npos);
+    EXPECT_NE(
+        xml.find(
+            "<xmp:CreatorTool>Authored compatibility tool</xmp:CreatorTool>"),
+        std::string_view::npos);
+    EXPECT_EQ(xml.find(
+                  "<xmp:CreatorTool>Compatibility software</xmp:CreatorTool>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find(
+                  "<xmp:CreatorTool>Compatibility artist</xmp:CreatorTool>"),
+              std::string_view::npos);
+}
+
+TEST(XmpDump, StandardRationalValuesKeepDenominatorsAndExistingWirePairs)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry x_resolution;
+    x_resolution.key   = make_exif_tag_key(store.arena(), "ifd0", 0x011AU);
+    x_resolution.value = make_urational(72U, 1U);
+    x_resolution.origin.block = block;
+    ASSERT_NE(store.add_entry(x_resolution), kInvalidEntryId);
+
+    Entry focal_length;
+    focal_length.key   = make_exif_tag_key(store.arena(), "exififd", 0x920AU);
+    focal_length.value = make_urational(100U, 2U);
+    focal_length.origin.block = block;
+    ASSERT_NE(store.add_entry(focal_length), kInvalidEntryId);
+
+    Entry exposure_bias;
+    exposure_bias.key   = make_exif_tag_key(store.arena(), "exififd", 0x9204U);
+    exposure_bias.value = make_srational(-10, 2);
+    exposure_bias.origin.block = block;
+    ASSERT_NE(store.add_entry(exposure_bias), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.profile = XmpPortableProfile::Standard;
+    std::array<std::byte, 4096U> output {};
+    const XmpDumpResult standard = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(standard.status, XmpDumpStatus::Ok);
+    const std::string_view standard_xml(reinterpret_cast<const char*>(
+                                            output.data()),
+                                        static_cast<size_t>(standard.written));
+    EXPECT_NE(standard_xml.find("<tiff:XResolution>72/1</tiff:XResolution>"),
+              std::string_view::npos);
+    EXPECT_NE(standard_xml.find("<exif:FocalLength>100/2</exif:FocalLength>"),
+              std::string_view::npos);
+    EXPECT_NE(standard_xml.find(
+                  "<exif:ExposureBiasValue>-10/2</exif:ExposureBiasValue>"),
+              std::string_view::npos);
+
+    options.profile = XmpPortableProfile::Compatibility;
+    output.fill(std::byte {});
+    const XmpDumpResult compatibility = dump_xmp_portable(store, output,
+                                                          options);
+    ASSERT_EQ(compatibility.status, XmpDumpStatus::Ok);
+    const std::string_view compatibility_xml(
+        reinterpret_cast<const char*>(output.data()),
+        static_cast<size_t>(compatibility.written));
+    EXPECT_NE(compatibility_xml.find("<tiff:XResolution>72</tiff:XResolution>"),
+              std::string_view::npos);
+    EXPECT_NE(compatibility_xml.find(
+                  "<exif:FocalLength>100/2</exif:FocalLength>"),
+              std::string_view::npos);
+    EXPECT_NE(
+        compatibility_xml.find(
+            "<exif:ExposureCompensation>-10/2</exif:ExposureCompensation>"),
+        std::string_view::npos);
+}
+
+TEST(XmpDump, StandardRationalSequenceAndGpsAltitudeKeepDenominators)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const std::array<URational, 2U> white_point = {
+        URational { 2U, 2U },
+        URational { 2U, 4U },
+    };
+    Entry sequence;
+    sequence.key          = make_exif_tag_key(store.arena(), "ifd0", 0x013EU);
+    sequence.value        = make_urational_array(store.arena(), white_point);
+    sequence.origin.block = block;
+    ASSERT_NE(store.add_entry(sequence), kInvalidEntryId);
+    Entry altitude;
+    altitude.key          = make_exif_tag_key(store.arena(), "gpsifd", 0x0006U);
+    altitude.value        = make_urational(35, 2);
+    altitude.origin.block = block;
+    ASSERT_NE(store.add_entry(altitude), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.profile = XmpPortableProfile::Standard;
+    std::array<std::byte, 4096U> output {};
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_NE(xml.find("<tiff:WhitePoint>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<rdf:li>1/1</rdf:li>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<rdf:li>1/2</rdf:li>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<exif:GPSAltitude>35/2</exif:GPSAltitude>"),
+              std::string_view::npos);
 }
 
 TEST(XmpDump,

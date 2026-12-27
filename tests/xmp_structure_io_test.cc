@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../src/openmeta/xmp_patch_internal.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_store.h"
 #include "openmeta/meta_value.h"
@@ -610,6 +611,82 @@ TEST(XmpStructureIo, OptInDecodeRetainsTreesAndDefaultRemainsFlat)
     EXPECT_EQ(standard_result.entries_decoded, 1U);
     for (const Entry& entry : standard_store.entries())
         EXPECT_EQ(xmp_container_kind(entry), XmpContainerKind::None);
+}
+
+TEST(XmpStructureIo,
+     StandardProjectionKeepsExplicitCreateDateAndUpdatesRationalPatchWidth)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry digitized_date;
+    digitized_date.key   = make_exif_tag_key(store.arena(), "exififd", 0x9004U);
+    digitized_date.value = make_text(store.arena(), "2015:02:03 04:05:07",
+                                     TextEncoding::Ascii);
+    digitized_date.origin.block = block;
+    ASSERT_NE(store.add_entry(digitized_date), kInvalidEntryId);
+
+    Entry digitized_fraction;
+    digitized_fraction.key   = make_exif_tag_key(store.arena(), "exififd",
+                                                 0x9292U);
+    digitized_fraction.value = make_text(store.arena(), "0012",
+                                         TextEncoding::Ascii);
+    digitized_fraction.origin.block = block;
+    ASSERT_NE(store.add_entry(digitized_fraction), kInvalidEntryId);
+
+    Entry digitized_offset;
+    digitized_offset.key = make_exif_tag_key(store.arena(), "exififd", 0x9012U);
+    digitized_offset.value        = make_text(store.arena(), "+01:00",
+                                              TextEncoding::Ascii);
+    digitized_offset.origin.block = block;
+    ASSERT_NE(store.add_entry(digitized_offset), kInvalidEntryId);
+
+    Entry authored_create_date;
+    authored_create_date.key
+        = make_xmp_property_key(store.arena(), "http://ns.adobe.com/xap/1.0/",
+                                "CreateDate");
+    authored_create_date.value
+        = make_text(store.arena(), "1998-07-06T05:04:03Z", TextEncoding::Utf8);
+    authored_create_date.origin.block = block;
+    ASSERT_NE(store.add_entry(authored_create_date), kInvalidEntryId);
+
+    Entry x_resolution;
+    x_resolution.key   = make_exif_tag_key(store.arena(), "ifd0", 0x011AU);
+    x_resolution.value = make_urational(72U, 1U);
+    x_resolution.origin.block = block;
+    ASSERT_NE(store.add_entry(x_resolution), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.profile              = XmpPortableProfile::Standard;
+    options.include_existing_xmp = true;
+    std::array<std::byte, 4096U> output {};
+    detail::XmpScalarPatchSlot slot { "http://ns.adobe.com/tiff/1.0/",
+                                      "XResolution" };
+    const XmpDumpResult result = detail::dump_xmp_portable_for_patch(
+        store, output, options,
+        std::span<detail::XmpScalarPatchSlot>(&slot, 1U));
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml = as_string(
+        std::span<const std::byte>(output.data(),
+                                   static_cast<size_t>(result.written)));
+
+    EXPECT_NE(xml.find("<exif:DateTimeDigitized>2015-02-03T04:05:07.0012+01:00"
+                       "</exif:DateTimeDigitized>"),
+              std::string_view::npos);
+    const size_t create_date_pos = xml.find("<xmp:CreateDate>");
+    ASSERT_NE(create_date_pos, std::string_view::npos);
+    EXPECT_EQ(xml.find("<xmp:CreateDate>", create_date_pos + 1U),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<xmp:CreateDate>1998-07-06T05:04:03Z</xmp:CreateDate>"),
+              std::string_view::npos);
+    ASSERT_EQ(slot.matches, 1U);
+    ASSERT_EQ(slot.byte_width, 4U);
+    ASSERT_LE(slot.byte_offset + slot.byte_width, result.written);
+    EXPECT_EQ(xml.substr(static_cast<size_t>(slot.byte_offset),
+                         static_cast<size_t>(slot.byte_width)),
+              "72/1");
 }
 
 TEST(XmpStructureIo, CustomMixedContentAndUnsupportedQualifiersFailClearly)
