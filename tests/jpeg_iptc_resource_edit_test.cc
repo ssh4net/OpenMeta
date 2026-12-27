@@ -594,20 +594,12 @@ TEST(JpegIptcResourceEdit, RejectsTamperedPlanAndSupportsInputOutputAlias)
 
 TEST(JpegIptcResourceEdit, KeepsNearCeilingIptcAndPhotoshopResidualSeparate)
 {
-    std::vector<std::byte> source(kPhotoshopHeader.begin(),
-                                  kPhotoshopHeader.end());
-    constexpr uint32_t kSourceOtherDataSize = 65494U;
-    constexpr std::array<std::byte, 8U> other_prefix
-        = { std::byte { '8' }, std::byte { 'B' },   std::byte { 'I' },
-            std::byte { 'M' }, std::byte { 0x77U }, std::byte { 0x77U },
-            std::byte { 0U },  std::byte { 0U } };
-    append_array(&source, other_prefix);
-    source.push_back(std::byte { 0U });
-    source.push_back(std::byte { 0U });
-    source.push_back(
-        std::byte { static_cast<uint8_t>(kSourceOtherDataSize >> 8U) });
-    source.push_back(std::byte { static_cast<uint8_t>(kSourceOtherDataSize) });
-    source.insert(source.end(), kSourceOtherDataSize, std::byte { 0x61U });
+    const std::vector<std::byte> expected_residual
+        = make_large_resource_payload(0x7777U, 65494U, std::byte { 0x61U });
+    std::vector<std::byte> source;
+    source.reserve(65532U);
+    source.insert(source.end(), expected_residual.begin(),
+                  expected_residual.end());
     append_array(&source,
                  std::array<std::byte, 12U> {
                      std::byte { '8' }, std::byte { 'B' }, std::byte { 'I' },
@@ -621,11 +613,6 @@ TEST(JpegIptcResourceEdit, KeepsNearCeilingIptcAndPhotoshopResidualSeparate)
         = make_large_resource_payload(0x0404U, 65506U, std::byte { 0x62U });
     ASSERT_EQ(desired.size(), 65532U);
     const openmeta::PreparedTransferBundle bundle = make_iptc_bundle(desired);
-
-    std::vector<std::byte> expected_residual(kPhotoshopHeader.begin(),
-                                             kPhotoshopHeader.end());
-    expected_residual.insert(expected_residual.end(), source.begin() + 14,
-                             source.begin() + 14 + 12U + kSourceOtherDataSize);
 
     std::vector<std::byte> input = { std::byte { 0xFFU }, std::byte { 0xD8U } };
     append_jpeg_segment(&input, 0xEDU, source);
