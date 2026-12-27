@@ -452,20 +452,38 @@ edited native IPTC cannot be shadowed by stale raw bytes.
 JPEG
 ----
 
-The JPEG edit path scans leading metadata marker segments before image scan
-data.
+The JPEG editor replaces all copies of a selected carrier in the primary
+image. It checks markers after image tables and between scans. In-place
+replacement requires matching leading segments of the same size and no
+other changes. A rewrite preserves the image data and unrelated markers.
+It updates valid MPF references and removes obsolete C2PA fragments.
 
-OpenMeta replaces a leading segment when:
+Deleting the last native EXIF, IPTC or ICC entry requests removal of the
+enabled carrier. Without a privacy filter, an absent source alone leaves
+destination metadata in place.
 
-- the segment route matches a prepared block route
-- sidecar-only writeback requests embedded XMP stripping and the segment is
-  APP1 XMP
-- JUMBF or C2PA policy resolves to removal for matching APP11 carriers
+If the donor never contained a carrier, a JPEG privacy edit requires a
+replacement or an explicit removal for that enabled destination carrier.
+Both ``omit_gps`` and ``omit_personal`` apply to EXIF and XMP. Personal
+filtering also applies to IPTC resource 0x0404. Without a decision the
+edit returns ``Unsupported`` before writing. Supply a replacement or set
+the corresponding ``remove_existing_*`` flag and replan. Explicit XMP
+stripping also satisfies the XMP requirement.
 
-Unknown APP/COM segments and all scan data after the leading metadata region
-are preserved. If same-size replacements are available, OpenMeta can use the
-in-place edit plan; otherwise it performs a metadata rewrite while preserving
-the image data range.
+For file and snapshot preparation, use ``jpeg_remove_missing_exif``,
+``jpeg_remove_missing_xmp`` or ``jpeg_remove_missing_iptc`` to authorize
+removal of a specific enabled carrier if it has no replacement. The CLI
+accepts ``--jpeg-remove-missing`` followed by ``exif``, ``xmp`` or ``iptc``.
+Repeat this option to authorize another carrier. Serialization errors
+still stop the operation.
+
+Disabled carriers, free text and arbitrary private fields require
+separate review.
+
+With EXIF enabled the writer also clears the selected GPS or serial
+fields in recognized FLIR APP1 records. Unsupported checksums or
+incomplete records can prevent the edit. Check the status before
+publishing any file.
 
 TIFF And DNG
 ------------

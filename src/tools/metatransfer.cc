@@ -122,6 +122,11 @@ namespace {
             "                         Emit exif:GPSDateTime alias in portable mode\n"
             "  --omit-gps             Omit known GPS fields from prepared metadata\n"
             "  --omit-personal        Omit known creator, owner, rights, contacts and serials\n"
+            "                         JPEG privacy edits require replacement or explicit removal\n"
+            "                         of enabled EXIF and XMP, plus IPTC for --omit-personal.\n"
+            "  --jpeg-remove-missing <exif|xmp|iptc>\n"
+            "                         Allow removal of this carrier if the privacy edit supplies\n"
+            "                         no replacement. Repeat for each selected carrier.\n"
             "                         With EXIF enabled, also clear selected TIFF/DNG fields\n"
             "                         and opaque notes, and selected JPEG FLIR records.\n"
             "                         Review free text and other retained data separately.\n"
@@ -2336,6 +2341,22 @@ main(int argc, char** argv)
             options.prepare.omit_personal = true;
             continue;
         }
+        if (std::strcmp(arg, "--jpeg-remove-missing") == 0) {
+            const std::string_view kind = i + 1 < argc ? argv[++i] : "";
+            if (kind == "exif")
+                options.prepare.jpeg_remove_missing_exif = true;
+            else if (kind == "xmp")
+                options.prepare.jpeg_remove_missing_xmp = true;
+            else if (kind == "iptc")
+                options.prepare.jpeg_remove_missing_iptc = true;
+            else {
+                std::fprintf(
+                    stderr,
+                    "--jpeg-remove-missing expects exif, xmp or iptc\n");
+                return 2;
+            }
+            continue;
+        }
         if (std::strcmp(arg, "--no-exif") == 0) {
             options.prepare.include_exif_app1 = false;
             continue;
@@ -3945,6 +3966,9 @@ main(int argc, char** argv)
             }
         }
         if (inspect_jpeg_target) {
+            options.prepare.jpeg_inferred_target_facts
+                = !has_explicit_raster_claim && !image_spec.has_orientation
+                  && !image_spec.has_exif_color_space;
             merge_jpeg_target_image_spec(mapped_edit_file.bytes(),
                                          options.policy, &image_spec);
             if (image_spec.has_dimensions) {

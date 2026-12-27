@@ -790,6 +790,13 @@ struct PreparedTransferBundle final {
     /// Removal conflicts with prepared IPTC blocks. Fresh
     /// emit, adapter, payload, and codec handoff APIs reject this intent.
     bool remove_existing_iptc = false;
+    /// During privacy edits, require a replacement or an explicit removal
+    /// for each selected carrier present on the actual JPEG destination.
+    /// If the donor lacks that carrier, the edit returns Unsupported.
+    /// Disabled carriers and fresh output are unaffected.
+    bool require_jpeg_exif_action = false;
+    bool require_jpeg_xmp_action  = false;
+    bool require_jpeg_iptc_action = false;
     std::vector<TimePatchSlot> time_patch_map;
     std::vector<std::byte> generated_xmp_sidecar;
     /// Remove the primary ICC carrier (JPEG ICC_PROFILE APP2 chain,
@@ -1150,13 +1157,15 @@ struct PrepareTransferRequest final {
     bool xmp_sync_descriptive_to_native = false;
     /// Omit known GPS fields from regenerated metadata, including EXR
     /// projection and EXIF/XMP aliases. With JPEG EXIF enabled, also
-    /// remove recognized GPS records from retained FLIR APP1 data. TIFF and
-    /// DNG EXIF edits remove the primary GPS directory and opaque notes.
+    /// remove recognized GPS records from retained FLIR APP1 data. JPEG
+    /// edits require replacement or removal of enabled EXIF and XMP.
+    /// TIFF and DNG EXIF edits remove the primary GPS directory and opaque notes.
     bool omit_gps = false;
     /// Omit recognized creator, copyright, owner, contact and serial fields
     /// from regenerated metadata. With JPEG EXIF enabled, also clear
-    /// FLIR camera, lens and filter serials in the destination. TIFF and
-    /// DNG EXIF edits clear recognized personal fields and opaque notes.
+    /// FLIR camera, lens and filter serials in the destination. JPEG edits
+    /// require replacement or removal of enabled EXIF, XMP and IPTC.
+    /// TIFF and DNG EXIF edits clear recognized personal fields and opaque notes.
     /// Review free-form text and other retained target data separately.
     bool omit_personal = false;
     TransferExrMode exr_mode = TransferExrMode::FlatText;
@@ -1183,6 +1192,17 @@ struct PrepareTransferRequest final {
     /// kMaxJpegExtendedXmpBytes. An oversized packet fails preparation.
     /// Sidecars keep the original, complete packet without a linkage key.
     uint32_t jpeg_extended_xmp_max_bytes = 0U;
+    /// In a JPEG privacy edit, explicitly remove the named destination
+    /// carrier if preparation produces no replacement. Each option requires
+    /// the matching enabled carrier and privacy filter. Serialization
+    /// failures still stop preparation. Replacing a carrier takes priority.
+    bool jpeg_remove_missing_exif = false;
+    bool jpeg_remove_missing_xmp  = false;
+    bool jpeg_remove_missing_iptc = false;
+    /// In JPEG privacy mode, destination facts inferred by a host can
+    /// supplement donor EXIF but cannot themselves replace the carrier.
+    /// Leave false for an explicitly supplied target image specification.
+    bool jpeg_inferred_target_facts = false;
 };
 
 /// Result details for preparation.

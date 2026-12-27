@@ -2030,12 +2030,49 @@ namespace {
         return true;
     }
 
+    static bool jpeg_scan_has_route(const JpegScanResult& scan,
+                                    std::string_view route) noexcept
+    {
+        for (size_t i = 0U; i < scan.leading_segments.size(); ++i) {
+            if (scan.leading_segments[i].route == route
+                && !scan.leading_segments[i].preserve_photoshop) {
+                return true;
+            }
+        }
+        for (size_t i = 0U; i < scan.later_segments.size(); ++i) {
+            if (scan.later_segments[i].route == route
+                && !scan.later_segments[i].preserve_photoshop) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static TransferStatus prepare_jpeg_existing_resources(
         std::span<const std::byte> input,
         const std::vector<PlannedJpegSegment>& desired,
-        const PreparedTransferBundle& bundle, JpegScanResult* scan,
-        std::string* message) noexcept
+        const PreparedTransferBundle& bundle, bool strip_existing_xmp,
+        JpegScanResult* scan, std::string* message) noexcept
     {
+        // A privacy request does not authorize deleting an unrelated
+        // destination carrier. Equally, retaining it could disclose data.
+        // Check the actual target on every path, including package replay
+        // planning with a plan obtained from a different input.
+        if (bundle.require_jpeg_exif_action && !bundle.remove_existing_exif
+            && !route_in_desired("jpeg:app1-exif", desired)
+            && jpeg_scan_has_route(*scan, "jpeg:app1-exif")) {
+            *message
+                = "JPEG privacy edit requires replacement or explicit removal of destination EXIF";
+            return TransferStatus::Unsupported;
+        }
+        if (bundle.require_jpeg_xmp_action && !strip_existing_xmp
+            && !bundle.remove_existing_xmp
+            && !route_in_desired("jpeg:app1-xmp", desired)
+            && jpeg_scan_has_route(*scan, "jpeg:app1-xmp")) {
+            *message
+                = "JPEG privacy edit requires replacement or explicit removal of destination XMP";
+            return TransferStatus::Unsupported;
+        }
         if (bundle.redact_jpeg_flir_gps || bundle.redact_jpeg_flir_serials) {
             std::vector<detail::JpegFlirPart> parts;
             for (const auto* segments :
@@ -2066,7 +2103,8 @@ namespace {
             }
         }
         const bool desired_iptc = route_in_desired("jpeg:app13-iptc", desired);
-        if (!desired_iptc && !bundle.remove_existing_iptc) {
+        const bool keep_iptc    = !desired_iptc && !bundle.remove_existing_iptc;
+        if (keep_iptc && !bundle.require_jpeg_iptc_action) {
             return TransferStatus::Ok;
         }
         if (desired_iptc) {
@@ -2088,18 +2126,19 @@ namespace {
                 }
             }
         }
-        for (ExistingJpegSegment& segment : scan->leading_segments) {
-            if (segment.route == "jpeg:app13-iptc"
-                && !prepare_jpeg_iptc_existing_segment(input, &segment,
-                                                       message)) {
-                return TransferStatus::Malformed;
-            }
-        }
-        for (ExistingJpegSegment& segment : scan->later_segments) {
-            if (segment.route == "jpeg:app13-iptc"
-                && !prepare_jpeg_iptc_existing_segment(input, &segment,
-                                                       message)) {
-                return TransferStatus::Malformed;
+        for (auto* segments :
+             { &scan->leading_segments, &scan->later_segments }) {
+            for (ExistingJpegSegment& segment : *segments) {
+                if (segment.route != "jpeg:app13-iptc")
+                    continue;
+                if (!prepare_jpeg_iptc_existing_segment(input, &segment,
+                                                        message))
+                    return TransferStatus::Malformed;
+                if (keep_iptc && !segment.preserve_photoshop) {
+                    *message
+                        = "JPEG privacy edit requires replacement or explicit removal of destination IPTC";
+                    return TransferStatus::Unsupported;
+                }
             }
         }
         return TransferStatus::Ok;
@@ -2117,32 +2156,15 @@ namespace {
         return nullptr;
     }
 
-    static bool jpeg_scan_has_route(const JpegScanResult& scan,
-                                    std::string_view route) noexcept
-    {
-        for (size_t i = 0U; i < scan.leading_segments.size(); ++i) {
-            if (scan.leading_segments[i].route == route
-                && !scan.leading_segments[i].preserve_photoshop) {
-                return true;
-            }
-        }
-        for (size_t i = 0U; i < scan.later_segments.size(); ++i) {
-            if (scan.later_segments[i].route == route
-                && !scan.later_segments[i].preserve_photoshop) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     static bool jpeg_later_metadata_management_requested(
         const PreparedTransferBundle& bundle,
         const std::vector<PlannedJpegSegment>& desired,
         bool strip_existing_xmp) noexcept
     {
         if (!desired.empty() || strip_existing_xmp
-            || bundle.redact_jpeg_flir_gps || bundle.redact_jpeg_flir_serials
-            || has_carrier_removal(bundle)) {
+            || bundle.require_jpeg_exif_action || bundle.require_jpeg_xmp_action
+            || bundle.require_jpeg_iptc_action || bundle.redact_jpeg_flir_gps
+            || bundle.redact_jpeg_flir_serials || has_carrier_removal(bundle)) {
             return true;
         }
         const PreparedTransferPolicyDecision* jumbf_decision
@@ -2723,7 +2745,7 @@ namespace {
         std::string resource_message;
         const TransferStatus resource_status
             = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
-                                              &scan, &resource_message);
+                                              false, &scan, &resource_message);
         if (resource_status != TransferStatus::Ok) {
             if (failure_status) {
                 *failure_status = resource_status;
@@ -18473,6 +18495,24 @@ prepare_metadata_for_target_impl(
         return r;
     }
     const bool jpeg = request.target_format == TransferTargetFormat::Jpeg;
+    const bool jpeg_privacy = jpeg
+                              && (request.omit_gps || request.omit_personal);
+    bundle.require_jpeg_exif_action = jpeg_privacy && request.include_exif_app1;
+    bundle.require_jpeg_xmp_action  = jpeg_privacy && request.include_xmp_app1;
+    bundle.require_jpeg_iptc_action = jpeg && request.omit_personal
+                                      && request.include_iptc_app13;
+    if ((request.jpeg_remove_missing_exif && !bundle.require_jpeg_exif_action)
+        || (request.jpeg_remove_missing_xmp && !bundle.require_jpeg_xmp_action)
+        || (request.jpeg_remove_missing_iptc
+            && !bundle.require_jpeg_iptc_action)) {
+        r.status = TransferStatus::InvalidArgument;
+        r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
+        r.errors = 1U;
+        r.message
+            = "JPEG removal of a missing carrier requires the corresponding enabled output and privacy filter";
+        *out_bundle = {};
+        return r;
+    }
     bundle.remove_existing_icc = request.remove_existing_icc
                                  || (jpeg && request.include_icc_app2
                                      && carriers.icc.removed());
@@ -18543,8 +18583,13 @@ prepare_metadata_for_target_impl(
 
     MetaStore target_safe_store;
     const MetaStore* prepared_store_ptr = &store;
-    const bool has_target_image_spec    = transfer_target_image_spec_has_any(
-        request.target_image_spec);
+    const bool skip_inferred_facts      = jpeg_privacy
+                                     && request.jpeg_inferred_target_facts
+                                     && !add_version
+                                     && !has_jpeg_exif_value(store);
+    const bool has_target_image_spec = !skip_inferred_facts
+                                       && transfer_target_image_spec_has_any(
+                                           request.target_image_spec);
     TransferSafetyFilterCounts filter_counts;
     const bool backing_dng = request.target_format == TransferTargetFormat::Dng
                              && request.dng_target_mode
@@ -18614,10 +18659,11 @@ prepare_metadata_for_target_impl(
             *out_bundle = std::move(bundle);
             return r;
         }
-        if (!append_transfer_target_image_spec(&target_safe_store,
-                                               request.target_image_spec,
-                                               request.exif_requirements,
-                                               add_version)) {
+        if (!skip_inferred_facts
+            && !append_transfer_target_image_spec(&target_safe_store,
+                                                  request.target_image_spec,
+                                                  request.exif_requirements,
+                                                  add_version)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -19534,10 +19580,18 @@ prepare_metadata_for_target_impl(
         // A deliberate empty packet is still available through emit_empty_xmp.
         if (jpeg && xr.status == XmpDumpStatus::Ok && xr.entries == 0U
             && !request.emit_empty_xmp) {
-            bundle.remove_existing_xmp
-                = (request.xmp_include_existing && filter_counts.omitted_xmp)
-                  || (request.xmp_project_exif && filter_counts.omitted_exif)
-                  || (request.xmp_project_iptc && filter_counts.omitted_iptc);
+            // Filtering a different carrier does not by itself authorize
+            // deletion of destination-only XMP. An automatic empty RDF
+            // envelope is not a replacement either.
+            if (jpeg_privacy && !has_kind(store, MetaKeyKind::XmpProperty))
+                xmp_packet.clear();
+            else
+                bundle.remove_existing_xmp = (request.xmp_include_existing
+                                              && filter_counts.omitted_xmp)
+                                             || (request.xmp_project_exif
+                                                 && filter_counts.omitted_exif)
+                                             || (request.xmp_project_iptc
+                                                 && filter_counts.omitted_iptc);
         }
         if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()
             && !bundle.remove_existing_xmp) {
@@ -20187,6 +20241,18 @@ prepare_metadata_for_target_impl(
 
     if (!finish_projection())
         return r;
+    const auto missing = [&](TransferBlockKind kind) noexcept {
+        return std::none_of(bundle.blocks.begin(), bundle.blocks.end(),
+                            [kind](const PreparedTransferBlock& block) {
+                                return block.kind == kind;
+                            });
+    };
+    if (request.jpeg_remove_missing_exif && missing(TransferBlockKind::Exif))
+        bundle.remove_existing_exif = true;
+    if (request.jpeg_remove_missing_xmp && missing(TransferBlockKind::Xmp))
+        bundle.remove_existing_xmp = true;
+    if (request.jpeg_remove_missing_iptc && missing(TransferBlockKind::IptcIim))
+        bundle.remove_existing_iptc = true;
     *out_bundle = std::move(bundle);
 
     if (requested_present_but_unpacked && out_bundle->blocks.empty()
@@ -27060,6 +27126,7 @@ plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     }
 
     plan.status = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
+                                                  options.strip_existing_xmp,
                                                   &scan, &plan.message);
     if (plan.status != TransferStatus::Ok) {
         return plan;
@@ -27131,7 +27198,8 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     }
 
     out.status = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
-                                                 &scan, &out.message);
+                                                 plan.strip_existing_xmp, &scan,
+                                                 &out.message);
     if (out.status != TransferStatus::Ok) {
         out.code   = EmitTransferCode::InvalidPayload;
         out.errors = 1U;
@@ -27873,7 +27941,8 @@ build_prepared_bundle_jpeg_package(
     }
 
     out.status = prepare_jpeg_existing_resources(input_jpeg, desired, bundle,
-                                                 &scan, &out.message);
+                                                 plan.strip_existing_xmp, &scan,
+                                                 &out.message);
     if (out.status != TransferStatus::Ok) {
         out.code   = EmitTransferCode::InvalidPayload;
         out.errors = 1U;

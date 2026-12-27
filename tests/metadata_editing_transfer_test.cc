@@ -691,8 +691,83 @@ namespace {
                     expect_jpeg_edit_bytes(input, *bundle,
                                            enabled ? bare : input);
                 }
+                // An absent carrier is different from a filtered one.
+                // Neither retaining it nor discarding it is authorized.
+                PreparedTransferBundle absent;
+                ASSERT_EQ(prepare_metadata_for_target(MetaStore {}, request,
+                                                      &absent)
+                              .status,
+                          TransferStatus::Ok);
+                EXPECT_TRUE(absent.blocks.empty());
+                expect_jpeg_edit_bytes(bare, absent, bare);
+                if (!enabled) {
+                    expect_jpeg_edit_bytes(input, absent, input);
+                    continue;
+                }
+                const auto check_refusal = [&](std::string_view kind) {
+                    const auto plan = plan_prepared_bundle_jpeg_edit(input,
+                                                                     absent);
+                    EXPECT_EQ(plan.status, TransferStatus::Unsupported);
+                    EXPECT_NE(plan.message.find(kind), std::string::npos)
+                        << plan.message;
+                };
+                check_refusal("EXIF");
+                auto explicit_request                     = request;
+                explicit_request.jpeg_remove_missing_exif = true;
+                explicit_request.jpeg_remove_missing_xmp  = true;
+                explicit_request.jpeg_remove_missing_iptc = !gps;
+                PreparedTransferBundle explicit_bundle;
+                ASSERT_EQ(prepare_metadata_for_target(MetaStore {},
+                                                      explicit_request,
+                                                      &explicit_bundle)
+                              .status,
+                          TransferStatus::Ok);
+                expect_jpeg_edit_bytes(input, explicit_bundle, bare);
+                explicit_request.include_exif_app1 = false;
+                EXPECT_EQ(prepare_metadata_for_target(MetaStore {},
+                                                      explicit_request,
+                                                      &explicit_bundle)
+                              .status,
+                          TransferStatus::InvalidArgument);
+                EXPECT_TRUE(explicit_bundle.blocks.empty());
+                absent.remove_existing_exif = true;
+                check_refusal("XMP");
+                absent.remove_existing_xmp = true;
+                if (!gps) {
+                    check_refusal("IPTC");
+                    absent.remove_existing_iptc = true;
+                }
+                expect_jpeg_edit_bytes(input, absent, bare);
+                absent.remove_existing_xmp = false;
+                PlanJpegEditOptions options;
+                options.strip_existing_xmp = true;
+                const auto stripped
+                    = plan_prepared_bundle_jpeg_edit(input, absent, options);
+                ASSERT_EQ(stripped.status, TransferStatus::Ok)
+                    << stripped.message;
+                std::vector<std::byte> output;
+                ASSERT_EQ(apply_prepared_bundle_jpeg_edit(input, absent,
+                                                          stripped, &output)
+                              .status,
+                          TransferStatus::Ok);
+                EXPECT_EQ(output, bare);
+                // Changing the intent after planning cannot bypass either
+                // the direct writer or the package builder.
+                absent.remove_existing_exif = false;
+                output                      = input;
+                EXPECT_EQ(apply_prepared_bundle_jpeg_edit(input, absent,
+                                                          stripped, &output)
+                              .status,
+                          TransferStatus::Unsupported);
+                EXPECT_EQ(output, input);
+                PreparedTransferPackagePlan denied;
+                EXPECT_EQ(build_prepared_bundle_jpeg_package(input, absent,
+                                                             stripped, &denied)
+                              .status,
+                          TransferStatus::Unsupported);
             }
             request.emit_empty_xmp = true;
+            request.jpeg_remove_missing_xmp = true;
             PreparedTransferBundle envelope;
             ASSERT_EQ(
                 prepare_metadata_for_target(source, request, &envelope).status,

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Refuse JPEG privacy edits when an enabled destination carrier has
+  neither a replacement nor a removal request. Both filters cover EXIF
+  and XMP. Personal filtering also covers IPTC. Disabled carriers and
+  fresh output are unaffected.
+
 - Default the C++ and Python DNG edit commands to existing targets.
   Keep ordinary TIFFs free of synthesized DNG versions. Project matching
   camera and lens values into DNG XMP and exclude donor InteropIFDs.

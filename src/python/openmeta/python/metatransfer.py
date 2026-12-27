@@ -508,8 +508,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--no-xmp", action="store_true", help="skip XMP APP1 preparation")
     ap.add_argument("--no-icc", action="store_true", help="skip ICC APP2 preparation")
     ap.add_argument("--no-iptc", action="store_true", help="skip IPTC APP13 preparation")
-    ap.add_argument("--omit-gps", action="store_true", help="omit known GPS fields and clear enabled TIFF/DNG EXIF and JPEG FLIR locations")
-    ap.add_argument("--omit-personal", action="store_true", help="omit known creator, owner, rights, contacts and serial fields, including enabled TIFF/DNG EXIF and JPEG FLIR serials")
+    ap.add_argument("--omit-gps", action="store_true", help="omit known GPS fields, including enabled TIFF/DNG EXIF and JPEG FLIR locations. JPEG edits require replacement or explicit removal of enabled EXIF and XMP")
+    ap.add_argument("--omit-personal", action="store_true", help="omit known creator, owner, rights, contacts and serial fields, including enabled TIFF/DNG EXIF and JPEG FLIR serials. JPEG edits require replacement or explicit removal of enabled EXIF, XMP and IPTC")
+    ap.add_argument("--jpeg-remove-missing", action="append", choices=("exif", "xmp", "iptc"), default=[], help="allow removal of this carrier if the JPEG privacy edit supplies no replacement. Repeat for each selected carrier")
     ap.add_argument("--makernotes", action="store_true", help="enable best-effort MakerNote decode in read phase")
     ap.add_argument("--makernote-policy", choices=["keep", "drop", "invalidate", "rewrite"], default="keep", help="transfer policy for MakerNote payloads")
     ap.add_argument("--jumbf-policy", choices=["keep", "drop", "invalidate", "rewrite"], default="keep", help="transfer policy for JUMBF payloads")
@@ -718,6 +719,8 @@ def main(argv: list[str]) -> int:
             or args.dump_jxl_encoder_handoff
         ):
             ap.error("--load-transfer-artifact is an inspect-only mode")
+    elif not input_paths and args.source_meta and target_count == 1:
+        input_paths = [args.source_meta]
     elif not input_paths:
         ap.print_help(sys.stderr)
         return 2
@@ -1177,10 +1180,13 @@ def main(argv: list[str]) -> int:
         dng_target_mode = openmeta.DngTargetMode.TemplateTarget
 
     projection = None
-    if args.omit_gps or args.omit_personal:
+    if args.omit_gps or args.omit_personal or args.jpeg_remove_missing:
         projection = openmeta.TransferProjectionOptions()
         projection.omit_gps = bool(args.omit_gps)
         projection.omit_personal = bool(args.omit_personal)
+        projection.jpeg_remove_missing_exif = "exif" in args.jpeg_remove_missing
+        projection.jpeg_remove_missing_xmp = "xmp" in args.jpeg_remove_missing
+        projection.jpeg_remove_missing_iptc = "iptc" in args.jpeg_remove_missing
 
     for path in input_paths:
         source_path = args.source_meta if args.source_meta else path

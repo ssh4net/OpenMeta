@@ -288,7 +288,8 @@ can check standard embedded-TIFF offsets in canonical Nikon type 3 notes.
 It reports an ambiguous offset basis for plausible Canon source-dependent
 IFDs with a Canon make. These checks do not authorize rewriting a note.
 
-Preparation distinguishes an absent source from an intentional removal.
+Without privacy filters, preparation distinguishes an absent source from
+an intentional removal.
 For enabled EXIF, IPTC or ICC, deleting the last native entry sets the
 `PreparedTransferBundle` flag. At least one entry must be marked both dirty
 and deleted. Clean tombstones and unrelated input do not authorize removal.
@@ -307,6 +308,35 @@ and a replacement for the same carrier conflict. A removal requires an edit
 and cannot be passed to fresh emit or a carrier adapter.
 
 Use `omit_gps` and `omit_personal` with the relevant output kinds enabled.
+For a JPEG privacy edit, the donor may never have contained a carrier
+that exists on the destination. Both options require a decision for
+enabled EXIF and XMP. `omit_personal` also requires a decision for IPTC
+resource 0x0404. The bundle flags `require_jpeg_exif_action`,
+`require_jpeg_xmp_action` and `require_jpeg_iptc_action` record this policy.
+
+Without a replacement or removal, the edit returns `Unsupported` and names
+the carrier before writing. To keep unrelated fields, edit the destination
+metadata and prepare a replacement. To discard the entire carrier, set
+the corresponding `remove_existing_*` flag on the prepared bundle and plan
+the edit again. Explicit `strip_existing_xmp` also satisfies the XMP
+requirement. Fresh output has no destination carriers to check.
+
+File and snapshot callers can authorize a specific fallback in
+`PrepareTransferRequest` or Python's `TransferProjectionOptions`. Set
+`jpeg_remove_missing_exif`, `jpeg_remove_missing_xmp` or
+`jpeg_remove_missing_iptc` for each carrier you intend to discard if
+there is no replacement. Both command-line tools accept
+`--jpeg-remove-missing exif`, `--jpeg-remove-missing xmp` and
+`--jpeg-remove-missing iptc`. Each choice requires the corresponding
+privacy filter and an enabled output. A serialization failure still
+stops the operation.
+
+The C++ CLI infers image dimensions, orientation and color space from
+the destination. Those defaults do not authorize an EXIF replacement
+when the source lacks EXIF. Hosts that infer all target image facts
+can set `jpeg_inferred_target_facts` for the same behavior. Explicit
+target specifications retain their normal authoring behavior.
+
 The filters cover recognized fields. They do not redact free-form text,
 arbitrary private namespaces, image content or disabled carriers. When a
 privacy filter is active, descriptive synchronization uses regenerated EXIF

@@ -3341,6 +3341,22 @@ namespace {
         return out;
     }
 
+    static void add_transfer_edit_intents(nb::dict& out,
+                                          const PreparedTransferBundle& bundle)
+    {
+        out["remove_existing_exif"]     = bundle.remove_existing_exif;
+        out["redact_jpeg_flir_gps"]     = bundle.redact_jpeg_flir_gps;
+        out["redact_jpeg_flir_serials"] = bundle.redact_jpeg_flir_serials;
+        out["redact_tiff_gps"]          = bundle.redact_tiff_gps;
+        out["redact_tiff_personal"]     = bundle.redact_tiff_personal;
+        out["remove_existing_xmp"]      = bundle.remove_existing_xmp;
+        out["remove_existing_icc"]      = bundle.remove_existing_icc;
+        out["remove_existing_iptc"]     = bundle.remove_existing_iptc;
+        out["require_jpeg_exif_action"] = bundle.require_jpeg_exif_action;
+        out["require_jpeg_xmp_action"]  = bundle.require_jpeg_xmp_action;
+        out["require_jpeg_iptc_action"] = bundle.require_jpeg_iptc_action;
+    }
+
     static nb::dict transfer_snapshot_result_to_python(
         const ExecutePreparedTransferFileResult& result,
         const PersistPreparedTransferFileResult& persisted,
@@ -3481,15 +3497,7 @@ namespace {
             blocks.append(std::move(one));
         }
         out["blocks"] = std::move(blocks);
-        out["remove_existing_exif"] = prepared.bundle.remove_existing_exif;
-        out["redact_jpeg_flir_gps"] = prepared.bundle.redact_jpeg_flir_gps;
-        out["redact_jpeg_flir_serials"]
-            = prepared.bundle.redact_jpeg_flir_serials;
-        out["redact_tiff_gps"]      = prepared.bundle.redact_tiff_gps;
-        out["redact_tiff_personal"] = prepared.bundle.redact_tiff_personal;
-        out["remove_existing_xmp"] = prepared.bundle.remove_existing_xmp;
-        out["remove_existing_icc"] = prepared.bundle.remove_existing_icc;
-        out["remove_existing_iptc"] = prepared.bundle.remove_existing_iptc;
+        add_transfer_edit_intents(out, prepared.bundle);
 
         nb::list tiff_ifd0_removals;
         for (uint16_t tag : prepared.bundle.tiff_ifd0_removals) {
@@ -4940,15 +4948,7 @@ namespace {
             blocks.append(std::move(one));
         }
         out["blocks"] = std::move(blocks);
-        out["remove_existing_exif"] = prepared.bundle.remove_existing_exif;
-        out["redact_jpeg_flir_gps"] = prepared.bundle.redact_jpeg_flir_gps;
-        out["redact_jpeg_flir_serials"]
-            = prepared.bundle.redact_jpeg_flir_serials;
-        out["redact_tiff_gps"]      = prepared.bundle.redact_tiff_gps;
-        out["redact_tiff_personal"] = prepared.bundle.redact_tiff_personal;
-        out["remove_existing_xmp"] = prepared.bundle.remove_existing_xmp;
-        out["remove_existing_icc"] = prepared.bundle.remove_existing_icc;
-        out["remove_existing_iptc"] = prepared.bundle.remove_existing_iptc;
+        add_transfer_edit_intents(out, prepared.bundle);
 
         nb::list policy_decisions;
         for (size_t i = 0; i < prepared.bundle.policy_decisions.size(); ++i) {

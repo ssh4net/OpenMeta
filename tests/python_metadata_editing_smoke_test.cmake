@@ -538,6 +538,44 @@ with tempfile.TemporaryDirectory() as temporary:
     assert native.entry_count == count and translated.entry_count == count + 2
     # Removing the final native fields must clear the carrier, not restore its opaque bytes.
     deletion_source = native_dates([(62, '20261016'), (63, '123456+0545')], deletion_path)
+    # Personal filtering requires a decision on a destination-only byline.
+    # GPS filtering leaves IPTC alone.
+    target = Path(temporary) / 'byline.jpg'
+    native_dates([(80, 'Previous author')], target)
+    donor = openmeta.create_metadata([
+        openmeta.metadata_creation_text(K.Title, 'Other image'),
+    ]).build_transfer_source_snapshot()
+    for personal in (False, True):
+        policy = openmeta.TransferProjectionOptions()
+        policy.omit_gps = not personal
+        policy.omit_personal = personal
+        edit = openmeta.unsafe_transfer_snapshot_probe(
+            donor, target_format=openmeta.TransferTargetFormat.Jpeg,
+            include_exif_app1=False, include_xmp_app1=False, include_icc_app2=False,
+            include_iptc_app13=True, edit_target_path='memory_iptc.jpg',
+            target_bytes=target.read_bytes(), include_edited_bytes=True,
+            projection=policy)
+        assert edit['prepare_status'] == openmeta.TransferStatus.Ok, edit
+        assert not edit['require_jpeg_exif_action'], edit
+        assert not edit['require_jpeg_xmp_action'], edit
+        assert edit['require_jpeg_iptc_action'] is personal, edit
+        if personal:
+            assert edit['edit_plan_status'] == openmeta.TransferStatus.Unsupported, edit
+            assert 'destination IPTC' in edit['edit_plan_message'], edit
+            assert not edit['edited_bytes'], edit
+            policy.jpeg_remove_missing_iptc = True
+            allowed = openmeta.unsafe_transfer_snapshot_probe(
+                donor, target_format=openmeta.TransferTargetFormat.Jpeg,
+                include_exif_app1=False, include_xmp_app1=False, include_icc_app2=False,
+                include_iptc_app13=True, edit_target_path='memory_iptc.jpg',
+                target_bytes=target.read_bytes(), include_edited_bytes=True,
+                projection=policy)
+            assert allowed['remove_existing_iptc'], allowed
+            assert allowed['edit_apply_status'] == openmeta.TransferStatus.Ok, allowed
+            assert bytes(allowed['edited_bytes']) == bytes.fromhex('ffd8ffd9'), allowed
+        else:
+            assert edit['edit_apply_status'] == openmeta.TransferStatus.Ok, edit
+            assert bytes(edit['edited_bytes']) == target.read_bytes(), edit
     deleted_dates = deletion_source.translate_iptc_dates_to_xmp().edit_metadata([
         openmeta.metadata_edit_remove_all(K.CreateDate),
     ]).translate_creation_dates(

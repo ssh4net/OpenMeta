@@ -158,6 +158,12 @@ if(NOT _rv_target_jpg EQUAL 0)
     "failed to write python metatransfer target jpeg fixture (${_rv_target_jpg})\nstdout:\n${_out_target_jpg}\nstderr:\n${_err_target_jpg}")
 endif()
 
+include("${CMAKE_CURRENT_LIST_DIR}/jpeg_privacy_cli.cmake")
+check_jpeg_privacy_decision("${_target_jpg}" "${_src_jpg}"
+                            "${CMAKE_COMMAND}" -E env
+                            "PYTHONPATH=${OPENMETA_PYTHONPATH}"
+                            "${OPENMETA_PYTHON_EXECUTABLE}" -m openmeta.python.metatransfer)
+
 execute_process(
   COMMAND "${OPENMETA_PYTHON_EXECUTABLE}" -c
     "from pathlib import Path; xml=b\"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'><rdf:Description xmlns:xmp='http://ns.adobe.com/xap/1.0/'><xmp:CreatorTool>Target Embedded Existing</xmp:CreatorTool></rdf:Description></rdf:RDF></x:xmpmeta>\"; app1=b'http://ns.adobe.com/xap/1.0/\\x00'+xml; ln=(len(app1)+2).to_bytes(2,'big'); Path(r'''${_target_jpg_xmp}''').write_bytes(b'\\xFF\\xD8\\xFF\\xE1'+ln+app1+b'\\xFF\\xD9')"

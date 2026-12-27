@@ -888,7 +888,10 @@ namespace {
         EXPECT_TRUE(native_owner_bundle.generated_xmp_sidecar.empty());
         EXPECT_TRUE(native_owner_bundle.blocks.empty());
         EXPECT_TRUE(native_owner_bundle.remove_existing_exif);
-        EXPECT_TRUE(native_owner_bundle.remove_existing_xmp);
+        // The donor only supplied EXIF. A missing XMP projection cannot
+        // authorize the deletion of an independent destination packet.
+        EXPECT_FALSE(native_owner_bundle.remove_existing_xmp);
+        EXPECT_TRUE(native_owner_bundle.require_jpeg_xmp_action);
     }
 
 
