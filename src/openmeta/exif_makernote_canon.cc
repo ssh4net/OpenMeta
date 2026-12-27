@@ -1618,6 +1618,35 @@ canon_recover_ifd_extent(const TiffConfig& cfg,
 }
 
 static bool
+canon_parent_classic_tiff_header_valid(
+    const TiffConfig& parent_cfg,
+    std::span<const std::byte> tiff_bytes) noexcept
+{
+    if (parent_cfg.bigtiff || tiff_bytes.size() < 8U) {
+        return false;
+    }
+
+    const uint8_t first_byte  = u8(tiff_bytes[0]);
+    const uint8_t second_byte = u8(tiff_bytes[1]);
+    if ((parent_cfg.le && (first_byte != 0x49U || second_byte != 0x49U))
+        || (!parent_cfg.le && (first_byte != 0x4DU || second_byte != 0x4DU))) {
+        return false;
+    }
+
+    uint16_t magic = 0U;
+    return read_tiff_u16(parent_cfg, tiff_bytes, 2U, &magic) && magic == 42U;
+}
+
+
+static bool
+canon_is_null_table_placeholder(uint16_t tag, uint32_t value_or_off32,
+                                uint64_t value_bytes) noexcept
+{
+    return tag == 0x0000U && value_or_off32 == 0U && value_bytes > 4U;
+}
+
+
+static bool
 canon_value_base_overlaps_ifd(
     const TiffConfig& cfg, std::span<const std::byte> tiff_bytes,
     uint64_t maker_note_off, uint64_t maker_note_ifd_bytes,
@@ -1630,10 +1659,12 @@ canon_value_base_overlaps_ifd(
     const uint64_t entries_off = maker_note_off + 2ULL;
     for (uint32_t i = 0U; i < entry_count; ++i) {
         const uint64_t eoff     = entries_off + uint64_t(i) * 12ULL;
+        uint16_t tag            = 0U;
         uint16_t type           = 0U;
         uint32_t count32        = 0U;
         uint32_t value_or_off32 = 0U;
-        if (!read_tiff_u16(cfg, tiff_bytes, eoff + 2U, &type)
+        if (!read_tiff_u16(cfg, tiff_bytes, eoff, &tag)
+            || !read_tiff_u16(cfg, tiff_bytes, eoff + 2U, &type)
             || !read_tiff_u32(cfg, tiff_bytes, eoff + 4U, &count32)
             || !read_tiff_u32(cfg, tiff_bytes, eoff + 8U, &value_or_off32)) {
             break;
@@ -1646,6 +1677,9 @@ canon_value_base_overlaps_ifd(
         }
         const uint64_t value_bytes = count * unit;
         if (value_bytes <= 4U || value_bytes > limits.max_value_bytes) {
+            continue;
+        }
+        if (canon_is_null_table_placeholder(tag, value_or_off32, value_bytes)) {
             continue;
         }
 
@@ -1941,7 +1975,7 @@ score_canon_text(std::span<const std::byte> raw, uint32_t weight,
 }
 
 static int64_t
-guess_canon_value_base(const TiffConfig& cfg,
+guess_canon_value_base(const TiffConfig& cfg, const TiffConfig& parent_cfg,
                        std::span<const std::byte> tiff_bytes,
                        uint64_t maker_note_off, uint64_t maker_note_bytes,
                        uint16_t entry_count, uint64_t ifd_needed_bytes,
@@ -1960,6 +1994,9 @@ guess_canon_value_base(const TiffConfig& cfg,
         return 0;
     }
 
+    const bool parent_header_valid
+        = canon_parent_classic_tiff_header_valid(parent_cfg, tiff_bytes);
+
     const uint64_t entries_off = maker_note_off + 2ULL;
     if (uint64_t(entry_count) > (UINT64_MAX / 12ULL)) {
         return 0;
@@ -1975,11 +2012,18 @@ guess_canon_value_base(const TiffConfig& cfg,
     }
 
     uint64_t min_off32 = UINT64_MAX;
+    bool packed_absolute_candidate = parent_header_valid
+                                     && maker_note_bytes >= ifd_needed_bytes;
+    uint64_t next_packed_absolute_value  = maker_note_off + ifd_needed_bytes;
+    uint32_t packed_absolute_value_count = 0U;
     for (uint32_t i = 0; i < entry_count; ++i) {
         const uint64_t eoff = entries_off + uint64_t(i) * 12ULL;
 
+        uint16_t tag  = 0U;
         uint16_t type = 0;
-        if (!read_tiff_u16(cfg, tiff_bytes, eoff + 2, &type)) {
+        if (!read_tiff_u16(cfg, tiff_bytes, eoff, &tag)
+            || !read_tiff_u16(cfg, tiff_bytes, eoff + 2, &type)) {
+            packed_absolute_candidate = false;
             break;
         }
 
@@ -1987,12 +2031,14 @@ guess_canon_value_base(const TiffConfig& cfg,
         uint32_t value_or_off32 = 0;
         if (!read_tiff_u32(cfg, tiff_bytes, eoff + 4, &count32)
             || !read_tiff_u32(cfg, tiff_bytes, eoff + 8, &value_or_off32)) {
+            packed_absolute_candidate = false;
             break;
         }
 
         const uint64_t count = count32;
         const uint64_t unit  = tiff_type_size(type);
         if (unit == 0 || count == 0 || count > (UINT64_MAX / unit)) {
+            packed_absolute_candidate = false;
             continue;
         }
         const uint64_t value_bytes = count * unit;
@@ -2000,7 +2046,23 @@ guess_canon_value_base(const TiffConfig& cfg,
             continue;
         }
         if (value_bytes > limits.max_value_bytes) {
+            packed_absolute_candidate = false;
             continue;
+        }
+        if (canon_is_null_table_placeholder(tag, value_or_off32, value_bytes)) {
+            continue;
+        }
+
+        if (packed_absolute_candidate) {
+            const uint64_t value_off = uint64_t(value_or_off32);
+            const uint64_t note_end  = maker_note_off + maker_note_bytes;
+            if (value_off != next_packed_absolute_value || value_off > note_end
+                || value_bytes > note_end - value_off) {
+                packed_absolute_candidate = false;
+            } else {
+                next_packed_absolute_value += value_bytes;
+                ++packed_absolute_value_count;
+            }
         }
 
         const uint64_t off = uint64_t(value_or_off32);
@@ -2011,6 +2073,15 @@ guess_canon_value_base(const TiffConfig& cfg,
             continue;
         }
         min_off32 = (off < min_off32) ? off : min_off32;
+    }
+
+    if (packed_absolute_candidate && packed_absolute_value_count >= 2U
+        && next_packed_absolute_value == maker_note_off + maker_note_bytes) {
+        // A classic outer-TIFF header plus a complete, gap-free sequence of
+        // Canon values from the main IFD end through the declared MakerNote
+        // end is direct coordinate evidence. It outranks signatures found at
+        // a shifted address elsewhere in the same TIFF span.
+        return 0;
     }
 
     // Candidate bases:
@@ -2102,6 +2173,20 @@ guess_canon_value_base(const TiffConfig& cfg,
             }
             const uint64_t value_bytes = count * unit;
             if (value_bytes <= 4 || value_bytes > limits.max_value_bytes) {
+                continue;
+            }
+            if (canon_is_null_table_placeholder(tag, value_or_off32,
+                                                value_bytes)) {
+                uint64_t schema_offset = 0U;
+                if (c == 3U
+                    && canon_add_base_and_off32(base_schema, 0U, &schema_offset)
+                    && schema_offset >= 8U && schema_offset <= tiff_bytes.size()
+                    && value_bytes <= tiff_bytes.size() - schema_offset
+                    && !canon_value_overlaps_ifd(schema_offset, value_bytes,
+                                                 maker_note_off,
+                                                 ifd_needed_bytes)) {
+                    score += 1U;
+                }
                 continue;
             }
 
@@ -2200,6 +2285,20 @@ guess_canon_value_base(const TiffConfig& cfg,
             }
             const uint64_t value_bytes = count * unit;
             if (value_bytes <= 4 || value_bytes > limits.max_value_bytes) {
+                continue;
+            }
+            if (canon_is_null_table_placeholder(tag, value_or_off32,
+                                                value_bytes)) {
+                uint64_t schema_offset = 0U;
+                if (c == 3U
+                    && canon_add_base_and_off32(base_schema, 0U, &schema_offset)
+                    && schema_offset >= 8U && schema_offset <= tiff_bytes.size()
+                    && value_bytes <= tiff_bytes.size() - schema_offset
+                    && !canon_value_overlaps_ifd(schema_offset, value_bytes,
+                                                 maker_note_off,
+                                                 ifd_needed_bytes)) {
+                    cand.score += 1U;
+                }
                 continue;
             }
 
@@ -5046,11 +5145,10 @@ decode_canon_makernote(const TiffConfig& cfg,
     int32_t offset_schema         = 0;
     const bool have_offset_schema = ctx.find_first_i32("exififd", 0xea1d,
                                                        &offset_schema);
-
     const int64_t value_base
         = selected_value_base
               ? *selected_value_base
-              : guess_canon_value_base(mk_cfg, tiff_bytes, maker_note_off,
+              : guess_canon_value_base(mk_cfg, cfg, tiff_bytes, maker_note_off,
                                        maker_note_span_bytes, entry_count,
                                        needed, options.limits,
                                        have_offset_schema, offset_schema,
@@ -5070,6 +5168,8 @@ decode_canon_makernote(const TiffConfig& cfg,
     layout.bytes                              = tiff_bytes;
     layout.offsets.out_of_line_base_is_signed = true;
     layout.offsets.out_of_line_base_i64       = value_base;
+    layout.offsets.canon_zero_table_is_null
+        = schema_value_base < 8 || value_base != schema_value_base;
 
     if (model.empty()) {
         model = canon_find_model_text_in_main_ifd(mk_cfg, tiff_bytes,
@@ -5140,14 +5240,27 @@ decode_canon_makernote(const TiffConfig& cfg,
             continue;
         }
 
-        const bool structural_overlap
+        const bool null_table_wire_placeholder
+            = !ref.inline_value
+              && canon_is_null_table_placeholder(tag, ifd_entry.value_or_off32,
+                                                 value_bytes);
+        const bool overlaps_maker_note_ifd
             = !ref.inline_value
               && canon_value_overlaps_ifd(ref.value_off, value_bytes,
                                           maker_note_off, needed);
+        const bool value_out_of_bounds
+            = !ref.inline_value
+              && (ref.value_off > tiff_bytes.size()
+                  || value_bytes > tiff_bytes.size() - ref.value_off);
+        const bool null_table_placeholder = null_table_wire_placeholder
+                                            && (ref.value_off < 8U
+                                                || overlaps_maker_note_ifd
+                                                || value_out_of_bounds);
+        const bool structural_overlap = !ref.inline_value
+                                        && (null_table_placeholder
+                                            || overlaps_maker_note_ifd);
         const uint64_t abs_value_off = ref.value_off;
-        if (!structural_overlap
-            && (abs_value_off > tiff_bytes.size()
-                || value_bytes > tiff_bytes.size() - abs_value_off)) {
+        if (!structural_overlap && value_out_of_bounds) {
             if (status_out) {
                 update_status(status_out, ExifDecodeStatus::Malformed);
             }
@@ -5171,8 +5284,10 @@ decode_canon_makernote(const TiffConfig& cfg,
             entry.flags |= EntryFlags::Unreadable;
             canon_maybe_mark_contextual_name(model, mk_ifd0, tag, &entry);
             (void)store.add_entry(entry);
-            if (status_out) {
+            if (status_out && !null_table_placeholder) {
                 update_status(status_out, ExifDecodeStatus::Malformed);
+            }
+            if (status_out) {
                 status_out->entries_decoded += 1U;
             }
             continue;

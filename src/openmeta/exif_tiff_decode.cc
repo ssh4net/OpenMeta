@@ -4583,6 +4583,9 @@ namespace exif_internal {
                 return false;
             }
             ref.value_off = entry_off + 8ULL;
+        } else if (offsets.canon_zero_table_is_null && e.tag == 0U
+                   && e.value_or_off32 == 0U) {
+            ref.value_off = 0U;
         } else if (offsets.out_of_line_base_is_signed) {
             const int64_t base = offsets.out_of_line_base_i64;
             const int64_t off  = static_cast<int64_t>(
@@ -6385,36 +6388,41 @@ namespace exif_internal {
             std::span<const std::byte> value_raw;
             bool have_value       = false;
             bool unreadable_value = false;
+            const uint64_t value_bytes = ref.value_bytes;
             const bool structural_overlap
                 = !ref.inline_value
-                  && canon_value_overlaps_ifd(ref.value_off, ref.value_bytes,
+                  && canon_value_overlaps_ifd(ref.value_off, value_bytes,
                                               offsets.out_of_line_excluded_begin,
                                               offsets.out_of_line_excluded_size);
-            if (ref.value_bytes <= options.limits.max_value_bytes
-                && panasonic_null_serial(ifd_name, ifd_entry.tag,
-                                         ifd_entry.type, ref.value_bytes,
-                                         ref.value_off)) {
+            const bool unavailable
+                = !ref.inline_value
+                  && !source_tiff_contains(*source, ref.value_off, value_bytes);
+            const bool null_canon
+                = ifd_name == "mk_canon0" && ifd_entry.tag == 0U
+                  && !ref.inline_value && ifd_entry.value_or_off32 == 0U
+                  && (ref.value_off < 8U || structural_overlap || unavailable);
+            if (value_bytes <= options.limits.max_value_bytes
+                && (null_canon
+                    || panasonic_null_serial(ifd_name, ifd_entry.tag,
+                                             ifd_entry.type, value_bytes,
+                                             ref.value_off))) {
                 unreadable_value = true;
-            } else if (structural_overlap
-                       || (!ref.inline_value
-                           && !source_tiff_contains(*source, ref.value_off,
-                                                    ref.value_bytes))) {
+            } else if (structural_overlap || unavailable) {
                 update_status(status_out, ExifDecodeStatus::Malformed);
                 unreadable_value = true;
-            } else if (ref.value_bytes <= options.limits.max_value_bytes) {
-                if (!charge_decode_work(options.limits, status_out,
-                                        ref.value_bytes, ifd_off,
-                                        ifd_entry.tag)) {
+            } else if (value_bytes <= options.limits.max_value_bytes) {
+                if (!charge_decode_work(options.limits, status_out, value_bytes,
+                                        ifd_off, ifd_entry.tag)) {
                     return true;
                 }
                 if (ref.inline_value) {
                     value_raw  = entry_raw.subspan(8U, static_cast<size_t>(
-                                                          ref.value_bytes));
+                                                          value_bytes));
                     have_value = true;
                 } else {
                     have_value = source_tiff_value_unaccounted(source,
                                                                ref.value_off,
-                                                               ref.value_bytes,
+                                                               value_bytes,
                                                                &value_raw);
                 }
             }
@@ -6443,7 +6451,7 @@ namespace exif_internal {
             entry.flags                 = extra_flags;
             if (unreadable_value) {
                 entry.flags |= EntryFlags::Unreadable;
-            } else if (ref.value_bytes > options.limits.max_value_bytes
+            } else if (value_bytes > options.limits.max_value_bytes
                        || !have_value) {
                 entry.flags |= EntryFlags::Truncated;
             } else {
@@ -6453,7 +6461,7 @@ namespace exif_internal {
                                                   : cfg;
                 entry.value                 = decode_tiff_value_unaccounted(
                     value_cfg, value_raw, ifd_entry.type, ifd_entry.count32, 0U,
-                    ref.value_bytes, store.arena(), options.limits, status_out);
+                    value_bytes, store.arena(), options.limits, status_out);
                 if (ref.inline_value
                     || ref.value_off == ifd_entry.value_or_off32
                     || (!offsets.out_of_line_base_is_signed
@@ -6461,8 +6469,8 @@ namespace exif_internal {
                         && ref.value_off - offsets.out_of_line_base
                                == ifd_entry.value_or_off32))
                     record_private_value_location(entry, entry_off,
-                                                  ref.value_off,
-                                                  ref.value_bytes, value_cfg);
+                                                  ref.value_off, value_bytes,
+                                                  value_cfg);
                 if (status_out
                     && status_out->status == ExifDecodeStatus::LimitExceeded) {
                     return true;
@@ -6620,31 +6628,44 @@ namespace {
     }
 
 
+    static bool
+    source_canon_entry_view(SourceTiffReader* source, uint64_t maker_note_off,
+                            std::span<const std::byte> maker_note,
+                            uint32_t index,
+                            std::span<const std::byte>* out) noexcept
+    {
+        const uint64_t pos = 2U + uint64_t(index) * 12U;
+        if (pos <= maker_note.size() && 12U <= maker_note.size() - pos) {
+            *out = maker_note.subspan(static_cast<size_t>(pos), 12U);
+            return true;
+        }
+        // The declared MakerNote length can end inside the directory.
+        uint64_t absolute = 0U;
+        return checked_add_u64(maker_note_off, pos, &absolute)
+               && exif_internal::source_tiff_view(source, absolute, 12U, out);
+    }
+
+
     static bool source_score_canon_bases(
         SourceTiffReader* source, const TiffConfig& cfg,
         uint64_t maker_note_off, uint64_t maker_note_bytes,
-        uint16_t entry_count, uint64_t ifd_needed, const int64_t (&bases)[4],
-        bool (&enabled)[4], const ExifDecodeLimits& limits,
-        uint32_t (&scores)[4], bool (&all_in_payload)[4]) noexcept
+        std::span<const std::byte> maker_note, uint16_t entry_count,
+        uint64_t ifd_needed, const int64_t (&bases)[4], bool (&enabled)[4],
+        const ExifDecodeLimits& limits, uint32_t (&scores)[4],
+        bool (&all_in_payload)[4]) noexcept
     {
         bool all_in[4] { true, true, true, true };
         bool saw_value = false;
+        bool saw_null_table_placeholder = false;
         for (uint32_t i = 0U; i < entry_count; ++i) {
             if (!exif_internal::charge_decode_work(limits,
                                                    &source->result->decode, 12U,
                                                    maker_note_off, 0x927CU)) {
                 return false;
             }
-            uint64_t entries_off = 0U;
-            uint64_t entry_delta = 0U;
-            uint64_t entry_off   = 0U;
-            if (!checked_add_u64(maker_note_off, 2U, &entries_off)
-                || !checked_mul_u64(i, 12U, &entry_delta)
-                || !checked_add_u64(entries_off, entry_delta, &entry_off)) {
-                return false;
-            }
             std::span<const std::byte> raw;
-            if (!exif_internal::source_tiff_view(source, entry_off, 12U, &raw)) {
+            if (!source_canon_entry_view(source, maker_note_off, maker_note, i,
+                                         &raw)) {
                 return false;
             }
             exif_internal::ClassicIfdEntry entry;
@@ -6655,6 +6676,32 @@ namespace {
             if (!exif_internal::classic_ifd_entry_value_bytes(entry,
                                                               &value_bytes)
                 || value_bytes <= 4U || value_bytes > limits.max_value_bytes) {
+                continue;
+            }
+            if (entry.tag == 0x0000U && entry.value_or_off32 == 0U) {
+                saw_null_table_placeholder = true;
+                uint64_t schema_offset     = 0U;
+                if (enabled[3]
+                    && source_add_signed_base(bases[3], 0U, &schema_offset)
+                    && schema_offset >= 8U
+                    && !exif_internal::canon_value_overlaps_ifd(
+                        schema_offset, value_bytes, maker_note_off, ifd_needed)
+                    && source_tiff_contains(*source, schema_offset,
+                                            value_bytes)) {
+                    saw_value = true;
+                    scores[3] += 1U;
+                    const bool in_payload
+                        = schema_offset >= maker_note_off
+                          && schema_offset - maker_note_off <= maker_note_bytes
+                          && value_bytes
+                                 <= maker_note_bytes
+                                        - (schema_offset - maker_note_off);
+                    if (in_payload) {
+                        scores[3] += 3U;
+                    } else {
+                        all_in[3] = false;
+                    }
+                }
                 continue;
             }
             saw_value = true;
@@ -6701,6 +6748,9 @@ namespace {
         for (uint32_t candidate = 0U; candidate < 4U; ++candidate) {
             all_in_payload[candidate] = enabled[candidate]
                                         && (!saw_value || all_in[candidate]);
+            if (saw_null_table_placeholder && !saw_value) {
+                all_in_payload[candidate] = false;
+            }
         }
         return true;
     }
@@ -6767,16 +6817,9 @@ namespace {
                                                    maker_note_off, 0x927CU)) {
                 return choice;
             }
-            uint64_t entries_off = 0U;
-            uint64_t entry_delta = 0U;
-            uint64_t entry_off   = 0U;
-            if (!checked_add_u64(maker_note_off, 2U, &entries_off)
-                || !checked_mul_u64(i, 12U, &entry_delta)
-                || !checked_add_u64(entries_off, entry_delta, &entry_off)) {
-                return choice;
-            }
             std::span<const std::byte> raw;
-            if (!exif_internal::source_tiff_view(source, entry_off, 12U, &raw)) {
+            if (!source_canon_entry_view(source, maker_note_off, maker_note, i,
+                                         &raw)) {
                 return choice;
             }
             exif_internal::ClassicIfdEntry entry;
@@ -6790,6 +6833,9 @@ namespace {
             uint64_t value_bytes = 0U;
             if (!exif_internal::classic_ifd_entry_value_bytes(entry,
                                                               &value_bytes)) {
+                continue;
+            }
+            if (entry.tag == 0x0000U && entry.value_or_off32 == 0U) {
                 continue;
             }
             if (value_bytes > 4U
@@ -6836,9 +6882,9 @@ namespace {
         uint32_t scores[4] {};
         bool all_in[4] {};
         if (!source_score_canon_bases(source, choice.cfg, maker_note_off,
-                                      maker_note_bytes, entry_count, needed,
-                                      candidates, enabled, options.limits,
-                                      scores, all_in)) {
+                                      maker_note_bytes, maker_note, entry_count,
+                                      needed, candidates, enabled,
+                                      options.limits, scores, all_in)) {
             return choice;
         }
         for (uint32_t i = 0U; i < 4U; ++i) {
@@ -6863,6 +6909,9 @@ namespace {
 
         choice.offsets.out_of_line_base_is_signed = true;
         choice.offsets.out_of_line_base_i64       = candidates[best_index];
+        choice.offsets.canon_zero_table_is_null
+            = !enabled[3] || candidates[3] < 8
+              || candidates[3] != candidates[best_index];
         choice.offsets.out_of_line_excluded_begin = maker_note_off;
         choice.offsets.out_of_line_excluded_size  = needed;
         choice.alternate_value_bases = {
@@ -6871,7 +6920,7 @@ namespace {
             enabled[1] ? candidates[1] : INT64_MIN,
             0
         };
-        choice.values_within_payload              = best_in;
+        choice.values_within_payload = best_in && needed <= maker_note_bytes;
         choice.plausible                          = true;
         return choice;
     }

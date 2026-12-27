@@ -140,6 +140,9 @@ namespace exif_internal {
         // be negative). When enabled, out-of-line offsets are resolved using
         // `out_of_line_base_i64` + off32 with overflow and negative checks.
         bool out_of_line_base_is_signed = false;
+        // A null Canon table must survive a negative relocation base.
+        // A proven OffsetSchema origin can still give offset zero a value.
+        bool canon_zero_table_is_null   = false;
         int64_t out_of_line_base_i64    = 0;
 
         // Optional structural bytes that must not be decoded as a value.

@@ -16,6 +16,7 @@
 namespace openmeta {
 namespace {
 
+    constexpr size_t kCallbackPrefix         = 23U;
     constexpr uint64_t kMakerNoteOffset      = 128U;
     constexpr uint64_t kDirectoryBytes       = 18U;
     constexpr uint32_t kCameraSettingsOffset = 128U;
@@ -175,6 +176,61 @@ namespace {
         return tiff;
     }
 
+    static std::vector<std::byte>
+    make_canon_absolute_custom_functions_tiff(bool packed)
+    {
+        constexpr uint32_t kCustomBytes          = 8U;
+        constexpr uint32_t kPackedDirectoryBytes = 30U;
+        const uint32_t value_offset              = static_cast<uint32_t>(
+            kMakerNoteOffset + kPackedDirectoryBytes + (packed ? 0U : 1U));
+        const uint32_t maker_note_count
+            = kPackedDirectoryBytes + 2U * kCustomBytes + (packed ? 0U : 1U);
+        const CameraSettings values = make_expected_relative_camera_settings();
+        std::vector<std::byte> tiff
+            = make_canon_tiff(true, true, value_offset, maker_note_count,
+                              value_offset, values, value_offset, values);
+
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset), 2U, true);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 2U, 0x0099U,
+                  true);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 4U, 7U, true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 6U,
+                  kCustomBytes, true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 10U,
+                  value_offset, true);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 14U, 0x0007U,
+                  true);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 16U, 7U, true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 18U,
+                  kCustomBytes, true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 22U,
+                  value_offset + kCustomBytes, true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 26U, 0U, true);
+
+        constexpr std::array<std::byte, kCustomBytes> kAbsolutePayload {
+            std::byte { 0x11U }, std::byte { 0x22U }, std::byte { 0x33U },
+            std::byte { 0x44U }, std::byte { 0x55U }, std::byte { 0x66U },
+            std::byte { 0x77U }, std::byte { 0x88U },
+        };
+        constexpr std::array<std::byte, kCustomBytes> kShiftedSignature {
+            std::byte { 0x08U }, std::byte { 0x00U }, std::byte { 0x00U },
+            std::byte { 0x00U }, std::byte { 0x00U }, std::byte { 0x00U },
+            std::byte { 0x00U }, std::byte { 0x00U },
+        };
+        for (uint32_t i = 0U; i < kCustomBytes; ++i) {
+            tiff[static_cast<size_t>(value_offset + i)] = kAbsolutePayload[i];
+            tiff[static_cast<size_t>(value_offset + kCustomBytes + i)]
+                = static_cast<std::byte>(0x91U + i);
+            tiff[static_cast<size_t>(kMakerNoteOffset + value_offset + i)]
+                = kShiftedSignature[i];
+        }
+        if (!packed) {
+            tiff[static_cast<size_t>(kMakerNoteOffset + kPackedDirectoryBytes)]
+                = std::byte { 0xA5U };
+        }
+        return tiff;
+    }
+
     static std::vector<std::byte> make_canon_no_eligible_base_tiff()
     {
         const CameraSettings values = make_expected_relative_camera_settings();
@@ -189,6 +245,60 @@ namespace {
                   true);
         write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 22U, 0U, true);
         write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 26U, 0U, true);
+        return tiff;
+    }
+
+    static std::vector<std::byte>
+    make_canon_tag_zero_tiff(uint16_t type, uint32_t count,
+                             uint32_t stored_value,
+                             uint32_t maker_note_count = 30U)
+    {
+        const CameraSettings values = make_expected_relative_camera_settings();
+        std::vector<std::byte> tiff = make_canon_tiff(true, true, stored_value,
+                                                      maker_note_count, 256U,
+                                                      values, 256U, values);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 2U, 0x0000U,
+                  true);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 4U, type,
+                  true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 6U, count,
+                  true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 10U,
+                  stored_value, true);
+        return tiff;
+    }
+
+    static std::vector<std::byte>
+    make_canon_schema_relative_zero_tiff(uint32_t absolute)
+    {
+        const int32_t delta = static_cast<int32_t>(absolute)
+                              - static_cast<int32_t>(kMakerNoteOffset);
+        constexpr std::array<std::byte, 8U> kSchemaValue {
+            std::byte { 0xA1U }, std::byte { 0xB2U }, std::byte { 0xC3U },
+            std::byte { 0xD4U }, std::byte { 0xE5U }, std::byte { 0xF6U },
+            std::byte { 0x17U }, std::byte { 0x28U },
+        };
+        const CameraSettings values = make_expected_relative_camera_settings();
+        std::vector<std::byte> tiff = make_canon_tiff(true, true, 0U, 26U, 256U,
+                                                      values, 256U, values);
+        write_u16(&tiff, 44U, 2U, true);
+        write_u16(&tiff, 46U, 0xEA1DU, true);
+        write_u16(&tiff, 48U, 9U, true);
+        write_u32(&tiff, 50U, 1U, true);
+        write_u32(&tiff, 54U, static_cast<uint32_t>(delta), true);
+        write_u16(&tiff, 58U, 0x927CU, true);
+        write_u16(&tiff, 60U, 7U, true);
+        write_u32(&tiff, 62U, 26U, true);
+        write_u32(&tiff, 66U, static_cast<uint32_t>(kMakerNoteOffset), true);
+        write_u32(&tiff, 70U, 0U, true);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 2U, 0x0000U,
+                  true);
+        write_u16(&tiff, static_cast<size_t>(kMakerNoteOffset) + 4U, 7U, true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 6U, 8U, true);
+        write_u32(&tiff, static_cast<size_t>(kMakerNoteOffset) + 10U, 0U, true);
+        for (size_t i = 0U; i < kSchemaValue.size(); ++i) {
+            tiff[absolute + i] = kSchemaValue[i];
+        }
         return tiff;
     }
 
@@ -319,13 +429,14 @@ namespace {
     decode_with_callback(std::span<const std::byte> tiff, MetaStore& store,
                          uint32_t* callback_calls_out)
     {
-        std::vector<std::byte> backing(23U, std::byte { 0x5aU });
+        std::vector<std::byte> backing(kCallbackPrefix, std::byte { 0x5aU });
         backing.insert(backing.end(), tiff.begin(), tiff.end());
         CallbackState callback_state { backing };
         const RandomAccessSource source = make_callback_random_access_source(
             backing.size(), &callback_state, read_callback);
         const RandomAccessSourceRange range
-            = make_random_access_source_range(source, 23U, tiff.size());
+            = make_random_access_source_range(source, kCallbackPrefix,
+                                              tiff.size());
         std::array<std::byte, 64> read_window_storage {};
         std::array<std::byte, 4096> value_storage {};
         ExifRandomAccessScratch scratch;
@@ -500,6 +611,103 @@ namespace {
         expect_canon_camera_settings(callback_store, absolute);
     }
 
+    static void read_canon_note(std::span<const std::byte> tiff, bool callback,
+                                MetaStore& store)
+    {
+        if (callback) {
+            uint32_t calls    = 0U;
+            const auto result = decode_with_callback(tiff, store, &calls);
+            EXPECT_GT(calls, 0U);
+            EXPECT_TRUE(result.complete());
+            EXPECT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+        } else {
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            EXPECT_EQ(decode_exif_tiff(tiff, store, {}, options).status,
+                      ExifDecodeStatus::Ok);
+        }
+        store.finalize();
+    }
+
+    static void expect_canon_bytes(const MetaStore& store, uint16_t tag,
+                                   std::span<const std::byte> expected)
+    {
+        const Entry* entry = find_unique_entry(store, "mk_canon0", tag);
+        ASSERT_NE(entry, nullptr);
+        ASSERT_EQ(entry->value.kind, MetaValueKind::Bytes);
+        const auto actual = store.arena().span(entry->value.data.span);
+        ASSERT_EQ(actual.size(), expected.size());
+        EXPECT_EQ(std::memcmp(actual.data(), expected.data(), expected.size()),
+                  0);
+        EXPECT_FALSE(any(entry->flags, EntryFlags::Unreadable));
+    }
+
+    TEST(CanonTableResolution,
+         TightAbsoluteValuePackingOutranksShiftedSignature)
+    {
+        const auto tiff = make_canon_absolute_custom_functions_tiff(true);
+        const auto payload
+            = std::span<const std::byte>(tiff).subspan(kMakerNoteOffset + 30U,
+                                                       16U);
+        MetaStore span;
+        read_canon_note(tiff, false, span);
+        MetaStore callback;
+        uint32_t calls    = 0U;
+        const auto result = decode_with_callback(tiff, callback, &calls);
+        ASSERT_TRUE(result.input.ok());
+        EXPECT_GT(calls, 0U);
+        EXPECT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(result.value_scratch_needed, 0U);
+        // The packed bytes do not encode a CustomFunctions2 table. The
+        // apparent table at the shifted address must not hide that fact.
+        EXPECT_FALSE(result.complete());
+        EXPECT_EQ(result.maker_note_paths_skipped, 1U);
+        EXPECT_EQ(result.nested_payloads_skipped, 1U);
+        ASSERT_TRUE(result.maker_note_path_location_known);
+        EXPECT_EQ(result.maker_note_path_tag, 0x0099U);
+        EXPECT_EQ(result.maker_note_path_offset,
+                  kCallbackPrefix + kMakerNoteOffset + 30U);
+        callback.finalize();
+        for (const MetaStore* store : { &span, &callback }) {
+            expect_canon_bytes(*store, 0x0099U, payload.first(8U));
+            expect_canon_bytes(*store, 0x0007U, payload.last(8U));
+        }
+    }
+
+    TEST(CanonTableResolution,
+         IncompleteAbsolutePackingDoesNotOverrideSignatureFallback)
+    {
+        const auto tiff = make_canon_absolute_custom_functions_tiff(false);
+        MetaStore store;
+        read_canon_note(tiff, false, store);
+        const std::array<std::byte, 8U> shifted { std::byte { 8U } };
+        expect_canon_bytes(store, 0x0099U, shifted);
+    }
+
+    TEST(CanonTableResolution,
+         SchemaRelativeTagZeroOffsetResolvesOutsideHeaderAndDirectory)
+    {
+        for (const auto absolute : { 80U, 200U }) {
+            SCOPED_TRACE(absolute);
+            const auto tiff = make_canon_schema_relative_zero_tiff(absolute);
+            for (bool callback : { false, true }) {
+                SCOPED_TRACE(callback);
+                MetaStore store;
+                read_canon_note(tiff, callback, store);
+                const Entry* schema = find_unique_entry(store, "exififd",
+                                                        0xEA1DU);
+                ASSERT_NE(schema, nullptr);
+                ASSERT_EQ(schema->value.kind, MetaValueKind::Scalar);
+                EXPECT_EQ(schema->value.data.i64,
+                          static_cast<int64_t>(absolute)
+                              - static_cast<int64_t>(kMakerNoteOffset));
+                expect_canon_bytes(
+                    store, 0U,
+                    std::span<const std::byte>(tiff).subspan(absolute, 8U));
+            }
+        }
+    }
+
     TEST(CanonTableResolution,
          StructuralOverlapDisqualifiesBaseDespiteOtherSignatureEvidence)
     {
@@ -613,6 +821,60 @@ namespace {
         EXPECT_GT(callback_calls, 0U);
         callback_store.finalize();
         expect_no_eligible_base_fallback(callback_store);
+    }
+
+    TEST(CanonTableResolution, NullTagZeroPlaceholderKeepsStatusAndOtherFields)
+    {
+        const auto only = make_canon_tag_zero_tiff(7U, 12U, 0U);
+        auto mixed      = make_canon_absolute_custom_functions_tiff(true);
+        write_u16(&mixed, kMakerNoteOffset + 2U, 0U, true);
+        write_u32(&mixed, kMakerNoteOffset + 10U, 0U, true);
+        for (const bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            for (const bool has_sibling : { false, true }) {
+                SCOPED_TRACE(has_sibling);
+                MetaStore store;
+                read_canon_note(has_sibling ? mixed : only, callback, store);
+                const Entry* tag = find_unique_entry(store, "mk_canon0", 0U);
+                ASSERT_NE(tag, nullptr);
+                EXPECT_EQ(tag->value.kind, MetaValueKind::Empty);
+                EXPECT_TRUE(any(tag->flags, EntryFlags::Unreadable));
+                if (has_sibling) {
+                    expect_canon_bytes(store, 7U,
+                                       std::span<const std::byte>(mixed).subspan(
+                                           kMakerNoteOffset + 38U, 8U));
+                }
+            }
+        }
+    }
+
+    TEST(CanonTableResolution, InlineZeroAndNonzeroOffsetRemainReadable)
+    {
+        const auto inline_zero = make_canon_tag_zero_tiff(4U, 1U, 0U);
+        for (const bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            MetaStore store;
+            read_canon_note(inline_zero, callback, store);
+            const Entry* field = find_unique_entry(store, "mk_canon0", 0U);
+            ASSERT_NE(field, nullptr);
+            ASSERT_EQ(field->value.kind, MetaValueKind::Scalar);
+            EXPECT_EQ(field->value.elem_type, MetaElementType::U32);
+            EXPECT_EQ(field->value.data.u64, 0U);
+
+            // Also exercise an IFD whose last row exceeds the declared note.
+            for (const uint32_t declared : { 8U, 18U }) {
+                SCOPED_TRACE(declared);
+                auto tiff = make_canon_tag_zero_tiff(7U, 12U, 64U, declared);
+                for (size_t i = 0U; i < 12U; ++i) {
+                    tiff[64U + i] = static_cast<std::byte>(0x40U + i);
+                }
+                MetaStore table_store;
+                read_canon_note(tiff, callback, table_store);
+                expect_canon_bytes(
+                    table_store, 0U,
+                    std::span<const std::byte>(tiff).subspan(64U, 12U));
+            }
+        }
     }
 
 }  // namespace
