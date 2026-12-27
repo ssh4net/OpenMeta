@@ -327,6 +327,55 @@ find_preserved_chunk(
     return chunks.size();
 }
 
+TEST(JpegIptcC2pa, DoesNotSignAnIndexBeforeTheFinalManifestSizeIsKnown)
+{
+    using namespace openmeta;
+    std::vector<std::byte> source;
+    append_u16be(&source, 0xFFD8U);
+    append_jpeg_segment(&source, 0xEBU, make_app11_c2pa_payload());
+    constexpr std::array scan = { std::byte { 1 },  std::byte { 1 },
+                                  std::byte { 0 },  std::byte { 0 },
+                                  std::byte { 63 }, std::byte { 0 } };
+    append_jpeg_segment(&source, 0xDAU, scan);
+    source.push_back(std::byte { 0x31 });
+    append_u16be(&source, 0xFFD9U);
+    const auto read = read_transfer_source_snapshot_bytes(source);
+    ASSERT_EQ(read.status, TransferStatus::Ok);
+    PrepareTransferRequest request;
+    request.profile.c2pa = TransferPolicyAction::Rewrite;
+    PreparedTransferC2paSigningContext context;
+    const auto initial = prepare_c2pa_signing_context(read.snapshot, source,
+                                                      request, &context);
+    ASSERT_EQ(initial.binding.status, TransferStatus::Ok)
+        << initial.binding.message << " " << initial.prepare.message;
+    const auto previous_binding = context.handoff.binding_bytes;
+    // Single-image big-endian MP index, with one 16-byte MP Entry.
+    std::vector<std::byte> index;
+    append_u32be(&index, 0x4D504600U);
+    append_u32be(&index, 0x4D4D002AU);
+    append_u32be(&index, 8U);
+    append_u16be(&index, 2U);
+    append_u32be(&index, 0xB0010004U);
+    append_u32be(&index, 1U);
+    append_u32be(&index, 1U);
+    append_u32be(&index, 0xB0020007U);
+    append_u32be(&index, 16U);
+    append_u32be(&index, 38U);
+    append_u32be(&index, 0U);
+    append_u32be(&index, 0x20030000U);
+    append_u32be(&index, static_cast<uint32_t>(source.size()) + 62U);
+    append_u32be(&index, 0U);
+    append_u32be(&index, 0U);
+    std::vector<std::byte> target(source.begin(), source.begin() + 2);
+    append_jpeg_segment(&target, 0xE2U, index);
+    target.insert(target.end(), source.begin() + 2, source.end());
+    const auto attempt = prepare_c2pa_signing_context(read.snapshot, target,
+                                                      request, &context);
+    EXPECT_EQ(attempt.binding.status, TransferStatus::Unsupported);
+    EXPECT_NE(attempt.binding.message.find("MPF"), std::string::npos);
+    EXPECT_EQ(context.handoff.binding_bytes, previous_binding);
+}
+
 TEST(JpegIptcC2pa, BindsPreservedResidualAndRoundTripsVersionTwoPackages)
 {
     PreparedJpegFixture fixture;

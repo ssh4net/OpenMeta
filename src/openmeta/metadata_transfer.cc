@@ -1358,10 +1358,19 @@ namespace {
         std::span<const std::byte> residual_payload;
     };
 
+    struct JpegMpfIndex final {
+        size_t tiff_offset  = 0U;
+        size_t end          = 0U;
+        bool multiple       = false;
+        size_t table_offset = 0U;
+        std::vector<std::byte> table;
+    };
+
     struct JpegScanResult final {
         TransferStatus status = TransferStatus::Ok;
         size_t scan_end       = 0;
         size_t eoi_end        = 0;
+        JpegMpfIndex mpf;
         std::vector<ExistingJpegSegment> leading_segments;
         std::vector<ExistingJpegSegment> later_segments;
         std::string message;
@@ -1396,6 +1405,23 @@ namespace {
             }
         }
         return true;
+    }
+
+    static void record_jpeg_mpf_segment(std::span<const std::byte> input,
+                                        const ExistingJpegSegment& segment,
+                                        JpegMpfIndex* index) noexcept
+    {
+        if (segment.marker != 0xE2U
+            || !has_prefix(input.subspan(segment.payload_off,
+                                         segment.payload_len),
+                           "MPF\0", 4U))
+            return;
+        if (index->tiff_offset != 0U) {
+            index->multiple = true;
+            return;
+        }
+        index->tiff_offset = segment.payload_off + 4U;
+        index->end         = segment.payload_off + segment.payload_len;
     }
 
     static bool is_jpeg_xmp_payload(std::span<const std::byte> payload) noexcept
@@ -1662,6 +1688,7 @@ namespace {
                 segment.payload_off  = payload_off;
                 segment.payload_len  = payload_len;
                 segment.segment_size = payload_off + payload_len - marker_off;
+                record_jpeg_mpf_segment(input, segment, &scan->mpf);
                 segment.route        = detect_existing_jpeg_route(
                     marker, input.subspan(payload_off, payload_len),
                     &segment.route_known, &segment);
@@ -1685,6 +1712,27 @@ namespace {
             return;
         }
         propagate_jpeg_c2pa_group_routes(scan);
+    }
+
+    // The complete MP Entry array is inside one retained APP2 marker.
+    // Substitute just that array for both direct output and range packages.
+    template<class AppendSource, class AppendInline>
+    static void append_jpeg_source_range(const JpegMpfIndex& mpf, size_t start,
+                                         size_t size, AppendSource source,
+                                         AppendInline bytes)
+    {
+        if (mpf.table.empty() || mpf.table_offset < start
+            || mpf.table_offset - start >= size) {
+            source(start, size);
+            return;
+        }
+        const size_t prefix = mpf.table_offset - start;
+        if (prefix != 0U)
+            source(start, prefix);
+        bytes(mpf.table);
+        const size_t consumed = prefix + mpf.table.size();
+        if (consumed < size)
+            source(start + consumed, size - consumed);
     }
 
     template<class AppendSource, class AppendResidual>
@@ -1761,6 +1809,7 @@ namespace {
             seg.payload_off = pos + 4U;
             seg.payload_len = static_cast<size_t>(seg_len) - 2U;
             seg.segment_size = 4U + seg.payload_len;
+            record_jpeg_mpf_segment(input, seg, &out.mpf);
 
             const std::span<const std::byte> payload
                 = input.subspan(seg.payload_off, seg.payload_len);
@@ -1779,7 +1828,8 @@ namespace {
         out.scan_end = pos;
         out.status   = TransferStatus::Ok;
         if (manage_later_metadata
-            && jpeg_tail_needs_walk(input.subspan(pos), false)) {
+            && jpeg_tail_needs_walk(input.subspan(pos),
+                                    out.mpf.tiff_offset != 0U)) {
             scan_later_jpeg_metadata(input, &out);
         } else {
             propagate_jpeg_c2pa_group_routes(&out);
@@ -2157,14 +2207,19 @@ namespace {
         }
     }
 
+    static TransferStatus
+    prepare_jpeg_mpf_rewrite(std::span<const std::byte> input,
+                             size_t primary_end, size_t new_base,
+                             size_t output_size, JpegMpfIndex* index) noexcept;
+
     static JpegEditPlan describe_jpeg_edit(
-        uint64_t input_size, const PreparedTransferBundle& bundle,
-        const std::vector<PlannedJpegSegment>& desired,
-        const JpegScanResult& scan, const PlanJpegEditOptions& options) noexcept
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const std::vector<PlannedJpegSegment>& desired, JpegScanResult& scan,
+        const PlanJpegEditOptions& options) noexcept
     {
         JpegEditPlan plan;
         plan.requested_mode     = options.mode;
-        plan.input_size         = input_size;
+        plan.input_size         = input.size();
         plan.leading_scan_end   = scan.scan_end;
         plan.strip_existing_xmp = options.strip_existing_xmp;
         if (desired.size() > UINT32_MAX
@@ -2271,7 +2326,14 @@ namespace {
         uint32_t replaced_segments      = 0;
         uint32_t removed_jumbf_segments = 0;
         uint32_t removed_c2pa_segments  = 0;
-        const auto count_removed        = [&](const ExistingJpegSegment& e) {
+        // Replacement blocks go at the first removed leading marker, or
+        // immediately after the leading markers if none were selected.
+        const size_t mp_base           = scan.mpf.tiff_offset;
+        bool retain_index              = mp_base != 0U;
+        bool insert_before_index       = mp_base >= scan.scan_end;
+        uint64_t removed_before_index  = 0U;
+        uint64_t retained_before_index = 0U;
+        const auto count_removed       = [&](const ExistingJpegSegment& e) {
             if (!should_strip_existing_jpeg_segment(bundle, e, desired,
                                                            options.strip_existing_xmp,
                                                            invalidate_existing_c2pa)) {
@@ -2288,6 +2350,17 @@ namespace {
                 ++removed_c2pa_segments;
             }
             replaced_bytes += static_cast<uint64_t>(e.segment_size);
+            if (e.marker_off < mp_base) {
+                if (e.segment_size > mp_base - e.marker_off) {
+                    retain_index = false;
+                } else {
+                    insert_before_index = true;
+                    removed_before_index += e.segment_size;
+                    if (!e.photoshop_residual.empty())
+                        retained_before_index += 4U
+                                                 + e.photoshop_residual.size();
+                }
+            }
             if (!e.photoshop_residual.empty()) {
                 ++residual_segments;
                 residual_bytes += 4U + e.photoshop_residual.size();
@@ -2326,19 +2399,31 @@ namespace {
                                      plan.replaced_xmp_carriers, &plan.message);
         plan.output_size = plan.input_size - replaced_bytes + added_bytes;
         plan.status      = TransferStatus::Ok;
+        if (retain_index && scan.eoi_end != 0U) {
+            const uint64_t new_base
+                = mp_base - removed_before_index + retained_before_index
+                  + (insert_before_index ? added_bytes - residual_bytes : 0U);
+            if (new_base != mp_base || plan.output_size != plan.input_size) {
+                plan.status = prepare_jpeg_mpf_rewrite(
+                    input, scan.eoi_end, static_cast<size_t>(new_base),
+                    static_cast<size_t>(plan.output_size), &scan.mpf);
+                if (plan.status != TransferStatus::Ok)
+                    plan.message = "cannot relocate JPEG MPF index";
+            }
+        }
         return plan;
     }
 
     static bool jpeg_edit_summary_matches(
-        uint64_t input_size, const PreparedTransferBundle& bundle,
-        const std::vector<PlannedJpegSegment>& desired,
-        const JpegScanResult& scan, const JpegEditPlan& plan) noexcept
+        std::span<const std::byte> input, const PreparedTransferBundle& bundle,
+        const std::vector<PlannedJpegSegment>& desired, JpegScanResult& scan,
+        const JpegEditPlan& plan) noexcept
     {
         PlanJpegEditOptions options;
         options.mode               = plan.selected_mode;
         options.strip_existing_xmp = plan.strip_existing_xmp;
-        const JpegEditPlan current = describe_jpeg_edit(input_size, bundle,
-                                                        desired, scan, options);
+        const JpegEditPlan current = describe_jpeg_edit(input, bundle, desired,
+                                                        scan, options);
         return current.status == TransferStatus::Ok
                && current.selected_mode == plan.selected_mode
                && current.input_size == plan.input_size
@@ -2548,6 +2633,26 @@ namespace {
                 *err = scan.message.empty() ? "jpeg scan failed" : scan.message;
             }
             return false;
+        }
+
+        // The final APP11 length participates in the primary image size.
+        // Signing before that length is known would bind the old MP index.
+        if (scan.mpf.tiff_offset != 0U && scan.eoi_end != 0U) {
+            const TransferStatus layout
+                = prepare_jpeg_mpf_rewrite(input_jpeg, scan.eoi_end,
+                                           scan.mpf.tiff_offset,
+                                           input_jpeg.size(), &scan.mpf);
+            if (layout != TransferStatus::Ok || !scan.mpf.table.empty()) {
+                if (failure_status)
+                    *failure_status = layout == TransferStatus::Ok
+                                          ? TransferStatus::Unsupported
+                                          : layout;
+                if (err)
+                    *err = layout == TransferStatus::Ok
+                               ? "JPEG MPF signing requires the final manifest length"
+                               : "cannot validate JPEG MPF index for signing";
+                return false;
+            }
         }
 
         std::string resource_message;
@@ -9419,6 +9524,96 @@ namespace {
             (*out)[off + 2U] = static_cast<std::byte>((v >> 8U) & 0xFFU);
             (*out)[off + 3U] = static_cast<std::byte>((v >> 0U) & 0xFFU);
         }
+    }
+
+    // CIPA DC-007, MP Entry. The primary size includes SOI through EOI.
+    // Later offsets count from the TIFF header immediately after "MPF\0".
+    static TransferStatus
+    prepare_jpeg_mpf_rewrite(std::span<const std::byte> input,
+                             size_t primary_end, size_t new_base,
+                             size_t output_size, JpegMpfIndex* index) noexcept
+    {
+        if (index->multiple)
+            return TransferStatus::Unsupported;
+        const size_t base = index->tiff_offset;
+        const auto data   = input.subspan(base, index->end - base);
+        if (data.size() < 8U
+            || (!has_prefix(data, "II", 2U) && !has_prefix(data, "MM", 2U)))
+            return TransferStatus::Malformed;
+        const TiffEndian endian = data.front() == std::byte { 'I' }
+                                      ? TiffEndian::Little
+                                      : TiffEndian::Big;
+        const auto get16        = [&](size_t pos) {
+            return read_u16_tiff(data, pos, endian);
+        };
+        const auto get32 = [&](size_t pos) {
+            return read_u32_tiff(data, pos, endian);
+        };
+        const size_t ifd = get32(4U);
+        if (get16(2U) != 42U || ifd < 8U || ifd > data.size() - 6U)
+            return TransferStatus::Malformed;
+        const size_t count = get16(ifd);
+        if (count > (data.size() - ifd - 6U) / 12U)
+            return TransferStatus::Malformed;
+        size_t table  = 0U;
+        size_t bytes  = 0U;
+        size_t images = 0U;
+        for (size_t i = 0U; i < count; ++i) {
+            const size_t at = ifd + 2U + i * 12U;
+            if (get16(at) == 0xB001U) {
+                if (images != 0U || get16(at + 2U) != 4U || get32(at + 4U) != 1U
+                    || get32(at + 8U) == 0U)
+                    return TransferStatus::Malformed;
+                images = get32(at + 8U);
+            } else if (get16(at) == 0xB002U) {
+                if (bytes != 0U || get16(at + 2U) != 7U || get32(at + 4U) == 0U)
+                    return TransferStatus::Malformed;
+                bytes = get32(at + 4U);
+                table = get32(at + 8U);
+            }
+        }
+        if (bytes == 0U && images == 0U)
+            return TransferStatus::Ok;  // MP Attribute IFD without an index.
+        // Some copies retain a multi-image index after the secondary
+        // images were stripped. Leave it opaque if there is no trailer.
+        if ((images > 1U || bytes > 16U) && primary_end == input.size())
+            return TransferStatus::Ok;
+        if (bytes == 0U || bytes % 16U != 0U
+            || (images != 0U && images != bytes / 16U)
+            || table < ifd + 6U + count * 12U || table > data.size()
+            || bytes > data.size() - table)
+            return TransferStatus::Malformed;
+
+        if (get32(table + 8U) != 0U || output_size < input.size() - primary_end)
+            return TransferStatus::Malformed;
+        const size_t new_primary_end = output_size
+                                       - (input.size() - primary_end);
+        if (new_primary_end > UINT32_MAX)
+            return TransferStatus::LimitExceeded;
+        if (new_base >= new_primary_end
+            || data.size() > new_primary_end - new_base)
+            return TransferStatus::Malformed;
+        index->table_offset = base + table;
+        const auto entries  = data.subspan(table, bytes);
+        index->table.assign(entries.begin(), entries.end());
+        write_u32_tiff(&index->table, 4U,
+                       static_cast<uint32_t>(new_primary_end), endian);
+        for (size_t off = 16U; off < bytes; off += 16U) {
+            const size_t size     = get32(table + off + 4U);
+            const size_t relative = get32(table + off + 8U);
+            if (relative > input.size() - base)
+                return TransferStatus::Malformed;
+            const size_t start = base + relative;
+            if (start < primary_end || size < 2U || size > input.size() - start
+                || read_u16be(input, start) != 0xFFD8U)
+                return TransferStatus::Malformed;
+            const size_t new_start = output_size - (input.size() - start);
+            if (new_start - new_base > UINT32_MAX)
+                return TransferStatus::LimitExceeded;
+            write_u32_tiff(&index->table, off + 8U,
+                           static_cast<uint32_t>(new_start - new_base), endian);
+        }
+        return TransferStatus::Ok;
     }
 
     static void write_u64_tiff(std::vector<std::byte>* out, size_t off,
@@ -26076,7 +26271,7 @@ plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     if (plan.status != TransferStatus::Ok) {
         return plan;
     }
-    return describe_jpeg_edit(plan.input_size, bundle, desired, scan, options);
+    return describe_jpeg_edit(input_jpeg, bundle, desired, scan, options);
 }
 
 EmitTransferResult
@@ -26150,8 +26345,7 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         out.errors = 1U;
         return out;
     }
-    if (!jpeg_edit_summary_matches(input_jpeg.size(), bundle, desired, scan,
-                                   plan)) {
+    if (!jpeg_edit_summary_matches(input_jpeg, bundle, desired, scan, plan)) {
         out.status  = TransferStatus::InvalidArgument;
         out.code    = EmitTransferCode::PlanMismatch;
         out.errors  = 1U;
@@ -26223,6 +26417,17 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     staged.push_back(input_jpeg[0]);
     staged.push_back(input_jpeg[1]);
 
+    const auto copy_source = [&](size_t start, size_t size) {
+        const auto append_bytes = [&](std::span<const std::byte> bytes) {
+            staged.insert(staged.end(), bytes.begin(), bytes.end());
+        };
+        append_jpeg_source_range(
+            scan.mpf, start, size,
+            [&](size_t offset, size_t length) {
+                append_bytes(input_jpeg.subspan(offset, length));
+            },
+            append_bytes);
+    };
     bool inserted = false;
     const bool invalidate_existing_c2pa
         = jpeg_existing_change_invalidates_c2pa(bundle, desired, scan,
@@ -26261,11 +26466,7 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
             out.message = "existing jpeg segment range is invalid";
             return out;
         }
-        const std::ptrdiff_t marker_off = static_cast<std::ptrdiff_t>(
-            e.marker_off);
-        const std::ptrdiff_t seg_end_off = static_cast<std::ptrdiff_t>(seg_end);
-        staged.insert(staged.end(), input_jpeg.begin() + marker_off,
-                      input_jpeg.begin() + seg_end_off);
+        copy_source(e.marker_off, seg_end - e.marker_off);
     }
 
     if (!inserted) {
@@ -26276,15 +26477,11 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
         out.emitted = static_cast<uint32_t>(desired.size());
     }
 
-    append_jpeg_tail(
-        scan, later_removals, input_jpeg.size(),
-        [&](size_t start, size_t size) {
-            const auto kept = input_jpeg.subspan(start, size);
-            staged.insert(staged.end(), kept.begin(), kept.end());
-        },
-        [&](const JpegSegmentRange& range) {
-            append_jpeg_segment(&staged, 0xEDU, range.residual_payload);
-        });
+    append_jpeg_tail(scan, later_removals, input_jpeg.size(), copy_source,
+                     [&](const JpegSegmentRange& range) {
+                         append_jpeg_segment(&staged, 0xEDU,
+                                             range.residual_payload);
+                     });
     out.skipped += static_cast<uint32_t>(later_removals.size());
 
     *out_jpeg  = std::move(staged);
@@ -26881,8 +27078,7 @@ build_prepared_bundle_jpeg_package(
         out.errors = 1U;
         return out;
     }
-    if (!jpeg_edit_summary_matches(input_jpeg.size(), bundle, desired, scan,
-                                   plan)) {
+    if (!jpeg_edit_summary_matches(input_jpeg, bundle, desired, scan, plan)) {
         out.status  = TransferStatus::InvalidArgument;
         out.code    = EmitTransferCode::PlanMismatch;
         out.errors  = 1U;
@@ -26978,6 +27174,17 @@ build_prepared_bundle_jpeg_package(
 
     append_package_source_chunk(destination, 0U, 2U);
 
+    const auto copy_source = [&](size_t start, size_t size) {
+        append_jpeg_source_range(
+            scan.mpf, start, size,
+            [&](size_t offset, size_t length) {
+                append_package_source_chunk(destination, offset, length);
+            },
+            [&](std::span<const std::byte> bytes) {
+                append_package_inline_chunk(destination, bytes);
+            });
+    };
+
     bool inserted = false;
     const bool invalidate_existing_c2pa
         = jpeg_existing_change_invalidates_c2pa(bundle, desired, scan,
@@ -27017,10 +27224,7 @@ build_prepared_bundle_jpeg_package(
             out.message = "existing jpeg segment range is invalid";
             return out;
         }
-        append_package_source_chunk(destination,
-                                    static_cast<uint64_t>(e.marker_off),
-                                    static_cast<uint64_t>(seg_end
-                                                          - e.marker_off));
+        copy_source(e.marker_off, seg_end - e.marker_off);
     }
     if (!inserted) {
         for (size_t si = 0; si < desired.size(); ++si) {
@@ -27037,17 +27241,14 @@ build_prepared_bundle_jpeg_package(
         out.message = "jpeg rewrite scan end is out of range";
         return out;
     }
-    append_jpeg_tail(
-        scan, later_removals, input_jpeg.size(),
-        [&](size_t start, size_t size) {
-            append_package_source_chunk(destination, start, size);
-        },
-        [&](const JpegSegmentRange& range) {
-            std::vector<std::byte> residual;
-            residual.reserve(4U + range.residual_payload.size());
-            append_jpeg_segment(&residual, 0xEDU, range.residual_payload);
-            append_package_inline_chunk(destination, residual);
-        });
+    append_jpeg_tail(scan, later_removals, input_jpeg.size(), copy_source,
+                     [&](const JpegSegmentRange& range) {
+                         std::vector<std::byte> residual;
+                         residual.reserve(4U + range.residual_payload.size());
+                         append_jpeg_segment(&residual, 0xEDU,
+                                             range.residual_payload);
+                         append_package_inline_chunk(destination, residual);
+                     });
 
     *out_plan             = std::move(staged);
     out_plan->output_size = plan.output_size;

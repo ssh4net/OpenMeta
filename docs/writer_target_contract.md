@@ -303,6 +303,22 @@ can copy an opaque scan tail when it contains no possible metadata markers.
 If locating a later marker requires walking a malformed layout, the edit
 fails before writing. A successful edit does not validate the pixel stream.
 
+When an edit moves the APP2 MPF index or changes the primary image size,
+OpenMeta updates the MP Entry array in its original byte order. The first
+size spans SOI through EOI. Later image offsets count from the TIFF header
+after the MPF identifier, as defined in
+[CIPA MP Format §5.2.3.3](https://www.cipa.jp/std/documents/e/DC-X007_E.pdf).
+Direct edits and edit packages preserve the trailer, including image
+padding. An ambiguous index or an invalid range for an attached secondary
+image prevents a size-changing edit. If all secondary images have already
+been stripped and the file ends at the primary EOI, the leftover multi-image
+index is copied unchanged. The editor cannot recover missing images.
+
+Preparing a C2PA signing context for an indexed JPEG requires the final
+APP11 length to compute the indexed primary size. The signing API currently
+reports `Unsupported` for that case. Ordinary edits that invalidate an old
+manifest can still update the MPF index.
+
 ## TIFF And DNG
 
 TIFF-family editing supports classic TIFF and BigTIFF.

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep JPEG MPF previews and gain maps reachable when a metadata edit
+  moves the index or changes the primary image size. Update direct output
+  and range packages alike. Decline signing when the index depends on the
+  unknown final manifest size.
+
 - Replace or remove matching JPEG metadata throughout the primary image,
   including duplicate EXIF, camera-specific EXIF padding and
   XMP packets without the Adobe identifier. Remove all fragments of an
