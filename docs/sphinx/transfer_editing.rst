@@ -70,7 +70,10 @@ Check separate packets, disabled carriers and user text before publication.
 
 A DNG containing a CFA or LinearRaw plane keeps the backing file's native
 camera and lens identity. A missing native lens field stays absent. A
-portable XMP packet can still describe the requested lens. An EXIF-only
+portable XMP packet can still describe a host-authored lens. When target
+bytes are available, portable XMP also retains matching native camera
+and lens fields from the source. The existing and template modes omit
+foreign camera values and donor interoperability tables. An EXIF-only
 reader therefore sees the original native identity. Select lens data
 that describes the destination. Other fields, such as subject distance
 and capture timestamps, follow their normal edit rules.

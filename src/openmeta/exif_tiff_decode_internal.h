@@ -154,7 +154,7 @@ namespace exif_internal {
         OffsetPolicy offsets;
     };
 
-    // Some private directories extend beyond the declared note. These
+    // Some private directories extend beyond the declared note.
     // Record positions relative to the outer TIFF, including values that
     // use a nested TIFF header as their base. They never authorize a read.
     inline void record_private_value_location(Entry& entry, uint64_t record,

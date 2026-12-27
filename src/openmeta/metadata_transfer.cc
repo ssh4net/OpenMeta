@@ -680,6 +680,7 @@ namespace {
     };
 
     struct ExifPackBuild final {
+        bool value_rejected                           = false;
         bool produced                                 = false;
         bool limit_exceeded                           = false;
         uint32_t source_count                         = 0;
@@ -8543,12 +8544,14 @@ namespace {
                         && !detail::exif_fnumber_valid(store.arena(),
                                                        e.value)))) {
                 mark(Outcome::Invalid);
+                out.value_rejected = true;
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
             if (!encode_tiff_value(store, *packed_entry, honor_wire_type_hints,
                                    &encoded)) {
                 mark(Outcome::Unrepresentable);
+                out.value_rejected = true;
                 note_exif_pack_skip(ifd_name, &out);
                 continue;
             }
@@ -9510,6 +9513,13 @@ namespace {
             if (e.key.kind == MetaKeyKind::PhotoshopIrb
                 && e.key.data.photoshop_irb.resource_id == 0x0404U
                 && !any(e.flags, EntryFlags::Deleted)) {
+                // An empty Photoshop slot contains no IIM data. Real
+                // datasets and explicit removals are handled separately.
+                if (e.value.kind == MetaValueKind::Bytes
+                    && e.value.data.span.size == 0U
+                    && !any(e.flags, EntryFlags::Dirty | EntryFlags::Truncated
+                                         | EntryFlags::Unreadable))
+                    continue;
                 return true;
             }
         }
@@ -10695,6 +10705,7 @@ namespace {
     struct DngRawIfds final {
         uint64_t first       = 0U;
         uint32_t count       = 0U;
+        bool has_version     = false;
         bool has_raw_storage = false;
     };
 
@@ -10753,16 +10764,15 @@ namespace {
                 return TransferStatus::LimitExceeded;
             bool saw_subifds = false;
             if (i == 0U) {
-                bool dng_version = false;
                 for (uint64_t entry = 0U; entry < count; ++entry) {
                     const size_t pos = static_cast<size_t>(
                         entries + entry * layout.ifd_entry_size);
                     if (read_u16_tiff(input, pos, endian) == 0xC612U) {
-                        dng_version = true;
+                        out->has_version = true;
                         break;
                     }
                 }
-                if (!dng_version) {
+                if (!out->has_version) {
                     return TransferStatus::Ok;
                 }
             }
@@ -12800,19 +12810,18 @@ namespace {
         }
     }
 
+    static constexpr std::array<uint16_t, 7U> kDngCameraIdentityTags {
+        0x010FU, 0x0110U,  // Make and Model
+        0xA431U,           // BodySerialNumber
+        0xA432U, 0xA433U,
+        0xA434U, 0xA435U,  // Lens specification, make, model and serial
+    };
+
     static bool is_dng_camera_identity_tag(uint16_t tag) noexcept
     {
-        switch (tag) {
-        case 0x010FU:  // Make
-        case 0x0110U:  // Model
-        case 0xA431U:  // BodySerialNumber
-        case 0xA432U:  // LensSpecification
-        case 0xA433U:  // LensMake
-        case 0xA434U:  // LensModel
-        case 0xA435U:  // LensSerialNumber
-            return true;
-        default: return false;
-        }
+        return std::find(kDngCameraIdentityTags.begin(),
+                         kDngCameraIdentityTags.end(), tag)
+               != kDngCameraIdentityTags.end();
     }
 
     static bool is_dng_target_owned_ifd0_tag(uint16_t tag) noexcept
@@ -12966,6 +12975,21 @@ namespace {
         return false;
     }
 
+    static bool is_interop_property(std::string_view ns,
+                                    std::string_view path) noexcept
+    {
+        if (ns != "http://ns.adobe.com/exif/1.0/")
+            return false;
+        const auto name = xmp_transfer_property_base(path);
+        return name == "InteroperabilityTag"
+               || name == "InteroperabilityIFDPointer"
+               || name == "InteroperabilityIndex"
+               || name == "InteroperabilityVersion"
+               || name == "RelatedImageFileFormat"
+               || name == "RelatedImageHeight" || name == "RelatedImageWidth"
+               || name == "RelatedImageLength";
+    }
+
     static bool entry_is_image_dependent_for_target_transfer(
         const MetaStore& store, const Entry& entry, bool rendered,
         bool plain_tiff = false) noexcept
@@ -12986,7 +13010,9 @@ namespace {
                 return false;
             const TransferExifIfdRef ref = classify_exif_ifd_ref(ifd_name);
             // Never use a donor page number as a destination image identity.
-            if (ref.is_page || ref.is_subifd)
+            if (ref.is_page || ref.is_subifd
+                || ref.slot == ExifIfdSlot::InteropIfd
+                || ifd_name.ends_with("_interopifd"))
                 return true;
             // Leave RAW and unsupported-pointer diagnostics with their
             // existing filters and the EXIF packer.
@@ -13026,16 +13052,9 @@ namespace {
                         || name == "PreviewDateTime")) {
                     return true;
                 }
-                if (ns == "http://ns.adobe.com/exif/1.0/"
-                    && (name == "InteroperabilityTag"
-                        || name == "InteroperabilityIFDPointer"
-                        || name == "InteroperabilityIndex"
-                        || name == "InteroperabilityVersion"
-                        || name == "RelatedImageFileFormat"
-                        || name == "RelatedImageHeight")) {
-                    return true;
-                }
             }
+            if ((plain_tiff || rendered) && is_interop_property(ns, path))
+                return true;
             return is_xmp_image_dependent_transfer_property(ns, path);
         }
 
@@ -13277,14 +13296,125 @@ namespace {
         return destination.add_entry(fallback) != kInvalidEntryId;
     }
 
-    static bool entry_is_dng_raw_claim(const MetaStore& store,
-                                       const Entry& entry) noexcept
+    // Preserve camera facts in portable XMP only when the native value
+    // agrees with the backing file. No filenames or image reads are needed.
+    struct DngBackingIdentity final {
+        std::array<const Entry*, kDngCameraIdentityTags.size()> matches {};
+
+        bool contains(const Entry& entry) const noexcept
+        {
+            return std::find(matches.begin(), matches.end(), &entry)
+                   != matches.end();
+        }
+    };
+
+    static const ParsedTiffIfdEntry*
+    unique_backing_field(const ParsedTiffIfd& ifd, uint16_t tag) noexcept
+    {
+        const ParsedTiffIfdEntry* found = nullptr;
+        for (const auto& e : ifd.entries) {
+            if (e.tag != tag)
+                continue;
+            if (found)
+                return nullptr;
+            found = &e;
+        }
+        return found;
+    }
+
+    static bool matches_dng_identity(const MetaStore& store, const Entry& entry,
+                                     const ParsedTiffIfdEntry& target,
+                                     TiffEndian endian) noexcept
+    {
+        const auto bytes = target.value();
+        if (target.tag == 0xA432U) {
+            if (target.type != 5U || target.count != 4U || bytes.size() != 32U
+                || entry.value.kind != MetaValueKind::Array
+                || entry.value.elem_type != MetaElementType::URational
+                || entry.value.count != 4U)
+                return false;
+            const auto values = store.arena().span(entry.value.data.span);
+            if (values.size() != bytes.size())
+                return false;
+            for (size_t i = 0; i < bytes.size(); i += 4U) {
+                uint32_t value = 0U;
+                std::memcpy(&value, values.data() + i, sizeof(value));
+                if (read_u32_tiff(bytes, i, endian) != value)
+                    return false;
+            }
+            return true;
+        }
+        if (target.type != 2U || bytes.empty())
+            return false;
+        const auto value = entry.value.kind == MetaValueKind::Text
+                               ? entry.value
+                               : padded_camera_identity_value(store, entry);
+        if (value.kind != MetaValueKind::Text || value.count == 0U)
+            return false;
+        const std::string_view text(reinterpret_cast<const char*>(bytes.data()),
+                                    bytes.size());
+        return text.substr(0U, text.find('\0'))
+               == arena_string(store.arena(), value.data.span);
+    }
+
+    static DngBackingIdentity
+    match_dng_backing_identity(const MetaStore& store,
+                               std::span<const std::byte> target) noexcept
+    {
+        DngBackingIdentity result;
+        TiffLayout layout;
+        TiffEndian endian = TiffEndian::Little;
+        uint64_t offset   = 0U;
+        TiffReadBudget budget;
+        budget.borrow = true;
+        ParsedTiffIfd root, capture;
+        if (target.empty()
+            || !parse_tiff_layout(target, &endian, &layout, &offset, nullptr)
+            || !parse_target_tiff_ifd(target, offset, endian, layout, &root,
+                                      nullptr, budget)
+            || !unique_backing_field(root, 0xC612U))
+            return result;
+        if (const auto* pointer = unique_backing_field(root, 0x8769U)) {
+            uint64_t exif = 0U;
+            if (!payload_to_tiff_offset(*pointer, endian, layout, &exif)
+                || exif < layout.header_size || exif == offset
+                || !parse_target_tiff_ifd(target, exif, endian, layout,
+                                          &capture, nullptr, budget))
+                return result;
+        }
+        for (size_t i = 0; i < kDngCameraIdentityTags.size(); ++i) {
+            const uint16_t tag = kDngCameraIdentityTags[i];
+            const bool primary = tag == 0x010FU || tag == 0x0110U;
+            const auto* field  = unique_backing_field(primary ? root : capture,
+                                                     tag);
+            if (!field)
+                continue;
+            const auto ids = store.find_all(
+                make_exif_tag_key_view(primary ? "ifd0" : "exififd", tag));
+            if (ids.size() != 1U)
+                continue;
+            const Entry& entry = store.entry(ids.front());
+            if (!any(entry.flags, EntryFlags::Deleted | EntryFlags::Truncated
+                                      | EntryFlags::Unreadable)
+                && matches_dng_identity(store, entry, *field, endian))
+                result.matches[i] = &entry;
+        }
+        return result;
+    }
+
+    static bool
+    entry_is_dng_raw_claim(const MetaStore& store, const Entry& entry,
+                           const DngBackingIdentity& identity) noexcept
     {
         if (entry.key.kind == MetaKeyKind::ExifTag) {
             const uint16_t tag = entry.key.data.exif_tag.tag;
+            const auto ifd     = arena_string(store.arena(),
+                                              entry.key.data.exif_tag.ifd);
             // Explicit versions still serve the metadata-only scaffold.
-            return is_standard_tiff_ifd_pointer_tag(tag)
+            return ifd == "interopifd" || ifd.ends_with("_interopifd")
+                   || is_standard_tiff_ifd_pointer_tag(tag)
                    || (is_dng_camera_identity_tag(tag)
+                       && !identity.contains(entry)
                        && !any(entry.flags, EntryFlags::Dirty))
                    || (is_dng_raw_field(tag)
                        && !(tag == 0xC612U
@@ -13303,6 +13433,8 @@ namespace {
             return true;
         }
         const std::string_view name = xmp_transfer_property_base(path);
+        if (is_interop_property(ns, path))
+            return true;
         if (ns == "http://cipa.jp/exif/1.0/") {
             return name == "BodySerialNumber" || name == "LensSpecification"
                    || name == "LensMake" || name == "LensModel"
@@ -13332,6 +13464,28 @@ namespace {
                || name == "OpcodeList2" || name == "OpcodeList3"
                || name == "RawImageDigest" || name == "NewRawImageDigest"
                || name == "RawDataUniqueID" || name == "DNGPrivateData";
+    }
+
+    static bool embedded_image_entry(const MetaStore& store,
+                                     const Entry& entry) noexcept
+    {
+        if (entry.key.kind != MetaKeyKind::ExifTag)
+            return false;
+        switch (entry.key.data.exif_tag.tag) {
+        case 0x002EU:  // Panasonic JpgFromRaw
+        case 0x0127U:  // Panasonic JpgFromRaw2
+        case 0x501BU:  // ThumbnailData
+        case 0x935CU:  // Photoshop ImageSourceData
+        case 0xC68CU:  // OriginalRawFileData
+            break;
+        default: return false;
+        }
+        const auto ifd = classify_exif_ifd_ref(
+            arena_string(store.arena(), entry.key.data.exif_tag.ifd));
+        return (ifd.slot == ExifIfdSlot::Ifd0 || ifd.is_page || ifd.is_subifd)
+               && (entry.value.kind == MetaValueKind::Bytes
+                   || (entry.value.kind == MetaValueKind::Array
+                       && entry.value.elem_type == MetaElementType::U8));
     }
 
     struct TransferSafetyFilterCounts final {
@@ -13387,7 +13541,8 @@ namespace {
         const MetadataRawDataDescriptor* raw_descriptor,
         std::span<const uint8_t> raw_inapplicable_entries,
         std::span<const uint8_t> panasonic_rw2_raw_entries,
-        TransferSafetyFilterCounts* out_counts, bool dng = false,
+        TransferSafetyFilterCounts* out_counts,
+        const DngBackingIdentity* dng     = nullptr,
         bool normalize_projected_identity = false,
         bool plain_tiff                   = false) noexcept
     {
@@ -13414,7 +13569,8 @@ namespace {
                 out_counts->image_properties += 1U;
                 continue;
             }
-            if ((dng && entry_is_dng_raw_claim(store, entry))
+            if (embedded_image_entry(store, entry)
+                || (dng && entry_is_dng_raw_claim(store, entry, *dng))
                 || (filter_raw
                     && entry_is_raw_color_calibration_for_rendered_transfer(
                         store, entry))
@@ -13546,7 +13702,7 @@ namespace {
         const MetadataRawDataDescriptor* raw_descriptor,
         std::span<const uint8_t> raw_inapplicable_entries,
         std::span<const uint8_t> panasonic_rw2_raw_entries, MetaStore* dst,
-        TransferSafetyFilterCounts* out_counts, bool dng,
+        TransferSafetyFilterCounts* out_counts, const DngBackingIdentity* dng,
         bool project_exr_capture, bool normalize_projected_identity,
         const PrepareTransferRequest& request,
         std::vector<EntryId>* source_ids) noexcept
@@ -13604,7 +13760,8 @@ namespace {
                 }
                 continue;
             }
-            if ((dng && entry_is_dng_raw_claim(src, entry))
+            if (embedded_image_entry(src, entry)
+                || (dng && entry_is_dng_raw_claim(src, entry, *dng))
                 || (filter_raw
                     && entry_is_raw_color_calibration_for_rendered_transfer(
                         src, entry))
@@ -15965,8 +16122,8 @@ namespace {
         std::span<const std::byte> exif_app1_payload,
         const std::vector<uint16_t>& exif_removals, bool merge_existing_exif,
         const std::vector<uint16_t>& gps_removals, bool merge_existing_gps,
-        TiffRewriteTail* out, std::string* err,
-        TiffPrivacy privacy = {}) noexcept
+        TiffRewriteTail* out, std::string* err, TiffPrivacy privacy = {},
+        DngTargetMode dng_mode = DngTargetMode::MinimalFreshScaffold) noexcept
     {
         if (!out) {
             return false;
@@ -16075,11 +16232,29 @@ namespace {
             return false;
         }
 
+        const bool backing_dng = target == TransferTargetFormat::Dng
+                                 && dng_mode
+                                        != DngTargetMode::MinimalFreshScaffold;
+        // Only an explicit fresh scaffold may turn an ordinary TIFF into
+        // a DNG. Apply TIFF metadata rules even for separately packed EXIF.
+        if (backing_dng && !raw.has_version)
+            target = TransferTargetFormat::Tiff;
+
         ParsedTransferExif parsed_exif;
         if (!exif_app1_payload.empty()
             && !parse_exif_app1_for_tiff_transfer(exif_app1_payload,
                                                   &parsed_exif, err)) {
             return false;
+        }
+        if (target == TransferTargetFormat::Tiff || backing_dng
+            || raw.has_raw_storage) {
+            // A JPEG's related file and its offsets do not describe the target.
+            // Removing the pointer also lets the normal merge retain the
+            // backing file's own InteropIFD when it has one.
+            parsed_exif.interop_ifd = {};
+            if (remove_ifd_entry_tag(&parsed_exif.exif_ifd, 0xA005U)
+                && parsed_exif.exif_ifd.entries.empty())
+                parsed_exif.exif_ifd.present = false;
         }
         if (parsed_exif.interop_ifd.present && !parsed_exif.exif_ifd.present) {
             if (err) {
@@ -17319,6 +17494,29 @@ namespace {
                || mode == DngTargetMode::TemplateTarget;
     }
 
+    static bool
+    project_backing_dng_identity(const PrepareTransferRequest& request) noexcept
+    {
+        return request.target_format == TransferTargetFormat::Dng
+               && dng_target_mode_requires_existing_target(
+                   request.dng_target_mode)
+               && request.include_xmp_app1 && request.xmp_project_exif
+               && request.xmp_portable;
+    }
+
+    static bool
+    prepare_needs_target_bytes(const PrepareTransferRequest& request) noexcept
+    {
+        if (project_backing_dng_identity(request))
+            return true;
+        if (!request.xmp_sync_descriptive_to_native)
+            return false;
+        return (request.target_format == TransferTargetFormat::Jpeg
+                && (request.include_exif_app1 || request.include_iptc_app13))
+               || (request.target_format == TransferTargetFormat::Tiff
+                   && request.include_iptc_app13);
+    }
+
     static const char* dng_target_mode_requires_existing_target_message(
         DngTargetMode mode, bool allow_target_bytes) noexcept
     {
@@ -18182,10 +18380,10 @@ append_extended_jpeg_xmp(std::span<const std::byte> packet,
 }
 
 static PrepareTransferResult
-prepare_metadata_for_target_impl(const MetaStore& store,
-                                 const PrepareTransferRequest& request,
-                                 const TransferPrepareCapabilities& caps,
-                                 PreparedTransferBundle* out_bundle) noexcept
+prepare_metadata_for_target_impl(
+    const MetaStore& store, const PrepareTransferRequest& request,
+    const TransferPrepareCapabilities& caps, PreparedTransferBundle* out_bundle,
+    std::span<const std::byte> target_bytes = {}) noexcept
 {
     PrepareTransferResult r;
     if (!out_bundle) {
@@ -18372,18 +18570,27 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         = should_filter_raw_processing_for_transfer(raster_safety,
                                                     source_raw_descriptor);
     const std::vector<uint8_t> panasonic_rw2_raw_entries
-        = panasonic_rw2_raw_ifd_entry_mask(store, filter_raw_processing);
+        = panasonic_rw2_raw_ifd_entry_mask(
+            store,
+            filter_raw_processing
+                || transfer_target_is_tiff_family(request.target_format));
     // Lossless XMP keeps the byte-valued entry. The EXIF packer can still
     // read the logical identity from its original ASCII prefix.
+    const bool project_dng_identity = !target_bytes.empty()
+                                      && project_backing_dng_identity(request);
+    const auto identity = project_dng_identity
+                              ? match_dng_backing_identity(store, target_bytes)
+                              : DngBackingIdentity {};
     const bool normalize_projected_identity
-        = transfer_safety_mode_is_rendered(raster_safety)
-          && (request.target_format == TransferTargetFormat::Exr
-              || (request.include_xmp_app1 && request.xmp_project_exif
-                  && request.xmp_portable));
+        = project_dng_identity
+          || (transfer_safety_mode_is_rendered(raster_safety)
+              && (request.target_format == TransferTargetFormat::Exr
+                  || (request.include_xmp_app1 && request.xmp_project_exif
+                      && request.xmp_portable)));
     count_transfer_safety_filter_entries(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,
-        panasonic_rw2_raw_entries, &filter_counts, backing_dng,
-        normalize_projected_identity,
+        panasonic_rw2_raw_entries, &filter_counts,
+        backing_dng ? &identity : nullptr, normalize_projected_identity,
         request.target_format == TransferTargetFormat::Tiff);
     if (filter_counts.image_properties > 0U
         || filter_counts.raw_color_calibration > 0U
@@ -18396,8 +18603,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         if (!build_target_safe_transfer_store(
                 store, raster_safety, source_raw_descriptor,
                 raw_inapplicable_entries, panasonic_rw2_raw_entries,
-                &target_safe_store, &built_filter_counts, backing_dng,
-                project_exr_capture, normalize_projected_identity, request,
+                &target_safe_store, &built_filter_counts,
+                backing_dng ? &identity : nullptr, project_exr_capture,
+                normalize_projected_identity, request,
                 tracking ? &trace.source_ids : nullptr)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
@@ -18456,15 +18664,19 @@ prepare_metadata_for_target_impl(const MetaStore& store,
     }
     if (filter_counts.raw_color_calibration > 0U) {
         const TransferPolicyReason reason
-            = backing_dng ? TransferPolicyReason::TargetImageProperties
-                          : raw_processing_filter_reason(raster_safety,
-                                                         source_raw_descriptor);
+            = (backing_dng
+               || (!filter_raw_processing && !source_raw_descriptor))
+                  ? TransferPolicyReason::TargetImageProperties
+                  : raw_processing_filter_reason(raster_safety,
+                                                 source_raw_descriptor);
         append_policy_decision(
             &bundle, TransferPolicySubject::RawColorCalibration,
             TransferPolicyAction::Keep, TransferPolicyAction::Drop, reason,
             filter_counts.raw_color_calibration,
             backing_dng
                 ? "the backing DNG supplies RAW storage and calibration metadata"
+            : reason == TransferPolicyReason::TargetImageProperties
+                ? "source image payloads and RAW storage metadata do not belong to the target"
             : reason == TransferPolicyReason::RawDataDescriptorFiltered
                 ? "source raw data descriptor marks raw processing, sensor, "
                   "storage, and embedded preview metadata as not applicable "
@@ -19076,6 +19288,19 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         return r;
     }
 
+    // A failed native carrier cannot silently fall back to a successful
+    // peer. The destination would retain a different photograph's data.
+    const auto pack_failure =
+        [&](PrepareTransferCode code, std::string_view message,
+            TransferStatus status = TransferStatus::Unsupported) {
+            r.status = status;
+            r.code   = code;
+            ++r.errors;
+            append_message(&r.message, message);
+            *out_bundle = {};
+            return std::move(r);
+        };
+
     if (!portable_image && request.include_exif_app1 && has_exif) {
         const bool inject_minimal_dng_version
             = request.target_format == TransferTargetFormat::Dng
@@ -19088,12 +19313,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             trace.native_exif = true;
             trace.native.resize(prepared_store.entries().size());
         }
-        // A TIFF edit consumes a native directory payload. The Exif prefix
-        // on its intermediate block does not imply JPEG segment framing.
-        const uint64_t exif_limit = request.target_format
-                                            == TransferTargetFormat::Tiff
-                                        ? TiffReadBudget::kPayload
-                                        : kMaxJpegExifTiffBytes;
+        // Only JPEG APP1 has a 16-bit segment length. Other containers
+        // can carry a native EXIF payload within the TIFF read budget.
+        const uint64_t exif_limit = jpeg ? kMaxJpegExifTiffBytes
+                                         : TiffReadBudget::kPayload;
         ExifPackBuild exif_build  = build_exif_tiff_payload(
             prepared_store, effective_makernote,
             transfer_target_is_tiff_family(request.target_format),
@@ -19129,15 +19352,16 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                       + " notes without vendor offset relocation, checksum repair or semantic validation";
             }
         }
-        if (request.exif_requirements.version
+        if ((request.exif_requirements.version || exif_build.limit_exceeded
+             || exif_build.serialized_count != 0U || exif_build.value_rejected)
             && (!exif_build.produced || exif_build.tiff_payload.empty())) {
-            r.status = exif_build.limit_exceeded ? TransferStatus::LimitExceeded
-                                                 : TransferStatus::Unsupported;
-            r.code   = PrepareTransferCode::ExifPackFailed;
-            r.errors = 1U;
-            r.message   = "required EXIF block could not be serialized";
-            *out_bundle = {};
-            return r;
+            return pack_failure(
+                PrepareTransferCode::ExifPackFailed,
+                exif_build.limit_exceeded
+                    ? "requested EXIF exceeds the target payload limit"
+                    : "required EXIF block could not be serialized",
+                exif_build.limit_exceeded ? TransferStatus::LimitExceeded
+                                          : TransferStatus::Unsupported);
         }
         if (!exif_build.produced && tracking) {
             for (auto& outcome : trace.native) {
@@ -19391,35 +19615,13 @@ prepare_metadata_for_target_impl(const MetaStore& store,
             *out_bundle = {};
             return r;
         } else if (xr.status != XmpDumpStatus::Ok) {
-            PreparedTransferPolicyDecision* exif_xmp_decision
-                = find_policy_decision(&bundle,
-                                       TransferPolicySubject::XmpExifProjection);
-            PreparedTransferPolicyDecision* iptc_xmp_decision
-                = find_policy_decision(&bundle,
-                                       TransferPolicySubject::XmpIptcProjection);
-            if (exif_xmp_decision
-                && exif_xmp_decision->effective == TransferPolicyAction::Keep) {
-                exif_xmp_decision->effective = TransferPolicyAction::Drop;
-                exif_xmp_decision->reason
-                    = TransferPolicyReason::TargetSerializationUnavailable;
-                exif_xmp_decision->message
-                    = "generated xmp packet could not serialize requested "
-                      "exif projection";
-            }
-            if (iptc_xmp_decision
-                && iptc_xmp_decision->effective == TransferPolicyAction::Keep) {
-                iptc_xmp_decision->effective = TransferPolicyAction::Drop;
-                iptc_xmp_decision->reason
-                    = TransferPolicyReason::TargetSerializationUnavailable;
-                iptc_xmp_decision->message
-                    = "generated xmp packet could not serialize requested "
-                      "iptc projection";
-            }
-            if (r.code == PrepareTransferCode::None) {
-                r.code = PrepareTransferCode::XmpPackFailed;
-            }
-            r.warnings += 1U;
-            append_message(&r.message, "xmp packet generation failed");
+            return pack_failure(PrepareTransferCode::XmpPackFailed,
+                                "xmp packet generation failed",
+                                xr.status == XmpDumpStatus::LimitExceeded
+                                        || xr.status
+                                               == XmpDumpStatus::OutputTruncated
+                                    ? TransferStatus::LimitExceeded
+                                    : TransferStatus::Unsupported);
         }
     }
 
@@ -19439,14 +19641,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                        + " unsupported icc entries");
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IccPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(&r.message,
-                               "icc app2 packer could not serialize current "
-                               "icc set");
+                return pack_failure(PrepareTransferCode::IccPackFailed,
+                                    "icc app2 packer could not serialize current "
+                                    "icc set");
             }
         } else if (psd || bmp
                    || transfer_target_is_tiff_family(request.target_format)) {
@@ -19479,14 +19676,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                        + " unsupported icc entries");
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IccPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(&r.message,
-                               "ICC packer could not serialize current "
-                               "icc set");
+                return pack_failure(PrepareTransferCode::IccPackFailed,
+                                    "ICC packer could not serialize current "
+                                    "icc set");
             }
         } else if (request.target_format == TransferTargetFormat::Png) {
             std::vector<std::byte> icc_profile;
@@ -19500,15 +19692,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                         std::span<const std::byte>(icc_profile.data(),
                                                    icc_profile.size()),
                         &b.payload, &err)) {
-                    requested_present_but_unpacked = true;
-                    if (r.code == PrepareTransferCode::None) {
-                        r.code = PrepareTransferCode::IccPackFailed;
-                    }
-                    r.warnings += 1U;
-                    append_message(&r.message,
-                                   err.empty()
-                                       ? "png iccp payload conversion failed"
-                                       : err);
+                    return pack_failure(
+                        PrepareTransferCode::IccPackFailed,
+                        err.empty() ? "png iccp payload conversion failed"
+                                    : err);
                 } else {
                     b.kind  = TransferBlockKind::Icc;
                     b.order = 120U;
@@ -19523,14 +19710,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                     }
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IccPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(&r.message,
-                               "png icc packer could not serialize current "
-                               "icc set");
+                return pack_failure(PrepareTransferCode::IccPackFailed,
+                                    "png icc packer could not serialize current "
+                                    "icc set");
             }
         } else if (request.target_format == TransferTargetFormat::Jp2) {
             std::vector<std::byte> icc_profile;
@@ -19554,15 +19736,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                 std::string err;
                 if (!build_jp2_colr_icc_payload(icc_profile_view, &b.payload,
                                                 &err)) {
-                    requested_present_but_unpacked = true;
-                    if (r.code == PrepareTransferCode::None) {
-                        r.code = PrepareTransferCode::IccPackFailed;
-                    }
-                    r.warnings += 1U;
-                    append_message(&r.message,
-                                   err.empty()
-                                       ? "jp2 colr payload conversion failed"
-                                       : err);
+                    return pack_failure(
+                        PrepareTransferCode::IccPackFailed,
+                        err.empty() ? "jp2 colr payload conversion failed"
+                                    : err);
                 } else {
                     b.kind     = TransferBlockKind::Icc;
                     b.order    = 120U;
@@ -19578,14 +19755,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                     }
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IccPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(&r.message,
-                               "jp2 icc packer could not serialize current "
-                               "icc set");
+                return pack_failure(PrepareTransferCode::IccPackFailed,
+                                    "jp2 icc packer could not serialize current "
+                                    "icc set");
             }
         } else if (request.target_format == TransferTargetFormat::Webp) {
             std::vector<std::byte> icc_profile;
@@ -19607,14 +19779,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                        + " unsupported icc entries");
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IccPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(&r.message,
-                               "webp icc packer could not serialize current "
-                               "icc set");
+                return pack_failure(PrepareTransferCode::IccPackFailed,
+                                    "webp icc packer could not serialize current "
+                                    "icc set");
             }
         } else if (transfer_target_is_bmff(request.target_format)) {
             std::vector<std::byte> icc_profile;
@@ -19639,14 +19806,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                        + " unsupported icc entries");
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IccPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(&r.message,
-                               "bmff icc packer could not serialize current "
-                               "icc set");
+                return pack_failure(PrepareTransferCode::IccPackFailed,
+                                    "bmff icc packer could not serialize current "
+                                    "icc set");
             }
         } else {
             std::vector<std::byte> icc_profile;
@@ -19668,14 +19830,9 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                        + " unsupported icc entries");
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IccPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(&r.message,
-                               "jxl icc packer could not serialize current "
-                               "icc set");
+                return pack_failure(PrepareTransferCode::IccPackFailed,
+                                    "jxl icc packer could not serialize current "
+                                    "icc set");
             }
         }
     }
@@ -19700,13 +19857,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                        + " unsupported iptc entries");
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IptcPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(
-                    &r.message,
+                return pack_failure(
+                    PrepareTransferCode::IptcPackFailed,
                     "iptc app13 packer could not serialize current iptc set");
             }
         } else if (psd
@@ -19744,13 +19896,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                                        + " unsupported iptc entries");
                 }
             } else {
-                requested_present_but_unpacked = true;
-                if (r.code == PrepareTransferCode::None) {
-                    r.code = PrepareTransferCode::IptcPackFailed;
-                }
-                r.warnings += 1U;
-                append_message(
-                    &r.message,
+                return pack_failure(
+                    PrepareTransferCode::IptcPackFailed,
                     "IPTC packer could not serialize current iptc set");
             }
         } else {
@@ -19847,12 +19994,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                         message = "bmff iptc projection to xmp could not "
                                   "serialize current iptc set";
                     }
-                    requested_present_but_unpacked = true;
-                    if (r.code == PrepareTransferCode::None) {
-                        r.code = PrepareTransferCode::IptcPackFailed;
-                    }
-                    r.warnings += 1U;
-                    append_message(&r.message, message);
+                    return pack_failure(PrepareTransferCode::IptcPackFailed,
+                                        message);
                 }
             }
         }
@@ -27220,7 +27363,8 @@ plan_prepared_bundle_tiff_edit(std::span<const std::byte> input_tiff,
             input_tiff, bundle.target_format, updates, exif_payload_span,
             bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
             bundle.tiff_gps_removals, bundle.tiff_merge_existing_gps, &rewrite,
-            &err, { bundle.redact_tiff_gps, bundle.redact_tiff_personal })) {
+            &err, { bundle.redact_tiff_gps, bundle.redact_tiff_personal },
+            bundle.dng_target_mode)) {
         plan.status  = tiff_edit_status_from_error(err);
         plan.message = err;
         return plan;
@@ -27300,7 +27444,8 @@ recheck_tiff_edit(std::span<const std::byte> input_tiff,
             input_tiff, bundle.target_format, updates, exif_app1_payload,
             bundle.tiff_exif_removals, bundle.tiff_merge_existing_exif,
             bundle.tiff_gps_removals, bundle.tiff_merge_existing_gps, rewrite,
-            &err, { bundle.redact_tiff_gps, bundle.redact_tiff_personal })) {
+            &err, { bundle.redact_tiff_gps, bundle.redact_tiff_personal },
+            bundle.dng_target_mode)) {
         out.status  = tiff_edit_status_from_error(err);
         out.code    = EmitTransferCode::PlanMismatch;
         out.errors  = 1U;
@@ -31915,7 +32060,8 @@ prepare_metadata_for_target_file_impl(
         prepare_request.xmp_include_existing = true;
     }
     out.prepare = prepare_metadata_for_target_impl(store, prepare_request, caps,
-                                                   &out.bundle);
+                                                   &out.bundle,
+                                                   destination_target_bytes);
     if (out.prepare.errors)
         return out;
     if (!finish_descriptive_sync_exif(descriptive_destination_authority,
@@ -49351,20 +49497,13 @@ execute_prepared_transfer_file(
             }
         }
     }
-    MappedFile sync_target_file;
+    MappedFile preparation_target_file;
     std::span<const std::byte> destination_target_bytes;
-    const bool sync_native_target_requested
-        = prepare_options.prepare.xmp_sync_descriptive_to_native
-          && ((format == TransferTargetFormat::Jpeg
-               && (prepare_options.prepare.include_exif_app1
-                   || prepare_options.prepare.include_iptc_app13))
-              || (format == TransferTargetFormat::Tiff
-                  && prepare_options.prepare.include_iptc_app13))
-          && !options.edit_target_path.empty();
-    if (sync_native_target_requested) {
-        const MappedFileStatus status
-            = sync_target_file.open(options.edit_target_path.c_str(),
-                                    prepare_options.policy.max_file_bytes);
+    if (!options.edit_target_path.empty()
+        && prepare_needs_target_bytes(prepare_options.prepare)) {
+        const MappedFileStatus status = preparation_target_file.open(
+            options.edit_target_path.c_str(),
+            prepare_options.policy.max_file_bytes);
         if (status != MappedFileStatus::Ok) {
             fail_encoded_target_fact_preflight(
                 &out, format, map_mapped_file_status_to_transfer(status),
@@ -49372,7 +49511,7 @@ execute_prepared_transfer_file(
                 options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
             return out;
         }
-        destination_target_bytes = sync_target_file.bytes();
+        destination_target_bytes = preparation_target_file.bytes();
     }
     if (uses_portable_image_sidecar(format) && (!path || !*path)) {
         const MetaStore empty;
@@ -49772,9 +49911,8 @@ namespace {
             if (merge_existing_sidecar || merge_destination_embedded) {
                 request.xmp_include_existing = true;
             }
-            out.prepared.prepare
-                = prepare_metadata_for_target(store, request,
-                                              &out.prepared.bundle);
+            out.prepared.prepare = prepare_metadata_for_target_impl(
+                store, request, {}, &out.prepared.bundle, target_bytes);
             if (out.prepared.prepare.errors)
                 return out;
             if (!finish_descriptive_sync_exif(
@@ -49832,18 +49970,13 @@ execute_prepared_transfer_snapshot(
             options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
         return failure;
     }
-    MappedFile sync_target_file;
+    MappedFile preparation_target_file;
     std::span<const std::byte> destination_target_bytes;
-    if (options.prepare.xmp_sync_descriptive_to_native
-        && ((options.prepare.target_format == TransferTargetFormat::Jpeg
-             && (options.prepare.include_exif_app1
-                 || options.prepare.include_iptc_app13))
-            || (options.prepare.target_format == TransferTargetFormat::Tiff
-                && options.prepare.include_iptc_app13))
-        && !options.edit_target_path.empty()) {
+    if (!options.edit_target_path.empty()
+        && prepare_needs_target_bytes(options.prepare)) {
         const MappedFileStatus status
-            = sync_target_file.open(options.edit_target_path.c_str(),
-                                    options.policy.max_file_bytes);
+            = preparation_target_file.open(options.edit_target_path.c_str(),
+                                           options.policy.max_file_bytes);
         if (status != MappedFileStatus::Ok) {
             ExecutePreparedTransferFileResult failure;
             fail_encoded_target_fact_preflight(
@@ -49853,7 +49986,7 @@ execute_prepared_transfer_snapshot(
                 options.xmp_writeback_mode != XmpWritebackMode::EmbeddedOnly);
             return failure;
         }
-        destination_target_bytes = sync_target_file.bytes();
+        destination_target_bytes = preparation_target_file.bytes();
     }
     ExecutePreparedTransferFileResult out
         = prepare_execute_prepared_transfer_snapshot_result(

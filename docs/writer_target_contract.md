@@ -9,6 +9,18 @@ execution result expose these counts. Python transfer results include them
 in the edit diagnostics. If apply was requested and planning failed, the
 apply message identifies the skipped stage and includes the planning reason.
 
+Preparation omits embedded image payloads such as Panasonic JpgFromRaw,
+JpgFromRaw2, thumbnail bytes and original RAW file data. JPEG limits the
+EXIF TIFF stream to 65,527 bytes. Other native containers allow up to
+64 MiB for this stream, subject to read and target limits.
+
+If serialization of a requested EXIF, XMP, IPTC or ICC block fails, check
+the preparation status and code. OpenMeta returns an error and clears the
+bundle, even if another block succeeded. An intentional filter, an absent
+source or a field with no supported mapping can still leave a carrier
+empty. Use `TransferLossPolicy::Strict` to reject unplanned property
+omissions.
+
 JPEG uses ordinary APP1 XMP by default. For a larger portable packet, opt in
 with `PrepareTransferRequest::jpeg_extended_xmp_max_bytes`, Python
 `TransferProjectionOptions.jpeg_extended_xmp_max_bytes`, or
@@ -20,7 +32,7 @@ the link, chunk ranges, full identifier and XML before exposing extension
 properties. The MD5 identifier provides interoperability, not authenticity.
 Rebuild clients with matching development ABI 4 headers.
 A TIFF transfer can append another directory even when the caller supplies
-the same metadata a second time. Use [selective GPS editing](gps_editing.md)
+the same logical values in a different representation. Use [selective GPS editing](gps_editing.md)
 for position-only changes with byte-identical repeats.
 
 ## Shared target-profile validation (0.8.13)
@@ -458,6 +470,10 @@ Unrelated root IFD tags are preserved. Rewritten structures may be repacked
 into new offsets appended to the file; offset identity is not part of the
 contract.
 
+TIFF and backing DNG edits exclude the donor InteropIFD and related
+image fields. An existing destination InteropIFD can be retained on
+a camera update. Deleting the entire ExifIFD removes its children too.
+
 DNG uses the TIFF-family rewrite contract. Existing and template targets
 require a backing container. Select the existing-target or template-target
 mode for a compatible RAW metadata transfer. When the target has CFA or
@@ -474,6 +490,21 @@ supplied facts before file, CLI or snapshot edits publish output. Multiple
 primary RAW IFDs and a RAW tree with no primary IFD are unsupported for
 raster validation. The metadata-only edit can preserve the backing RAW
 graph without identifying a unique primary.
+
+For `metatransfer --target-dng`, both command-line tools default to
+`existing_target`. Select `minimal_fresh_scaffold` explicitly to create a
+DNG declaration. Existing and template edits on an ordinary TIFF without
+a root DNGVersion use TIFF edit rules and cannot introduce that tag.
+The library preparation default remains `MinimalFreshScaffold`.
+
+When the edit supplies backing bytes, portable XMP can include camera
+and lens fields that match the native primary directories. OpenMeta
+compares each clean field, including lens specification and serials,
+with its destination value. Privacy filters still take precedence.
+Target-free preparation has no such evidence and omits these clean
+donor fields. Host-authored edits keep their explicit projection rules.
+Use `prepare_metadata_for_existing_target_file` or the file and snapshot
+execution helpers to provide the destination.
 
 The minimal fresh scaffold supplies DNGVersion 1.6.0.0 when required.
 Existing and template scaffolds preserve their version unless an eligible

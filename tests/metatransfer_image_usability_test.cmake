@@ -780,6 +780,8 @@ function(_om_transfer_makernote_and_check format extension safety expect_present
   endif()
   if("${safety}" STREQUAL "rendered")
     list(APPEND _common --transfer-safety rendered)
+  elseif("${safety}" STREQUAL "scaffold")
+    list(APPEND _common --dng-target-mode minimal_fresh_scaffold)
   endif()
 
   if("${format}" STREQUAL "jpg")
@@ -1121,7 +1123,10 @@ _om_transfer_default_makernote_and_check("jpg" "jpg" "compatible" TRUE)
 _om_transfer_default_makernote_and_check("jpg" "jpg" "rendered" FALSE)
 _om_transfer_default_makernote_and_check("tif" "tif" "compatible" TRUE)
 _om_transfer_default_makernote_and_check("tif" "tif" "rendered" FALSE)
-_om_transfer_default_makernote_and_check("dng" "dng" "compatible" TRUE)
+# The default DNG edit leaves the destination in charge of its MakerNote.
+# A fresh scaffold can still carry an opaque note in compatible mode.
+_om_transfer_default_makernote_and_check("dng" "dng" "compatible" FALSE)
+_om_transfer_default_makernote_and_check("dng" "dng" "scaffold" TRUE)
 _om_transfer_default_makernote_and_check("dng" "dng" "rendered" FALSE)
 _om_transfer_default_makernote_and_check("webp" "webp" "compatible" TRUE)
 _om_transfer_default_makernote_and_check("webp" "webp" "rendered" FALSE)

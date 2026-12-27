@@ -79,6 +79,8 @@ enum class TransferTargetFormat : uint8_t {
 /// preserves the target version. Eligible dirty versions can replace it under
 /// CompatibleFile; RenderedImage filtering still excludes RAW version edits.
 /// Only MinimalFreshScaffold preparation synthesizes a missing DNGVersion.
+/// Editing a TIFF without a root DNGVersion in existing or template mode
+/// follows the plain TIFF edit rules and cannot add that declaration.
 enum class DngTargetMode : uint8_t {
     ExistingTarget,
     TemplateTarget,
@@ -1109,6 +1111,9 @@ struct PrepareTransferRequest final {
     /// Disabled by default. Currently used only for snapshot preparation.
     TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode
         = TransferRawCarrierPassthroughMode::Disabled;
+    /// Request native EXIF. JPEG APP1 has a 16-bit length. Other native
+    /// containers use the bounded TIFF payload limit. A whole payload
+    /// serialization failure prevents publishing a partial bundle.
     bool include_exif_app1    = true;
     bool include_xmp_app1     = true;
     bool include_icc_app2     = true;
@@ -3233,8 +3238,10 @@ prepare_metadata_for_target_file(const char* path,
                                  = PrepareTransferFileOptions {}) noexcept;
 
 /// Prepare metadata against existing encoded destination bytes without writing.
-/// If descriptive XMP synchronization uses the destination's native carriers,
-/// apply the resulting bundle to the same destination bytes.
+/// Existing and template DNG transfers can project unedited camera and
+/// lens fields into portable XMP when they match native destination values.
+/// Apply target-aware results, including descriptive synchronization,
+/// to the same destination bytes.
 PrepareTransferFileResult
 prepare_metadata_for_existing_target_file(
     const char* path, std::span<const std::byte> target_bytes,

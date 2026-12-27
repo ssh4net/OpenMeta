@@ -591,7 +591,10 @@ namespace {
         EXPECT_TRUE(store_has_exif_u16(compatible_output, "ifd0", 0x0008U, 1U));
         EXPECT_TRUE(store_has_exif_u16(compatible_output, "ifd0", 0x0002U, 4608U));
         EXPECT_TRUE(store_has_exif_u16(compatible_output, "ifd0", 0x002DU, 4U));
-        EXPECT_TRUE(store_has_active_exif_tag(compatible_output, "ifd0", 0x002EU));
+        // The compatible profile may transfer camera settings. The embedded
+        // JPEG belongs to the source image.
+        EXPECT_FALSE(
+            store_has_active_exif_tag(compatible_output, "ifd0", 0x002EU));
         EXPECT_TRUE(store_has_exif_text(compatible_output, "ifd0", 0x010EU,
                                         "secondary IFD0"));
     }

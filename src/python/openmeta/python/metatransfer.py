@@ -508,6 +508,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--no-xmp", action="store_true", help="skip XMP APP1 preparation")
     ap.add_argument("--no-icc", action="store_true", help="skip ICC APP2 preparation")
     ap.add_argument("--no-iptc", action="store_true", help="skip IPTC APP13 preparation")
+    ap.add_argument("--omit-gps", action="store_true", help="omit known GPS fields and clear enabled TIFF/DNG EXIF and JPEG FLIR locations")
+    ap.add_argument("--omit-personal", action="store_true", help="omit known creator, owner, rights, contacts and serial fields, including enabled TIFF/DNG EXIF and JPEG FLIR serials")
     ap.add_argument("--makernotes", action="store_true", help="enable best-effort MakerNote decode in read phase")
     ap.add_argument("--makernote-policy", choices=["keep", "drop", "invalidate", "rewrite"], default="keep", help="transfer policy for MakerNote payloads")
     ap.add_argument("--jumbf-policy", choices=["keep", "drop", "invalidate", "rewrite"], default="keep", help="transfer policy for JUMBF payloads")
@@ -541,7 +543,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--target-jpeg", type=str, default="", help="target JPEG stream for edit/apply")
     ap.add_argument("--target-tiff", type=str, default="", help="target TIFF stream for edit/apply")
     ap.add_argument("--target-dng", type=str, default="", help="target DNG stream for edit/apply")
-    ap.add_argument("--dng-target-mode", choices=["existing_target", "template_target", "minimal_fresh_scaffold"], default="minimal_fresh_scaffold", help="public DNG transfer contract for --target-dng")
+    ap.add_argument("--dng-target-mode", choices=["existing_target", "template_target", "minimal_fresh_scaffold"], default=None, help="DNG edit mode (defaults to existing_target for --target-dng)")
     ap.add_argument("--target-width", type=int, default=None, help="host-supplied target pixel width for regenerated image-layout metadata")
     ap.add_argument("--target-height", type=int, default=None, help="host-supplied target pixel height for regenerated image-layout metadata")
     ap.add_argument("--target-orientation", type=int, default=None, help="host-supplied target EXIF orientation (1..8)")
@@ -1163,11 +1165,22 @@ def main(argv: list[str]) -> int:
         xmp_existing_destination_carrier_precedence = (
             openmeta.XmpExistingDestinationCarrierPrecedence.EmbeddedWins
         )
+    dng_target_mode_name = args.dng_target_mode
+    if dng_target_mode_name is None:
+        dng_target_mode_name = (
+            "existing_target" if args.target_dng else "minimal_fresh_scaffold"
+        )
     dng_target_mode = openmeta.DngTargetMode.MinimalFreshScaffold
-    if args.dng_target_mode == "existing_target":
+    if dng_target_mode_name == "existing_target":
         dng_target_mode = openmeta.DngTargetMode.ExistingTarget
-    elif args.dng_target_mode == "template_target":
+    elif dng_target_mode_name == "template_target":
         dng_target_mode = openmeta.DngTargetMode.TemplateTarget
+
+    projection = None
+    if args.omit_gps or args.omit_personal:
+        projection = openmeta.TransferProjectionOptions()
+        projection.omit_gps = bool(args.omit_gps)
+        projection.omit_personal = bool(args.omit_personal)
 
     for path in input_paths:
         source_path = args.source_meta if args.source_meta else path
@@ -1202,6 +1215,7 @@ def main(argv: list[str]) -> int:
             include_iptc_app13=not args.no_iptc,
             xmp_project_exif=not args.xmp_no_exif_projection,
             xmp_project_iptc=not args.xmp_no_iptc_projection,
+            projection=projection,
             xmp_include_existing=bool(args.xmp_include_existing),
             xmp_existing_namespace_policy=xmp_existing_namespace_policy,
             xmp_existing_standard_namespace_policy=xmp_existing_standard_namespace_policy,

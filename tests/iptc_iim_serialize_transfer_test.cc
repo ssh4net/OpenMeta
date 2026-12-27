@@ -166,6 +166,32 @@ TEST(IptcIimSerializeTransfer, ExtendedLengthAndRawArrayRetainExactPayload)
     expect_carriers(store, bytes);
 }
 
+TEST(IptcIimSerializeTransfer, EmptyPhotoshopSlotDoesNotRequestAReplacement)
+{
+    MetaStore store;
+    Entry entry;
+    entry.key   = make_photoshop_irb_key(0x0404U);
+    entry.value = make_bytes(store.arena(), {});
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    entry.key   = make_exif_tag_key(store.arena(), "ifd0", 0x0131U);
+    entry.value = make_text(store.arena(), "Editor", TextEncoding::Ascii);
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    store.finalize();
+    for (const TransferTargetFormat target :
+         { TransferTargetFormat::Jpeg, TransferTargetFormat::Tiff }) {
+        auto request              = iptc_request(target);
+        request.include_exif_app1 = true;
+        request.omit_gps          = true;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(store, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        EXPECT_EQ(bundle.blocks[0].kind, TransferBlockKind::Exif);
+        EXPECT_FALSE(bundle.remove_existing_iptc);
+    }
+}
+
 TEST(IptcIimSerializeTransfer,
      OversizeDirtyDatasetFailsWithoutUsingStaleCarrier)
 {
@@ -183,17 +209,27 @@ TEST(IptcIimSerializeTransfer,
     entry.value = make_bytes(store.arena(), large);
     entry.flags = EntryFlags::Dirty;
     ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    // A valid peer must not make an entire failed IPTC replacement look
+    // successful or leave a partially prepared bundle available for edit.
+    entry.key   = make_exif_tag_key(store.arena(), "ifd0", 0x0131U);
+    entry.value = make_text(store.arena(), "Editor", TextEncoding::Ascii);
+    ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
     store.finalize();
     EXPECT_EQ(serialize_iptc_iim(store, {}).status,
               IptcIimSerializeStatus::LimitExceeded);
     for (const TransferTargetFormat target :
          { TransferTargetFormat::Jpeg, TransferTargetFormat::Tiff }) {
         PreparedTransferBundle bundle;
-        const PrepareTransferResult result
-            = prepare_metadata_for_target(store, iptc_request(target), &bundle);
-        EXPECT_EQ(result.code, PrepareTransferCode::IptcPackFailed);
-        EXPECT_NE(result.status, TransferStatus::Ok);
-        EXPECT_TRUE(bundle.blocks.empty());
+        for (bool include_exif : { false, true }) {
+            auto request              = iptc_request(target);
+            request.include_exif_app1 = include_exif;
+            const auto result = prepare_metadata_for_target(store, request,
+                                                            &bundle);
+            EXPECT_EQ(result.code, PrepareTransferCode::IptcPackFailed);
+            EXPECT_NE(result.status, TransferStatus::Ok);
+            EXPECT_GT(result.errors, 0U);
+            EXPECT_TRUE(bundle.blocks.empty());
+        }
     }
 }
 

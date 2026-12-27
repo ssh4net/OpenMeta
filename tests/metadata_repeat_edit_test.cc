@@ -576,6 +576,214 @@ namespace {
         }
     }
 
+    TEST(MetadataRepeatEdit, NativeExifAllowsLargeTextAndDropsEmbeddedImages)
+    {
+        std::string preview(860000U, 'p');
+        preview.replace(0, 3, "\xFF\xD8\xFF");
+        const std::string description(70000U, 'd');
+        const std::array fields {
+            tiff_data(0x002EU, preview, 7U),
+            tiff_data(0x0127U, preview, 7U),
+            tiff_data(0x501BU, preview, 1U),
+            MetadataAuthoringEntry {
+                make_exif_tag_key_view("ifd0", 0x010EU),
+                make_value_view_text(description, TextEncoding::Ascii) },
+            MetadataAuthoringEntry { make_exif_tag_key_view("exififd", 0x9003U),
+                                     make_value_view_text("2026:12:25 12:34:56",
+                                                          TextEncoding::Ascii) },
+        };
+        MetaStore donor;
+        ASSERT_TRUE(create_metadata_store(fields, &donor).ok());
+        for (const auto format :
+             { TransferTargetFormat::Tiff, TransferTargetFormat::Dng,
+               TransferTargetFormat::Png, TransferTargetFormat::Webp,
+               TransferTargetFormat::Jp2, TransferTargetFormat::Jxl,
+               TransferTargetFormat::Heif, TransferTargetFormat::Avif,
+               TransferTargetFormat::Psd }) {
+            SCOPED_TRACE(static_cast<unsigned>(format));
+            PrepareTransferRequest request;
+            request.target_format    = format;
+            request.dng_target_mode  = DngTargetMode::ExistingTarget;
+            request.include_xmp_app1 = false;
+            PreparedTransferBundle bundle;
+            const auto r = prepare_metadata_for_target(donor, request, &bundle);
+            ASSERT_EQ(r.status, TransferStatus::Ok) << r.message;
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            ASSERT_EQ(bundle.blocks.front().kind, TransferBlockKind::Exif);
+            const auto size = bundle.blocks.front().payload.size();
+            EXPECT_GT(size, description.size());
+            EXPECT_LT(size, description.size() + 256U);
+            if (format != TransferTargetFormat::Tiff
+                && format != TransferTargetFormat::Dng)
+                continue;
+            const bool dng    = format == TransferTargetFormat::Dng;
+            const auto target = container_test::make_tiff_fixture(
+                { false, true, dng });
+            Bytes output;
+            ASSERT_NO_FATAL_FAILURE(expect_change(target, bundle, &output));
+            MetaStore after;
+            ASSERT_EQ(decode_exif_tiff(output, after, {}, {}).status,
+                      ExifDecodeStatus::Ok);
+            after.finalize();
+            const auto ids = after.find_all(
+                make_exif_tag_key_view("ifd0", 0x010EU));
+            ASSERT_EQ(ids.size(), 1U);
+            const auto actual = after.arena().span(
+                after.entry(ids.front()).value.data.span);
+            ASSERT_EQ(actual.size(), description.size());
+            EXPECT_TRUE(
+                std::all_of(actual.begin(), actual.end(), [](std::byte b) {
+                    return b == std::byte { 'd' };
+                }));
+            EXPECT_EQ(after.find_all(make_exif_tag_key_view("exififd", 0x9003U))
+                          .size(),
+                      1U);
+        }
+    }
+
+    TEST(MetadataRepeatEdit,
+         BackingDngNeverAcquiresDonorInteropOrChangesPlainTiffType)
+    {
+        const std::array fields {
+            MetadataAuthoringEntry { make_exif_tag_key_view("exififd", 0x829DU),
+                                     make_value_view_urational(28U, 10U) },
+            MetadataAuthoringEntry {
+                make_exif_tag_key_view("interopifd", 1U),
+                make_value_view_text("R98", TextEncoding::Ascii) },
+            MetadataAuthoringEntry {
+                make_exif_tag_key_view("interopifd", 0x1001U),
+                make_value_view_u32(3000U) },
+            MetadataAuthoringEntry {
+                make_xmp_property_key_view("http://ns.adobe.com/exif/1.0/",
+                                           "InteroperabilityIndex"),
+                make_value_view_text("R98", TextEncoding::Utf8) },
+        };
+        MetaStore donor;
+        ASSERT_TRUE(create_metadata_store(fields, &donor).ok());
+        PrepareTransferRequest request;
+        request.target_format   = TransferTargetFormat::Dng;
+        request.dng_target_mode = DngTargetMode::ExistingTarget;
+        PreparedTransferBundle bundle;
+        ASSERT_EQ(prepare_metadata_for_target(donor, request, &bundle).status,
+                  TransferStatus::Ok);
+        const auto& xmp = bundle.generated_xmp_sidecar;
+        ASSERT_FALSE(xmp.empty());
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(xmp.data()),
+                                   xmp.size())
+                      .find("R98"),
+                  std::string_view::npos);
+        request.dng_target_mode  = DngTargetMode::MinimalFreshScaffold;
+        request.include_xmp_app1 = false;
+        PreparedTransferBundle scaffold;
+        ASSERT_EQ(prepare_metadata_for_target(donor, request, &scaffold).status,
+                  TransferStatus::Ok);
+        // A prepacked EXIF block can carry both a synthetic DNGVersion and
+        // the JPEG interoperability directory into a separate edit.
+        auto prepacked            = scaffold;
+        prepacked.dng_target_mode = DngTargetMode::ExistingTarget;
+        for (const bool dng : { true, false }) {
+            const auto target = container_test::make_tiff_fixture(
+                { false, true, dng });
+            for (const auto* prepared : { &bundle, &prepacked, &scaffold }) {
+                Bytes output;
+                ASSERT_NO_FATAL_FAILURE(
+                    expect_change(target, *prepared, &output));
+                MetaStore decoded;
+                ASSERT_EQ(decode_exif_tiff(output, decoded, {}, {}).status,
+                          ExifDecodeStatus::Ok);
+                decoded.finalize();
+                const auto has = [&](std::string_view ifd, uint16_t tag) {
+                    return !decoded.find_all(make_exif_tag_key_view(ifd, tag))
+                                .empty();
+                };
+                EXPECT_TRUE(has("exififd", 0x829DU));
+                EXPECT_EQ(has("ifd0", 0xC612U), dng || prepared == &scaffold);
+                EXPECT_EQ(has("exififd", 0xA005U), prepared == &scaffold);
+                EXPECT_EQ(has("interopifd", 1U), prepared == &scaffold);
+            }
+        }
+    }
+
+    TEST(MetadataRepeatEdit, DngXmpUsesOnlyVerifiedCameraIdentity)
+    {
+        const auto make_source = [](std::string_view make,
+                                    std::string_view lens, Bytes* bytes,
+                                    MetaStore* decoded) {
+            const std::array fields {
+                tiff_data(0xC612U, std::string_view("\x01\x04\0\0", 4U), 1U),
+                MetadataAuthoringEntry {
+                    make_exif_tag_key_view("ifd0", 0x010FU),
+                    make_value_view_text(make, TextEncoding::Ascii) },
+                MetadataAuthoringEntry {
+                    make_exif_tag_key_view("ifd0", 0x0110U),
+                    make_value_view_text("Matching Model",
+                                         TextEncoding::Ascii) },
+                MetadataAuthoringEntry {
+                    make_exif_tag_key_view("exififd", 0xA434U),
+                    make_value_view_text(lens, TextEncoding::Ascii) },
+                MetadataAuthoringEntry {
+                    make_exif_tag_key_view("exififd", 0xA435U),
+                    make_value_view_text("UniqueSerial", TextEncoding::Ascii) },
+                MetadataAuthoringEntry {
+                    make_exif_tag_key_view("interopifd", 1U),
+                    make_value_view_text("R03", TextEncoding::Ascii) },
+                MetadataAuthoringEntry {
+                    make_exif_tag_key_view("exififd", 0x9003U),
+                    make_value_view_text("2026:12:25 12:34:56",
+                                         TextEncoding::Ascii) },
+            };
+            MetaStore authored;
+            ASSERT_TRUE(create_metadata_store(fields, &authored).ok());
+            const auto size = serialize_exif_tiff(authored, {});
+            ASSERT_EQ(size.status, ExifTiffSerializeStatus::OutputTruncated);
+            bytes->resize(static_cast<size_t>(size.needed));
+            ASSERT_EQ(serialize_exif_tiff(authored, *bytes).status,
+                      ExifTiffSerializeStatus::Ok);
+            ASSERT_EQ(decode_exif_tiff(*bytes, *decoded, {}, {}).status,
+                      ExifDecodeStatus::Ok);
+            decoded->finalize();
+        };
+        Bytes target, other;
+        MetaStore camera, foreign;
+        ASSERT_NO_FATAL_FAILURE(
+            make_source("Studio", "Wide", &target, &camera));
+        ASSERT_NO_FATAL_FAILURE(
+            make_source("Different", "Tele", &other, &foreign));
+        for (const bool same : { false, true }) {
+            ExecutePreparedTransferSnapshotOptions options;
+            options.prepare.target_format   = TransferTargetFormat::Dng;
+            options.prepare.dng_target_mode = DngTargetMode::ExistingTarget;
+            options.prepare.omit_personal   = true;
+            options.execute.edit_requested  = true;
+            options.execute.edit_apply      = true;
+            const auto result = execute_prepared_transfer_snapshot(
+                build_transfer_source_snapshot(same ? camera : foreign), target,
+                options);
+            ASSERT_EQ(result.execute.edit_apply.status, TransferStatus::Ok)
+                << result.execute.edit_apply.message;
+            const auto& bytes = result.prepared.bundle.generated_xmp_sidecar;
+            ASSERT_FALSE(bytes.empty());
+            const std::string_view packet(reinterpret_cast<const char*>(
+                                              bytes.data()),
+                                          bytes.size());
+            EXPECT_NE(packet.find("Matching Model"), std::string_view::npos);
+            EXPECT_EQ(packet.find(">Studio<") != std::string_view::npos, same);
+            EXPECT_EQ(packet.find(">Wide<") != std::string_view::npos, same);
+            EXPECT_EQ(packet.find("Different"), std::string_view::npos);
+            EXPECT_EQ(packet.find(">Tele<"), std::string_view::npos);
+            EXPECT_EQ(packet.find("UniqueSerial"), std::string_view::npos);
+            MetaStore read;
+            ASSERT_EQ(decode_exif_tiff(result.execute.edited_output, read, {},
+                                       {})
+                          .status,
+                      ExifDecodeStatus::Ok);
+            read.finalize();
+            EXPECT_EQ(
+                read.find_all(make_exif_tag_key_view("interopifd", 1U)).size(),
+                1U);
+        }
+    }
+
     TEST(MetadataRepeatEdit, CameraEditsPreservePixelsAcrossTiffLayouts)
     {
         using namespace container_test;

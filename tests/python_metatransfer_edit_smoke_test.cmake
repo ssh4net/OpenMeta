@@ -1011,6 +1011,8 @@ elif mode == "bmff_xmp_creator_no_exif":
                 f"unexpected CreatorTool: {forbidden_creator!r} found={creators!r}"
             )
 elif mode == "target_spec":
+    if doc.find_exif("ifd0", 0xC612):
+        fail("an existing plain TIFF acquired DNGVersion")
     expect_exif("ifd0", 0x0100, [320])
     expect_exif("ifd0", 0x0101, [240])
     expect_exif("exififd", 0xA002, [320])
@@ -1417,6 +1419,8 @@ execute_process(
           --no-build-info
           --time-patch "DateTime=2024:12:31 23:59:59"
           --target-dng "${_target_dng}"
+          --dng-target-mode minimal_fresh_scaffold
+          --omit-gps --omit-personal
           -o "${_edited_dng}"
           "${_src_jpg}"
   RESULT_VARIABLE _rv_dng

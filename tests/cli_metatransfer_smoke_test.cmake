@@ -751,14 +751,9 @@ _, _, focal_raw = payload_for(b, exififd, 0x920A, end)
 if rationals(focal_raw, end) != [(66, 1)]:
     fail("FocalLength mismatch")
 
-_, _, interop_ptr_raw = payload_for(b, exififd, 0xA005, end)
-interop_off = long_val(interop_ptr_raw, end)
-if interop_off == 0:
-    fail("missing InteropIFD pointer")
-interopifd, _ = parse_ifd(b, interop_off, end)
-_, _, interop_raw = payload_for(b, interopifd, 0x0001, end)
-if ascii_val(interop_raw) != "R98":
-    fail("InteropIndex mismatch")
+# R98 describes the donor JPEG, not this TIFF.
+if 0xA005 in exififd:
+    fail("donor JPEG InteropIFD leaked into TIFF")
 
 _, _, lat_ref_raw = payload_for(b, gpsifd, 0x0001, end)
 if ascii_val(lat_ref_raw) != "N":
@@ -888,6 +883,8 @@ if not exif_ptr or exif_ptr[0] == 0:
 exififd = parse_ifd(tiff, exif_ptr[0], endian)
 
 if len(sys.argv) == 2:
+    if 0xC612 in ifd0:
+        fail("an existing plain TIFF acquired DNGVersion")
     expect(ifd0, 0x0100, [320], "ifd0")
     expect(ifd0, 0x0101, [240], "ifd0")
     expect(exififd, 0xA002, [320], "exififd")
@@ -2345,6 +2342,7 @@ endif()
 execute_process(
   COMMAND "${METATRANSFER_BIN}" --no-build-info
           --source-meta "${_jpg}"
+          --dng-target-mode minimal_fresh_scaffold
           --target-dng "${_target_dng}"
           --time-patch "DateTime=2024:12:31 23:59:59"
           --output "${_split_dng}" --force
@@ -2362,7 +2360,7 @@ if(NOT EXISTS "${_split_dng}")
 endif()
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; import sys; b=Path(r'''${_split_dng}''').read_bytes(); ok=(len(b)>=8 and b[0:2]==b'II' and int.from_bytes(b[2:4],'little')==42); off=int.from_bytes(b[4:8],'little') if ok else 0; ok=ok and (off+2<=len(b)); n=int.from_bytes(b[off:off+2],'little') if ok else 0; p=off+2; ok=ok and (p+n*12+4<=len(b)); tags=[int.from_bytes(b[p+i*12:p+i*12+2],'little') for i in range(n)] if ok else []; dt=None; \nfor i in range(n):\n e=p+i*12; tag=int.from_bytes(b[e:e+2],'little'); typ=int.from_bytes(b[e+2:e+4],'little'); cnt=int.from_bytes(b[e+4:e+8],'little'); vo=int.from_bytes(b[e+8:e+12],'little');\n if tag==0x0132 and typ==2 and cnt>0:\n  if cnt<=4: raw=b[e+8:e+8+cnt]\n  else: raw=b[vo:vo+cnt] if vo+cnt<=len(b) else b''\n  dt=raw.split(b'\\x00',1)[0].decode('ascii','ignore')\n  break\nsys.exit(0 if (ok and 700 in tags and 0x0132 in tags and dt=='2024:12:31 23:59:59') else 1)"
+    "from pathlib import Path; import sys; b=Path(r'''${_split_dng}''').read_bytes(); ok=(len(b)>=8 and b[0:2]==b'II' and int.from_bytes(b[2:4],'little')==42); off=int.from_bytes(b[4:8],'little') if ok else 0; ok=ok and (off+2<=len(b)); n=int.from_bytes(b[off:off+2],'little') if ok else 0; p=off+2; ok=ok and (p+n*12+4<=len(b)); tags=[int.from_bytes(b[p+i*12:p+i*12+2],'little') for i in range(n)] if ok else []; dt=None; \nfor i in range(n):\n e=p+i*12; tag=int.from_bytes(b[e:e+2],'little'); typ=int.from_bytes(b[e+2:e+4],'little'); cnt=int.from_bytes(b[e+4:e+8],'little'); vo=int.from_bytes(b[e+8:e+12],'little');\n if tag==0x0132 and typ==2 and cnt>0:\n  if cnt<=4: raw=b[e+8:e+8+cnt]\n  else: raw=b[vo:vo+cnt] if vo+cnt<=len(b) else b''\n  dt=raw.split(b'\\x00',1)[0].decode('ascii','ignore')\n  break\nsys.exit(0 if (ok and 50706 in tags and 700 in tags and 0x0132 in tags and dt=='2024:12:31 23:59:59') else 1)"
   RESULT_VARIABLE _rv_split_dng_check
   OUTPUT_VARIABLE _out_split_dng_check
   ERROR_VARIABLE _err_split_dng_check

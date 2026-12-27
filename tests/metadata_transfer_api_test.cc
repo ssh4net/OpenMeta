@@ -51956,16 +51956,18 @@ TEST(MetadataTransferApi, PrepareRejectsOversizedExifApp1Payload)
     request.include_iptc_app13 = false;
     request.include_icc_app2   = false;
 
-    openmeta::PreparedTransferBundle bundle;
-    const openmeta::PrepareTransferResult result
-        = openmeta::prepare_metadata_for_target(store, request, &bundle);
-
-    EXPECT_EQ(result.status, openmeta::TransferStatus::Unsupported);
-    EXPECT_EQ(result.code, openmeta::PrepareTransferCode::ExifPackFailed);
-    EXPECT_EQ(result.warnings, 1U);
-    EXPECT_TRUE(result.message.find("exif app1 packer could not serialize")
-                != std::string::npos);
-    EXPECT_TRUE(bundle.blocks.empty());
+    for (const bool with_xmp : { false, true }) {
+        request.include_xmp_app1 = with_xmp;
+        openmeta::PreparedTransferBundle bundle;
+        const auto result
+            = openmeta::prepare_metadata_for_target(store, request, &bundle);
+        EXPECT_EQ(result.status, openmeta::TransferStatus::LimitExceeded);
+        EXPECT_EQ(result.code, openmeta::PrepareTransferCode::ExifPackFailed);
+        EXPECT_EQ(result.errors, 1U);
+        EXPECT_NE(result.message.find("payload limit"), std::string::npos);
+        EXPECT_TRUE(bundle.blocks.empty());
+        EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+    }
 }
 
 TEST(MetadataTransferApi, PrepareBuildsJpegIccApp2Block)

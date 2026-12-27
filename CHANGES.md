@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Default the C++ and Python DNG edit commands to existing targets.
+  Keep ordinary TIFFs free of synthesized DNG versions. Project matching
+  camera and lens values into DNG XMP and exclude donor InteropIFDs.
+  The Python command now accepts both privacy flags.
+
+- Omit embedded image data from metadata transfers. Apply JPEG segment
+  limits only to JPEG EXIF and reject failed whole-block serialization
+  even when another metadata block succeeds.
+
 - Decode each TIFF IPTC carrier once even when the caller requests no
   directory references. Preserve repeated datasets, their source order
   and the raw TIFF tag.

@@ -474,6 +474,20 @@ Use `--dry-run` to plan the edit. Each `--psd-remove` selects one of
 personal data. See the [PSD writer contract](writer_target_contract.md#photoshop-psd-v1)
 for supported documents and replacement behavior.
 
+### Edit an existing DNG
+
+Both command-line tools use `existing_target` with `--target-dng`.
+For example, write the camera metadata back to a new file and remove
+recognized location and personal data from enabled carriers.
+
+```sh
+./build/metatransfer --source-meta capture.dng --target-dng capture.dng --omit-gps --omit-personal --output edited.dng
+```
+
+For the C++ API set `dng_target_mode` to `DngTargetMode::ExistingTarget`.
+Use `MinimalFreshScaffold` only to request a metadata scaffold. It can
+supply a DNGVersion tag and does not produce a RAW image.
+
 ### Write a BMP or Netpbm sidecar
 
 The file helper uses the existing destination's dimensions, samples and

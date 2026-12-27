@@ -194,7 +194,8 @@ namespace {
             "  --target-tiff <path>   Target TIFF stream for edit/apply phase\n"
             "  --target-dng <path>    Target DNG stream for edit/apply phase\n"
             "  --dng-target-mode <existing_target|template_target|minimal_fresh_scaffold>\n"
-            "                         Public DNG transfer contract for --target-dng\n"
+            "                         Select the DNG edit mode for --target-dng\n"
+            "                         The default for --target-dng is existing_target\n"
             "  --target-width N       Host-supplied output image width\n"
             "  --target-height N      Host-supplied output image height\n"
             "                         JPEG edits infer missing dimensions, orientation\n"
@@ -2011,6 +2012,7 @@ main(int argc, char** argv)
         xmp_existing_destination_carrier_precedence
         = XmpExistingDestinationCarrierPrecedence::SidecarWins;
     DngTargetMode dng_target_mode = DngTargetMode::MinimalFreshScaffold;
+    bool dng_target_mode_explicit       = false;
     XmpWritebackMode xmp_writeback_mode = XmpWritebackMode::EmbeddedOnly;
     XmpDestinationEmbeddedMode xmp_destination_embedded_mode
         = XmpDestinationEmbeddedMode::PreserveExisting;
@@ -2242,6 +2244,7 @@ main(int argc, char** argv)
                     "(expected existing_target|template_target|minimal_fresh_scaffold)\n");
                 return 2;
             }
+            dng_target_mode_explicit = true;
             i += 1;
             continue;
         }
@@ -3570,6 +3573,9 @@ main(int argc, char** argv)
             "--target-jpeg, --target-tiff, --target-dng, --target-exr, --target-psd, --target-bmp, --target-netpbm, --target-png, --target-jp2, --target-jxl, --target-webp, --target-heif, --target-avif, and --target-cr3 are mutually exclusive\n");
         return 2;
     }
+    if (!target_dng_path.empty() && !dng_target_mode_explicit) {
+        dng_target_mode = DngTargetMode::ExistingTarget;
+    }
     const bool psd_removal = psd_remove_exif || psd_remove_xmp
                              || psd_remove_iptc || psd_remove_icc;
     if (psd_removal && !target_psd) {
@@ -3649,7 +3655,6 @@ main(int argc, char** argv)
         options.prepare.target_format = TransferTargetFormat::Tiff;
     } else if (!target_dng_path.empty()) {
         options.prepare.target_format = TransferTargetFormat::Dng;
-        options.prepare.dng_target_mode = dng_target_mode;
     } else {
         options.prepare.target_format = TransferTargetFormat::Jpeg;
     }
@@ -3911,7 +3916,7 @@ main(int argc, char** argv)
                   && (need_jpeg_edit || need_png_edit || need_webp_edit
                       || need_jp2_edit || need_jxl_edit
                       || need_bmff_still_raster || need_tiff_edit));
-        const bool prepare_against_target
+        const bool sync_prepare_against_target
             = options.prepare.xmp_sync_descriptive_to_native
               && ((need_jpeg_edit
                    && (options.prepare.include_exif_app1
@@ -3919,6 +3924,13 @@ main(int argc, char** argv)
                   || (need_tiff_edit && options.prepare.include_iptc_app13
                       && options.prepare.target_format
                              == TransferTargetFormat::Tiff));
+        const bool dng_prepare_against_target
+            = need_tiff_edit
+              && options.prepare.target_format == TransferTargetFormat::Dng
+              && dng_target_mode != DngTargetMode::MinimalFreshScaffold
+              && options.prepare.include_xmp_app1;
+        const bool prepare_against_target = sync_prepare_against_target
+                                            || dng_prepare_against_target;
         MappedFile mapped_edit_file;
         if (preflight_edit_target || inspect_jpeg_target
             || prepare_against_target) {
