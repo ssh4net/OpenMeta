@@ -36870,21 +36870,25 @@ TEST(MetadataTransferApi, AuditsCanonMakerNoteSourceLayoutConservatively)
 TEST(MetadataTransferApi,
      NikonType3MakerNoteSurvivesJpegAndTiffTransferRoundTrip)
 {
-    const std::vector<std::byte> note = make_nikon_type3_transfer_makernote();
-    openmeta::MetaStore store;
-    ASSERT_TRUE(build_makernote_transfer_store(note, "Nikon", &store));
-
     struct Case final {
         const char* label;
         openmeta::TransferTargetFormat format;
+        bool large;
     };
     static constexpr Case kCases[] = {
-        { "jpeg", openmeta::TransferTargetFormat::Jpeg },
-        { "tiff", openmeta::TransferTargetFormat::Tiff },
+        { "jpeg", openmeta::TransferTargetFormat::Jpeg, false },
+        { "tiff", openmeta::TransferTargetFormat::Tiff, false },
+        { "tiff beyond the JPEG APP1 limit",
+          openmeta::TransferTargetFormat::Tiff, true },
     };
 
     for (const Case& test_case : kCases) {
         SCOPED_TRACE(test_case.label);
+        auto note = make_nikon_type3_transfer_makernote();
+        if (test_case.large)
+            note.resize(96U * 1024U, std::byte { 0x4AU });
+        openmeta::MetaStore store;
+        ASSERT_TRUE(build_makernote_transfer_store(note, "Nikon", &store));
         openmeta::PrepareTransferRequest request;
         request.target_format      = test_case.format;
         request.include_xmp_app1   = false;
@@ -37747,145 +37751,152 @@ TEST(MetadataTransferApi, PrepareBuildsDngBundleWithTemplateTargetMode)
     EXPECT_EQ(bundle.dng_target_mode, openmeta::DngTargetMode::TemplateTarget);
 }
 
-TEST(MetadataTransferApi, PrepareBuildsTiffExifTransferBlockWithSubIfds)
+// The fixtures are little-endian. Compare the two root links and the
+// original data they reach, including page tails and nested pointers.
+static void
+expect_tiff_images_unchanged(std::span<const std::byte> target,
+                             std::span<const std::byte> edited)
 {
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd0;
-    ifd0.key   = openmeta::make_exif_tag_key(store.arena(), "ifd0", 0x0132U);
-    ifd0.value = openmeta::make_text(store.arena(), "2024:01:02 03:04:05",
-                                     openmeta::TextEncoding::Ascii);
-    ifd0.origin.block          = block;
-    ifd0.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd0), openmeta::kInvalidEntryId);
-
-    openmeta::Entry sub0;
-    sub0.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0", 0x0100U);
-    sub0.value = openmeta::make_u32(4000U);
-    sub0.origin.block          = block;
-    sub0.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(sub0), openmeta::kInvalidEntryId);
-
-    openmeta::Entry sub1;
-    sub1.key   = openmeta::make_exif_tag_key(store.arena(), "subifd1", 0x0101U);
-    sub1.value = openmeta::make_u32(3000U);
-    sub1.origin.block          = block;
-    sub1.origin.order_in_block = 2U;
-    ASSERT_NE(store.add_entry(sub1), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    EXPECT_EQ(bundle.blocks[0].route, "tiff:ifd-exif-app1");
-
-    uint32_t subifd_count           = 0U;
-    uint32_t subifd_value_or_offset = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        6U
-            + read_u32le(
-                std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                           bundle.blocks[0].payload.size()),
-                10U),
-        0x014AU, nullptr, &subifd_count, &subifd_value_or_offset));
-    EXPECT_EQ(subifd_count, 2U);
-    EXPECT_NE(subifd_value_or_offset, 0U);
+    ASSERT_GE(target.size(), 8U);
+    ASSERT_GE(edited.size(), target.size());
+    const bool big      = read_u16le(target, 2U) == 43U;
+    const size_t header = big ? 16U : 8U;
+    ASSERT_GE(target.size(), header);
+    EXPECT_EQ(read_u16le(edited, 2U), read_u16le(target, 2U));
+    EXPECT_TRUE(std::equal(target.begin() + header, target.end(),
+                           edited.begin() + header));
+    const auto links = [big](std::span<const std::byte> data) {
+        std::array<uint64_t, 4> result {};
+        uint16_t type = 0U;
+        if (big) {
+            const uint64_t off   = read_u64le(data, 8U);
+            const uint64_t count = read_u64le(data, static_cast<size_t>(off));
+            result[0]            = read_u64le(data,
+                                              static_cast<size_t>(off + 8U + count * 20U));
+            (void)find_bigtiff_tag_entry_le(data, off, 0x014AU, &type,
+                                            &result[2], &result[3]);
+        } else {
+            const uint32_t off   = read_u32le(data, 4U);
+            const uint16_t count = read_u16le(data, off);
+            result[0]            = read_u32le(data,
+                                              static_cast<size_t>(off) + 2U + count * 12U);
+            uint32_t n = 0U, offset = 0U;
+            (void)find_tiff_tag_entry_le(data, off, 0x014AU, &type, &n,
+                                         &offset);
+            result[2] = n;
+            result[3] = offset;
+        }
+        result[1] = type;
+        return result;
+    };
+    EXPECT_EQ(links(target), links(edited));
 }
 
-TEST(MetadataTransferApi, PrepareBuildsTiffExifTransferBlockWithIfd1Chain)
+TEST(MetadataTransferApi, TiffEditsKeepTargetPageAndSubIfdGraphs)
 {
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd0;
-    ifd0.key   = openmeta::make_exif_tag_key(store.arena(), "ifd0", 0x0132U);
-    ifd0.value = openmeta::make_text(store.arena(), "2024:01:02 03:04:05",
-                                     openmeta::TextEncoding::Ascii);
-    ifd0.origin.block          = block;
-    ifd0.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd0), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd1_width;
-    ifd1_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                          0x0100U);
-    ifd1_width.value        = openmeta::make_u32(320U);
-    ifd1_width.origin.block = block;
-    ifd1_width.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(ifd1_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd1_height;
-    ifd1_height.key   = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                    0x0101U);
-    ifd1_height.value = openmeta::make_u32(240U);
-    ifd1_height.origin.block          = block;
-    ifd1_height.origin.order_in_block = 2U;
-    ASSERT_NE(store.add_entry(ifd1_height), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd2_width;
-    ifd2_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd2",
-                                                          0x0100U);
-    ifd2_width.value        = openmeta::make_u32(160U);
-    ifd2_width.origin.block = block;
-    ifd2_width.origin.order_in_block = 3U;
-    ASSERT_NE(store.add_entry(ifd2_width), openmeta::kInvalidEntryId);
+    using namespace openmeta;
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const auto add = [&](std::string_view ifd, uint16_t tag, MetaValue value) {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store.arena(), ifd, tag);
+        entry.value        = value;
+        entry.origin.block = block;
+        entry.origin.order_in_block = static_cast<uint32_t>(
+            store.entries().size());
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    };
+    add("ifd0", 0x0132U,
+        make_text(store.arena(), "2024:01:02 03:04:05", TextEncoding::Ascii));
+    add("ifd0", 0xFDE9U, make_u32(57U));
+    const std::array<uint8_t, 4> version = { 1U, 6U, 0U, 0U };
+    add("ifd0", 0xC612U, make_u8_array(store.arena(), version));
+    for (const char* ifd : { "ifd1", "ifd2", "subifd0", "subifd1" }) {
+        add(ifd, 0x0100U, make_u32(4000U));
+        add(ifd, 0x0101U, make_u32(3000U));
+        add(ifd, 0x0103U, make_u16(6U));
+    }
     store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
+    PrepareTransferRequest request;
+    request.target_format      = TransferTargetFormat::Tiff;
     request.include_xmp_app1   = false;
     request.include_icc_app2   = false;
     request.include_iptc_app13 = false;
+    PreparedTransferBundle prepared;
+    ASSERT_EQ(prepare_metadata_for_target(store, request, &prepared).status,
+              TransferStatus::Ok);
+    ASSERT_EQ(prepared.blocks.size(), 1U);
+    const auto& primary = prepared.blocks.front();
+    EXPECT_EQ(primary.route, "tiff:ifd-exif-app1");
+    ASSERT_TRUE(prepared_exif_block_contains_ifd0_tag(primary, 0x0132U));
+    EXPECT_FALSE(prepared_exif_block_contains_ifd0_tag(primary, 0x014AU));
+    EXPECT_FALSE(prepared_exif_block_contains_ifd0_tag(primary, 0xC612U));
+    EXPECT_FALSE(prepared_exif_block_contains_ifd0_tag(primary, 0xFDE9U));
+    const auto next_page = [](std::span<const std::byte> exif) {
+        const size_t root = 6U + read_u32le(exif, 10U);
+        return read_u32le(exif, root + 2U + read_u16le(exif, root) * 12U);
+    };
+    EXPECT_EQ(next_page(primary.payload), 0U);
 
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    ASSERT_EQ(bundle.blocks[0].route, "tiff:ifd-exif-app1");
-
-    const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
-                                             bundle.blocks[0].payload.size());
-    const uint32_t ifd0_off   = 6U + read_u32le(payload, 10U);
-    const uint16_t ifd0_count = read_u16le(payload,
-                                           static_cast<size_t>(ifd0_off));
-    const uint32_t ifd1_off
-        = read_u32le(payload, static_cast<size_t>(ifd0_off) + 2U
-                                  + static_cast<size_t>(ifd0_count) * 12U);
-    EXPECT_NE(ifd1_off, 0U);
-
-    uint32_t ifd1_width_value  = 0U;
-    uint32_t ifd1_height_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(payload, 6U + ifd1_off, 0x0100U, nullptr,
-                                       nullptr, &ifd1_width_value));
-    ASSERT_TRUE(find_tiff_tag_entry_le(payload, 6U + ifd1_off, 0x0101U, nullptr,
-                                       nullptr, &ifd1_height_value));
-    EXPECT_EQ(ifd1_width_value, 320U);
-    EXPECT_EQ(ifd1_height_value, 240U);
-
-    const uint16_t ifd1_count = read_u16le(payload,
-                                           static_cast<size_t>(6U + ifd1_off));
-    const uint32_t ifd2_off
-        = read_u32le(payload, static_cast<size_t>(6U + ifd1_off) + 2U
-                                  + static_cast<size_t>(ifd1_count) * 12U);
-    EXPECT_NE(ifd2_off, 0U);
-
-    uint32_t ifd2_width_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(payload, 6U + ifd2_off, 0x0100U, nullptr,
-                                       nullptr, &ifd2_width_value));
-    EXPECT_EQ(ifd2_width_value, 160U);
+    // Standalone EXIF serialization can represent all of these directories.
+    // Applying that payload directly must also respect the target image graph.
+    ExifTiffSerializeOptions options;
+    options.include_subifds = true;
+    const auto size         = serialize_exif_tiff(store, {}, options);
+    ASSERT_EQ(size.status, ExifTiffSerializeStatus::OutputTruncated);
+    std::vector<std::byte> tiff(static_cast<size_t>(size.needed));
+    ASSERT_EQ(serialize_exif_tiff(store, tiff, options).status,
+              ExifTiffSerializeStatus::Ok);
+    PreparedTransferBundle standalone;
+    standalone.target_format = TransferTargetFormat::Tiff;
+    auto& full               = standalone.blocks.emplace_back();
+    full.kind                = TransferBlockKind::Exif;
+    full.route               = "tiff:ifd-exif-app1";
+    append_bytes(&full.payload, std::string_view("Exif\0\0", 6U));
+    full.payload.insert(full.payload.end(), tiff.begin(), tiff.end());
+    ASSERT_NE(next_page(full.payload), 0U);
+    ASSERT_TRUE(prepared_exif_block_contains_ifd0_tag(full, 0x014AU));
+    ASSERT_TRUE(prepared_exif_block_contains_ifd0_tag(full, 0xC612U));
+    ASSERT_TRUE(prepared_exif_block_contains_ifd0_tag(full, 0xFDE9U));
+    const std::vector<std::byte> targets[] = {
+        make_minimal_tiff_little_endian(),
+        make_minimal_multipage_tiff_little_endian(),
+        make_minimal_threepage_tiff_little_endian(),
+        make_minimal_ifd1_nested_subifd_tiff_little_endian(),
+        make_minimal_subifd_chain_tiff_little_endian(),
+        make_minimal_subifd_pair_tiff_little_endian(),
+        make_minimal_bigtiff_little_endian(),
+        make_minimal_multipage_bigtiff_little_endian(),
+        make_minimal_threepage_bigtiff_little_endian(),
+        make_minimal_subifd0_nested_subifd_bigtiff_little_endian(),
+        make_minimal_subifd_chain_bigtiff_little_endian(),
+        make_minimal_subifd_pair_bigtiff_little_endian(),
+    };
+    for (const PreparedTransferBundle* bundle : { &prepared, &standalone }) {
+        SCOPED_TRACE(bundle == &standalone);
+        for (size_t i = 0; i < std::size(targets); ++i) {
+            SCOPED_TRACE(i);
+            const auto& target = targets[i];
+            const auto plan = plan_prepared_bundle_tiff_edit(target, *bundle);
+            ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+            std::vector<std::byte> edited;
+            ASSERT_EQ(apply_prepared_bundle_tiff_edit(target, *bundle, plan,
+                                                      &edited)
+                          .status,
+                      TransferStatus::Ok);
+            expect_tiff_images_unchanged(target, edited);
+            MetaStore decoded;
+            ASSERT_TRUE(decode_transfer_roundtrip_store(edited, &decoded));
+            EXPECT_TRUE(store_has_text_entry(decoded,
+                                             exif_key_view("ifd0", 0x0132U),
+                                             "2024:01:02 03:04:05"));
+            EXPECT_TRUE(
+                decoded.find_all(exif_key_view("ifd0", 0xC612U)).empty());
+            EXPECT_TRUE(
+                decoded.find_all(exif_key_view("ifd0", 0xFDE9U)).empty());
+        }
+    }
 }
 
 TEST(MetadataTransferApi, PrepareBuildsTimePatchSlotsForExifDateFields)
@@ -38759,412 +38770,6 @@ TEST(MetadataTransferApi, TiffEditPreservesTargetStripStorageTags)
                                      "2024:01:02 03:04:05"));
 }
 
-TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditRoundTripsSubIfds)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd0;
-    ifd0.key   = openmeta::make_exif_tag_key(store.arena(), "ifd0", 0x0132U);
-    ifd0.value = openmeta::make_text(store.arena(), "2024:01:02 03:04:05",
-                                     openmeta::TextEncoding::Ascii);
-    ifd0.origin.block          = block;
-    ifd0.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd0), openmeta::kInvalidEntryId);
-
-    openmeta::Entry sub0;
-    sub0.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0", 0x0100U);
-    sub0.value = openmeta::make_u32(4000U);
-    sub0.origin.block          = block;
-    sub0.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(sub0), openmeta::kInvalidEntryId);
-
-    openmeta::Entry sub1;
-    sub1.key   = openmeta::make_exif_tag_key(store.arena(), "subifd1", 0x0101U);
-    sub1.value = openmeta::make_u32(3000U);
-    sub1.origin.block          = block;
-    sub1.origin.order_in_block = 2U;
-    ASSERT_NE(store.add_entry(sub1), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    const openmeta::PrepareTransferResult prepared
-        = openmeta::prepare_metadata_for_target(store, request, &bundle);
-    ASSERT_EQ(prepared.status, openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input = make_minimal_tiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(
-        std::span<const std::byte>(out.data(), out.size()), &decoded));
-    EXPECT_TRUE(store_has_text_entry(decoded, exif_key_view("ifd0", 0x0132U),
-                                     "2024:01:02 03:04:05"));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0100U),
-                                           4000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd1", 0x0101U),
-                                           3000U));
-    const auto repeated = openmeta::plan_prepared_bundle_tiff_edit(out, bundle);
-    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok)
-        << repeated.message;
-    EXPECT_EQ(repeated.output_size, out.size());
-}
-
-TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditRoundTripsIfdChain)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd0;
-    ifd0.key   = openmeta::make_exif_tag_key(store.arena(), "ifd0", 0x0132U);
-    ifd0.value = openmeta::make_text(store.arena(), "2024:01:02 03:04:05",
-                                     openmeta::TextEncoding::Ascii);
-    ifd0.origin.block          = block;
-    ifd0.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd0), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd1_width;
-    ifd1_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                          0x0100U);
-    ifd1_width.value        = openmeta::make_u32(320U);
-    ifd1_width.origin.block = block;
-    ifd1_width.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(ifd1_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd1_height;
-    ifd1_height.key   = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                    0x0101U);
-    ifd1_height.value = openmeta::make_u32(240U);
-    ifd1_height.origin.block          = block;
-    ifd1_height.origin.order_in_block = 2U;
-    ASSERT_NE(store.add_entry(ifd1_height), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd2_width;
-    ifd2_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd2",
-                                                          0x0100U);
-    ifd2_width.value        = openmeta::make_u32(160U);
-    ifd2_width.origin.block = block;
-    ifd2_width.origin.order_in_block = 3U;
-    ASSERT_NE(store.add_entry(ifd2_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd2_height;
-    ifd2_height.key   = openmeta::make_exif_tag_key(store.arena(), "ifd2",
-                                                    0x0101U);
-    ifd2_height.value = openmeta::make_u32(120U);
-    ifd2_height.origin.block          = block;
-    ifd2_height.origin.order_in_block = 4U;
-    ASSERT_NE(store.add_entry(ifd2_height), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    const openmeta::PrepareTransferResult prepared
-        = openmeta::prepare_metadata_for_target(store, request, &bundle);
-    ASSERT_EQ(prepared.status, openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input = make_minimal_tiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(
-        std::span<const std::byte>(out.data(), out.size()), &decoded));
-    EXPECT_TRUE(store_has_text_entry(decoded, exif_key_view("ifd0", 0x0132U),
-                                     "2024:01:02 03:04:05"));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0101U),
-                                           240U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd2", 0x0100U),
-                                           160U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd2", 0x0101U),
-                                           120U));
-    const auto repeated = openmeta::plan_prepared_bundle_tiff_edit(out, bundle);
-    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok)
-        << repeated.message;
-    EXPECT_EQ(repeated.output_size, out.size());
-}
-
-TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditPreservesIfd1TailChain)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd1_width;
-    ifd1_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                          0x0100U);
-    ifd1_width.value        = openmeta::make_u32(320U);
-    ifd1_width.origin.block = block;
-    ifd1_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd1_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd1_height;
-    ifd1_height.key   = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                    0x0101U);
-    ifd1_height.value = openmeta::make_u32(240U);
-    ifd1_height.origin.block          = block;
-    ifd1_height.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(ifd1_height), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_multipage_tiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint32_t ifd0_off   = read_u32le(bytes, 4U);
-    const uint16_t ifd0_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd0_off));
-    const uint32_t ifd1_off
-        = read_u32le(bytes, static_cast<size_t>(ifd0_off) + 2U
-                                + static_cast<size_t>(ifd0_count) * 12U);
-    ASSERT_NE(ifd1_off, 0U);
-    EXPECT_GE(ifd1_off, static_cast<uint32_t>(input.size()));
-
-    uint32_t width_value  = 0U;
-    uint32_t height_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x0100U, nullptr,
-                                       nullptr, &width_value));
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x0101U, nullptr,
-                                       nullptr, &height_value));
-    EXPECT_EQ(width_value, 320U);
-    EXPECT_EQ(height_value, 240U);
-
-    const uint16_t ifd1_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd1_off));
-    const uint32_t ifd1_next_off
-        = read_u32le(bytes, static_cast<size_t>(ifd1_off) + 2U
-                                + static_cast<size_t>(ifd1_count) * 12U);
-    EXPECT_GE(ifd1_next_off, static_cast<uint32_t>(input.size()));
-
-    uint32_t tail_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_next_off, 0x0100U, nullptr,
-                                       nullptr, &tail_value));
-    EXPECT_EQ(tail_value, 222U);
-}
-
-TEST(MetadataTransferApi, ExecutePreparedTransferTiffEditPreservesIfdChainTail)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd1_width;
-    ifd1_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                          0x0100U);
-    ifd1_width.value        = openmeta::make_u32(320U);
-    ifd1_width.origin.block = block;
-    ifd1_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd1_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd2_width;
-    ifd2_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd2",
-                                                          0x0100U);
-    ifd2_width.value        = openmeta::make_u32(160U);
-    ifd2_width.origin.block = block;
-    ifd2_width.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(ifd2_width), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_threepage_tiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint32_t ifd0_off   = read_u32le(bytes, 4U);
-    const uint16_t ifd0_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd0_off));
-    const uint32_t ifd1_off
-        = read_u32le(bytes, static_cast<size_t>(ifd0_off) + 2U
-                                + static_cast<size_t>(ifd0_count) * 12U);
-    ASSERT_NE(ifd1_off, 0U);
-    EXPECT_GE(ifd1_off, static_cast<uint32_t>(input.size()));
-
-    const uint16_t ifd1_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd1_off));
-    const uint32_t ifd2_off
-        = read_u32le(bytes, static_cast<size_t>(ifd1_off) + 2U
-                                + static_cast<size_t>(ifd1_count) * 12U);
-    ASSERT_NE(ifd2_off, 0U);
-    EXPECT_GE(ifd2_off, static_cast<uint32_t>(input.size()));
-
-    uint32_t ifd1_width_value = 0U;
-    uint32_t ifd2_width_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x0100U, nullptr,
-                                       nullptr, &ifd1_width_value));
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd2_off, 0x0100U, nullptr,
-                                       nullptr, &ifd2_width_value));
-    EXPECT_EQ(ifd1_width_value, 320U);
-    EXPECT_EQ(ifd2_width_value, 160U);
-
-    const uint16_t ifd2_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd2_off));
-    const uint32_t ifd2_next_off
-        = read_u32le(bytes, static_cast<size_t>(ifd2_off) + 2U
-                                + static_cast<size_t>(ifd2_count) * 12U);
-    EXPECT_GE(ifd2_next_off, static_cast<uint32_t>(input.size()));
-
-    uint32_t tail_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd2_next_off, 0x0100U, nullptr,
-                                       nullptr, &tail_value));
-    EXPECT_EQ(tail_value, 333U);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(bytes, &decoded));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd2", 0x0100U),
-                                           160U));
-    const auto repeated = openmeta::plan_prepared_bundle_tiff_edit(out, bundle);
-    ASSERT_EQ(repeated.status, openmeta::TransferStatus::Ok)
-        << repeated.message;
-    EXPECT_EQ(repeated.output_size, out.size());
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferTiffEditPreservesNestedPointerEntriesOnReplacedIfd1)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd1_width;
-    ifd1_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                          0x0100U);
-    ifd1_width.value        = openmeta::make_u32(320U);
-    ifd1_width.origin.block = block;
-    ifd1_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd1_width), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_ifd1_nested_subifd_tiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint32_t ifd0_off   = read_u32le(bytes, 4U);
-    const uint16_t ifd0_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd0_off));
-    const uint32_t ifd1_off
-        = read_u32le(bytes, static_cast<size_t>(ifd0_off) + 2U
-                                + static_cast<size_t>(ifd0_count) * 12U);
-    ASSERT_NE(ifd1_off, 0U);
-
-    uint32_t replaced_width    = 0U;
-    uint32_t nested_count      = 0U;
-    uint32_t nested_subifd_off = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x0100U, nullptr,
-                                       nullptr, &replaced_width));
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x014AU, nullptr,
-                                       &nested_count, &nested_subifd_off));
-    EXPECT_EQ(replaced_width, 320U);
-    EXPECT_EQ(nested_count, 1U);
-
-    uint32_t nested_width = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, nested_subifd_off, 0x0100U,
-                                       nullptr, nullptr, &nested_width));
-    EXPECT_EQ(nested_width, 444U);
-}
-
 TEST(MetadataTransferApi,
      ExecutePreparedTransferTiffEditPreservesExistingInteropOnReplacedExifIfd)
 {
@@ -39225,165 +38830,6 @@ TEST(MetadataTransferApi,
     EXPECT_TRUE(store_has_text_entry(decoded,
                                      exif_key_view("interopifd", 0x0001U),
                                      "R98"));
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferTiffEditPreservesSubifdTailChain)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry subifd0_width;
-    subifd0_width.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                      0x0100U);
-    subifd0_width.value = openmeta::make_u32(320U);
-    subifd0_width.origin.block          = block;
-    subifd0_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(subifd0_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry subifd0_height;
-    subifd0_height.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                       0x0101U);
-    subifd0_height.value = openmeta::make_u32(240U);
-    subifd0_height.origin.block          = block;
-    subifd0_height.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(subifd0_height), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_subifd_chain_tiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint32_t ifd0_off = read_u32le(bytes, 4U);
-    uint32_t subifd_count   = 0U;
-    uint32_t subifd0_off    = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd0_off, 0x014AU, nullptr,
-                                       &subifd_count, &subifd0_off));
-    EXPECT_EQ(subifd_count, 1U);
-    EXPECT_GE(subifd0_off, static_cast<uint32_t>(input.size()));
-
-    uint32_t width_value  = 0U;
-    uint32_t height_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd0_off, 0x0100U, nullptr,
-                                       nullptr, &width_value));
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd0_off, 0x0101U, nullptr,
-                                       nullptr, &height_value));
-    EXPECT_EQ(width_value, 320U);
-    EXPECT_EQ(height_value, 240U);
-
-    const uint16_t subifd0_count = read_u16le(bytes,
-                                              static_cast<size_t>(subifd0_off));
-    const uint32_t subifd0_next_off
-        = read_u32le(bytes, static_cast<size_t>(subifd0_off) + 2U
-                                + static_cast<size_t>(subifd0_count) * 12U);
-    EXPECT_EQ(subifd0_next_off, 44U);
-
-    uint32_t tail_value = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, 44U, 0x0100U, nullptr, nullptr,
-                                       &tail_value));
-    EXPECT_EQ(tail_value, 222U);
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferTiffEditPreservesExtraExistingSubifdChildren)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry subifd0_width;
-    subifd0_width.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                      0x0100U);
-    subifd0_width.value = openmeta::make_u32(320U);
-    subifd0_width.origin.block          = block;
-    subifd0_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(subifd0_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry subifd0_height;
-    subifd0_height.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                       0x0101U);
-    subifd0_height.value = openmeta::make_u32(240U);
-    subifd0_height.origin.block          = block;
-    subifd0_height.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(subifd0_height), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_subifd_pair_tiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint32_t ifd0_off   = read_u32le(bytes, 4U);
-    uint32_t subifd_count     = 0U;
-    uint32_t subifd_array_off = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd0_off, 0x014AU, nullptr,
-                                       &subifd_count, &subifd_array_off));
-    EXPECT_EQ(subifd_count, 2U);
-    EXPECT_GE(subifd_array_off, static_cast<uint32_t>(input.size()));
-
-    const uint32_t subifd0_off = read_u32le(bytes, subifd_array_off + 0U);
-    const uint32_t subifd1_off = read_u32le(bytes, subifd_array_off + 4U);
-    EXPECT_GE(subifd0_off, static_cast<uint32_t>(input.size()));
-    EXPECT_GE(subifd1_off, static_cast<uint32_t>(input.size()));
-
-    uint32_t subifd1_width = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd1_off, 0x0100U, nullptr,
-                                       nullptr, &subifd1_width));
-    EXPECT_EQ(subifd1_width, 777U);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(bytes, &decoded));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0101U),
-                                           240U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd1", 0x0100U),
-                                           777U));
 }
 
 TEST(MetadataTransferApi, PlanAndApplyBigTiffEditMetadataRewrite)
@@ -39494,408 +38940,6 @@ TEST(MetadataTransferApi,
               0x11223344U);
     EXPECT_EQ(read_u32le(bytes, static_cast<size_t>(extra_profiles_off)),
               0x99AABBCCU);
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferBigTiffEditPreservesIfd1TailChain)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd1_width;
-    ifd1_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                          0x0100U);
-    ifd1_width.value        = openmeta::make_u32(320U);
-    ifd1_width.origin.block = block;
-    ifd1_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd1_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd1_height;
-    ifd1_height.key   = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                    0x0101U);
-    ifd1_height.value = openmeta::make_u32(240U);
-    ifd1_height.origin.block          = block;
-    ifd1_height.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(ifd1_height), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_multipage_bigtiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint64_t ifd0_off   = read_u64le(bytes, 8U);
-    const uint64_t ifd0_count = read_u64le(bytes,
-                                           static_cast<size_t>(ifd0_off));
-    const uint64_t ifd1_off
-        = read_u64le(bytes, static_cast<size_t>(ifd0_off) + 8U
-                                + static_cast<size_t>(ifd0_count) * 20U);
-    ASSERT_NE(ifd1_off, 0U);
-    EXPECT_GE(ifd1_off, static_cast<uint64_t>(input.size()));
-
-    uint64_t width_value  = 0U;
-    uint64_t height_value = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_off, 0x0100U, nullptr,
-                                          nullptr, &width_value));
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_off, 0x0101U, nullptr,
-                                          nullptr, &height_value));
-    EXPECT_EQ(width_value, 320U);
-    EXPECT_EQ(height_value, 240U);
-
-    const uint64_t ifd1_count = read_u64le(bytes,
-                                           static_cast<size_t>(ifd1_off));
-    const uint64_t ifd1_next_off
-        = read_u64le(bytes, static_cast<size_t>(ifd1_off) + 8U
-                                + static_cast<size_t>(ifd1_count) * 20U);
-    EXPECT_GE(ifd1_next_off, static_cast<uint64_t>(input.size()));
-
-    uint64_t tail_value = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_next_off, 0x0100U,
-                                          nullptr, nullptr, &tail_value));
-    EXPECT_EQ(tail_value, 222U);
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferBigTiffEditPreservesIfdChainTail)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry ifd1_width;
-    ifd1_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd1",
-                                                          0x0100U);
-    ifd1_width.value        = openmeta::make_u32(320U);
-    ifd1_width.origin.block = block;
-    ifd1_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(ifd1_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry ifd2_width;
-    ifd2_width.key          = openmeta::make_exif_tag_key(store.arena(), "ifd2",
-                                                          0x0100U);
-    ifd2_width.value        = openmeta::make_u32(160U);
-    ifd2_width.origin.block = block;
-    ifd2_width.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(ifd2_width), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_threepage_bigtiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint64_t ifd0_off   = read_u64le(bytes, 8U);
-    const uint64_t ifd0_count = read_u64le(bytes,
-                                           static_cast<size_t>(ifd0_off));
-    const uint64_t ifd1_off
-        = read_u64le(bytes, static_cast<size_t>(ifd0_off) + 8U
-                                + static_cast<size_t>(ifd0_count) * 20U);
-    ASSERT_NE(ifd1_off, 0U);
-    EXPECT_GE(ifd1_off, static_cast<uint64_t>(input.size()));
-
-    const uint64_t ifd1_count = read_u64le(bytes,
-                                           static_cast<size_t>(ifd1_off));
-    const uint64_t ifd2_off
-        = read_u64le(bytes, static_cast<size_t>(ifd1_off) + 8U
-                                + static_cast<size_t>(ifd1_count) * 20U);
-    ASSERT_NE(ifd2_off, 0U);
-    EXPECT_GE(ifd2_off, static_cast<uint64_t>(input.size()));
-
-    uint64_t ifd1_width_value = 0U;
-    uint64_t ifd2_width_value = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_off, 0x0100U, nullptr,
-                                          nullptr, &ifd1_width_value));
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd2_off, 0x0100U, nullptr,
-                                          nullptr, &ifd2_width_value));
-    EXPECT_EQ(ifd1_width_value, 320U);
-    EXPECT_EQ(ifd2_width_value, 160U);
-
-    const uint64_t ifd2_count = read_u64le(bytes,
-                                           static_cast<size_t>(ifd2_off));
-    const uint64_t ifd2_next_off
-        = read_u64le(bytes, static_cast<size_t>(ifd2_off) + 8U
-                                + static_cast<size_t>(ifd2_count) * 20U);
-    EXPECT_GE(ifd2_next_off, static_cast<uint64_t>(input.size()));
-
-    uint64_t tail_value = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd2_next_off, 0x0100U,
-                                          nullptr, nullptr, &tail_value));
-    EXPECT_EQ(tail_value, 333U);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(bytes, &decoded));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd2", 0x0100U),
-                                           160U));
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferBigTiffEditPreservesSubifdTailChain)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry subifd0_width;
-    subifd0_width.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                      0x0100U);
-    subifd0_width.value = openmeta::make_u32(320U);
-    subifd0_width.origin.block          = block;
-    subifd0_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(subifd0_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry subifd0_height;
-    subifd0_height.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                       0x0101U);
-    subifd0_height.value = openmeta::make_u32(240U);
-    subifd0_height.origin.block          = block;
-    subifd0_height.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(subifd0_height), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_subifd_chain_bigtiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint64_t ifd0_off = read_u64le(bytes, 8U);
-    uint64_t subifd_count   = 0U;
-    uint64_t subifd0_off    = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd0_off, 0x014AU, nullptr,
-                                          &subifd_count, &subifd0_off));
-    EXPECT_EQ(subifd_count, 1U);
-    EXPECT_GE(subifd0_off, static_cast<uint64_t>(input.size()));
-
-    uint64_t width_value  = 0U;
-    uint64_t height_value = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd0_off, 0x0100U, nullptr,
-                                          nullptr, &width_value));
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd0_off, 0x0101U, nullptr,
-                                          nullptr, &height_value));
-    EXPECT_EQ(width_value, 320U);
-    EXPECT_EQ(height_value, 240U);
-
-    const uint64_t subifd0_count = read_u64le(bytes,
-                                              static_cast<size_t>(subifd0_off));
-    const uint64_t subifd0_next_off
-        = read_u64le(bytes, static_cast<size_t>(subifd0_off) + 8U
-                                + static_cast<size_t>(subifd0_count) * 20U);
-    EXPECT_EQ(subifd0_next_off, 88U);
-
-    uint64_t tail_value = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, 88U, 0x0100U, nullptr, nullptr,
-                                          &tail_value));
-    EXPECT_EQ(tail_value, 222U);
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferBigTiffEditPreservesExtraExistingSubifdChildren)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry subifd0_width;
-    subifd0_width.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                      0x0100U);
-    subifd0_width.value = openmeta::make_u32(320U);
-    subifd0_width.origin.block          = block;
-    subifd0_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(subifd0_width), openmeta::kInvalidEntryId);
-
-    openmeta::Entry subifd0_height;
-    subifd0_height.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                       0x0101U);
-    subifd0_height.value = openmeta::make_u32(240U);
-    subifd0_height.origin.block          = block;
-    subifd0_height.origin.order_in_block = 1U;
-    ASSERT_NE(store.add_entry(subifd0_height), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_subifd_pair_bigtiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint64_t ifd0_off   = read_u64le(bytes, 8U);
-    uint64_t subifd_count     = 0U;
-    uint64_t subifd_array_off = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd0_off, 0x014AU, nullptr,
-                                          &subifd_count, &subifd_array_off));
-    EXPECT_EQ(subifd_count, 2U);
-    EXPECT_GE(subifd_array_off, static_cast<uint64_t>(input.size()));
-
-    const uint64_t subifd0_off
-        = read_u64le(bytes, static_cast<size_t>(subifd_array_off) + 0U);
-    const uint64_t subifd1_off
-        = read_u64le(bytes, static_cast<size_t>(subifd_array_off) + 8U);
-    EXPECT_GE(subifd0_off, static_cast<uint64_t>(input.size()));
-    EXPECT_GE(subifd1_off, static_cast<uint64_t>(input.size()));
-
-    uint64_t subifd1_width = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd1_off, 0x0100U, nullptr,
-                                          nullptr, &subifd1_width));
-    EXPECT_EQ(subifd1_width, 777U);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(bytes, &decoded));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0101U),
-                                           240U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd1", 0x0100U),
-                                           777U));
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferBigTiffEditPreservesNestedPointerEntriesOnReplacedSubifd0)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry subifd0_width;
-    subifd0_width.key   = openmeta::make_exif_tag_key(store.arena(), "subifd0",
-                                                      0x0100U);
-    subifd0_width.value = openmeta::make_u32(320U);
-    subifd0_width.origin.block          = block;
-    subifd0_width.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(subifd0_width), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Tiff;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    ASSERT_EQ(
-        openmeta::prepare_metadata_for_target(store, request, &bundle).status,
-        openmeta::TransferStatus::Ok);
-
-    const std::vector<std::byte> input
-        = make_minimal_subifd0_nested_subifd_bigtiff_little_endian();
-    const openmeta::TiffEditPlan plan = openmeta::plan_prepared_bundle_tiff_edit(
-        std::span<const std::byte>(input.data(), input.size()), bundle);
-    ASSERT_EQ(plan.status, openmeta::TransferStatus::Ok);
-
-    std::vector<std::byte> out;
-    const openmeta::EmitTransferResult applied
-        = openmeta::apply_prepared_bundle_tiff_edit(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan, &out);
-    ASSERT_EQ(applied.status, openmeta::TransferStatus::Ok);
-
-    const std::span<const std::byte> bytes(out.data(), out.size());
-    const uint64_t ifd0_off = read_u64le(bytes, 8U);
-    uint64_t subifd_count   = 0U;
-    uint64_t subifd0_off    = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd0_off, 0x014AU, nullptr,
-                                          &subifd_count, &subifd0_off));
-    EXPECT_EQ(subifd_count, 1U);
-
-    uint64_t replaced_width    = 0U;
-    uint64_t nested_count      = 0U;
-    uint64_t nested_subifd_off = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd0_off, 0x0100U, nullptr,
-                                          nullptr, &replaced_width));
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd0_off, 0x014AU, nullptr,
-                                          &nested_count, &nested_subifd_off));
-    EXPECT_EQ(replaced_width, 320U);
-    EXPECT_EQ(nested_count, 1U);
-
-    uint64_t nested_width = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, nested_subifd_off, 0x0100U,
-                                          nullptr, nullptr, &nested_width));
-    EXPECT_EQ(nested_width, 444U);
 }
 
 TEST(MetadataTransferApi,
@@ -45001,6 +44045,12 @@ TEST(MetadataTransferApi, TiffDngPreviewAuxRewriteProducesCompatibilityDumps)
         const std::span<const std::byte> bytes(
             result.execute.edited_output.data(),
             result.execute.edited_output.size());
+        const bool scaffold = kCases[i].format
+                              == openmeta::TransferTargetFormat::Dng;
+        if (!scaffold)
+            expect_tiff_images_unchanged(target_bytes, bytes);
+        const uint32_t expected_page   = scaffold ? 320U : 111U;
+        const uint32_t expected_subifd = scaffold ? 4000U : 111U;
         if (kCases[i].bigtiff) {
             EXPECT_EQ(read_u16le(bytes, 2U), 43U);
             const uint64_t ifd0_off = read_u64le(bytes, 8U);
@@ -45016,7 +44066,7 @@ TEST(MetadataTransferApi, TiffDngPreviewAuxRewriteProducesCompatibilityDumps)
             ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_off, 0x0100U,
                                                   nullptr, nullptr,
                                                   &ifd1_width));
-            EXPECT_EQ(ifd1_width, 320U);
+            EXPECT_EQ(ifd1_width, expected_page);
 
             const uint64_t ifd1_count
                 = read_u64le(bytes, static_cast<size_t>(ifd1_off));
@@ -45048,7 +44098,7 @@ TEST(MetadataTransferApi, TiffDngPreviewAuxRewriteProducesCompatibilityDumps)
             ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd1_off, 0x0100U,
                                                   nullptr, nullptr,
                                                   &subifd1_width));
-            EXPECT_EQ(subifd0_width, 4000U);
+            EXPECT_EQ(subifd0_width, expected_subifd);
             EXPECT_EQ(subifd1_width, 777U);
         } else {
             EXPECT_EQ(read_u16le(bytes, 2U), 42U);
@@ -45064,7 +44114,7 @@ TEST(MetadataTransferApi, TiffDngPreviewAuxRewriteProducesCompatibilityDumps)
             uint32_t ifd1_width = 0U;
             ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x0100U,
                                                nullptr, nullptr, &ifd1_width));
-            EXPECT_EQ(ifd1_width, 320U);
+            EXPECT_EQ(ifd1_width, expected_page);
 
             const uint16_t ifd1_count
                 = read_u16le(bytes, static_cast<size_t>(ifd1_off));
@@ -45095,40 +44145,123 @@ TEST(MetadataTransferApi, TiffDngPreviewAuxRewriteProducesCompatibilityDumps)
             ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd1_off, 0x0100U,
                                                nullptr, nullptr,
                                                &subifd1_width));
-            EXPECT_EQ(subifd0_width, 4000U);
+            EXPECT_EQ(subifd0_width, expected_subifd);
             EXPECT_EQ(subifd1_width, 777U);
         }
 
         openmeta::MetaStore decoded;
         ASSERT_TRUE(decode_transfer_roundtrip_store(bytes, &decoded));
         const std::array<uint8_t, 4> dng_version = { 1U, 6U, 0U, 0U };
-        EXPECT_TRUE(store_has_u8_array_entry(
-            decoded, exif_key_view("ifd0", 0xC612U),
-            std::span<const uint8_t>(dng_version.data(), dng_version.size())));
+        EXPECT_EQ(scaffold, store_has_u8_array_entry(
+                                decoded, exif_key_view("ifd0", 0xC612U),
+                                std::span<const uint8_t>(dng_version.data(),
+                                                         dng_version.size())));
         EXPECT_TRUE(store_has_u32_scalar_entry(
-            decoded, exif_key_view("subifd0", 0x0100U), 4000U));
+            decoded, exif_key_view("subifd0", 0x0100U), expected_subifd));
         EXPECT_TRUE(store_has_u32_scalar_entry(
             decoded, exif_key_view("subifd1", 0x0100U), 777U));
         EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
                                                exif_key_view("ifd1", 0x0100U),
-                                               320U));
+                                               expected_page));
 
         std::string metadata_dump;
         openmeta::MetadataCompatibilityDumpOptions metadata_options;
         ASSERT_TRUE(openmeta::dump_metadata_compatibility(decoded,
                                                           metadata_options,
                                                           &metadata_dump));
-        EXPECT_TRUE(text_contains(metadata_dump, "name=\"DNGVersion\""))
+        EXPECT_EQ(scaffold, text_contains(metadata_dump, "name=\"DNGVersion\""))
             << metadata_dump;
         EXPECT_TRUE(text_contains(metadata_dump, "name=\"ImageWidth\""))
             << metadata_dump;
-        EXPECT_TRUE(text_contains(metadata_dump, "value=\"4000\""))
+        EXPECT_EQ(scaffold, text_contains(metadata_dump, "value=\"4000\""))
             << metadata_dump;
-        EXPECT_TRUE(text_contains(metadata_dump, "value=\"320\""))
+        EXPECT_EQ(scaffold, text_contains(metadata_dump, "value=\"320\""))
             << metadata_dump;
         EXPECT_TRUE(text_contains(metadata_dump, "value=\"777\""))
             << metadata_dump;
     }
+}
+
+TEST(MetadataTransferApi, TiffKeepsIndependentPageXmpWhenPrimaryPacketChanges)
+{
+    using namespace openmeta;
+    std::vector<std::byte> target;
+    ASSERT_TRUE(build_test_preview_aux_tiff_like_target_with_mixed_xmp_carriers(
+        &target));
+    const uint32_t root = read_u32le(target, 4U);
+    uint32_t count = 0U, packet = 0U;
+    ASSERT_TRUE(
+        find_tiff_tag_entry_le(target, root, 700U, nullptr, &count, &packet));
+    const uint32_t page
+        = read_u32le(target, root + 2U + 12U * read_u16le(target, root));
+    ASSERT_NE(page, 0U);
+    ASSERT_EQ(read_u16le(target, page + 2U), 700U);
+    const uint32_t copy = static_cast<uint32_t>(target.size());
+    ASSERT_GT(count, 4U);
+    ASSERT_LE(static_cast<size_t>(packet) + count, target.size());
+    const std::vector<std::byte> saved(target.begin() + packet,
+                                       target.begin() + packet + count);
+    target.insert(target.end(), saved.begin(), saved.end());
+    // Identical content at a different offset is owned by the page. The
+    // SubIFD still references the original primary packet.
+    write_u32le(&target, page + 10U, copy);
+
+    // Retain the unedited child, an empty slot and two references to
+    // the same child that needs XMP cleanup.
+    uint32_t old_slots = 0U;
+    ASSERT_TRUE(find_tiff_tag_entry_le(target, root, 0x014AU, nullptr, nullptr,
+                                       &old_slots));
+    const uint32_t shared      = read_u32le(target, old_slots);
+    const uint32_t independent = read_u32le(target, old_slots + 4U);
+    const uint32_t new_slots   = static_cast<uint32_t>(target.size());
+    for (uint32_t offset : { shared, 0U, independent, shared })
+        append_u32le(&target, offset);
+    for (uint16_t i = 0U; i < read_u16le(target, root); ++i) {
+        const size_t entry = root + 2U + i * 12U;
+        if (read_u16le(target, entry) == 0x014AU) {
+            write_u32le(&target, entry + 4U, 4U);
+            write_u32le(&target, entry + 8U, new_slots);
+        }
+    }
+
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Tiff;
+    auto& block          = bundle.blocks.emplace_back();
+    block.kind           = TransferBlockKind::Xmp;
+    block.route          = "tiff:tag-700-xmp";
+    ASSERT_TRUE(
+        build_test_creator_tool_xmp_sidecar("New primary", &block.payload));
+    const auto plan = plan_prepared_bundle_tiff_edit(target, bundle);
+    ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+    std::vector<std::byte> result;
+    ASSERT_EQ(
+        apply_prepared_bundle_tiff_edit(target, bundle, plan, &result).status,
+        TransferStatus::Ok);
+    const uint32_t updated = read_u32le(result, 4U);
+    EXPECT_EQ(read_u32le(result,
+                         updated + 2U + 12U * read_u16le(result, updated)),
+              page);
+    uint32_t value = 0U;
+    ASSERT_TRUE(
+        find_tiff_tag_entry_le(result, page, 700U, nullptr, nullptr, &value));
+    ASSERT_EQ(value, copy);
+    ASSERT_GE(result.size(), static_cast<size_t>(copy) + count);
+    EXPECT_TRUE(std::equal(saved.begin(), saved.end(), result.begin() + copy));
+    ASSERT_TRUE(find_tiff_tag_entry_le(result, updated, 0x014AU, nullptr,
+                                       &count, &value));
+    ASSERT_EQ(count, 4U);
+    ASSERT_GE(result.size(), static_cast<size_t>(value) + 16U);
+    const uint32_t sub = read_u32le(result, value);
+    ASSERT_NE(sub, 0U);
+    EXPECT_NE(sub, shared);
+    EXPECT_EQ(read_u32le(result, value + 4U), 0U);
+    EXPECT_EQ(read_u32le(result, value + 8U), independent);
+    EXPECT_EQ(read_u32le(result, value + 12U), sub);
+    EXPECT_FALSE(
+        find_tiff_tag_entry_le(result, sub, 700U, nullptr, nullptr, nullptr));
+    const auto repeat = plan_prepared_bundle_tiff_edit(result, bundle);
+    ASSERT_EQ(repeat.status, TransferStatus::Ok) << repeat.message;
+    EXPECT_EQ(repeat.output_size, result.size());
 }
 
 TEST(MetadataTransferApi,
@@ -45272,6 +44405,8 @@ TEST(MetadataTransferApi,
             const std::span<const std::byte> bytes(
                 result.execute.edited_output.data(),
                 result.execute.edited_output.size());
+            const bool scaffold = kCases[i].format
+                                  == openmeta::TransferTargetFormat::Dng;
             if (kCases[i].bigtiff) {
                 const uint64_t ifd0_off = read_u64le(bytes, 8U);
                 uint64_t ignored        = 0U;
@@ -45318,13 +44453,17 @@ TEST(MetadataTransferApi,
                                                        &ignored));
                 uint64_t subifd0_width = 0U;
                 uint64_t subifd1_width = 0U;
-                ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd0_off,
-                                                      0x0100U, nullptr, nullptr,
-                                                      &subifd0_width));
+                const bool has_sub_width
+                    = find_bigtiff_tag_entry_le(bytes, subifd0_off, 0x0100U,
+                                                nullptr, nullptr,
+                                                &subifd0_width);
+                EXPECT_EQ(has_sub_width, scaffold);
+                if (scaffold) {
+                    EXPECT_EQ(subifd0_width, 4000U);
+                }
                 ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd1_off,
                                                       0x0100U, nullptr, nullptr,
                                                       &subifd1_width));
-                EXPECT_EQ(subifd0_width, 4000U);
                 EXPECT_EQ(subifd1_width, 777U);
             } else {
                 const uint32_t ifd0_off = read_u32le(bytes, 4U);
@@ -45370,13 +44509,16 @@ TEST(MetadataTransferApi,
                                                     &ignored));
                 uint32_t subifd0_width = 0U;
                 uint32_t subifd1_width = 0U;
-                ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd0_off, 0x0100U,
-                                                   nullptr, nullptr,
-                                                   &subifd0_width));
+                const bool has_sub_width
+                    = find_tiff_tag_entry_le(bytes, subifd0_off, 0x0100U,
+                                             nullptr, nullptr, &subifd0_width);
+                EXPECT_EQ(has_sub_width, scaffold);
+                if (scaffold) {
+                    EXPECT_EQ(subifd0_width, 4000U);
+                }
                 ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd1_off, 0x0100U,
                                                    nullptr, nullptr,
                                                    &subifd1_width));
-                EXPECT_EQ(subifd0_width, 4000U);
                 EXPECT_EQ(subifd1_width, 777U);
             }
 
@@ -45412,7 +44554,7 @@ TEST(MetadataTransferApi,
                                                               &metadata_dump));
             EXPECT_TRUE(text_contains(metadata_dump, expected_creator))
                 << metadata_dump;
-            EXPECT_TRUE(text_contains(metadata_dump, "value=\"4000\""))
+            EXPECT_EQ(scaffold, text_contains(metadata_dump, "value=\"4000\""))
                 << metadata_dump;
             EXPECT_TRUE(text_contains(metadata_dump, "value=\"777\""))
                 << metadata_dump;
@@ -49541,67 +48683,48 @@ TEST(MetadataTransferApi,
     EXPECT_EQ(explicit_output_version, 0x00000401U);
 }
 
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileTiffRoundTripsDngSourceMetadata)
+TEST(MetadataTransferApi, DngFileTransfersCaptureMetadataToPlainTiff)
 {
-    const std::vector<std::byte> source_dng
-        = make_minimal_dng_like_tiff_little_endian();
-    const std::string source_path = unique_temp_path(".dng");
-    ASSERT_TRUE(
-        write_bytes_file(source_path,
-                         std::span<const std::byte>(source_dng.data(),
-                                                    source_dng.size())));
-
-    const std::vector<std::byte> target_tiff = make_minimal_tiff_little_endian();
-    const std::string target_path = unique_temp_path(".tif");
-    ASSERT_TRUE(
-        write_bytes_file(target_path,
-                         std::span<const std::byte>(target_tiff.data(),
-                                                    target_tiff.size())));
-
-    openmeta::ExecutePreparedTransferFileOptions options;
-    options.prepare.prepare.target_format = openmeta::TransferTargetFormat::Tiff;
-    options.prepare.prepare.include_xmp_app1   = false;
-    options.prepare.prepare.include_icc_app2   = false;
-    options.prepare.prepare.include_iptc_app13 = false;
-    options.edit_target_path                   = target_path;
-    options.execute.edit_apply                 = true;
-
-    const openmeta::ExecutePreparedTransferFileResult result
-        = openmeta::execute_prepared_transfer_file(source_path.c_str(),
-                                                   options);
-    std::remove(source_path.c_str());
-    std::remove(target_path.c_str());
-
-    EXPECT_EQ(result.prepared.file_status, openmeta::TransferFileStatus::Ok);
-    EXPECT_EQ(result.prepared.prepare.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.compile.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.edit_plan_status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(result.execute.edit_apply.status, openmeta::TransferStatus::Ok);
-    ASSERT_FALSE(result.execute.edited_output.empty());
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(
-        std::span<const std::byte>(result.execute.edited_output.data(),
-                                   result.execute.edited_output.size()),
-        &decoded));
-    const std::array<uint8_t, 4> dng_version = { 1U, 6U, 0U, 0U };
-    EXPECT_TRUE(
-        store_has_u8_array_entry(decoded, exif_key_view("ifd0", 0xC612U),
-                                 std::span<const uint8_t>(dng_version.data(),
-                                                          dng_version.size())));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0100U),
-                                           4000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0101U),
-                                           3000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0101U),
-                                           240U));
+    using namespace openmeta;
+    const auto source = make_minimal_dng_like_tiff_little_endian();
+    const std::vector<std::byte> targets[] = {
+        make_minimal_tiff_little_endian(),
+        make_minimal_bigtiff_little_endian(),
+        make_minimal_dng_merge_target_tiff_little_endian(),
+        make_minimal_dng_merge_target_bigtiff_little_endian(),
+    };
+    for (size_t i = 0U; i < std::size(targets); ++i) {
+        SCOPED_TRACE(i);
+        const auto& target            = targets[i];
+        const std::string source_path = unique_temp_path(".dng");
+        const std::string target_path = unique_temp_path(".tif");
+        ASSERT_TRUE(write_bytes_file(source_path, source));
+        ASSERT_TRUE(write_bytes_file(target_path, target));
+        ExecutePreparedTransferFileOptions options;
+        options.prepare.prepare.target_format      = TransferTargetFormat::Tiff;
+        options.prepare.prepare.include_xmp_app1   = false;
+        options.prepare.prepare.include_icc_app2   = false;
+        options.prepare.prepare.include_iptc_app13 = false;
+        options.edit_target_path                   = target_path;
+        options.execute.edit_apply                 = true;
+        const auto result = execute_prepared_transfer_file(source_path.c_str(),
+                                                           options);
+        std::remove(source_path.c_str());
+        std::remove(target_path.c_str());
+        EXPECT_EQ(result.prepared.file_status, TransferFileStatus::Ok);
+        EXPECT_EQ(result.prepared.prepare.status, TransferStatus::Ok);
+        EXPECT_EQ(result.execute.compile.status, TransferStatus::Ok);
+        EXPECT_EQ(result.execute.edit_plan_status, TransferStatus::Ok);
+        ASSERT_EQ(result.execute.edit_apply.status, TransferStatus::Ok);
+        const auto& edited = result.execute.edited_output;
+        expect_tiff_images_unchanged(target, edited);
+        MetaStore decoded;
+        ASSERT_TRUE(decode_transfer_roundtrip_store(edited, &decoded));
+        EXPECT_TRUE(store_has_text_entry(decoded,
+                                         exif_key_view("ifd0", 0x010FU),
+                                         "DNGTEST"));
+        EXPECT_TRUE(decoded.find_all(exif_key_view("ifd0", 0xC612U)).empty());
+    }
 }
 
 TEST(MetadataTransferApi,
@@ -49661,122 +48784,6 @@ TEST(MetadataTransferApi,
     EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
                                            exif_key_view("subifd0", 0x0101U),
                                            3000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0101U),
-                                           240U));
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileTiffMergesDngSourceIntoExistingPreviewAuxTarget)
-{
-    const std::vector<std::byte> source_dng
-        = make_minimal_dng_like_tiff_little_endian();
-    const std::string source_path = unique_temp_path(".dng");
-    ASSERT_TRUE(
-        write_bytes_file(source_path,
-                         std::span<const std::byte>(source_dng.data(),
-                                                    source_dng.size())));
-
-    const std::vector<std::byte> target_tiff
-        = make_minimal_dng_merge_target_tiff_little_endian();
-    const std::string target_path = unique_temp_path(".tif");
-    ASSERT_TRUE(
-        write_bytes_file(target_path,
-                         std::span<const std::byte>(target_tiff.data(),
-                                                    target_tiff.size())));
-
-    openmeta::ExecutePreparedTransferFileOptions options;
-    options.prepare.prepare.target_format = openmeta::TransferTargetFormat::Tiff;
-    options.prepare.prepare.include_xmp_app1   = false;
-    options.prepare.prepare.include_icc_app2   = false;
-    options.prepare.prepare.include_iptc_app13 = false;
-    options.edit_target_path                   = target_path;
-    options.execute.edit_apply                 = true;
-
-    const openmeta::ExecutePreparedTransferFileResult result
-        = openmeta::execute_prepared_transfer_file(source_path.c_str(),
-                                                   options);
-    std::remove(source_path.c_str());
-    std::remove(target_path.c_str());
-
-    EXPECT_EQ(result.prepared.file_status, openmeta::TransferFileStatus::Ok);
-    EXPECT_EQ(result.prepared.prepare.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.compile.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.edit_plan_status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(result.execute.edit_apply.status, openmeta::TransferStatus::Ok);
-    ASSERT_FALSE(result.execute.edited_output.empty());
-
-    const std::span<const std::byte> bytes(result.execute.edited_output.data(),
-                                           result.execute.edited_output.size());
-    const uint32_t ifd0_off   = read_u32le(bytes, 4U);
-    const uint16_t ifd0_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd0_off));
-    const uint32_t ifd1_off
-        = read_u32le(bytes, static_cast<size_t>(ifd0_off) + 2U
-                                + static_cast<size_t>(ifd0_count) * 12U);
-    ASSERT_NE(ifd1_off, 0U);
-
-    uint32_t ifd1_width  = 0U;
-    uint32_t ifd1_height = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x0100U, nullptr,
-                                       nullptr, &ifd1_width));
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_off, 0x0101U, nullptr,
-                                       nullptr, &ifd1_height));
-    EXPECT_EQ(ifd1_width, 320U);
-    EXPECT_EQ(ifd1_height, 240U);
-
-    const uint16_t ifd1_count = read_u16le(bytes,
-                                           static_cast<size_t>(ifd1_off));
-    const uint32_t ifd1_next_off
-        = read_u32le(bytes, static_cast<size_t>(ifd1_off) + 2U
-                                + static_cast<size_t>(ifd1_count) * 12U);
-    EXPECT_GE(ifd1_next_off, static_cast<uint32_t>(target_tiff.size()));
-
-    uint32_t tail_ifd_width = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd1_next_off, 0x0100U, nullptr,
-                                       nullptr, &tail_ifd_width));
-    EXPECT_EQ(tail_ifd_width, 222U);
-
-    uint32_t subifd_count     = 0U;
-    uint32_t subifd_array_off = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, ifd0_off, 0x014AU, nullptr,
-                                       &subifd_count, &subifd_array_off));
-    EXPECT_EQ(subifd_count, 2U);
-
-    const uint32_t subifd0_off = read_u32le(bytes, subifd_array_off + 0U);
-    const uint32_t subifd1_off = read_u32le(bytes, subifd_array_off + 4U);
-    uint32_t subifd0_width     = 0U;
-    uint32_t subifd0_height    = 0U;
-    uint32_t subifd1_width     = 0U;
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd0_off, 0x0100U, nullptr,
-                                       nullptr, &subifd0_width));
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd0_off, 0x0101U, nullptr,
-                                       nullptr, &subifd0_height));
-    ASSERT_TRUE(find_tiff_tag_entry_le(bytes, subifd1_off, 0x0100U, nullptr,
-                                       nullptr, &subifd1_width));
-    EXPECT_EQ(subifd0_width, 4000U);
-    EXPECT_EQ(subifd0_height, 3000U);
-    EXPECT_EQ(subifd1_width, 777U);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(bytes, &decoded));
-    const std::array<uint8_t, 4> dng_version = { 1U, 6U, 0U, 0U };
-    EXPECT_TRUE(
-        store_has_u8_array_entry(decoded, exif_key_view("ifd0", 0xC612U),
-                                 std::span<const uint8_t>(dng_version.data(),
-                                                          dng_version.size())));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0100U),
-                                           4000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0101U),
-                                           3000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd1", 0x0100U),
-                                           777U));
     EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
                                            exif_key_view("ifd1", 0x0100U),
                                            320U));
@@ -50420,193 +49427,6 @@ TEST(MetadataTransferApi,
                              xmp_key_view("http://ns.adobe.com/xap/1.0/",
                                           "CreatorTool"),
                              "OpenMeta Transfer Source"));
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileBigTiffRoundTripsDngSourceMetadata)
-{
-    const std::vector<std::byte> source_dng
-        = make_minimal_dng_like_tiff_little_endian();
-    const std::string source_path = unique_temp_path(".dng");
-    ASSERT_TRUE(
-        write_bytes_file(source_path,
-                         std::span<const std::byte>(source_dng.data(),
-                                                    source_dng.size())));
-
-    const std::vector<std::byte> target_tiff
-        = make_minimal_bigtiff_little_endian();
-    const std::string target_path = unique_temp_path(".tif");
-    ASSERT_TRUE(
-        write_bytes_file(target_path,
-                         std::span<const std::byte>(target_tiff.data(),
-                                                    target_tiff.size())));
-
-    openmeta::ExecutePreparedTransferFileOptions options;
-    options.prepare.prepare.target_format = openmeta::TransferTargetFormat::Tiff;
-    options.prepare.prepare.include_xmp_app1   = false;
-    options.prepare.prepare.include_icc_app2   = false;
-    options.prepare.prepare.include_iptc_app13 = false;
-    options.edit_target_path                   = target_path;
-    options.execute.edit_apply                 = true;
-
-    const openmeta::ExecutePreparedTransferFileResult result
-        = openmeta::execute_prepared_transfer_file(source_path.c_str(),
-                                                   options);
-    std::remove(source_path.c_str());
-    std::remove(target_path.c_str());
-
-    EXPECT_EQ(result.prepared.file_status, openmeta::TransferFileStatus::Ok);
-    EXPECT_EQ(result.prepared.prepare.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.compile.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.edit_plan_status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(result.execute.edit_apply.status, openmeta::TransferStatus::Ok);
-    ASSERT_FALSE(result.execute.edited_output.empty());
-    EXPECT_EQ(read_u16le(std::span<const std::byte>(
-                             result.execute.edited_output.data(),
-                             result.execute.edited_output.size()),
-                         2U),
-              43U);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(
-        std::span<const std::byte>(result.execute.edited_output.data(),
-                                   result.execute.edited_output.size()),
-        &decoded));
-    const std::array<uint8_t, 4> dng_version = { 1U, 6U, 0U, 0U };
-    EXPECT_TRUE(
-        store_has_u8_array_entry(decoded, exif_key_view("ifd0", 0xC612U),
-                                 std::span<const uint8_t>(dng_version.data(),
-                                                          dng_version.size())));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0100U),
-                                           4000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0101U),
-                                           3000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0101U),
-                                           240U));
-}
-
-TEST(MetadataTransferApi,
-     ExecutePreparedTransferFileBigTiffMergesDngSourceIntoExistingPreviewAuxTarget)
-{
-    const std::vector<std::byte> source_dng
-        = make_minimal_dng_like_tiff_little_endian();
-    const std::string source_path = unique_temp_path(".dng");
-    ASSERT_TRUE(
-        write_bytes_file(source_path,
-                         std::span<const std::byte>(source_dng.data(),
-                                                    source_dng.size())));
-
-    const std::vector<std::byte> target_tiff
-        = make_minimal_dng_merge_target_bigtiff_little_endian();
-    const std::string target_path = unique_temp_path(".tif");
-    ASSERT_TRUE(
-        write_bytes_file(target_path,
-                         std::span<const std::byte>(target_tiff.data(),
-                                                    target_tiff.size())));
-
-    openmeta::ExecutePreparedTransferFileOptions options;
-    options.prepare.prepare.target_format = openmeta::TransferTargetFormat::Tiff;
-    options.prepare.prepare.include_xmp_app1   = false;
-    options.prepare.prepare.include_icc_app2   = false;
-    options.prepare.prepare.include_iptc_app13 = false;
-    options.edit_target_path                   = target_path;
-    options.execute.edit_apply                 = true;
-
-    const openmeta::ExecutePreparedTransferFileResult result
-        = openmeta::execute_prepared_transfer_file(source_path.c_str(),
-                                                   options);
-    std::remove(source_path.c_str());
-    std::remove(target_path.c_str());
-
-    EXPECT_EQ(result.prepared.file_status, openmeta::TransferFileStatus::Ok);
-    EXPECT_EQ(result.prepared.prepare.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.compile.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.execute.edit_plan_status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(result.execute.edit_apply.status, openmeta::TransferStatus::Ok);
-    ASSERT_FALSE(result.execute.edited_output.empty());
-
-    const std::span<const std::byte> bytes(result.execute.edited_output.data(),
-                                           result.execute.edited_output.size());
-    const uint64_t ifd0_off   = read_u64le(bytes, 8U);
-    const uint64_t ifd0_count = read_u64le(bytes,
-                                           static_cast<size_t>(ifd0_off));
-    const uint64_t ifd1_off
-        = read_u64le(bytes, static_cast<size_t>(ifd0_off) + 8U
-                                + static_cast<size_t>(ifd0_count) * 20U);
-    ASSERT_NE(ifd1_off, 0U);
-
-    uint64_t ifd1_width  = 0U;
-    uint64_t ifd1_height = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_off, 0x0100U, nullptr,
-                                          nullptr, &ifd1_width));
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_off, 0x0101U, nullptr,
-                                          nullptr, &ifd1_height));
-    EXPECT_EQ(ifd1_width, 320U);
-    EXPECT_EQ(ifd1_height, 240U);
-
-    const uint64_t ifd1_count = read_u64le(bytes,
-                                           static_cast<size_t>(ifd1_off));
-    const uint64_t ifd1_next_off
-        = read_u64le(bytes, static_cast<size_t>(ifd1_off) + 8U
-                                + static_cast<size_t>(ifd1_count) * 20U);
-    EXPECT_GE(ifd1_next_off, static_cast<uint64_t>(target_tiff.size()));
-
-    uint64_t tail_ifd_width = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd1_next_off, 0x0100U,
-                                          nullptr, nullptr, &tail_ifd_width));
-    EXPECT_EQ(tail_ifd_width, 222U);
-
-    uint64_t subifd_count     = 0U;
-    uint64_t subifd_array_off = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, ifd0_off, 0x014AU, nullptr,
-                                          &subifd_count, &subifd_array_off));
-    EXPECT_EQ(subifd_count, 2U);
-
-    const uint64_t subifd0_off
-        = read_u64le(bytes, static_cast<size_t>(subifd_array_off) + 0U);
-    const uint64_t subifd1_off
-        = read_u64le(bytes, static_cast<size_t>(subifd_array_off) + 8U);
-    uint64_t subifd0_width  = 0U;
-    uint64_t subifd0_height = 0U;
-    uint64_t subifd1_width  = 0U;
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd0_off, 0x0100U, nullptr,
-                                          nullptr, &subifd0_width));
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd0_off, 0x0101U, nullptr,
-                                          nullptr, &subifd0_height));
-    ASSERT_TRUE(find_bigtiff_tag_entry_le(bytes, subifd1_off, 0x0100U, nullptr,
-                                          nullptr, &subifd1_width));
-    EXPECT_EQ(subifd0_width, 4000U);
-    EXPECT_EQ(subifd0_height, 3000U);
-    EXPECT_EQ(subifd1_width, 777U);
-
-    openmeta::MetaStore decoded;
-    ASSERT_TRUE(decode_transfer_roundtrip_store(bytes, &decoded));
-    const std::array<uint8_t, 4> dng_version = { 1U, 6U, 0U, 0U };
-    EXPECT_TRUE(
-        store_has_u8_array_entry(decoded, exif_key_view("ifd0", 0xC612U),
-                                 std::span<const uint8_t>(dng_version.data(),
-                                                          dng_version.size())));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0100U),
-                                           4000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd0", 0x0101U),
-                                           3000U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("subifd1", 0x0100U),
-                                           777U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0100U),
-                                           320U));
-    EXPECT_TRUE(store_has_u32_scalar_entry(decoded,
-                                           exif_key_view("ifd1", 0x0101U),
-                                           240U));
 }
 
 TEST(MetadataTransferApi,

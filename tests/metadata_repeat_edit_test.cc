@@ -3,6 +3,7 @@
 #include "metadata_container_test_fixture.h"
 
 #include "openmeta/exif_tiff_decode.h"
+#include "openmeta/exif_tiff_serialize.h"
 #include "openmeta/metadata_authoring.h"
 #include "openmeta/metadata_transfer.h"
 
@@ -115,6 +116,130 @@ namespace {
             TransferStatus::Ok);
         EXPECT_EQ(stream.bytes, *output);
         expect_repeat(*output, bundle);
+    }
+
+    static MetadataAuthoringEntry
+    tiff_data(uint16_t tag, std::string_view bytes, uint16_t wire_type)
+    {
+        const auto raw = std::as_bytes(std::span(bytes.data(), bytes.size()));
+        const MetaValueView value
+            = wire_type == 1U
+                  ? make_value_view_array(MetaElementType::U8, raw,
+                                          static_cast<uint32_t>(raw.size()))
+                  : make_value_view_bytes(raw);
+        return { make_exif_tag_key_view("ifd0", tag),
+                 value,
+                 { WireFamily::Tiff, wire_type },
+                 static_cast<uint32_t>(raw.size()) };
+    }
+
+    static MetadataAuthoringEntry tiff_shorts(uint16_t tag,
+                                              std::span<const uint16_t> values)
+    {
+        return { make_exif_tag_key_view("ifd0", tag),
+                 make_value_view_array(MetaElementType::U16,
+                                       std::as_bytes(values),
+                                       static_cast<uint32_t>(values.size())),
+                 { WireFamily::Tiff, 3U },
+                 static_cast<uint32_t>(values.size()) };
+    }
+
+    static bool same_tiff_value(const MetaStore& expected,
+                                const MetaStore& actual, uint16_t tag)
+    {
+        const auto key   = make_exif_tag_key_view("ifd0", tag);
+        const auto left  = expected.find_all(key);
+        const auto right = actual.find_all(key);
+        if (left.size() != 1U || right.size() != 1U) {
+            return false;
+        }
+        const auto& old = expected.entry(left.front()).value;
+        const auto& now = actual.entry(right.front()).value;
+        if ((old.kind != MetaValueKind::Array
+             && old.kind != MetaValueKind::Bytes)
+            || old.kind != now.kind || old.elem_type != now.elem_type
+            || old.count != now.count) {
+            return false;
+        }
+        const auto a = expected.arena().span(old.data.span);
+        const auto b = actual.arena().span(now.data.span);
+        return !a.empty() && a.size() == b.size()
+               && std::equal(a.begin(), a.end(), b.begin());
+    }
+
+    TEST(MetadataRepeatEdit,
+         PlainTiffKeepsTargetColorTagsAndRejectsDonorPrivateAndDngFields)
+    {
+        const std::array<uint16_t, 6U> target_color { 1U, 2U, 3U, 4U, 5U, 6U };
+        auto donor_color = target_color;
+        donor_color[0U]  = 9U;
+        const std::array<uint16_t, 8U> target_geo {
+            1U, 1U, 0U, 1U, 1024U, 0U, 1U, 1U,
+        };
+        auto donor_geo                  = target_geo;
+        donor_geo.back()                = 2U;
+        const std::array target_entries = {
+            tiff_shorts(0x0140U, target_color),
+            tiff_data(0x015BU, "OLD!", 7U),
+            tiff_data(0x935CU, "TARG", 7U),
+            tiff_shorts(0x87AFU, target_geo),
+        };
+        MetaStore target_store;
+        ASSERT_TRUE(create_metadata_store(target_entries, &target_store).ok());
+        // Serialize the existing file independently of the donor filter.
+        const auto measured = serialize_exif_tiff(target_store, {});
+        ASSERT_EQ(measured.status, ExifTiffSerializeStatus::OutputTruncated);
+        Bytes target(static_cast<size_t>(measured.needed));
+        ASSERT_EQ(serialize_exif_tiff(target_store, target).status,
+                  ExifTiffSerializeStatus::Ok);
+        PrepareTransferRequest request;
+        request.target_format = TransferTargetFormat::Tiff;
+
+        const std::array donor_entries = {
+            MetadataAuthoringEntry {
+                make_exif_tag_key_view("ifd0", 0x013BU),
+                make_value_view_text("Donor", TextEncoding::Ascii) },
+            tiff_shorts(0x0140U, donor_color),
+            tiff_data(0x015BU, "NEW!", 7U),
+            tiff_data(0x935CU, "DONR", 7U),
+            tiff_shorts(0x87AFU, donor_geo),
+            tiff_data(0xC7B0U, "\xEF\xBE\xAD\xDE", 7U),
+            tiff_data(0xC612U, std::string_view("\x01\x04\0\0", 4U), 1U),
+            MetadataAuthoringEntry { make_exif_tag_key_view("ifd0", 0xC61DU),
+                                     make_value_view_u32(4095U),
+                                     { WireFamily::Tiff, 4U },
+                                     1U },
+        };
+        MetaStore donor_store;
+        ASSERT_TRUE(create_metadata_store(donor_entries, &donor_store).ok());
+        PreparedTransferBundle donor_bundle;
+        ASSERT_EQ(prepare_metadata_for_target(donor_store, request,
+                                              &donor_bundle)
+                      .status,
+                  TransferStatus::Ok);
+        Bytes output;
+        ASSERT_NO_FATAL_FAILURE(expect_change(target, donor_bundle, &output));
+
+        MetaStore before, after;
+        ASSERT_EQ(decode_exif_tiff(target, before, {}, {}).status,
+                  ExifDecodeStatus::Ok);
+        ASSERT_EQ(decode_exif_tiff(output, after, {}, {}).status,
+                  ExifDecodeStatus::Ok);
+        before.finalize();
+        after.finalize();
+        constexpr std::array<uint16_t, 4> preserved { 0x0140U, 0x015BU, 0x935CU,
+                                                      0x87AFU };
+        for (const uint16_t tag : preserved) {
+            EXPECT_TRUE(same_tiff_value(before, after, tag)) << std::hex << tag;
+        }
+        EXPECT_EQ(after.find_all(make_exif_tag_key_view("ifd0", 0xC7B0U)).size(),
+                  0U);
+        EXPECT_EQ(after.find_all(make_exif_tag_key_view("ifd0", 0xC612U)).size(),
+                  0U);
+        EXPECT_EQ(after.find_all(make_exif_tag_key_view("ifd0", 0xC61DU)).size(),
+                  0U);
+        EXPECT_EQ(after.find_all(make_exif_tag_key_view("ifd0", 0x013BU)).size(),
+                  1U);
     }
 
     TEST(MetadataRepeatEdit, CameraEditsPreservePixelsAcrossTiffLayouts)

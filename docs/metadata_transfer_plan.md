@@ -287,7 +287,7 @@ XMP-capable targets.
 | Target | Status | Current shape | Main limits |
 | --- | --- | --- | --- |
 | JPEG | First-class | Prepared bundle, compiled emit, byte-writer emit, edit planning/apply, file helper, bounded JUMBF/C2PA staging | Not a full arbitrary metadata editor yet |
-| TIFF | First-class | Prepared bundle, compiled emit, classic-TIFF and BigTIFF edit planning/apply, bounded preview-page chain rewrite (`ifd1`, `ifd2`, and preserved downstream tails), bounded SubIFD rewrite with preserved downstream auxiliary tails and preserved trailing existing children when only the front subset is replaced, bounded `ExifIFD -> InteropIFD` preservation when a replaced ExifIFD omits its own interop child, file helper, streaming edit path | Broader TIFF rewrite coverage is still narrower than JPEG |
+| TIFF | First-class | Prepared bundle, compiled emit, classic TIFF and BigTIFF edits, target-owned pages and SubIFDs, bounded EXIF/GPS/Interop merge, XMP carrier handling, file and streaming output | Independent images require separate selection and editing |
 | DNG | First-class | Dedicated public target layered on the TIFF backend; prepared bundle, compiled emit, minimal `DNGVersion` synthesis when missing, bounded DNG preview/aux merge policy, read-backed file-helper roundtrip, and the same bounded `SubIFD`/preview-tail/interop preservation contract as TIFF | Not a full DNG-specific rewrite engine or broad DNG policy surface |
 | PNG | Bounded but real | Prepared bundle, compiled emit, bounded chunk rewrite/edit, file-helper roundtrip | Not a general PNG chunk editor |
 | WebP | Bounded but real | Prepared bundle, compiled emit, bounded chunk rewrite/edit, file-helper roundtrip | Not a general WebP chunk editor |
@@ -334,12 +334,12 @@ OpenMeta now has explicit end-to-end read-backed transfer tests for:
 - source JPEG -> TIFF edit/apply with bounded preview-page chain ->
   read-back
 - source TIFF/BigTIFF with existing multi-page preview chain ->
-  replace the front preview pages and preserve downstream tails
+  preserve all destination pages and their original storage
 - source DNG-like TIFF with `subifd0` + `ifd1` -> TIFF edit/apply -> read-back
 - source DNG-like TIFF with `subifd0` + `ifd1` -> BigTIFF edit/apply -> read-back
 - source DNG-like TIFF with `subifd0` + `ifd1` -> DNG edit/apply -> read-back
 - source TIFF/BigTIFF with existing `subifd0 -> next` auxiliary chain ->
-  replace `subifd0` -> preserve downstream auxiliary tail
+  preserve the original auxiliary chain
 - source JPEG -> PNG edit/apply -> read-back
 - source JPEG -> WebP edit/apply -> read-back
 - source JPEG -> JP2 edit/apply -> read-back
@@ -425,20 +425,12 @@ Implemented:
 - EXIF, XMP, ICC, and IPTC transfer
 - edit planning and apply
 - classic-TIFF and BigTIFF rewrite support
-- bounded `ifd1` chain rewrite support, including preserving an existing
-  downstream page tail when `ifd1` is replaced
-- bounded TIFF/DNG-style SubIFD rewrite support, including preserving an
-  existing downstream auxiliary tail when `subifdN` is replaced
-- bounded front-subset `SubIFD` replacement that preserves trailing existing
-  children from the target file
-- bounded `ExifIFD` replacement that preserves an existing target
-  `InteropIFD` when the source replacement omits its own interop child
-- target-owned root image layout and target-local TIFF storage pointers:
-  source EXIF cannot replace the active target root image width/height,
-  sample layout, compression, orientation, strip/tile offsets, strip/tile byte
-  counts, or JPEG interchange offsets; replaced preview/SubIFD structures also
-  drop source-local storage offsets and preserve matching target-local storage
-  fields where available
+- preservation of target page and SubIFD chains on plain TIFF edits
+- primary metadata selection that keeps donor palettes, JPEG tables, private
+  image data, GeoTIFF fields and DNG declarations out of the target IFD
+- removal of shared references to a replaced primary XMP packet while
+  retaining independent page packets
+- preservation of a target `InteropIFD` when an incoming `ExifIFD` omits it
 - target-owned image-dependent metadata filtering across prepared transfer:
   EXIF/XMP image dimensions, channel/layout fields, source-local storage
   offsets, color-space aliases, and similar source image-buffer facts are
@@ -1019,7 +1011,7 @@ Exit criteria:
 | Target family | Phase 1 deliverable | Phase 2 deliverable | Phase 3 follow-up |
 | --- | --- | --- | --- |
 | JPEG | Lock explicit sync/writeback defaults for APP1/APP2/APP13, add compare-backed read-back gates for edit/apply, and document unmanaged-marker preservation | Promote JPEG from strongest target to reference writer contract for other backends, including clearer preserve/replace guarantees for existing metadata carriers | Expand parity coverage for more mixed metadata bundles and signed/unsigned JUMBF handoff workflows where still bounded |
-| TIFF | Lock rewrite guarantees for root IFD, `ExifIFD`, preview-page chains, and bounded `SubIFD` replacement; add compare-backed roundtrip gates for classic TIFF and BigTIFF | Raise current bounded rewrite behavior into a stable first-class contract, including clearer preserve/replace rules for existing auxiliary chains and downstream tails | Broaden nested-IFD graph handling only where it improves practical export parity without claiming arbitrary graph rewrite |
+| TIFF | Lock rewrite guarantees for root IFD, `ExifIFD`, preview-page chains, and target `SubIFD` preservation; add compare-backed roundtrip gates for classic TIFF and BigTIFF | Raise current bounded rewrite behavior into a stable first-class contract, including clearer preserve/replace rules for existing auxiliary chains and downstream tails | Broaden nested-IFD graph handling only where it improves practical export parity without claiming arbitrary graph rewrite |
 | DNG | Lock explicit behavior for `ExistingTarget`, `TemplateTarget`, and `MinimalFreshScaffold`; add compare-backed roundtrip gates for `DNGVersion`, preview chains, and raw `SubIFD` merge behavior | Stabilize the DNG policy layer so hosts can rely on predictable preserve/merge behavior without the Adobe SDK path | Decide whether any additional DNG-specific rewrite depth is worth public contract expansion beyond the TIFF-derived bounded model |
 | PNG | Lock chunk replacement rules for `eXIf`, XMP `iTXt`, and `iCCP`; add compare-backed roundtrip gates for embedded-only, sidecar-only, and dual-carrier XMP flows where applicable | Promote the current bounded chunk path into a stable managed-metadata editor with explicit preservation rules for unrelated chunks | Add deeper parity only if compare workflows show recurring gaps against major tools |
 | WebP | Lock replacement rules for `EXIF`, `XMP `, `ICCP`, and bounded `C2PA`; add compare-backed roundtrip gates | Promote the current bounded RIFF metadata path into a stable managed-metadata editor with explicit preservation guarantees for unrelated chunks | Extend only where public parity data shows material gaps for common WebP metadata workflows |
@@ -1267,7 +1259,7 @@ result back as one Exif item and one XMP item.
 
 #### 4. TIFF / DNG Deeper Rewrite Guarantees
 
-- [x] lock rewrite guarantees for classic TIFF and BigTIFF root IFD, `ExifIFD`, preview chains, and bounded `SubIFD` replacement
+- [x] lock rewrite guarantees for classic TIFF and BigTIFF root IFD, `ExifIFD`, preview chains, and target `SubIFD` preservation
 - [x] lock explicit DNG behavior for `ExistingTarget`, `TemplateTarget`, and `MinimalFreshScaffold`
 - [x] add compare-backed roundtrip gates for preview chains, raw `SubIFD` merge behavior, and `DNGVersion` persistence
 - [x] document preserve-vs-replace guarantees for existing auxiliary IFD chains and downstream tails

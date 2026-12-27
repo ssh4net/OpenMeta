@@ -50,6 +50,15 @@ If they already match, the output is byte-identical. This also works for
 BigTIFF and both byte orders. For DNG, use ``DngTargetMode::ExistingTarget``
 when editing an existing file.
 
+Plain TIFF and BigTIFF edits preserve all destination images. A source
+thumbnail cannot add a page or replace a preview. The target owns encoding
+tables, palettes, GeoTIFF fields and private image data. Native TIFF metadata
+can exceed JPEG's APP1 limit up to the 64 MiB TIFF payload bound.
+
+When replacing primary XMP, OpenMeta drops page and direct SubIFD references
+to the same packet. It preserves independently stored packets unless the
+edit explicitly requests stripping them.
+
 A DNG containing a CFA or LinearRaw plane keeps the backing file's native
 camera and lens identity. A missing native lens field stays absent. A
 portable XMP packet can still describe the requested lens. An EXIF-only

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep TIFF and BigTIFF destination pages, SubIFDs, palettes, JPEG tables,
+  georeferencing and private image data when transferring metadata. Omit
+  donor DNG declarations, remove stale links to replaced XMP and allow
+  native TIFF metadata to exceed the JPEG segment limit.
+
 - Preserve matching XMP date precision and keep nested indexed fields
   together. Opt-in structured XMP now handles attribute fields, mixed text
   and record items, legacy namespace references and typed camera records

@@ -484,19 +484,31 @@ Managed updates include:
   34675
 - EXIF payload materialized as bounded TIFF-family IFD structures
 - EXIF/GPS/Interop pointer regeneration
-- bounded preview-page chain replacement with downstream tail preservation
-- bounded ``SubIFD`` replacement with downstream auxiliary-tail preservation
+- retention of the destination page chain and auxiliary images in TIFF
+  and BigTIFF
 - preserving an existing target ``InteropIFD`` when a replaced ``ExifIFD``
   omits its own interop child
 
-The active root image IFD remains target-owned for pixel layout and local byte
-storage. Source EXIF values for root image width/height, sample layout,
-compression, orientation, strip/tile offsets, strip/tile byte counts, and
-thumbnail/JPEG interchange offsets are not allowed to replace the target's
-active image structure during metadata transfer. For replaced preview-page and
-``SubIFD`` structures, OpenMeta also strips source-local strip/tile/JPEG
-storage offsets and preserves the corresponding target-local storage fields
-when a matching target child exists.
+For a plain ``Tiff`` destination, both safety modes select primary descriptive
+and camera metadata such as Make, Model, resolution, timestamps, Artist,
+Copyright and ratings. EXIF, GPS, IPTC, ICC and XMP follow their own carrier
+policies. The writer keeps the destination's pixel layout, color map, JPEG
+tables, strip and tile storage, GeoTIFF fields, Photoshop image data and
+unknown private root fields. A DNG donor cannot turn an ordinary TIFF into a
+DNG by supplying ``DNGVersion`` or RAW calibration tags. Supply any explicit
+output raster facts through ``target_image_spec``.
+
+A donor thumbnail or RAW SubIFD has no implied correspondence to a TIFF
+page. Preparation omits donor pages and SubIFDs. The edit path also ignores
+them in a separately serialized EXIF block. The standalone EXIF serializer
+can still write its own directories. The TIFF intermediate payload has a
+64 MiB ceiling. JPEG APP1 framing limits still apply to JPEG output.
+
+A primary XMP replacement removes references to the same old packet from
+the inspected pages and immediate SubIFDs. A different packet at another
+offset remains independent, even if its contents match. An explicit
+``strip_existing_xmp`` operation can remove independent packets too. A
+directory edited for XMP can move while its image storage stays in place.
 
 Source IFD offsets are never copied as ordinary metadata values when OpenMeta
 does not also materialize their child directory. This currently applies to
