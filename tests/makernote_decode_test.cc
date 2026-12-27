@@ -17657,6 +17657,348 @@ TEST(MakerNoteDecode, RandomAccessMatchesRicohClassicOffsetBase)
 }
 
 
+static void
+write_ricoh_test_text(std::span<std::byte> tiff, uint32_t off,
+                      std::string_view value)
+{
+    ASSERT_EQ(value.size(), 19U);
+    ASSERT_LE(uint64_t(off) + 20U, tiff.size());
+    std::memcpy(tiff.data() + off, value.data(), value.size());
+    tiff[off + value.size()] = std::byte { 0U };
+}
+
+TEST(MakerNoteDecode, RicohPackedSubdirPayloadSelectsMarkerBase)
+{
+    std::vector<std::byte> maker_note(8U, std::byte { 0 });
+    append_u16le(&maker_note, 2U);
+    append_classic_ifd_entry_le(&maker_note, 0x2001U, 4U, 1U, 0U);
+    append_classic_ifd_entry_le(&maker_note, 0x2001U, 4U, 1U, 0U);
+    append_u32le(&maker_note, 0U);
+
+    const uint32_t marker_local = static_cast<uint32_t>(maker_note.size());
+    append_bytes(&maker_note, "[Ricoh Camera Info]");
+    maker_note.push_back(std::byte { 0 });
+    append_u16be(&maker_note, 6U);
+    append_u16be(&maker_note, 0x0012U);
+    append_u16be(&maker_note, 7U);
+    append_u32be(&maker_note, 8U);
+    append_u32be(&maker_note, 220U);
+    append_u16be(&maker_note, 0x0004U);
+    append_u16be(&maker_note, 2U);
+    append_u32be(&maker_note, 20U);
+    append_u32be(&maker_note, 94U);
+    append_u16be(&maker_note, 0x0004U);
+    append_u16be(&maker_note, 2U);
+    append_u32be(&maker_note, 20U);
+    append_u32be(&maker_note, 114U);
+    append_u16be(&maker_note, 0x0005U);
+    append_u16be(&maker_note, 2U);
+    append_u32be(&maker_note, 20U);
+    append_u32be(&maker_note, 134U);
+    append_u16be(&maker_note, 0x000AU);
+    append_u16be(&maker_note, 5U);
+    append_u32be(&maker_note, 1U);
+    append_u32be(&maker_note, 154U);
+    append_u16be(&maker_note, 0x000BU);
+    append_u16be(&maker_note, 5U);
+    append_u32be(&maker_note, 1U);
+    append_u32be(&maker_note, 162U);
+    ASSERT_EQ(maker_note.size(), marker_local + 20U + 2U + 6U * 12U);
+    append_bytes(&maker_note, "LOCAL-RICOH-TAG4XYZ");
+    maker_note.push_back(std::byte { 0 });
+    append_bytes(&maker_note, "LOCAL-RICOH-TAG4ALT");
+    maker_note.push_back(std::byte { 0 });
+    append_bytes(&maker_note, "LOCAL-RICOH-TAG5XYZ");
+    maker_note.push_back(std::byte { 0 });
+    append_u32be(&maker_note, 3U);
+    append_u32be(&maker_note, 2U);
+    append_u32be(&maker_note, 5U);
+    append_u32be(&maker_note, 4U);
+    ASSERT_EQ(maker_note.size(), marker_local + 170U);
+
+    constexpr uint32_t maker_note_off = 330U;
+    std::vector<std::byte> tiff
+        = make_test_tiff_with_makernote_and_large_ifd0_value("RICOH",
+                                                             maker_note, 256U);
+    const uint32_t marker_off = maker_note_off + marker_local;
+    write_u32le_at(&tiff, maker_note_off + 18U, marker_off);
+    write_ricoh_test_text(tiff, 94U, "OUTER-RICOH-TAG4XYZ");
+    write_ricoh_test_text(tiff, 114U, "OUTER-RICOH-TAG4ALT");
+    write_ricoh_test_text(tiff, 134U, "OUTER-RICOH-TAG5XYZ");
+    write_u32be_at(&tiff, 154U, 11U);
+    write_u32be_at(&tiff, 158U, 3U);
+    write_u32be_at(&tiff, 162U, 13U);
+    write_u32be_at(&tiff, 166U, 5U);
+    for (uint32_t i = 0U; i < 8U; ++i) {
+        tiff[220U + i] = std::byte { static_cast<uint8_t>(0xA0U + i) };
+    }
+    append_bytes(&tiff, "UNRELATED-TRAILING-DATA");
+    const uint32_t other_marker_off = static_cast<uint32_t>(tiff.size());
+    write_u32le_at(&tiff, maker_note_off + 30U, other_marker_off);
+    append_bytes(&tiff, "[Ricoh Camera Info]");
+    tiff.push_back(std::byte { 0U });
+    append_u16be(&tiff, 1U);
+    append_u16be(&tiff, 0x0042U);
+    append_u16be(&tiff, 4U);
+    append_u32be(&tiff, 1U);
+    append_u32be(&tiff, 77U);
+    append_u32be(&tiff, 0U);
+
+    MetaStore span_store;
+    ExifDecodeOptions options;
+    options.decode_makernote           = true;
+    const ExifDecodeResult span_result = decode_exif_tiff(tiff, span_store, {},
+                                                          options);
+    ASSERT_EQ(span_result.status, ExifDecodeStatus::Ok);
+
+    MetaStore callback_store;
+    const ExifRandomAccessDecodeResult callback_result
+        = decode_makernote_callback(tiff, callback_store);
+    ASSERT_TRUE(callback_result.complete());
+    ASSERT_EQ(callback_result.decode.status, ExifDecodeStatus::Ok);
+
+    for (MetaStore* store : { &span_store, &callback_store }) {
+        store->finalize();
+        const std::span<const EntryId> ids4 = store->find_all(
+            exif_key("mk_ricoh_subdir_0", 0x0004U));
+        ASSERT_EQ(ids4.size(), 2U);
+        for (uint32_t i = 0U; i < ids4.size(); ++i) {
+            const Entry& entry = store->entry(ids4[i]);
+            EXPECT_EQ(entry.value.kind, MetaValueKind::Text);
+            EXPECT_EQ(arena_string(store->arena(), entry.value),
+                      i == 0U ? "LOCAL-RICOH-TAG4XYZ" : "LOCAL-RICOH-TAG4ALT");
+            EXPECT_EQ(entry.maker_note_record, marker_off + 34U + i * 12U);
+            EXPECT_EQ(entry.origin.maker_note_offset,
+                      marker_off + (i == 0U ? 94U : 114U));
+        }
+        const std::span<const EntryId> ids5 = store->find_all(
+            exif_key("mk_ricoh_subdir_0", 0x0005U));
+        ASSERT_EQ(ids5.size(), 1U);
+        for (EntryId id : ids5) {
+            const Entry& entry = store->entry(id);
+            EXPECT_EQ(entry.value.kind, MetaValueKind::Text);
+            EXPECT_EQ(arena_string(store->arena(), entry.value),
+                      "LOCAL-RICOH-TAG5XYZ");
+            EXPECT_EQ(entry.maker_note_record, marker_off + 58U);
+            EXPECT_EQ(entry.origin.maker_note_offset, marker_off + 134U);
+        }
+        for (uint32_t i = 0U; i < 2U; ++i) {
+            const uint16_t tag                 = i == 0U ? 0x000AU : 0x000BU;
+            const std::span<const EntryId> ids = store->find_all(
+                exif_key("mk_ricoh_subdir_0", tag));
+            ASSERT_EQ(ids.size(), 1U);
+            const uint32_t entry_record_off = marker_off + 70U + i * 12U;
+            const uint32_t value_off = marker_off + (i == 0U ? 154U : 162U);
+            for (EntryId id : ids) {
+                const Entry& entry = store->entry(id);
+                EXPECT_EQ(entry.maker_note_record, entry_record_off);
+                EXPECT_EQ(entry.origin.maker_note_offset, value_off);
+                EXPECT_EQ(entry.value.kind, MetaValueKind::Scalar);
+                EXPECT_EQ(entry.value.elem_type, MetaElementType::URational);
+                EXPECT_EQ(entry.value.data.ur.numer, i == 0U ? 3U : 5U);
+                EXPECT_EQ(entry.value.data.ur.denom, i == 0U ? 2U : 4U);
+            }
+        }
+        const std::span<const EntryId> absolute_ids = store->find_all(
+            exif_key("mk_ricoh_subdir_0", 0x0012U));
+        ASSERT_EQ(absolute_ids.size(), 1U);
+        for (EntryId id : absolute_ids) {
+            const Entry& entry = store->entry(id);
+            EXPECT_EQ(entry.value.kind, MetaValueKind::Bytes);
+            EXPECT_EQ(entry.origin.maker_note_offset, 220U);
+        }
+        const std::span<const EntryId> other_ids = store->find_all(
+            exif_key("mk_ricoh_subdir_0", 0x0042U));
+        ASSERT_EQ(other_ids.size(), 1U);
+        EXPECT_EQ(store->entry(other_ids[0]).value.data.u64, 77U);
+    }
+}
+
+TEST(MakerNoteDecode, RicohPackedSubdirPayloadRejectsOneByteGap)
+{
+    // Reuse the structural layout from the positive test, but independently
+    // make its four offsets start one byte past the record end. Absolute
+    // targets remain readable, so the local interpretation must be rejected.
+    std::vector<std::byte> maker_note(8U, std::byte { 0 });
+    append_u16le(&maker_note, 1U);
+    append_classic_ifd_entry_le(&maker_note, 0x2001U, 4U, 1U, 0U);
+    append_u32le(&maker_note, 0U);
+    const uint32_t marker_local = static_cast<uint32_t>(maker_note.size());
+    append_bytes(&maker_note, "[Ricoh Camera Info]");
+    maker_note.push_back(std::byte { 0U });
+    append_u16be(&maker_note, 5U);
+    append_u16be(&maker_note, 0x0012U);
+    append_u16be(&maker_note, 7U);
+    append_u32be(&maker_note, 8U);
+    append_u32be(&maker_note, 200U);
+    append_u16be(&maker_note, 0x0004U);
+    append_u16be(&maker_note, 2U);
+    append_u32be(&maker_note, 20U);
+    append_u32be(&maker_note, 83U);
+    append_u16be(&maker_note, 0x0005U);
+    append_u16be(&maker_note, 2U);
+    append_u32be(&maker_note, 20U);
+    append_u32be(&maker_note, 103U);
+    append_u16be(&maker_note, 0x000AU);
+    append_u16be(&maker_note, 5U);
+    append_u32be(&maker_note, 1U);
+    append_u32be(&maker_note, 123U);
+    append_u16be(&maker_note, 0x000BU);
+    append_u16be(&maker_note, 5U);
+    append_u32be(&maker_note, 1U);
+    append_u32be(&maker_note, 131U);
+    ASSERT_EQ(maker_note.size(), marker_local + 82U);
+    append_bytes(&maker_note, "LOCAL-RICOH-TAG4XYZ");
+    maker_note.push_back(std::byte { 0U });
+    append_bytes(&maker_note, "LOCAL-RICOH-TAG5XYZ");
+    maker_note.push_back(std::byte { 0U });
+    append_u32be(&maker_note, 3U);
+    append_u32be(&maker_note, 2U);
+    append_u32be(&maker_note, 5U);
+    append_u32be(&maker_note, 4U);
+
+    constexpr uint32_t maker_note_off = 330U;
+    std::vector<std::byte> tiff
+        = make_test_tiff_with_makernote_and_large_ifd0_value("RICOH",
+                                                             maker_note, 256U);
+    const uint32_t marker_off = maker_note_off + marker_local;
+    write_u32le_at(&tiff, maker_note_off + 18U, marker_off);
+    write_ricoh_test_text(tiff, 83U, "OUTER-RICOH-TAG4XYZ");
+    write_ricoh_test_text(tiff, 103U, "OUTER-RICOH-TAG5XYZ");
+    write_u32be_at(&tiff, 123U, 11U);
+    write_u32be_at(&tiff, 127U, 3U);
+    write_u32be_at(&tiff, 131U, 13U);
+    write_u32be_at(&tiff, 135U, 5U);
+
+    MetaStore span_store;
+    ExifDecodeOptions options;
+    options.decode_makernote           = true;
+    const ExifDecodeResult span_result = decode_exif_tiff(tiff, span_store, {},
+                                                          options);
+    ASSERT_EQ(span_result.status, ExifDecodeStatus::Ok);
+
+    MetaStore callback_store;
+    const ExifRandomAccessDecodeResult callback_result
+        = decode_makernote_callback(tiff, callback_store);
+    ASSERT_TRUE(callback_result.complete());
+    ASSERT_EQ(callback_result.decode.status, ExifDecodeStatus::Ok);
+
+    for (MetaStore* store : { &span_store, &callback_store }) {
+        store->finalize();
+        const std::span<const EntryId> ids = store->find_all(
+            exif_key("mk_ricoh_subdir_0", 0x0004U));
+        ASSERT_EQ(ids.size(), 1U);
+        for (EntryId id : ids) {
+            const Entry& entry = store->entry(id);
+            EXPECT_EQ(entry.value.kind, MetaValueKind::Text);
+            EXPECT_NE(arena_string(store->arena(), entry.value),
+                      "LOCAL-RICOH-TAG4XYZ");
+            EXPECT_EQ(entry.origin.maker_note_offset, 83U);
+        }
+    }
+}
+
+TEST(MakerNoteDecode, RicohPointerRetriesMarkerAfterEmbeddedWalkFails)
+{
+    std::vector<std::byte> maker_note(8U, std::byte { 0 });
+    append_u16le(&maker_note, 1U);
+    append_classic_ifd_entry_le(&maker_note, 0x2001U, 4U, 1U, 0U);
+    append_u32le(&maker_note, 0U);
+    const uint32_t marker_local = static_cast<uint32_t>(maker_note.size());
+    append_bytes(&maker_note, "[Ricoh Camera Info]");
+    maker_note.push_back(std::byte { 0U });
+    append_u16be(&maker_note, 1U);
+
+    constexpr uint32_t maker_note_off = 62U;
+    std::vector<std::byte> tiff       = make_test_tiff_with_makernote("RICOH",
+                                                                      maker_note);
+    const uint32_t marker_off         = maker_note_off + marker_local;
+    write_u32le_at(&tiff, maker_note_off + 18U, marker_off);
+    append_u16be(&tiff, 0x0042U);
+    append_u16be(&tiff, 4U);
+    append_u32be(&tiff, 1U);
+    append_u32be(&tiff, 77U);
+    append_u32be(&tiff, 0U);
+
+    MetaStore span_store;
+    ExifDecodeOptions options;
+    options.decode_makernote           = true;
+    const ExifDecodeResult span_result = decode_exif_tiff(tiff, span_store, {},
+                                                          options);
+    ASSERT_EQ(span_result.status, ExifDecodeStatus::Ok);
+
+    MetaStore callback_store;
+    const ExifRandomAccessDecodeResult callback_result
+        = decode_makernote_callback(tiff, callback_store);
+    ASSERT_TRUE(callback_result.complete());
+    ASSERT_EQ(callback_result.decode.status, ExifDecodeStatus::Ok);
+
+    for (MetaStore* store : { &span_store, &callback_store }) {
+        store->finalize();
+        const std::span<const EntryId> ids = store->find_all(
+            exif_key("mk_ricoh_subdir_0", 0x0042U));
+        ASSERT_EQ(ids.size(), 1U);
+        EXPECT_EQ(store->entry(ids[0]).value.data.u64, 77U);
+    }
+}
+
+
+TEST(MakerNoteDecode, RicohSubdirRecordsExternalValueProvenance)
+{
+    std::vector<std::byte> maker_note(8U, std::byte { 0 });
+    append_u16le(&maker_note, 1U);
+    append_classic_ifd_entry_le(&maker_note, 0x2001U, 4U, 1U, 0U);
+    append_u32le(&maker_note, 0U);
+
+    constexpr uint32_t maker_note_off = 62U;
+    std::vector<std::byte> tiff       = make_test_tiff_with_makernote("RICOH",
+                                                                      maker_note);
+    const uint32_t marker_off         = static_cast<uint32_t>(tiff.size());
+    append_bytes(&tiff, "[Ricoh Camera Info]");
+    tiff.push_back(std::byte { 0 });
+    append_u16be(&tiff, 1U);
+    append_u16be(&tiff, 0x0042U);
+    append_u16be(&tiff, 7U);
+    append_u32be(&tiff, 8U);
+    append_u32be(&tiff, 0U);
+    append_u32be(&tiff, 0U);
+    const uint32_t value_off = static_cast<uint32_t>(tiff.size());
+    for (uint8_t value = 0xA0U; value < 0xA8U; ++value) {
+        tiff.push_back(std::byte { value });
+    }
+    write_u32le_at(&tiff, maker_note_off + 18U, marker_off);
+    write_u32be_at(&tiff, marker_off + 30U, value_off);
+
+    MetaStore span_store;
+    ExifDecodeOptions options;
+    options.decode_makernote           = true;
+    const ExifDecodeResult span_result = decode_exif_tiff(tiff, span_store, {},
+                                                          options);
+    ASSERT_EQ(span_result.status, ExifDecodeStatus::Ok);
+
+    MetaStore callback_store;
+    const ExifRandomAccessDecodeResult callback_result
+        = decode_makernote_callback(tiff, callback_store);
+    ASSERT_TRUE(callback_result.complete());
+    ASSERT_EQ(callback_result.decode.status, ExifDecodeStatus::Ok);
+
+    for (MetaStore* store : { &span_store, &callback_store }) {
+        store->finalize();
+        const Entry* entry = find_entry(*store, "mk_ricoh_subdir_0", 0x0042U);
+        ASSERT_NE(entry, nullptr);
+        EXPECT_EQ(entry->maker_note_record, marker_off + 22U);
+        EXPECT_EQ(entry->origin.maker_note_offset, value_off);
+        EXPECT_EQ(entry->value.kind, MetaValueKind::Bytes);
+        const std::span<const std::byte> value = store->arena().span(
+            entry->value.data.span);
+        ASSERT_EQ(value.size(), 8U);
+        for (uint32_t i = 0U; i < value.size(); ++i) {
+            EXPECT_EQ(value[i], std::byte { static_cast<uint8_t>(0xA0U + i) });
+        }
+    }
+}
+
+
 TEST(MakerNoteDecode, RicohPointerSubdirUsesSharedWorkBudget)
 {
     std::vector<std::byte> maker_note(8U, std::byte { 0 });
