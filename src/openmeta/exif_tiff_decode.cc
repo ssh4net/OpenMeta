@@ -6907,10 +6907,6 @@ namespace {
             outer.failure_request_bytes = nested.input.failure_request_bytes;
             outer.failure_bytes_read    = nested.input.failure_bytes_read;
         }
-        // The caller already merged the nested limit as local or terminal.
-        if (nested.decode.status != ExifDecodeStatus::LimitExceeded) {
-            update_status(&source->result->decode, nested.decode.status);
-        }
         exif_internal::record_source_value_scratch_needed(
             source, nested.value_scratch_needed);
         if (nested.nested_payloads_skipped
@@ -6946,7 +6942,8 @@ namespace {
 
     static bool
     decode_source_embedded_tiff(SourceTiffReader* source,
-                                uint64_t header_offset, MetaStore& store,
+                                uint64_t header_offset, MakerNoteVendor vendor,
+                                MetaStore& store,
                                 const ExifDecodeOptions& options,
                                 ExifRandomAccessDecodeResult* result) noexcept
     {
@@ -7003,6 +7000,14 @@ namespace {
         merge_nested_decode_result(&result->decode, source->private_ifds_visited,
                                    nested.decode, options.limits, header_offset,
                                    0x927CU);
+        // A generic header scan is best-effort, as in the span reader.
+        // An unrecognized private directory does not invalidate the outer
+        // TIFF. Keep Nikon diagnostics and all I/O, scratch and work limits.
+        if (nested.decode.status != ExifDecodeStatus::LimitExceeded
+            && (vendor == MakerNoteVendor::Nikon || !nested.input.ok()
+                || nested.decode.status == ExifDecodeStatus::OutputTruncated)) {
+            update_status(&result->decode, nested.decode.status);
+        }
         (void)merge_nested_source_input(source, header_offset, nested);
         return nested.input.ok()
                && nested.decode.status != ExifDecodeStatus::Unsupported;
@@ -7149,7 +7154,8 @@ namespace {
                 }
                 if (decode_source_embedded_tiff(source,
                                                 maker_note_off + header_local,
-                                                store, mn_options, result)) {
+                                                vendor, store, mn_options,
+                                                result)) {
                     exif_internal::decode_nikon_binary_subdirs(maker_ifd, store,
                                                                maker_le,
                                                                mn_options,
@@ -7398,6 +7404,19 @@ namespace {
         if (vendor == MakerNoteVendor::Unknown
             || vendor == MakerNoteVendor::Sigma
             || vendor == MakerNoteVendor::Apple) {
+            // A private TIFF carries its own byte order and offset origin.
+            // As in the span reader, prefer it to a bare IFD candidate.
+            const uint64_t header = find_embedded_tiff_header(maker_note, 128U);
+            if (header != UINT64_MAX) {
+                uint64_t absolute = 0U;
+                if (!checked_add_u64(maker_note_off, header, &absolute)) {
+                    update_status(&result->decode, ExifDecodeStatus::Malformed);
+                    return;
+                }
+                (void)decode_source_embedded_tiff(source, absolute, vendor,
+                                                  store, mn_options, result);
+                return;
+            }
             ClassicIfdCandidate best;
             if (find_best_classic_ifd_candidate(maker_note, 256U,
                                                 options.limits, &best)) {

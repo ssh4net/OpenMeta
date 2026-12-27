@@ -13908,6 +13908,62 @@ TEST(MakerNoteDecode, RandomAccessDecodesNikonType1OuterTiffIfd)
     EXPECT_EQ(store.entry(ids[0]).value.data.u64, 0x01020304U);
 }
 
+TEST(MakerNoteDecode, GenericEmbeddedTiffPrecedesBareDirectoryScan)
+{
+    // The private TIFF starts ten bytes into the note. A bare directory
+    // scan would resolve offset 32 against the marker prefix instead.
+    std::vector<std::byte> note(10U, std::byte { 0x53 });
+    append_bytes(&note, "II");
+    append_u16le(&note, 42U);
+    append_u32le(&note, 8U);
+    append_u16le(&note, 1U);
+    append_classic_ifd_entry_le(&note, 0x0200U, 7U, 8U, 32U);
+    append_u32le(&note, 0U);
+    note.resize(42U);
+    append_bytes(&note, "abcdefgh");
+    auto tiff = make_test_tiff_with_makernote("Generic", note);
+    for (const uint32_t declared : { 50U, 42U }) {
+        ASSERT_TRUE(patch_makernote_count_in_tiff(&tiff, declared));
+        if (declared == 42U) {
+            // An invalid private next-directory link must not turn
+            // otherwise readable outer EXIF into a malformed TIFF.
+            write_u32le_at(&tiff, tiff.size() - note.size() + 32U, 0xFFFFFFFFU);
+        }
+        MetaStore span;
+        MetaStore callback;
+        ExifDecodeOptions options;
+        options.decode_makernote = true;
+        ASSERT_EQ(decode_exif_tiff(tiff, span, {}, options).status,
+                  ExifDecodeStatus::Ok);
+        const auto result
+            = decode_makernote_callback_with_poisoned_scratch(tiff, callback);
+        ASSERT_TRUE(result.complete());
+        ASSERT_EQ(result.decode.status, ExifDecodeStatus::Ok);
+        for (MetaStore* store : { &span, &callback }) {
+            store->finalize();
+            const auto ids = store->find_all(exif_key("mkifd0", 0x0200U));
+            ASSERT_EQ(ids.size(), 1U);
+            const Entry& entry = store->entry(ids.front());
+            ASSERT_EQ(entry.value.kind, MetaValueKind::Bytes);
+            const auto bytes = store->arena().span(entry.value.data.span);
+            ASSERT_EQ(bytes.size(), 8U);
+            EXPECT_EQ(std::memcmp(bytes.data(), "abcdefgh", 8U), 0);
+            EXPECT_EQ(entry.origin.maker_note_offset, tiff.size() - 8U);
+        }
+    }
+
+    ExifDecodeOptions limited;
+    limited.limits.max_ifds = 2U;
+    MetaStore stopped;
+    const auto exhausted = decode_makernote_callback(tiff, stopped, {}, 4096U,
+                                                     64U, 32U, UINT64_MAX,
+                                                     nullptr, std::byte {},
+                                                     &limited);
+    EXPECT_EQ(exhausted.decode.status, ExifDecodeStatus::LimitExceeded);
+    EXPECT_EQ(exhausted.decode.limit_reason, ExifLimitReason::MaxIfds);
+}
+
+
 TEST(MakerNoteDecode, DecodesEmbeddedTiffMakerNoteValuesBeyondDeclaredCount)
 {
     // Embedded TIFF header with an out-of-line value stored beyond the declared
