@@ -634,9 +634,20 @@ namespace {
     }
 
 
+    enum class QualifiedItemState : uint8_t {
+        None,
+        AwaitValueOrOrdinaryChild,
+        InValueResource,
+        AwaitType,
+        InType,
+        Complete,
+    };
+
     struct Frame final {
         bool is_rdf                        = false;
         bool is_rdf_value                  = false;
+        bool is_qualified_value_resource   = false;
+        bool is_item_type_qualifier        = false;
         bool is_description                = false;
         bool skip_subtree                  = false;
         bool is_array_container            = false;
@@ -657,6 +668,7 @@ namespace {
         XmpContainerKind structure_kind = XmpContainerKind::None;
         uint32_t path_len_before        = 0;
         uint32_t li_counter             = 0;  // used for Seq/Bag/Alt
+        QualifiedItemState qualified_item_state = QualifiedItemState::None;
         std::string text;
     };
 
@@ -1149,7 +1161,7 @@ namespace {
             return false;
         }
         if (!detail::xmp_structure_is_standard_namespace(uri)
-            && !detail::xmp_structure_namespace_is_custom(uri)) {
+            && !detail::xmp_structure_namespace_reference_is_custom(uri)) {
             stop_parser(ctx, XmpDecodeStatus::Unsupported);
             return false;
         }
@@ -1321,7 +1333,8 @@ namespace {
     {
         if (!custom_structure_scope(ctx))
             return false;
-        return frame.structure_declared || frame.is_array_container
+        return frame.is_qualified_value_resource || frame.structure_declared
+               || frame.is_array_container
                || (frame.is_description && !ctx->path.empty())
                || (frame.contributed_to_path && frame.had_child_element);
     }
@@ -1420,11 +1433,13 @@ namespace {
 
     static bool
     custom_property_attributes_supported(Ctx* ctx, Attributes atts,
-                                         bool* parse_type_resource) noexcept
+                                         bool* parse_type_resource,
+                                         bool* has_property_attributes) noexcept
     {
-        if (!parse_type_resource)
+        if (!parse_type_resource || !has_property_attributes)
             return false;
         *parse_type_resource = false;
+        *has_property_attributes = false;
         if (!custom_structure_scope(ctx) || atts.empty())
             return true;
         for (const AttributeView& attr : atts) {
@@ -1438,8 +1453,32 @@ namespace {
                 *parse_type_resource = true;
                 continue;
             }
-            stop_parser(ctx, XmpDecodeStatus::Unsupported);
-            return false;
+            if (name.uri.empty() || name.uri == kRdfNs || name.uri == kXmlNs
+                || name.uri == kXmpMetaNs) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return false;
+            }
+            *has_property_attributes = true;
+        }
+        return true;
+    }
+
+
+    static bool
+    custom_description_attributes_supported(Ctx* ctx, Attributes atts) noexcept
+    {
+        if (!custom_structure_scope(ctx) || atts.empty())
+            return true;
+        for (const AttributeView& attr : atts) {
+            std::string_view value;
+            if (!cstr_view(ctx, attr.value, &value))
+                return false;
+            const NameParts& name = attr.name;
+            if (name.uri.empty() || name.uri == kRdfNs || name.uri == kXmlNs
+                || name.uri == kXmpMetaNs) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return false;
+            }
         }
         return true;
     }
@@ -1496,6 +1535,27 @@ namespace {
                 *parse_type_resource = true;
                 continue;
             }
+            stop_parser(ctx, XmpDecodeStatus::Unsupported);
+            return false;
+        }
+        return true;
+    }
+
+
+    static bool
+    custom_qualified_value_attributes_supported(Ctx* ctx,
+                                                Attributes atts) noexcept
+    {
+        if (!custom_structure_scope(ctx) || atts.size() != 1U) {
+            stop_parser(ctx, XmpDecodeStatus::Unsupported);
+            return false;
+        }
+        const AttributeView& attr = atts.front();
+        std::string_view value;
+        if (!cstr_view(ctx, attr.value, &value))
+            return false;
+        if (attr.name.uri != kRdfNs || attr.name.local != "parseType"
+            || value != "Resource") {
             stop_parser(ctx, XmpDecodeStatus::Unsupported);
             return false;
         }
@@ -1617,15 +1677,20 @@ namespace {
     // Only the current opening tag can be pending. An ordinary text value or
     // rdf:value child indicates qualifiers, not fields of a resource. Expat's
     // attribute pointers expire at the end of this callback.
-    static void collect_abbreviated_fields(Ctx* ctx, Attributes atts) noexcept
+    static void
+    collect_abbreviated_fields(Ctx* ctx, Attributes atts,
+                               bool allow_parse_type_resource = false) noexcept
     {
         const auto& limits = ctx->options.limits;
         for (const AttributeView& attr : atts) {
             const NameParts& name = attr.name;
-            if (name.uri == kRdfNs
-                && (name.local == "resource" || name.local == "parseType"
-                    || name.local == "datatype"))
-                return;
+            if (name.uri == kRdfNs) {
+                if (name.local == "parseType" && allow_parse_type_resource)
+                    continue;
+                if (name.local == "resource" || name.local == "parseType"
+                    || name.local == "datatype")
+                    return;
+            }
         }
         const size_t base = ctx->path.size();
         uint64_t bytes    = 0U;
@@ -1648,8 +1713,11 @@ namespace {
             }
             if (!append_property_name(ctx, name))
                 return;
-            auto value = property_text_value(ctx->root_schema_ns, ctx->path,
-                                             attribute_value);
+            std::string_view value
+                = custom_structure_scope(ctx)
+                      ? attribute_value
+                      : property_text_value(ctx->root_schema_ns, ctx->path,
+                                            attribute_value);
             const bool truncated = limits.max_value_bytes != 0U
                                    && value.size() > limits.max_value_bytes;
             if (truncated)
@@ -1708,6 +1776,8 @@ namespace {
                             && (parts.local == "Seq" || parts.local == "Bag"
                                 || parts.local == "Alt");
         const bool is_li = is_rdf && (parts.local == "li");
+        bool is_qualified_value     = false;
+        bool is_item_type_qualifier = false;
 
         if (!ctx->stack.empty() && ctx->stack.back().skip_subtree) {
             Frame skipped;
@@ -1717,7 +1787,62 @@ namespace {
             return;
         }
 
+        if (custom_structure_scope(ctx) && ctx->description_depth > 0U
+            && !ctx->stack.empty()) {
+            Frame& parent = ctx->stack.back();
+            if (parent.is_item_type_qualifier) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return;
+            }
+            if (parent.qualified_item_state
+                == QualifiedItemState::AwaitValueOrOrdinaryChild) {
+                if (is_rdf && parts.local == "value") {
+                    if (!ctx->pending_fields.empty()
+                        || !parent.structure_declared
+                        || parent.structure_kind != XmpContainerKind::Struct) {
+                        stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                        return;
+                    }
+                    if (!custom_qualified_value_attributes_supported(ctx,
+                                                                     atts)) {
+                        return;
+                    }
+                    parent.qualified_item_state
+                        = QualifiedItemState::InValueResource;
+                    is_qualified_value = true;
+                } else {
+                    parent.qualified_item_state = QualifiedItemState::None;
+                }
+            } else if (parent.qualified_item_state
+                       == QualifiedItemState::AwaitType) {
+                if (!is_rdf || parts.local != "type" || !atts.empty()
+                    || !ctx->pending_fields.empty()) {
+                    stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                    return;
+                }
+                parent.qualified_item_state = QualifiedItemState::InType;
+                is_item_type_qualifier      = true;
+            } else if (parent.qualified_item_state
+                       == QualifiedItemState::Complete) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return;
+            }
+        }
+
+        if (!ctx->stack.empty()
+            && ctx->stack.back().is_qualified_value_resource) {
+            if (is_rdf || is_xml) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return;
+            }
+        }
+
         if (!ctx->pending_fields.empty()) {
+            if (is_rdf && parts.local == "value" && custom_structure_scope(ctx)
+                && !is_qualified_value) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return;
+            }
             if (is_rdf && (parts.local == "value" || is_seq))
                 ctx->pending_fields.clear();
             else if (!flush_abbreviated_fields(ctx)) {
@@ -1733,7 +1858,7 @@ namespace {
 
         if (ctx->description_depth > 0U && !ctx->path.empty()
             && custom_structure_scope(ctx) && is_rdf && !is_desc && !is_seq
-            && !is_li) {
+            && !is_li && !is_qualified_value && !is_item_type_qualifier) {
             stop_parser(ctx, XmpDecodeStatus::Unsupported);
             return;
         }
@@ -1756,7 +1881,14 @@ namespace {
         frame.is_li              = is_li;
         frame.is_nonrdf          = (!is_rdf && !is_xml);
         frame.path_len_before    = static_cast<uint32_t>(ctx->path.size());
-
+        frame.is_qualified_value_resource = is_qualified_value;
+        frame.is_item_type_qualifier      = is_item_type_qualifier;
+        if (frame.is_item_type_qualifier) {
+            frame.contributed_to_path = true;
+            if (!path_append_segment(ctx, detail::kXmpItemTypeQualifier, true))
+                return;
+            frame.path_len_after = static_cast<uint32_t>(ctx->path.size());
+        }
         // ExifTool exposes the `x:xmptk` attribute on the `<x:xmpmeta>` root as
         // XMP-x:XMPToolkit. This is outside `rdf:RDF`, but is still useful
         // metadata, and some files contain only this attribute.
@@ -1780,12 +1912,15 @@ namespace {
         if (frame.is_description) {
             ctx->description_depth += 1;
             if (!ctx->path.empty() && custom_structure_scope(ctx)) {
-                if (!atts.empty()) {
-                    stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                if (!custom_description_attributes_supported(ctx, atts))
                     return;
-                }
                 if (!mark_current_path_as_struct(ctx))
                     return;
+                if (!atts.empty()) {
+                    collect_abbreviated_fields(ctx, atts);
+                    if (should_stop(ctx))
+                        return;
+                }
             }
         }
 
@@ -1829,8 +1964,12 @@ namespace {
                         stop_parser(ctx, XmpDecodeStatus::LimitExceeded);
                         return;
                     }
+                    // Older camera packets use relative names such as
+                    // MSImagingV1 for scalar elements as well as attributes.
+                    // Structured roots still undergo tree validation.
                     const bool is_custom
-                        = detail::xmp_structure_namespace_is_custom(parts.uri);
+                        = detail::xmp_structure_namespace_reference_is_custom(
+                            parts.uri);
                     if (!is_standard && !is_custom) {
                         stop_parser(ctx, XmpDecodeStatus::Unsupported);
                         return;
@@ -1849,8 +1988,9 @@ namespace {
             frame.path_len_after      = static_cast<uint32_t>(ctx->path.size());
 
             bool parse_type_resource = false;
-            if (!custom_property_attributes_supported(ctx, atts,
-                                                      &parse_type_resource)) {
+            bool has_property_attributes = false;
+            if (!custom_property_attributes_supported(
+                    ctx, atts, &parse_type_resource, &has_property_attributes)) {
                 return;
             }
             if (parse_type_resource
@@ -1858,6 +1998,16 @@ namespace {
                                                XmpContainerKind::Struct,
                                                &frame)) {
                 return;
+            }
+            if (has_property_attributes) {
+                if (!emit_structure_declaration(ctx, ctx->path,
+                                                XmpContainerKind::Struct,
+                                                &frame)) {
+                    return;
+                }
+                collect_abbreviated_fields(ctx, atts, true);
+                if (should_stop(ctx))
+                    return;
             }
         }
 
@@ -1944,6 +2094,10 @@ namespace {
                                                    XmpContainerKind::Struct,
                                                    &frame)) {
                     return;
+                }
+                if (parse_type_resource && custom_structure_scope(ctx)) {
+                    frame.qualified_item_state
+                        = QualifiedItemState::AwaitValueOrOrdinaryChild;
                 }
             } else if (custom_structure_scope(ctx)) {
                 stop_parser(ctx, XmpDecodeStatus::Unsupported);
@@ -2090,13 +2244,55 @@ namespace {
             (void)materialize_frame_text(&frame);
         }
 
+        if (frame.is_qualified_value_resource) {
+            if (frame.nonwhite_text) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return;
+            }
+            if (ctx->stack.empty() || !ctx->stack.back().is_li
+                || ctx->stack.back().qualified_item_state
+                       != QualifiedItemState::InValueResource) {
+                stop_parser(ctx, XmpDecodeStatus::Malformed);
+                return;
+            }
+            ctx->stack.back().qualified_item_state
+                = QualifiedItemState::AwaitType;
+        }
+
+        if (frame.is_item_type_qualifier) {
+            if (frame.had_child_element || !frame.nonwhite_text) {
+                stop_parser(ctx, XmpDecodeStatus::Unsupported);
+                return;
+            }
+            if (ctx->stack.empty() || !ctx->stack.back().is_li
+                || ctx->stack.back().qualified_item_state
+                       != QualifiedItemState::InType) {
+                stop_parser(ctx, XmpDecodeStatus::Malformed);
+                return;
+            }
+            if (!emit_property_text(ctx, ctx->root_schema_ns, ctx->path,
+                                    frame.text)) {
+                return;
+            }
+            ctx->stack.back().qualified_item_state
+                = QualifiedItemState::Complete;
+        }
+
+        if (frame.is_li
+            && frame.qualified_item_state == QualifiedItemState::AwaitType) {
+            stop_parser(ctx, XmpDecodeStatus::Unsupported);
+            return;
+        }
+
         // Emit element/li text values (leaf-only). Preserve explicit empty
         // values so XMP->XMP round-trip doesn't drop empty properties.
         if (ctx->description_depth > 0 && !ctx->path.empty()
             && !frame.emitted_resource_val && !frame.had_child_element) {
             if (frame.structure_declared && custom_structure_scope(ctx)) {
                 // The explicit marker represents an empty struct/array node.
-            } else if (frame.is_li || frame.is_nonrdf || frame.is_rdf_value) {
+            } else if (frame.is_li || frame.is_nonrdf
+                       || (frame.is_rdf_value
+                           && !frame.is_qualified_value_resource)) {
                 const std::string_view text
                     = custom_structure_scope(ctx)
                           ? std::string_view(frame.text)
@@ -2167,7 +2363,8 @@ namespace {
             }
             return;
         }
-        if (!frame.is_li && !frame.is_nonrdf && !frame.is_rdf_value) {
+        if (!frame.is_li && !frame.is_nonrdf && !frame.is_rdf_value
+            && !frame.is_item_type_qualifier) {
             return;
         }
         if (frame.emitted_resource_val) {

@@ -148,17 +148,32 @@ openmeta::MetaStore store;
 const auto created = openmeta::create_metadata_store(entries, &store);
 ```
 
-Array items have a homogeneous value form. Sparse positive indices are allowed;
-output sorts numerically and compacts RDF positions while stored keys and IDs
-remain stable. `LangAlt` items use terminal `[@xml:lang=en-US]` selectors,
+Each `Bag` or `Seq` can mix text and structure items. Arrays of nested
+containers still require the same container kind at every index.
+Sparse positive indices are allowed. Output sorts numerically and compacts
+RDF positions while stored keys and IDs remain stable. `LangAlt` items use
+terminal `[@xml:lang=en-US]` selectors,
 compare language identity case-insensitively and emit `x-default` first when
 present. Repeated selectors represent nested arrays, such as `Matrix[1][2]`.
 
 URI identity determines names. An unqualified child uses the root schema URI.
 A registered canonical prefix or `nsu_<lowercase hexadecimal UTF-8 URI>:Local`
 can name a field in another namespace. Expanded QName duplicates and reserved
-XML, XMLNS, RDF and OpenMeta syntax namespaces reject. Prefix spelling is not a
-round-trip guarantee.
+XML, XMLNS, RDF and OpenMeta syntax namespaces reject. Output can use
+different prefixes. A structured root needs an absolute namespace URI.
+Scalar properties and nested fields also accept legacy namespace references
+such as `Camera/`. OpenMeta preserves the spelling without resolving the
+reference against a base URI.
+
+The opt-in reader accepts structure fields written as property attributes,
+including fields on an inner `rdf:Description`. Output can use equivalent
+child elements. For an indexed structure with a qualified value, the path
+`Profiles[1]/?rdf:type` holds the single nonblank text qualifier. Declare
+`Profiles` as a sequence or bag and `Profiles[1]` as a structure. Its
+ordinary fields use the same paths as an unqualified record. The writer puts
+the fields inside `rdf:value rdf:parseType="Resource"` and emits `rdf:type`
+after that value. The reader accepts this two-child order only. The qualifier
+cannot be a container or a regular XML name.
 
 `XmpStructureLimits` applies to detached validation, authoring, typed edits and
 portable output. Defaults are hard maxima: 4,096 retained declarations plus

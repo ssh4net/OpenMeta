@@ -61,13 +61,17 @@ Custom trees in 0.8.26
 ``make_xmp_container_entry()`` declares Struct, Bag, Seq and LangAlt nodes at
 exact custom URI/path keys. Empty containers, record arrays and nested arrays
 are persistent; leaves are UTF-8 or ASCII text. Parents must be declared.
-Expanded QName and case-insensitive language duplicates reject. Sparse stored
+Bag and Seq can mix text with structures. Nested arrays still require a
+consistent container kind. Expanded QName and case-insensitive language
+duplicates reject. Sparse stored
 indices remain stable and compact into RDF positions on output. Custom language
 selection is case-insensitive; x-default emits first if supplied.
 
 Unqualified children inherit the root URI. Registered prefixes or canonical
 ``nsu_<lowercase hexadecimal URI>:Local`` tokens name cross-namespace fields.
-XML/XMLNS/RDF/OpenMeta syntax namespaces cannot be data fields.
+XML/XMLNS/RDF/OpenMeta syntax namespaces cannot be data fields. Structured
+roots require absolute namespace URIs. Scalar properties and nested fields
+also accept legacy namespace references such as ``Camera/``.
 
 ``XmpStructureLimits`` hard maxima are 4096 retained declarations plus active
 selected leaves, eight expanded name/selector levels, 64 URIs, 4096 bytes per
@@ -85,8 +89,11 @@ results suppress markers; custom fields remain opaque to raw filtering.
 ``preserve_custom_structures=true`` opts decoding into declaration retention and
 exact custom text. Default decoding stays flat. Early node/key/text/namespace
 budgets apply. Decode may append partial entries on failure; discard the scratch
-store then. Unsupported resources, qualifiers, typed nodes, non-language Alt and
-mixed structural text fail. This does not provide full RDF or original XML-byte
-fidelity. Snapshot wire v1 retains declarations without a wire-version change.
+store then. Structure attributes can become equivalent field elements. An
+indexed structure can have one nonblank text qualifier at
+``Profiles[1]/?rdf:type``. Its RDF representation contains a structured
+``rdf:value`` followed by ``rdf:type``. Other general RDF qualifiers,
+resource links, typed nodes, non-language Alt and mixed structural text fail.
+Snapshot wire v1 retains declarations without a wire-version change.
 The new API is C++; hosts own synchronization. See the Markdown guide for exact
 options and a creation example.

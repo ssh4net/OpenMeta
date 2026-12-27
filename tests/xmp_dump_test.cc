@@ -55,6 +55,77 @@ namespace {
         return out;
     }
 
+    static std::string dump_standard_date_fixture(
+        std::string_view xmp_date, uint16_t fraction_tag,
+        std::string_view fraction, uint16_t offset_tag, std::string_view offset,
+        bool include_existing_xmp = true, bool compatibility_profile = false,
+        bool include_candidate     = true,
+        std::string_view exif_date = "2024:02:29 03:04:05")
+    {
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        if (block == kInvalidBlockId)
+            return {};
+
+        Entry date;
+        date.key   = make_exif_tag_key(store.arena(), "ifd0", 0x0132U);
+        date.value = make_text(store.arena(), exif_date, TextEncoding::Ascii);
+        date.origin.block          = block;
+        date.origin.order_in_block = 0U;
+        if (store.add_entry(date) == kInvalidEntryId)
+            return {};
+
+        Entry fraction_entry;
+        if (fraction_tag != 0U) {
+            fraction_entry.key   = make_exif_tag_key(store.arena(), "exififd",
+                                                     fraction_tag);
+            fraction_entry.value = make_text(store.arena(), fraction,
+                                             TextEncoding::Ascii);
+            fraction_entry.origin.block          = block;
+            fraction_entry.origin.order_in_block = 1U;
+            if (store.add_entry(fraction_entry) == kInvalidEntryId)
+                return {};
+        }
+
+        Entry offset_entry;
+        if (offset_tag != 0U) {
+            offset_entry.key   = make_exif_tag_key(store.arena(), "exififd",
+                                                   offset_tag);
+            offset_entry.value = make_text(store.arena(), offset,
+                                           TextEncoding::Ascii);
+            offset_entry.origin.block          = block;
+            offset_entry.origin.order_in_block = 2U;
+            if (store.add_entry(offset_entry) == kInvalidEntryId)
+                return {};
+        }
+
+        if (include_candidate) {
+            Entry existing;
+            existing.key          = make_xmp_property_key(store.arena(),
+                                                          "http://ns.adobe.com/xap/1.0/",
+                                                          "ModifyDate");
+            existing.value        = make_text(store.arena(), xmp_date,
+                                              TextEncoding::Utf8);
+            existing.origin.block = block;
+            existing.origin.order_in_block = 3U;
+            if (store.add_entry(existing) == kInvalidEntryId)
+                return {};
+        }
+        store.finalize();
+
+        XmpPortableOptions options;
+        if (!compatibility_profile)
+            options.profile = XmpPortableProfile::Standard;
+        options.include_exif         = true;
+        options.include_existing_xmp = include_existing_xmp;
+        std::array<std::byte, 4096U> output {};
+        const XmpDumpResult result = dump_xmp_portable(store, output, options);
+        if (result.status != XmpDumpStatus::Ok)
+            return {};
+        return std::string(reinterpret_cast<const char*>(output.data()),
+                           static_cast<size_t>(result.written));
+    }
+
 }  // namespace
 
 TEST(XmpDump, EmitsValidPacketAndKey)
@@ -1338,6 +1409,213 @@ TEST(XmpDump, StandardProfileKeepsStoredXmpDateWhenExifDateIsInvalid)
             EXPECT_EQ(xml.find("2025"), std::string_view::npos);
         }
     }
+}
+
+TEST(XmpDump, StandardProfileKeepsMorePreciseXmpDatesWithMatchingExifWallTime)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry modify_date;
+    modify_date.key   = make_exif_tag_key(store.arena(), "ifd0", 0x0132U);
+    modify_date.value = make_text(store.arena(), "2024:02:29 03:04:05",
+                                  TextEncoding::Ascii);
+    modify_date.origin.block          = block;
+    modify_date.origin.order_in_block = 0U;
+    ASSERT_NE(store.add_entry(modify_date), kInvalidEntryId);
+
+    Entry create_date;
+    create_date.key   = make_exif_tag_key(store.arena(), "exififd", 0x9004U);
+    create_date.value = make_text(store.arena(), "2024:02:29 03:04:05",
+                                  TextEncoding::Ascii);
+    create_date.origin.block          = block;
+    create_date.origin.order_in_block = 1U;
+    ASSERT_NE(store.add_entry(create_date), kInvalidEntryId);
+
+    Entry xmp_modify_date;
+    xmp_modify_date.key                   = make_xmp_property_key(store.arena(),
+                                                                  "http://ns.adobe.com/xap/1.0/",
+                                                                  "ModifyDate");
+    xmp_modify_date.value                 = make_text(store.arena(),
+                                                      "2024-02-29T03:04:05.789+09:00",
+                                                      TextEncoding::Utf8);
+    xmp_modify_date.origin.block          = block;
+    xmp_modify_date.origin.order_in_block = 2U;
+    ASSERT_NE(store.add_entry(xmp_modify_date), kInvalidEntryId);
+
+    Entry xmp_create_date;
+    xmp_create_date.key                   = make_xmp_property_key(store.arena(),
+                                                                  "http://ns.adobe.com/xap/1.0/",
+                                                                  "CreateDate");
+    xmp_create_date.value                 = make_text(store.arena(),
+                                                      "2024-02-29T03:04:05-04:00",
+                                                      TextEncoding::Utf8);
+    xmp_create_date.origin.block          = block;
+    xmp_create_date.origin.order_in_block = 3U;
+    ASSERT_NE(store.add_entry(xmp_create_date), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.profile              = XmpPortableProfile::Standard;
+    options.include_exif         = true;
+    options.include_existing_xmp = true;
+    std::array<std::byte, 4096U> output {};
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_NE(
+        xml.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.789+09:00</xmp:ModifyDate>"),
+        std::string_view::npos);
+    EXPECT_NE(xml.find(
+                  "<xmp:CreateDate>2024-02-29T03:04:05-04:00</xmp:CreateDate>"),
+              std::string_view::npos);
+
+    options.include_existing_xmp = false;
+    output.fill(std::byte {});
+    const XmpDumpResult excluded_result = dump_xmp_portable(store, output,
+                                                            options);
+    ASSERT_EQ(excluded_result.status, XmpDumpStatus::Ok);
+    const std::string_view excluded_xml(
+        reinterpret_cast<const char*>(output.data()),
+        static_cast<size_t>(excluded_result.written));
+    EXPECT_NE(excluded_xml.find(
+                  "<xmp:ModifyDate>2024-02-29T03:04:05</xmp:ModifyDate>"),
+              std::string_view::npos);
+    EXPECT_EQ(excluded_xml.find(".789+09:00"), std::string_view::npos);
+
+    options.include_existing_xmp = true;
+    options.conflict_policy      = XmpConflictPolicy::GeneratedWins;
+    output.fill(std::byte {});
+    const XmpDumpResult generated_result = dump_xmp_portable(store, output,
+                                                             options);
+    ASSERT_EQ(generated_result.status, XmpDumpStatus::Ok);
+    const std::string_view generated_xml(
+        reinterpret_cast<const char*>(output.data()),
+        static_cast<size_t>(generated_result.written));
+    EXPECT_NE(generated_xml.find(
+                  "<xmp:ModifyDate>2024-02-29T03:04:05</xmp:ModifyDate>"),
+              std::string_view::npos);
+    EXPECT_NE(generated_xml.find(
+                  "<xmp:CreateDate>2024-02-29T03:04:05</xmp:CreateDate>"),
+              std::string_view::npos);
+    EXPECT_EQ(generated_xml.find(".789+09:00"), std::string_view::npos);
+    EXPECT_EQ(generated_xml.find("-04:00"), std::string_view::npos);
+
+    options.conflict_policy = XmpConflictPolicy::ExistingWins;
+    output.fill(std::byte {});
+    const XmpDumpResult existing_result = dump_xmp_portable(store, output,
+                                                            options);
+    ASSERT_EQ(existing_result.status, XmpDumpStatus::Ok);
+    const std::string_view existing_xml(
+        reinterpret_cast<const char*>(output.data()),
+        static_cast<size_t>(existing_result.written));
+    EXPECT_NE(
+        existing_xml.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.789+09:00</xmp:ModifyDate>"),
+        std::string_view::npos);
+    EXPECT_NE(existing_xml.find(
+                  "<xmp:CreateDate>2024-02-29T03:04:05-04:00</xmp:CreateDate>"),
+              std::string_view::npos);
+}
+
+TEST(XmpDump, StandardProfileMergesDateSuffixComponentsOnce)
+{
+    const auto legacy = dump_standard_date_fixture("2024-02-29T03:04:05.1-4:30",
+                                                   0U, {}, 0U, {});
+    EXPECT_NE(
+        legacy.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.1-04:30</xmp:ModifyDate>"),
+        std::string::npos);
+
+    const std::string_view precise_date = "2024-02-29T03:04:05.789+09:00";
+    const std::string with_both_companions
+        = dump_standard_date_fixture(precise_date, 0x9290U, "789", 0x9010U,
+                                     "+09:00");
+    ASSERT_FALSE(with_both_companions.empty());
+    EXPECT_NE(
+        with_both_companions.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.789+09:00</xmp:ModifyDate>"),
+        std::string::npos);
+    EXPECT_EQ(with_both_companions.find(".789.789"), std::string::npos);
+    EXPECT_EQ(with_both_companions.find("+09:00+09:00"), std::string::npos);
+
+    const std::string with_conflicting_fraction
+        = dump_standard_date_fixture(precise_date, 0x9290U, "123", 0x9010U,
+                                     "+09:00", true, false, true,
+                                     "2024:02:29 03:04:05.789+09:00");
+    ASSERT_FALSE(with_conflicting_fraction.empty());
+    EXPECT_NE(
+        with_conflicting_fraction.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.789+09:00</xmp:ModifyDate>"),
+        std::string::npos);
+    EXPECT_EQ(with_conflicting_fraction.find(".789.123"), std::string::npos);
+
+    const std::string with_fraction_companion
+        = dump_standard_date_fixture(precise_date, 0x9290U, "789", 0U, {});
+    ASSERT_FALSE(with_fraction_companion.empty());
+    EXPECT_NE(
+        with_fraction_companion.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.789+09:00</xmp:ModifyDate>"),
+        std::string::npos);
+
+    const std::string with_offset_companion
+        = dump_standard_date_fixture(precise_date, 0U, {}, 0x9010U, "+09:00");
+    ASSERT_FALSE(with_offset_companion.empty());
+    EXPECT_NE(
+        with_offset_companion.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.789+09:00</xmp:ModifyDate>"),
+        std::string::npos);
+}
+
+TEST(XmpDump, StandardProfileDoesNotEnrichDatesAcrossInvalidOrDifferentValues)
+{
+    const auto invalid_zone
+        = dump_standard_date_fixture("2024-02-29T03:04:05.1+4:75", 0U, {}, 0U,
+                                     {});
+    EXPECT_NE(invalid_zone.find(
+                  "<xmp:ModifyDate>2024-02-29T03:04:05</xmp:ModifyDate>"),
+              std::string::npos);
+
+    const std::string different_wall_time
+        = dump_standard_date_fixture("2024-03-01T03:04:05.789+09:00", 0U, {},
+                                     0U, {});
+    ASSERT_FALSE(different_wall_time.empty());
+    EXPECT_NE(different_wall_time.find(
+                  "<xmp:ModifyDate>2024-02-29T03:04:05</xmp:ModifyDate>"),
+              std::string::npos);
+    EXPECT_EQ(different_wall_time.find("2024-03-01T03:04:05.789+09:00"),
+              std::string::npos);
+
+    const std::string invalid_suffix
+        = dump_standard_date_fixture("2024-02-29T03:04:05.bad+09:00", 0U, {},
+                                     0U, {});
+    ASSERT_FALSE(invalid_suffix.empty());
+    EXPECT_NE(invalid_suffix.find(
+                  "<xmp:ModifyDate>2024-02-29T03:04:05</xmp:ModifyDate>"),
+              std::string::npos);
+    EXPECT_EQ(invalid_suffix.find("2024-02-29T03:04:05.bad+09:00"),
+              std::string::npos);
+}
+
+TEST(XmpDump, DefaultCompatibilityDateAliasKeepsHistoricalFormatting)
+{
+    const std::string richer
+        = dump_standard_date_fixture("2024-02-29T03:04:05.789+09:00", 0U, {},
+                                     0U, {}, true, true);
+    ASSERT_FALSE(richer.empty());
+    EXPECT_NE(
+        richer.find(
+            "<xmp:ModifyDate>2024-02-29T03:04:05.789+09:00</xmp:ModifyDate>"),
+        std::string::npos);
+
+    const std::string xml = dump_standard_date_fixture({}, 0U, {}, 0U, {}, true,
+                                                       true, false);
+    ASSERT_FALSE(xml.empty());
+    EXPECT_NE(xml.find("<xmp:ModifyDate>2024-02-29T03:04:05</xmp:ModifyDate>"),
+              std::string::npos);
 }
 
 TEST(XmpDump, PortableCanonicalizesManagedXmpDateAliasesOnlyWhenAvailable)
@@ -7852,6 +8130,53 @@ TEST(XmpDump, PortablePreservesMixedNamespaceStructuredLocationDetailsChildren)
               std::string_view::npos);
     EXPECT_NE(s.find("<exif:GPSLongitude>2,9E</exif:GPSLongitude>"),
               std::string_view::npos);
+}
+
+TEST(XmpDump, PortableKeepsIndexedStructuredGroupsInCanonicalOrder)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    Entry created_id;
+    created_id.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+                                "LocationCreated[1]/LocationId[1]");
+    created_id.value                 = make_text(store.arena(), "created-id",
+                                                 TextEncoding::Utf8);
+    created_id.origin.block          = block;
+    created_id.origin.order_in_block = 0U;
+    ASSERT_NE(store.add_entry(created_id), kInvalidEntryId);
+
+    Entry shown_country_code;
+    shown_country_code.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+                                "LocationShown[1]/Address/CountryCode[1]");
+    shown_country_code.value                 = make_text(store.arena(), "JP",
+                                                         TextEncoding::Utf8);
+    shown_country_code.origin.block          = block;
+    shown_country_code.origin.order_in_block = 1U;
+    ASSERT_NE(store.add_entry(shown_country_code), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif         = false;
+    options.include_iptc         = false;
+    options.include_existing_xmp = true;
+    std::array<std::byte, 4096U> output {};
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    const size_t created = xml.find("<Iptc4xmpExt:LocationCreated");
+    const size_t shown   = xml.find("<Iptc4xmpExt:LocationShown");
+    ASSERT_NE(created, std::string_view::npos);
+    ASSERT_NE(shown, std::string_view::npos);
+    EXPECT_LT(created, shown);
+    EXPECT_NE(xml.find("created-id"), std::string_view::npos);
+    EXPECT_NE(xml.find("JP"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortablePromotesLegacyMixedNamespaceLocationDetailsChildren)

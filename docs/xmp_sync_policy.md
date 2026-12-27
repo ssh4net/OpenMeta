@@ -126,6 +126,14 @@ property, EXIF-derived output is emitted first and wins. With the
 and XMP alias only after it passes format and calendar checks. A valid
 stored timestamp survives an invalid EXIF date under all three policies.
 
+With `CurrentBehavior` and existing XMP enabled, both portable profiles
+retain the fractional seconds and zone of an existing `xmp:CreateDate` or
+`xmp:ModifyDate` when the generated EXIF date agrees through the whole
+second. EXIF fractions and offsets take precedence. Conflicting or invalid
+values cannot supply missing precision. The comparison uses the local
+clock fields and performs no time-zone conversion. An explicit
+`GeneratedWins` request uses the generated date alone.
+
 `xmp_existing_standard_namespace_policy` applies inside the existing-XMP pass:
 - `PreserveAll` keeps existing standard portable namespace entries subject to
   the conflict order above.

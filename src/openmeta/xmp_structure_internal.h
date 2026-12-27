@@ -21,6 +21,9 @@ inline constexpr uint32_t kInvalidXmpStructureNode = 0xffffffffU;
 inline constexpr size_t kXmpStructureMaxDepth      = 8U;
 inline constexpr size_t kXmpStructureMaxNamespaces = 64U;
 inline constexpr size_t kXmpStructureMaxUriBytes   = 4096U;
+// Reserved final path component on a structured Bag or Seq item. It
+// denotes a qualifier of the item, never an XML field name.
+inline constexpr std::string_view kXmpItemTypeQualifier = "?rdf:type";
 
 enum class XmpStructureStatus : uint8_t {
     Ok,
@@ -143,6 +146,8 @@ bool
 xmp_structure_is_standard_namespace(std::string_view uri) noexcept;
 bool
 xmp_structure_namespace_is_custom(std::string_view uri) noexcept;
+bool
+xmp_structure_namespace_reference_is_custom(std::string_view uri) noexcept;
 bool
 xmp_structure_namespace_uri(const XmpStructureNamespaceRef& ref, char* storage,
                             size_t storage_size,

@@ -262,6 +262,45 @@ TEST(XmpStructure, BuildsNestedContainersAndKeepsUriIdentity)
     EXPECT_EQ(item_one_parent, item_two_parent);
 }
 
+TEST(XmpStructure, TypeQualifierIsAUniqueTextLeafOfAnIndexedStructure)
+{
+    detail::XmpStructurePath path;
+    EXPECT_TRUE(detail::xmp_structure_parse_path("Root/Profiles[1]/?rdf:type",
+                                                 8U, 65535U, &path));
+    for (std::string_view invalid :
+         { "?rdf:type", "Root/?rdf:type", "Root/Profiles[1]/?rdf:type/Field",
+           "Root/Profiles[1]/?rdf:type[1]", "Root/Profiles[1]/?rdf:about",
+           "Root/Profiles[1]/rdf:type", "Root/Profiles[1]/rdf:value" }) {
+        EXPECT_FALSE(
+            detail::xmp_structure_parse_path(invalid, 8U, 65535U, &path))
+            << invalid;
+    }
+    for (unsigned variant = 0U; variant != 4U; ++variant) {
+        SCOPED_TRACE(variant);
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        add_container(&store, block, kNsOne, "Profiles", XmpContainerKind::Seq);
+        add_container(&store, block, kNsOne, "Profiles[1]",
+                      XmpContainerKind::Struct);
+        add_text(&store, block, kNsOne, "Profiles[1]/Name", "Sample");
+        constexpr std::string_view qualifier = "Profiles[1]/?rdf:type";
+        if (variant == 1U) {
+            add_container(&store, block, kNsOne, qualifier,
+                          XmpContainerKind::Struct);
+        } else {
+            add_text(&store, block, kNsOne, qualifier,
+                     variant == 2U ? " \t " : "urn:sample");
+            if (variant == 3U)
+                add_text(&store, block, kNsOne, qualifier, "urn:other");
+        }
+        store.finalize();
+        XmpStructureTree tree;
+        EXPECT_EQ(prepare(store, &tree).status,
+                  variant == 0U ? XmpStructureStatus::Ok
+                                : XmpStructureStatus::InvalidMetadata);
+    }
+}
+
 TEST(XmpStructure, ParserRejectsNoncanonicalSelectorsAndExcessDepth)
 {
     detail::XmpStructurePath path;
@@ -291,7 +330,7 @@ TEST(XmpStructure, ParserRejectsNoncanonicalSelectorsAndExcessDepth)
                                          65535U, &path));
 }
 
-TEST(XmpStructure, RejectsDuplicatesOrphansAndMixedArrayItems)
+TEST(XmpStructure, RejectsDuplicatesOrphansAndNestedArrayItems)
 {
     {
         MetaStore store;
@@ -326,8 +365,7 @@ TEST(XmpStructure, RejectsDuplicatesOrphansAndMixedArrayItems)
         add_text(&store, block, kNsOne, "Root/items[2]/name", "structured");
         store.finalize();
         XmpStructureTree tree;
-        EXPECT_EQ(prepare(store, &tree).status,
-                  XmpStructureStatus::InvalidMetadata);
+        EXPECT_EQ(prepare(store, &tree).status, XmpStructureStatus::Ok);
     }
     {
         MetaStore store;
@@ -573,6 +611,10 @@ TEST(XmpStructure,
         detail::xmp_structure_namespace_is_custom("urn:test:UP%2Fpart"));
     EXPECT_FALSE(
         detail::xmp_structure_namespace_is_custom("urn:test:bad%2Gpart"));
+    EXPECT_FALSE(detail::xmp_structure_namespace_is_custom("Camera/"));
+    EXPECT_TRUE(detail::xmp_structure_namespace_reference_is_custom("Camera/"));
+    EXPECT_FALSE(
+        detail::xmp_structure_namespace_reference_is_custom("not a uri"));
 
     for (const std::string_view bad_prefix :
          { "nsu_75726e3a746573743ac0af:Bad",

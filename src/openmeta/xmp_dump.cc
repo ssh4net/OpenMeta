@@ -485,7 +485,7 @@ namespace {
                 prefixes->emplace_back("xml");
                 continue;
             }
-            if (detail::xmp_structure_namespace_is_custom(uri)
+            if (detail::xmp_structure_namespace_reference_is_custom(uri)
                 && portable_custom_ns_prefix_for_uri(uri, custom_decls, &prefix)
                 && !prefix.empty()) {
                 prefixes->emplace_back(prefix.data(), prefix.size());
@@ -3973,13 +3973,37 @@ namespace {
         return true;
     }
 
-    static bool exif_date_text_to_xmp(std::string_view input,
-                                      std::string* out) noexcept
+    struct PortableDateSuffix final {
+        std::string_view fraction;
+        std::string_view zone;
+    };
+
+    static void bind_portable_date_suffix(std::string_view date,
+                                          size_t fraction_length,
+                                          size_t zone_length,
+                                          PortableDateSuffix* out) noexcept
+    {
+        if (!out)
+            return;
+        out->fraction = {};
+        out->zone     = {};
+        const size_t zone_start
+            = 19U + (fraction_length == 0U ? 0U : 1U + fraction_length);
+        if (fraction_length > 0U && date.size() >= 20U + fraction_length)
+            out->fraction = date.substr(20U, fraction_length);
+        if (zone_length > 0U && date.size() >= zone_start + zone_length)
+            out->zone = date.substr(zone_start, zone_length);
+    }
+
+    static bool
+    exif_date_text_to_xmp(std::string_view input, std::string* out,
+                          PortableDateSuffix* out_suffix = nullptr) noexcept
     {
         if (!out) {
             return false;
         }
         out->clear();
+        bind_portable_date_suffix({}, 0U, 0U, out_suffix);
 
         std::string_view s;
         if (!trim_ascii_nuls_and_spaces(input, &s)) {
@@ -4025,28 +4049,57 @@ namespace {
 
         std::string_view suffix;
         (void)trim_ascii_nuls_and_spaces(s.substr(19U), &suffix);
+        size_t fraction_length = 0U;
         if (suffix.empty()) {
+            bind_portable_date_suffix(*out, 0U, 0U, out_suffix);
             return true;
+        }
+
+        if (suffix.front() == '.') {
+            size_t digits = 1U;
+            while (digits < suffix.size() && suffix[digits] >= '0'
+                   && suffix[digits] <= '9') {
+                digits += 1U;
+            }
+            if (digits == 1U)
+                return false;
+            out->append(suffix.substr(0U, digits));
+            fraction_length = digits - 1U;
+            suffix.remove_prefix(digits);
+            if (suffix.empty()) {
+                bind_portable_date_suffix(*out, fraction_length, 0U,
+                                          out_suffix);
+                return true;
+            }
         }
 
         if (suffix == "Z" || suffix == "z" || suffix == "UTC"
             || suffix == "utc") {
+            const size_t zone_start = out->size();
             out->push_back('Z');
+            bind_portable_date_suffix(*out, fraction_length,
+                                      out->size() - zone_start, out_suffix);
             return true;
         }
 
         if ((suffix[0] == '+' || suffix[0] == '-') && suffix.size() >= 3U) {
+            // Older packets use both +H:MM and +HHMM. Normalize either
+            // spelling before comparing offsets with EXIF companions.
             if (suffix.size() == 5U
                 && std::isdigit(static_cast<unsigned char>(suffix[1]))
-                && std::isdigit(static_cast<unsigned char>(suffix[2]))
+                && (suffix[2] == ':'
+                    || std::isdigit(static_cast<unsigned char>(suffix[2])))
                 && std::isdigit(static_cast<unsigned char>(suffix[3]))
                 && std::isdigit(static_cast<unsigned char>(suffix[4]))) {
+                const size_t zone_start = out->size();
                 out->push_back(suffix[0]);
-                out->push_back(suffix[1]);
-                out->push_back(suffix[2]);
+                out->push_back(suffix[2] == ':' ? '0' : suffix[1]);
+                out->push_back(suffix[2] == ':' ? suffix[1] : suffix[2]);
                 out->push_back(':');
                 out->push_back(suffix[3]);
                 out->push_back(suffix[4]);
+                bind_portable_date_suffix(*out, fraction_length,
+                                          out->size() - zone_start, out_suffix);
                 return true;
             }
             if (suffix.size() == 6U
@@ -4055,7 +4108,10 @@ namespace {
                 && suffix[3] == ':'
                 && std::isdigit(static_cast<unsigned char>(suffix[4]))
                 && std::isdigit(static_cast<unsigned char>(suffix[5]))) {
+                const size_t zone_start = out->size();
                 out->append(suffix);
+                bind_portable_date_suffix(*out, fraction_length,
+                                          out->size() - zone_start, out_suffix);
                 return true;
             }
         }
@@ -4183,9 +4239,9 @@ namespace {
         }
     };
 
-    static bool normalize_portable_exif_date(const ByteArena& arena,
-                                             const MetaValue& value,
-                                             std::string* normalized) noexcept
+    static bool normalize_portable_exif_date(
+        const ByteArena& arena, const MetaValue& value, std::string* normalized,
+        PortableDateSuffix* out_suffix = nullptr) noexcept
     {
         if (value.kind != MetaValueKind::Text
             && value.kind != MetaValueKind::Bytes)
@@ -4201,11 +4257,18 @@ namespace {
             return false;
         const std::string_view text(reinterpret_cast<const char*>(raw.data()),
                                     raw.size());
-        if (!exif_date_text_to_xmp(text, normalized)
-            || !portable_exif_date_fields_valid(*normalized))
+        PortableDateSuffix parsed_suffix;
+        if (!exif_date_text_to_xmp(text, normalized, &parsed_suffix)
+            || !portable_exif_date_fields_valid(*normalized)
+            || (!parsed_suffix.zone.empty() && parsed_suffix.zone != "Z"
+                && !portable_offset_text_valid(parsed_suffix.zone)))
             return false;
-        const auto zone = std::string_view(*normalized).substr(19U);
-        return zone.empty() || zone == "Z" || portable_offset_text_valid(zone);
+        if (out_suffix) {
+            bind_portable_date_suffix(*normalized,
+                                      parsed_suffix.fraction.size(),
+                                      parsed_suffix.zone.size(), out_suffix);
+        }
+        return true;
     }
 
     struct PortableDateField final {
@@ -4248,11 +4311,100 @@ namespace {
         return nullptr;
     }
 
+    static bool portable_zones_equal(std::string_view left,
+                                     std::string_view right) noexcept
+    {
+        return left == right || (left == "Z" && right == "+00:00")
+               || (left == "+00:00" && right == "Z");
+    }
+
+    static bool
+    portable_date_suffixes_compatible(const PortableDateSuffix& left,
+                                      const PortableDateSuffix& right) noexcept
+    {
+        if (!left.fraction.empty() && !right.fraction.empty()
+            && left.fraction != right.fraction)
+            return false;
+        if (!left.zone.empty() && !right.zone.empty()
+            && !portable_zones_equal(left.zone, right.zone))
+            return false;
+        return true;
+    }
+
+    static void compose_portable_date(std::string_view wall_time,
+                                      const PortableDateSuffix& suffix,
+                                      std::string* out) noexcept
+    {
+        if (!out)
+            return;
+        out->clear();
+        out->reserve(
+            19U + (suffix.fraction.empty() ? 0U : 1U + suffix.fraction.size())
+            + suffix.zone.size());
+        out->append(wall_time.substr(0U, 19U));
+        if (!suffix.fraction.empty()) {
+            out->push_back('.');
+            out->append(suffix.fraction);
+        }
+        out->append(suffix.zone);
+    }
+
+    static bool matching_precise_existing_xmp_date(
+        const ByteArena& arena, std::span<const Entry> entries,
+        const PortableDateField& field, std::string_view generated_date,
+        const PortableDateSuffix& generated_suffix, std::string* out) noexcept
+    {
+        if (!out || field.alias.empty() || generated_date.size() < 19U)
+            return false;
+        bool found = false;
+        std::string merged_fraction(generated_suffix.fraction);
+        std::string merged_zone(generated_suffix.zone);
+        for (const Entry& entry : entries) {
+            if (entry.key.kind != MetaKeyKind::XmpProperty
+                || any(entry.flags, EntryFlags::Deleted))
+                continue;
+            const auto& key = entry.key.data.xmp_property;
+            if (arena_string(arena, key.schema_ns) != kXmpNsXmp
+                || arena_string(arena, key.property_path) != field.alias)
+                continue;
+            std::string normalized;
+            PortableDateSuffix candidate_suffix;
+            if (!normalize_portable_exif_date(arena, entry.value, &normalized,
+                                              &candidate_suffix)
+                || normalized.size() <= 19U
+                || normalized.compare(0U, 19U, generated_date.substr(0U, 19U))
+                       != 0) {
+                return false;
+            }
+            const PortableDateSuffix merged_suffix { merged_fraction,
+                                                     merged_zone };
+            if (!portable_date_suffixes_compatible(generated_suffix,
+                                                   candidate_suffix)
+                || (found
+                    && !portable_date_suffixes_compatible(merged_suffix,
+                                                          candidate_suffix)))
+                return false;
+            if (merged_fraction.empty())
+                merged_fraction.assign(candidate_suffix.fraction);
+            if (merged_zone.empty())
+                merged_zone.assign(candidate_suffix.zone);
+            found = true;
+        }
+        if (!found)
+            return false;
+        const PortableDateSuffix merged_suffix { merged_fraction, merged_zone };
+        compose_portable_date(generated_date, merged_suffix, out);
+        if (out->size() == generated_date.size())
+            return false;
+        return true;
+    }
+
     static bool emit_portable_camera_date(
         SpanWriter* w, std::string_view prefix, std::string_view name,
         const ByteArena& arena, std::span<const Entry> entries,
         const PortableDateField& field, BlockId scope_block, std::string& date,
-        bool from_xmp) noexcept
+        PortableDateSuffix date_suffix, bool from_xmp,
+        bool preserve_xmp_date_precision) noexcept
     {
         PortableDateCompanion fraction, offset;
         const bool track = !w->projection_outcomes.empty();
@@ -4275,8 +4427,12 @@ namespace {
                     // attach legacy companions to a matching base timestamp.
                     if (alias && ns == field.schema && path == field.property) {
                         std::string base;
-                        if (!normalize_portable_exif_date(arena, e.value, &base)
-                            || base != date)
+                        PortableDateSuffix base_suffix;
+                        if (!normalize_portable_exif_date(arena, e.value, &base,
+                                                          &base_suffix)
+                            || base.compare(0U, 19U, date, 0U, 19U) != 0
+                            || !portable_date_suffixes_compatible(base_suffix,
+                                                                  date_suffix))
                             return false;
                         paired = true;
                     }
@@ -4311,24 +4467,47 @@ namespace {
             return false;
         using Outcome       = detail::ProjectionOutcome;
         Outcome zone_status = Outcome::Emitted;
+        Outcome fraction_status = Outcome::Emitted;
+        size_t fraction_length  = date_suffix.fraction.size();
+        size_t zone_length      = date_suffix.zone.size();
         if (offset.ready()) {
-            if (date.size() == 19U)
+            if (date_suffix.zone.empty()) {
                 date.append(offset.value);
-            else {
-                const auto zone = std::string_view(date).substr(19U);
-                const bool same = zone == offset.value
-                                  || (zone == "Z" && offset.value == "+00:00");
-                zone_status = same ? Outcome::Equivalent : Outcome::Conflict;
+                zone_length = offset.value.size();
+                bind_portable_date_suffix(date, fraction_length, zone_length,
+                                          &date_suffix);
+            } else {
+                zone_status = portable_zones_equal(date_suffix.zone,
+                                                   offset.value)
+                                  ? Outcome::Equivalent
+                                  : Outcome::Conflict;
             }
         }
         if (fraction.ready()) {
-            date.insert(19U, 1U, '.');
-            date.insert(20U, fraction.value);
+            if (date_suffix.fraction.empty()) {
+                const size_t zone_pos = date.size() - date_suffix.zone.size();
+                date.insert(zone_pos, 1U, '.');
+                date.insert(zone_pos + 1U, fraction.value);
+                fraction_length = fraction.value.size();
+            } else {
+                fraction_status = date_suffix.fraction == fraction.value
+                                      ? Outcome::Equivalent
+                                      : Outcome::Conflict;
+            }
+        }
+        bind_portable_date_suffix(date, fraction_length, zone_length,
+                                  &date_suffix);
+        if (!from_xmp && prefix == "xmp" && preserve_xmp_date_precision) {
+            std::string precise_xmp_date;
+            if (matching_precise_existing_xmp_date(arena, entries, field, date,
+                                                   date_suffix,
+                                                   &precise_xmp_date))
+                date = std::move(precise_xmp_date);
         }
         if (!emit_portable_property_text(w, prefix, name, date))
             return false;
         if (track) {
-            fraction.record(w, Outcome::Emitted);
+            fraction.record(w, fraction_status);
             offset.record(w, zone_status);
         }
         return true;
@@ -8543,11 +8722,13 @@ namespace {
                               && name == field.alias)))
                         continue;
                     std::string date;
-                    if (normalize_portable_exif_date(arena, e.value, &date)
+                    PortableDateSuffix date_suffix;
+                    if (normalize_portable_exif_date(arena, e.value, &date,
+                                                     &date_suffix)
                         && emit_portable_camera_date(w, prefix, portable_name,
                                                      arena, entries, field,
                                                      e.origin.block, date,
-                                                     true))
+                                                     date_suffix, true, false))
                         return true;
                 }
             }
@@ -11098,7 +11279,8 @@ namespace {
                         return false;
                     if (xmp_ns_to_portable_prefix(uri, &known))
                         use->mark(known);
-                    else if (!detail::xmp_structure_namespace_is_custom(uri))
+                    else if (!detail::xmp_structure_namespace_reference_is_custom(
+                                 uri))
                         return false;
                     else if (preserve)
                         (void)append_unique_portable_ns_uri(&uris, uri);
@@ -11128,7 +11310,7 @@ namespace {
             std::string_view uri;
             if (detail::xmp_structure_namespace_uri(name_space.ref, storage,
                                                     sizeof(storage), &uri)
-                && detail::xmp_structure_namespace_is_custom(uri)) {
+                && detail::xmp_structure_namespace_reference_is_custom(uri)) {
                 (void)append_unique_portable_ns_uri(&uris, uri);
             }
         }
@@ -11213,7 +11395,8 @@ namespace {
         std::string_view prefix, std::string_view ifd, uint16_t tag,
         std::string_view portable_tag_name, bool exiftool_gpsdatetime_alias,
         const MetaValue& v, SpanWriter* w, PortablePropertyClaimMap* claims,
-        EntryFlags flags, BlockId scope_block) noexcept
+        EntryFlags flags, BlockId scope_block,
+        bool preserve_xmp_date_precision) noexcept
     {
         if (!w || !claims || prefix.empty() || portable_tag_name.empty()) {
             return false;
@@ -11268,7 +11451,8 @@ namespace {
             // Only a usable date may take precedence over a stored XMP
             // timestamp. This applies to the native name and its XMP alias.
             std::string date;
-            if (!normalize_portable_exif_date(arena, v, &date)
+            PortableDateSuffix date_suffix;
+            if (!normalize_portable_exif_date(arena, v, &date, &date_suffix)
                 || !claim_portable_property_key(claims, prefix, emitted_name,
                                                 PortablePropertyOwner::Exif,
                                                 PortablePropertyShape::Scalar,
@@ -11277,7 +11461,42 @@ namespace {
                 return false;
             return emit_portable_camera_date(w, prefix, emitted_name, arena,
                                              entries, *field, scope_block, date,
-                                             false);
+                                             date_suffix, false,
+                                             preserve_xmp_date_precision);
+        }
+        if (w->profile == XmpPortableProfile::Compatibility
+            && prefix == "xmp") {
+            const PortableDateField* alias_field = nullptr;
+            for (const PortableDateField& field : kPortableDateFields) {
+                if (!field.alias.empty() && field.alias == emitted_name) {
+                    alias_field = &field;
+                    break;
+                }
+            }
+            if (alias_field) {
+                std::string date;
+                PortableDateSuffix date_suffix;
+                if (normalize_portable_exif_date(arena, v, &date,
+                                                 &date_suffix)) {
+                    if (!claim_portable_property_key(
+                            claims, prefix, emitted_name,
+                            PortablePropertyOwner::Exif,
+                            PortablePropertyShape::Scalar, &new_claim)
+                        || !new_claim) {
+                        return false;
+                    }
+                    if (preserve_xmp_date_precision) {
+                        std::string precise_xmp_date;
+                        if (matching_precise_existing_xmp_date(
+                                arena, entries, *alias_field, date, date_suffix,
+                                &precise_xmp_date)) {
+                            date = std::move(precise_xmp_date);
+                        }
+                    }
+                    return emit_portable_property_text(w, prefix, emitted_name,
+                                                       date);
+                }
+            }
         }
         if (!claim_portable_property_key(
                 claims, prefix, emitted_name, PortablePropertyOwner::Exif,
@@ -11356,12 +11575,13 @@ namespace {
                                               portable_tag_name,
                                               exiftool_gpsdatetime_alias,
                                               e.value, w, claims, e.flags,
-                                              e.origin.block);
+                                              e.origin.block, false);
     }
 
     static bool process_portable_exif_xmp_alias_entry(
         const ByteArena& arena, std::span<const Entry> entries, const Entry& e,
-        SpanWriter* w, PortablePropertyClaimMap* claims) noexcept
+        SpanWriter* w, PortablePropertyClaimMap* claims,
+        bool preserve_xmp_date_precision) noexcept
     {
         if (!w || !claims || e.key.kind != MetaKeyKind::ExifTag) {
             return false;
@@ -11378,7 +11598,8 @@ namespace {
 
         return process_portable_exif_property(arena, entries, "xmp", ifd, tag,
                                               alias_name, false, e.value, w,
-                                              claims, e.flags, e.origin.block);
+                                              claims, e.flags, e.origin.block,
+                                              preserve_xmp_date_precision);
     }
 
     static bool iptc_portable_text_value(const ByteArena& arena,
@@ -14973,6 +15194,7 @@ namespace {
                     || (idx.prefix == group_prefix && idx.base < group_base)) {
                     group_prefix = idx.prefix;
                     group_base   = idx.base;
+                    have_group   = true;
                 }
             }
             if (p < indexed_structured_nested_indexed->size()) {
@@ -15342,8 +15564,11 @@ namespace {
                 }
                 claims->current_source = tracking ? static_cast<EntryId>(i)
                                                   : kInvalidEntryId;
-                if (process_portable_exif_xmp_alias_entry(arena, entries, e, w,
-                                                          claims)) {
+                if (process_portable_exif_xmp_alias_entry(
+                        arena, entries, e, w, claims,
+                        options.include_existing_xmp
+                            && options.conflict_policy
+                                   == XmpConflictPolicy::CurrentBehavior)) {
                     *emitted += 1U;
                 }
                 record_if_serialized();
@@ -15661,12 +15886,41 @@ namespace {
             return false;
 
         if (node.container_kind == XmpContainerKind::Struct) {
+            // The qualifier belongs to the indexed item. Its ordinary fields
+            // are the members of rdf:value and must precede rdf:type.
+            uint32_t qualifier = detail::kInvalidXmpStructureNode;
+            for (size_t i = begin; i < end; ++i) {
+                const auto& child = tree.ordered_children[i];
+                if (child.local_name == detail::kXmpItemTypeQualifier) {
+                    qualifier = child.node_index;
+                    break;
+                }
+            }
+            const bool qualified = qualifier
+                                   != detail::kInvalidXmpStructureNode;
+            if (qualified) {
+                append_structure_indent(w, level);
+                w->append("<rdf:value rdf:parseType=\"Resource\">\n");
+            }
             for (size_t i = begin; i < end && !w->limit_hit; ++i) {
+                if (tree.ordered_children[i].node_index == qualifier)
+                    continue;
                 if (!emit_structure_named_node(
                         store, tree, prefixes,
-                        tree.ordered_children[i].node_index, level, w)) {
+                        tree.ordered_children[i].node_index,
+                        level + (qualified ? 1U : 0U), w)) {
                     return false;
                 }
+            }
+            if (qualified) {
+                append_structure_indent(w, level);
+                w->append("</rdf:value>\n");
+                append_structure_indent(w, level);
+                w->append("<rdf:type>");
+                emit_structure_text(store,
+                                    store.entry(tree.nodes[qualifier].entry),
+                                    w);
+                w->append("</rdf:type>\n");
             }
             return !w->limit_hit;
         }

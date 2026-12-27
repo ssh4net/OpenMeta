@@ -184,6 +184,33 @@ namespace {
         return true;
     }
 
+    static bool uri_reference_is_valid(std::string_view uri) noexcept
+    {
+        if (uri_literal_is_valid(uri))
+            return true;
+        if (uri.empty())
+            return false;
+        const size_t first_delimiter = uri.find_first_of("/?#");
+        const size_t colon           = uri.find(':');
+        if (colon != std::string_view::npos
+            && (first_delimiter == std::string_view::npos
+                || colon < first_delimiter)) {
+            return false;
+        }
+        size_t offset = 0U;
+        while (offset < uri.size()) {
+            const size_t before = offset;
+            uint32_t code       = 0U;
+            if (!capture_utf8_next(uri, &offset, &code)
+                || !capture_xml_character(code)) {
+                return false;
+            }
+            if (code < 0x80U && !uri_ascii_character_valid(uri, before))
+                return false;
+        }
+        return true;
+    }
+
     static bool hex_byte_lower(std::string_view hex, size_t offset,
                                uint8_t* out) noexcept
     {
@@ -245,7 +272,7 @@ namespace {
         std::array<char, kXmpStructureMaxUriBytes> storage {};
         std::string_view uri;
         return namespace_uri_copy(ref, storage.data(), storage.size(), &uri)
-               && uri_literal_is_valid(uri);
+               && uri_reference_is_valid(uri);
     }
 
     static int
@@ -582,6 +609,12 @@ namespace {
         segment.start              = begin;
         segment.size               = end - begin;
         segment.token              = path.substr(begin, end - begin);
+        if (!is_root && end == path.size()
+            && segment.token == kXmpItemTypeQualifier) {
+            segment.local_name = segment.token;
+            *out               = segment;
+            return true;
+        }
         const size_t first_bracket = segment.token.find('[');
         const std::string_view qualified_name
             = first_bracket == std::string_view::npos
@@ -952,8 +985,6 @@ namespace {
                 return false;
             }
 
-            XmpContainerKind array_item_kind
-                = tree->nodes[previous.node_index].container_kind;
             for (size_t i = begin + 1U; i < end; ++i) {
                 const XmpStructureChildRef& current = tree->ordered_children[i];
                 const XmpStructureNode& current_node
@@ -975,16 +1006,24 @@ namespace {
                         return false;
                     }
                 } else {
+                    const XmpContainerKind previous_kind
+                        = tree->nodes[previous.node_index].container_kind;
+                    const bool supported_previous
+                        = previous_kind == XmpContainerKind::None
+                          || previous_kind == XmpContainerKind::Struct;
+                    const bool supported_current
+                        = current_node.container_kind == XmpContainerKind::None
+                          || current_node.container_kind
+                                 == XmpContainerKind::Struct;
+                    const bool compatible_item_kinds
+                        = (supported_previous && supported_current)
+                          || previous_kind == current_node.container_kind;
                     if (current.selector != XmpStructureSelectorKind::Index
                         || current.index == previous.index
-                        || current_node.container_kind != array_item_kind) {
+                        || !compatible_item_kinds) {
                         *failed_entry = current_node.entry;
                         return false;
                     }
-                }
-                if (parent.container_kind == XmpContainerKind::Bag
-                    || parent.container_kind == XmpContainerKind::Seq) {
-                    array_item_kind = current_node.container_kind;
                 }
                 previous = current;
             }
@@ -1173,6 +1212,13 @@ xmp_structure_namespace_is_custom(std::string_view uri) noexcept
 }
 
 bool
+xmp_structure_namespace_reference_is_custom(std::string_view uri) noexcept
+{
+    return uri.size() <= kXmpStructureMaxUriBytes && uri_reference_is_valid(uri)
+           && !xmp_structure_is_standard_namespace(uri);
+}
+
+bool
 xmp_structure_namespace_uri(const XmpStructureNamespaceRef& ref, char* storage,
                             size_t storage_size, std::string_view* uri) noexcept
 {
@@ -1209,6 +1255,15 @@ xmp_structure_parse_path(std::string_view path, uint8_t max_depth,
         }
         if (language_seen)
             return false;
+        if (segment.token == kXmpItemTypeQualifier) {
+            if (parsed.depth == 0U)
+                return false;
+            const auto& parent = parsed.segments[parsed.depth - 1U];
+            if (parent.selector_count == 0U
+                || parent.selectors[parent.selector_count - 1U].kind
+                       != XmpStructureSelectorKind::Index)
+                return false;
+        }
         for (uint8_t i = 0U; i < segment.selector_count; ++i) {
             if (segment.selectors[i].kind == XmpStructureSelectorKind::Language)
                 language_seen = true;
@@ -1366,6 +1421,8 @@ prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
                                    &input_namespace_count);
         if (namespace_status != XmpStructureStatus::Ok)
             return build_error(namespace_status, id);
+        if (parsed.segments[parsed.depth - 1U].token == kXmpItemTypeQualifier)
+            return build_error(XmpStructureStatus::InvalidMetadata, id);
         const bool root_marker = parsed.depth == 1U
                                  && parsed.segments[0].selector_count == 0U;
         RootRef root;
@@ -1452,6 +1509,14 @@ prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
         if (!xmp_text_leaf_shape_is_valid(store, entry)
             || !xmp_text_leaf_contents_are_valid(store, entry)) {
             return build_error(XmpStructureStatus::InvalidMetadata, id);
+        }
+        if (parsed.segments[parsed.depth - 1U].token == kXmpItemTypeQualifier) {
+            const auto bytes = store.arena().span(entry.value.data.span);
+            const std::string_view text(reinterpret_cast<const char*>(
+                                            bytes.data()),
+                                        bytes.size());
+            if (text.find_first_not_of(" \n\r\t") == std::string_view::npos)
+                return build_error(XmpStructureStatus::InvalidMetadata, id);
         }
         XmpStructureStatus namespace_status
             = add_entry_namespaces(parsed, schema_ns,

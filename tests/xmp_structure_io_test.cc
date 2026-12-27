@@ -153,7 +153,8 @@ namespace {
     }
 
     static bool has_text_at(const MetaStore& store, std::string_view path,
-                            std::string_view expected) noexcept
+                            std::string_view expected,
+                            std::string_view schema = kRootNs) noexcept
     {
         for (const Entry& entry : store.entries()) {
             if (entry.key.kind != MetaKeyKind::XmpProperty
@@ -161,7 +162,7 @@ namespace {
                 || entry.value.kind != MetaValueKind::Text
                 || arena_string(store.arena(),
                                 entry.key.data.xmp_property.schema_ns)
-                       != kRootNs
+                       != schema
                 || arena_string(store.arena(),
                                 entry.key.data.xmp_property.property_path)
                        != path) {
@@ -209,6 +210,70 @@ namespace {
         return std::span<const std::byte>(reinterpret_cast<const std::byte*>(
                                               kPacket.data()),
                                           kPacket.size());
+    }
+
+    static std::string make_region_list_packet(std::string_view container,
+                                               uint32_t region_count)
+    {
+        std::string packet
+            = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+              "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+              "xmlns:mwg-rs='http://www.metadataworkinggroup.com/schemas/regions/' "
+              "xmlns:stArea='http://ns.adobe.com/xmp/sType/Area#' "
+              "xmlns:stDim='http://ns.adobe.com/xap/1.0/sType/Dimensions#' "
+              "xmlns:test='urn:example:safe'><rdf:RDF><rdf:Description>"
+              "<mwg-rs:Regions rdf:parseType='Resource'>"
+              "<mwg-rs:AppliedToDimensions stDim:w='3' stDim:h='4' "
+              "stDim:unit='unit'/>"
+              "<mwg-rs:RegionList><rdf:";
+        packet.append(container);
+        packet.append("><rdf:li><rdf:Description mwg-rs:Type='Sample'>"
+                      "<mwg-rs:Area stArea:y='1' stArea:x='2' "
+                      "stArea:unit='unit'/>"
+                      "<mwg-rs:Extensions test:ConfidenceLevel='3'/>"
+                      "</rdf:Description></rdf:li>");
+        for (uint32_t index = 1U; index < region_count; ++index) {
+            packet.append("<rdf:li><rdf:Description mwg-rs:Type='Sample'>"
+                          "<mwg-rs:Area stArea:y='1' stArea:x='2' "
+                          "stArea:unit='unit'/>"
+                          "<mwg-rs:Extensions test:ConfidenceLevel='3'/>"
+                          "</rdf:Description></rdf:li>");
+        }
+        packet.append("</rdf:");
+        packet.append(container);
+        packet.append("></mwg-rs:RegionList>"
+                      "</mwg-rs:Regions></rdf:Description></rdf:RDF>"
+                      "</x:xmpmeta>");
+        return packet;
+    }
+
+    static std::string make_qualified_profile_packet(bool nested_root,
+                                                     uint32_t camera_count)
+    {
+        std::string packet
+            = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+              "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+              "xmlns:device='http://ns.google.com/photos/dd/1.0/device/' "
+              "xmlns:profile='http://ns.google.com/photos/dd/1.0/profile/' "
+              "xmlns:test='urn:example:safe'><rdf:RDF><rdf:Description>";
+        if (nested_root)
+            packet.append("<device:Group rdf:parseType='Resource'>");
+        packet.append("<device:Profiles><rdf:Seq><rdf:li "
+                      "rdf:parseType='Resource'><rdf:value "
+                      "rdf:parseType='Resource'><profile:Type>Sample"
+                      "</profile:Type><profile:CameraIndices><rdf:Seq>");
+        for (uint32_t index = 0U; index < camera_count; ++index) {
+            packet.append("<rdf:li>");
+            packet.append(std::to_string(index));
+            packet.append("</rdf:li>");
+        }
+        packet.append("</rdf:Seq></profile:CameraIndices></rdf:value>"
+                      "<rdf:type>test:DeviceProfile</rdf:type>"
+                      "</rdf:li></rdf:Seq></device:Profiles>");
+        if (nested_root)
+            packet.append("</device:Group>");
+        packet.append("</rdf:Description></rdf:RDF></x:xmpmeta>");
+        return packet;
     }
 
 }  // namespace
@@ -593,6 +658,326 @@ TEST(XmpStructureIo, CustomMixedContentAndUnsupportedQualifiersFailClearly)
         const XmpDecodeResult result
             = decode_xmp_packet(bytes, store, EntryFlags::None, options);
         EXPECT_EQ(result.status, XmpDecodeStatus::Unsupported);
+    }
+}
+
+TEST(XmpStructureIo, AcceptsLegacyRelativeNamespacesOnScalarElements)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for scalar decode readback.";
+#endif
+    static constexpr std::string_view xml
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+          "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:m='MSImagingV1' xmlns:c='Camera/'>"
+          "<rdf:RDF><rdf:Description m:Mode='sample'>"
+          "<m:PipelineVersion>4</m:PipelineVersion>"
+          "<c:Camera>rear</c:Camera>"
+          "</rdf:Description></rdf:RDF></x:xmpmeta>";
+    XmpDecodeOptions options;
+    options.preserve_custom_structures = true;
+    MetaStore decoded;
+    const auto packet = std::as_bytes(std::span(xml));
+    ASSERT_EQ(
+        decode_xmp_packet(packet, decoded, EntryFlags::None, options).status,
+        XmpDecodeStatus::Ok);
+    decoded.finalize();
+    EXPECT_TRUE(has_text_at(decoded, "Mode", "sample", "MSImagingV1"));
+    EXPECT_TRUE(has_text_at(decoded, "PipelineVersion", "4", "MSImagingV1"));
+    EXPECT_TRUE(has_text_at(decoded, "Camera", "rear", "Camera/"));
+    const auto rendered = render_custom_tree(decoded);
+    ASSERT_FALSE(rendered.empty());
+    MetaStore reread;
+    ASSERT_EQ(
+        decode_xmp_packet(rendered, reread, EntryFlags::None, options).status,
+        XmpDecodeStatus::Ok);
+    EXPECT_EQ(tree_signature(reread), tree_signature(decoded));
+}
+
+TEST(XmpStructureIo, CustomAttributesMixedArraysAndRelativeNamespacesRoundtrip)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for structured decode readback.";
+#endif
+    static constexpr std::string_view kAttributesAndRelativeNamespace
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+          "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:m='urn:test:custom:root' xmlns:c='Camera/'>"
+          "<rdf:RDF><rdf:Description>"
+          "<m:Record rdf:parseType='Resource'>"
+          "<m:Area c:x=' 0.25 '/>"
+          "<c:Camera>rear</c:Camera>"
+          "</m:Record>"
+          "</rdf:Description></rdf:RDF></x:xmpmeta>";
+    static constexpr std::string_view kMixedSequence
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+          "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:m='urn:test:custom:root'>"
+          "<rdf:RDF><rdf:Description>"
+          "<m:Items><rdf:Seq>"
+          "<rdf:li>text item</rdf:li>"
+          "<rdf:li rdf:parseType='Resource'><m:Label>structured item</m:Label>"
+          "</rdf:li>"
+          "</rdf:Seq></m:Items>"
+          "</rdf:Description></rdf:RDF></x:xmpmeta>";
+
+    const std::array<std::string_view, 2U> packets = {
+        kAttributesAndRelativeNamespace,
+        kMixedSequence,
+    };
+    XmpDecodeOptions preserve;
+    preserve.preserve_custom_structures = true;
+    for (size_t index = 0U; index < packets.size(); ++index) {
+        MetaStore decoded;
+        const std::span<const std::byte> packet(
+            reinterpret_cast<const std::byte*>(packets[index].data()),
+            packets[index].size());
+        const XmpDecodeResult result
+            = decode_xmp_packet(packet, decoded, EntryFlags::None, preserve);
+        EXPECT_EQ(result.status, XmpDecodeStatus::Ok) << index;
+        if (result.status != XmpDecodeStatus::Ok)
+            continue;
+        const std::vector<std::string> expected = tree_signature(decoded);
+        decoded.finalize();
+        const std::vector<std::byte> rendered = render_custom_tree(decoded);
+        ASSERT_FALSE(rendered.empty()) << index;
+        const std::string_view xml = as_string(rendered);
+        if (index == 0U) {
+            EXPECT_TRUE(has_text_at(decoded, "Record/Area/nsu_43616d6572612f:x",
+                                    " 0.25 "));
+            EXPECT_TRUE(has_text_at(decoded, "Record/nsu_43616d6572612f:Camera",
+                                    "rear"));
+            EXPECT_NE(xml.find("Camera/"), std::string_view::npos);
+        } else {
+            EXPECT_TRUE(has_text_at(decoded, "Items[1]", "text item"));
+            EXPECT_TRUE(
+                has_text_at(decoded, "Items[2]/Label", "structured item"));
+        }
+
+        MetaStore roundtrip;
+        const XmpDecodeResult roundtrip_result
+            = decode_xmp_packet(rendered, roundtrip, EntryFlags::None,
+                                preserve);
+        ASSERT_EQ(roundtrip_result.status, XmpDecodeStatus::Ok) << index;
+        EXPECT_EQ(tree_signature(roundtrip), expected) << index;
+    }
+}
+
+TEST(XmpStructureIo, CustomRegionListDescriptionAttributesRoundtrip)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for structured decode readback.";
+#endif
+    static constexpr std::array<std::string_view, 6U> kContainers = {
+        "Seq", "Seq", "Seq", "Bag", "Bag", "Bag",
+    };
+    static constexpr std::array<uint32_t, 6U> kRegionCounts = {
+        1U, 2U, 3U, 1U, 2U, 3U,
+    };
+    XmpDecodeOptions preserve;
+    preserve.preserve_custom_structures = true;
+    for (size_t index = 0U; index < kContainers.size(); ++index) {
+        const std::string packet_text
+            = make_region_list_packet(kContainers[index], kRegionCounts[index]);
+        const std::span<const std::byte> packet(
+            reinterpret_cast<const std::byte*>(packet_text.data()),
+            packet_text.size());
+        MetaStore decoded;
+        const XmpDecodeResult result
+            = decode_xmp_packet(packet, decoded, EntryFlags::None, preserve);
+        EXPECT_EQ(result.status, XmpDecodeStatus::Ok) << index;
+        if (result.status != XmpDecodeStatus::Ok)
+            continue;
+
+        const std::vector<std::string> expected = tree_signature(decoded);
+        bool has_region_type                    = false;
+        bool has_area_x                         = false;
+        bool has_confidence                     = false;
+        bool has_dimension                      = false;
+        for (const std::string& item : expected) {
+            has_region_type |= item.find("/Type|TSample") != std::string::npos;
+            has_area_x |= item.find("/Area/") != std::string::npos
+                          && item.ends_with(":x|T2");
+            has_confidence |= item.find("ConfidenceLevel|T3")
+                              != std::string::npos;
+            has_dimension |= item.find("AppliedToDimensions/stDim:w|T3")
+                             != std::string::npos;
+        }
+        EXPECT_TRUE(has_region_type) << index;
+        EXPECT_TRUE(has_area_x) << index;
+        EXPECT_TRUE(has_confidence) << index;
+        EXPECT_TRUE(has_dimension) << index;
+
+        decoded.finalize();
+        const std::vector<std::byte> rendered = render_custom_tree(decoded);
+        ASSERT_FALSE(rendered.empty()) << index;
+        MetaStore roundtrip;
+        const XmpDecodeResult roundtrip_result
+            = decode_xmp_packet(rendered, roundtrip, EntryFlags::None,
+                                preserve);
+        ASSERT_EQ(roundtrip_result.status, XmpDecodeStatus::Ok) << index;
+        EXPECT_EQ(tree_signature(roundtrip), expected) << index;
+    }
+
+    static constexpr std::string_view kUnsupportedDescriptionControl
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+          "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:mwg-rs='http://www.metadataworkinggroup.com/schemas/regions/'>"
+          "<rdf:RDF><rdf:Description><mwg-rs:Regions "
+          "rdf:parseType='Resource'><mwg-rs:RegionList><rdf:Seq><rdf:li>"
+          "<rdf:Description rdf:about='urn:example:control' "
+          "mwg-rs:Type='Sample'/></rdf:li></rdf:Seq></mwg-rs:RegionList>"
+          "</mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>";
+    MetaStore unsupported;
+    const std::span<const std::byte> unsupported_packet(
+        reinterpret_cast<const std::byte*>(
+            kUnsupportedDescriptionControl.data()),
+        kUnsupportedDescriptionControl.size());
+    EXPECT_EQ(decode_xmp_packet(unsupported_packet, unsupported,
+                                EntryFlags::None, preserve)
+                  .status,
+              XmpDecodeStatus::Unsupported);
+
+    static constexpr std::string_view kDuplicateDescriptionField
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+          "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:mwg-rs='http://www.metadataworkinggroup.com/schemas/regions/'>"
+          "<rdf:RDF><rdf:Description><mwg-rs:Regions "
+          "rdf:parseType='Resource'><mwg-rs:RegionList><rdf:Seq><rdf:li>"
+          "<rdf:Description mwg-rs:Type='Sample'><mwg-rs:Type>Other</mwg-rs:Type>"
+          "</rdf:Description></rdf:li></rdf:Seq></mwg-rs:RegionList>"
+          "</mwg-rs:Regions></rdf:Description></rdf:RDF></x:xmpmeta>";
+    MetaStore duplicate;
+    const std::span<const std::byte> duplicate_packet(
+        reinterpret_cast<const std::byte*>(kDuplicateDescriptionField.data()),
+        kDuplicateDescriptionField.size());
+    EXPECT_EQ(decode_xmp_packet(duplicate_packet, duplicate, EntryFlags::None,
+                                preserve)
+                  .status,
+              XmpDecodeStatus::Malformed);
+}
+
+TEST(XmpStructureIo, QualifiedArrayItemsKeepValueFieldsAndRdfType)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for structured decode readback.";
+#endif
+    static constexpr std::array<bool, 2U> kNestedRoot       = { false, true };
+    static constexpr std::array<uint32_t, 2U> kCameraCounts = { 1U, 2U };
+    XmpDecodeOptions preserve;
+    preserve.preserve_custom_structures = true;
+    for (size_t index = 0U; index < kNestedRoot.size(); ++index) {
+        const std::string packet_text
+            = make_qualified_profile_packet(kNestedRoot[index],
+                                            kCameraCounts[index]);
+        const std::span<const std::byte> packet(
+            reinterpret_cast<const std::byte*>(packet_text.data()),
+            packet_text.size());
+        MetaStore decoded;
+        ASSERT_EQ(decode_xmp_packet(packet, decoded, EntryFlags::None, preserve)
+                      .status,
+                  XmpDecodeStatus::Ok)
+            << index;
+        const std::string root = kNestedRoot[index] ? "Group/Profiles[1]"
+                                                    : "Profiles[1]";
+        EXPECT_TRUE(has_text_at(decoded, root + "/?rdf:type",
+                                "test:DeviceProfile",
+                                "http://ns.google.com/photos/dd/1.0/device/"));
+        const auto expected = tree_signature(decoded);
+        decoded.finalize();
+        const auto rendered = render_custom_tree(decoded);
+        ASSERT_FALSE(rendered.empty());
+        const auto text  = as_string(rendered);
+        const auto value = text.find("<rdf:value rdf:parseType=\"Resource\">");
+        const auto end   = text.find("</rdf:value>");
+        const auto type  = text.find("<rdf:type>test:DeviceProfile</rdf:type>");
+        ASSERT_NE(type, std::string_view::npos);
+        EXPECT_LT(value, text.find(">Sample</"));
+        EXPECT_LT(text.find(">Sample</"), end);
+        EXPECT_LT(text.find(":CameraIndices>"), end);
+        EXPECT_LT(end, type);
+        EXPECT_EQ(text.find("?rdf:type"), std::string_view::npos);
+        MetaStore reread;
+        ASSERT_EQ(decode_xmp_packet(rendered, reread, EntryFlags::None, preserve)
+                      .status,
+                  XmpDecodeStatus::Ok);
+        EXPECT_EQ(tree_signature(reread), expected);
+    }
+}
+
+TEST(XmpStructureIo, WritesQualifiedBagItemsWithoutInterpretingQualifierText)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    add_container(&store, block, kRootNs, "Items", XmpContainerKind::Bag);
+    add_container(&store, block, kRootNs, "Items[1]", XmpContainerKind::Struct);
+    add_text(&store, block, kRootNs, "Items[1]/Name", "item");
+    add_text(&store, block, kRootNs, "Items[1]/?rdf:type", "urn:a&b<c");
+    add_text(&store, block, kRootNs, "Items[2]", "plain text");
+    // Removing the final field leaves an empty value with its type intact.
+    add_container(&store, block, kRootNs, "Items[3]", XmpContainerKind::Struct);
+    add_text(&store, block, kRootNs, "Items[3]/?rdf:type", "empty");
+    store.finalize();
+    const auto rendered = render_custom_tree(store);
+    ASSERT_FALSE(rendered.empty());
+    const auto text = as_string(rendered);
+    EXPECT_NE(text.find("<rdf:type>urn:a&amp;b&lt;c</rdf:type>"),
+              std::string_view::npos);
+    EXPECT_NE(text.find("<rdf:li>plain text</rdf:li>"), std::string_view::npos);
+    EXPECT_NE(text.find("<rdf:type>empty</rdf:type>"), std::string_view::npos);
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    XmpDecodeOptions options;
+    options.preserve_custom_structures = true;
+    MetaStore result;
+    ASSERT_EQ(
+        decode_xmp_packet(rendered, result, EntryFlags::None, options).status,
+        XmpDecodeStatus::Ok);
+    EXPECT_EQ(tree_signature(result), tree_signature(store));
+#endif
+}
+
+TEST(XmpStructureIo, RejectsUnsupportedRdfQualification)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for structured decode readback.";
+#endif
+    const std::string start
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:m='urn:tt'><rdf:Description><m:List><rdf:Seq>"
+          "<rdf:li rdf:parseType='Resource'>";
+    const std::string end
+        = "</rdf:li></rdf:Seq></m:List></rdf:Description></rdf:RDF>";
+    const std::string value
+        = "<rdf:value rdf:parseType='Resource'><m:Name>i</m:Name></rdf:value>";
+    const std::string type = "<rdf:type>kind</rdf:type>";
+    XmpDecodeOptions bounded;
+    bounded.limits.max_value_bytes = 4U;
+    const std::string indent(64U, ' ');
+    const auto indented = start + "<rdf:value rdf:parseType='Resource'>"
+                          + indent + "</rdf:value>" + type + end;
+    EXPECT_EQ(decode_custom_status(indented, bounded), XmpDecodeStatus::Ok);
+    bounded.limits.max_value_bytes = 3U;
+    EXPECT_EQ(decode_custom_status(indented, bounded),
+              XmpDecodeStatus::OutputTruncated);
+    const std::array<std::string, 14U> cases
+        = { value,
+            type,
+            type + value,
+            value + value + type,
+            value + type + type,
+            value + "<rdf:type> </rdf:type>",
+            value + "<rdf:type rdf:resource='urn:t'/>",
+            value + "<rdf:type><m:Name>n</m:Name></rdf:type>",
+            value + type + "<m:Name>unrelated</m:Name>",
+            "<m:Name>prior</m:Name>" + value + type,
+            "<rdf:value rdf:parseType='Resource'>text</rdf:value>" + type,
+            "<rdf:value rdf:parseType='Resource' m:Extra='q'/>" + type,
+            "<rdf:value rdf:parseType='Resource'><rdf:Bag/></rdf:value>" + type,
+            "<rdf:value>scalar</rdf:value>" + type };
+    for (const auto& body : cases) {
+        EXPECT_NE(decode_custom_status(start + body + end, XmpDecodeOptions {}),
+                  XmpDecodeStatus::Ok)
+            << body;
     }
 }
 
