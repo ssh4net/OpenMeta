@@ -38,14 +38,13 @@ contract 2 remain. See [structured XMP editing](structured_xmp_editing.md).
 
 ## IPTC carrier removal (0.8.20)
 
-Prepared bundles now carry explicit `remove_existing_iptc` edit intent. Preparation
-sets it for JPEG/TIFF/DNG only when IPTC output is enabled, no active native IPTC
-dataset remains, and at least one native dataset is marked dirty and deleted.
-Omission, clean tombstones and disabled IPTC output do not request removal.
-All datasets count, including charset/version records; delete those explicitly
-when clearing the complete carrier. No automatic pruning is performed.
+Prepared bundles carry `remove_existing_iptc` for edits. With native IPTC
+output enabled, deleting every dataset requests removal. Charset and version
+records also count. JPEG edits additionally remove an enabled carrier when
+privacy filtering eliminates its last field. See the [JPEG edit
+contract](writer_target_contract.md#jpeg) for EXIF, XMP and ICC behavior.
 
-JPEG edits remove managed IPTC resources from leading Photoshop APP13 streams,
+JPEG edits remove managed IPTC resources from Photoshop APP13 streams,
 preserving unrelated resources byte for byte. TIFF/BigTIFF/DNG edits remove IFD0
 tag 33723 and preserve other tags and pixel data. This does not erase every
 possible embedded copy. Removal conflicts with a prepared IPTC payload. Fresh

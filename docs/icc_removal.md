@@ -2,9 +2,12 @@
 
 Version 0.8.28 adds `remove_existing_icc` to the C++
 `PrepareTransferRequest` and `PreparedTransferBundle`. It defaults to false.
-Omission, `include_icc_app2=false`, and deleting the last authored ICC tag do
-not request carrier removal. Existing target ICC remains unless a replacement
-or this explicit removal intent applies.
+For JPEG edits with ICC output enabled, preparation also sets this flag when
+at least one native ICC entry was explicitly deleted and no active header
+field or tag remains. Deleting only the tags while keeping header fields
+still requires a valid replacement profile. An absent source profile or
+disabled ICC output leaves the target alone unless the caller explicitly
+requests removal.
 
 ## Request and scope
 
@@ -20,7 +23,7 @@ Source entries and captured snapshots remain unchanged. Other source metadata
 keeps its selected transfer policy. Check the preparation result before using
 its bundle; legacy preparation can return a diagnostic bundle on failure.
 
-Supported edits are the leading JPEG `ICC_PROFILE` APP2 chain, primary
+Supported edits are the JPEG `ICC_PROFILE` APP2 chain, primary
 TIFF/BigTIFF/DNG IFD0 tag 34675, and (since 0.8.32) active top-level PNG `iCCP`
 and WebP `ICCP` chunks. Version 0.8.33 also supports JP2/JPH ICC-bearing
 `jp2h/colr` methods 2 and 3. JP2/JPH removal is rejected unless another

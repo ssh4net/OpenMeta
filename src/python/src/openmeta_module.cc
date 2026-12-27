@@ -3481,6 +3481,9 @@ namespace {
             blocks.append(std::move(one));
         }
         out["blocks"] = std::move(blocks);
+        out["remove_existing_exif"] = prepared.bundle.remove_existing_exif;
+        out["remove_existing_xmp"] = prepared.bundle.remove_existing_xmp;
+        out["remove_existing_icc"] = prepared.bundle.remove_existing_icc;
         out["remove_existing_iptc"] = prepared.bundle.remove_existing_iptc;
 
         nb::list tiff_ifd0_removals;
@@ -4932,6 +4935,9 @@ namespace {
             blocks.append(std::move(one));
         }
         out["blocks"] = std::move(blocks);
+        out["remove_existing_exif"] = prepared.bundle.remove_existing_exif;
+        out["remove_existing_xmp"] = prepared.bundle.remove_existing_xmp;
+        out["remove_existing_icc"] = prepared.bundle.remove_existing_icc;
         out["remove_existing_iptc"] = prepared.bundle.remove_existing_iptc;
 
         nb::list policy_decisions;

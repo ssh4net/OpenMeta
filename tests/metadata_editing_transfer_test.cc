@@ -13,6 +13,7 @@
 #include <cstring>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace openmeta {
 namespace {
@@ -557,6 +558,201 @@ namespace {
         EXPECT_TRUE(store_has_active_exif_tag(compatible_output, "ifd0", 0x002EU));
         EXPECT_TRUE(store_has_exif_text(compatible_output, "ifd0", 0x010EU,
                                         "secondary IFD0"));
+    }
+
+    static void expect_jpeg_edit_bytes(const std::vector<std::byte>& input,
+                                       const PreparedTransferBundle& bundle,
+                                       const std::vector<std::byte>& expected)
+    {
+        const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(input, bundle);
+        ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        std::vector<std::byte> output;
+        ASSERT_EQ(apply_prepared_bundle_jpeg_edit(input, bundle, plan, &output)
+                      .status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(output, expected);
+        PreparedTransferPackagePlan package;
+        ASSERT_EQ(build_prepared_bundle_jpeg_package(input, bundle, plan,
+                                                     &package)
+                      .status,
+                  TransferStatus::Ok);
+        std::vector<std::byte> replay(plan.output_size);
+        SpanTransferByteWriter writer(replay);
+        ASSERT_EQ(write_prepared_transfer_package(input, bundle, package, writer)
+                      .status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(replay, expected);
+    }
+
+    TEST(MetadataEditingTransfer, JpegFiltersRemoveEmptyCarriers)
+    {
+        // The comment is unrelated and must survive both output paths.
+        const std::vector<std::byte> bare
+            = { std::byte { 0xFF }, std::byte { 0xD8 }, std::byte { 0xFF },
+                std::byte { 0xFE }, std::byte { 0x00 }, std::byte { 0x03 },
+                std::byte { 'C' },  std::byte { 0xFF }, std::byte { 0xD9 } };
+        for (const bool gps : { false, true }) {
+            SCOPED_TRACE(gps);
+            MetaStore source;
+            Entry entry;
+            entry.key
+                = gps ? make_exif_tag_key(source.arena(), "gpsifd", 0x0012U)
+                      : make_exif_tag_key(source.arena(), "ifd0", 0x013BU);
+            entry.value = make_text(source.arena(), gps ? "WGS-84" : "Author",
+                                    TextEncoding::Ascii);
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            entry.key
+                = gps ? make_xmp_property_key(source.arena(),
+                                              "http://ns.adobe.com/exif/1.0/",
+                                              "GPSMapDatum")
+                      : make_xmp_property_key(source.arena(),
+                                              "http://purl.org/dc/elements/1.1/",
+                                              "creator[1]");
+            ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            if (!gps) {
+                entry.key = make_iptc_dataset_key(2U, 80U);
+                ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+            }
+            source.finalize();
+            PrepareTransferRequest request;
+            PreparedTransferBundle original;
+            ASSERT_EQ(
+                prepare_metadata_for_target(source, request, &original).status,
+                TransferStatus::Ok);
+            ASSERT_EQ(original.blocks.size(), gps ? 2U : 3U);
+            std::vector<std::byte> input;
+            const JpegEditPlan insert
+                = plan_prepared_bundle_jpeg_edit(bare, original);
+            ASSERT_EQ(apply_prepared_bundle_jpeg_edit(bare, original, insert,
+                                                      &input)
+                          .status,
+                      TransferStatus::Ok);
+            ASSERT_GT(input.size(), bare.size());
+            request.omit_personal = !gps;
+            request.omit_gps      = gps;
+            for (const bool enabled : { false, true }) {
+                SCOPED_TRACE(enabled);
+                request.include_exif_app1        = request.include_xmp_app1
+                    = request.include_iptc_app13 = enabled;
+                PreparedTransferBundle filtered, restored;
+                ASSERT_EQ(prepare_metadata_for_target(source, request, &filtered)
+                              .status,
+                          TransferStatus::Ok);
+                const auto snapshot = build_transfer_source_snapshot(source);
+                ASSERT_EQ(prepare_metadata_for_target_snapshot(snapshot,
+                                                               request,
+                                                               &restored)
+                              .status,
+                          TransferStatus::Ok);
+                for (const auto* bundle : { &filtered, &restored }) {
+                    EXPECT_EQ(bundle->remove_existing_exif, enabled);
+                    EXPECT_EQ(bundle->remove_existing_xmp, enabled);
+                    EXPECT_EQ(bundle->remove_existing_iptc, enabled && !gps);
+                    EXPECT_FALSE(bundle->remove_existing_icc);
+                    expect_jpeg_edit_bytes(input, *bundle,
+                                           enabled ? bare : input);
+                }
+            }
+            request.emit_empty_xmp = true;
+            PreparedTransferBundle envelope;
+            ASSERT_EQ(
+                prepare_metadata_for_target(source, request, &envelope).status,
+                TransferStatus::Ok);
+            EXPECT_FALSE(envelope.remove_existing_xmp);
+            EXPECT_FALSE(envelope.generated_xmp_sidecar.empty());
+        }
+    }
+
+    TEST(MetadataEditingTransfer, JpegApp1RemovalIsEditOnlyAndRejectsConflicts)
+    {
+        const std::array input = { std::byte { 0xFF }, std::byte { 0xD8 },
+                                   std::byte { 0xFF }, std::byte { 0xD9 } };
+        for (const bool exif : { false, true }) {
+            SCOPED_TRACE(exif);
+            PreparedTransferBundle removal;
+            removal.target_format        = TransferTargetFormat::Jpeg;
+            removal.remove_existing_exif = exif;
+            removal.remove_existing_xmp  = !exif;
+            PreparedJpegEmitPlan compiled;
+            EXPECT_EQ(compile_prepared_bundle_jpeg(removal, &compiled).status,
+                      TransferStatus::Unsupported);
+            PreparedTransferPackagePlan fresh;
+            EXPECT_EQ(
+                build_prepared_transfer_emit_package(removal, &fresh).status,
+                TransferStatus::Unsupported);
+            PreparedTransferAdapterView adapter;
+            EXPECT_EQ(
+                build_prepared_transfer_adapter_view(removal, &adapter).status,
+                TransferStatus::Unsupported);
+            const auto valid = plan_prepared_bundle_jpeg_edit(input, removal);
+            ASSERT_EQ(valid.status, TransferStatus::Ok);
+            for (const bool by_kind : { false, true }) {
+                auto invalid = removal;
+                PreparedTransferBlock block;
+                block.kind  = by_kind ? (exif ? TransferBlockKind::Exif
+                                              : TransferBlockKind::Xmp)
+                                      : TransferBlockKind::Other;
+                block.route = by_kind
+                                  ? "unknown"
+                                  : (exif ? "jpeg:app1-exif" : "jpeg:app1-xmp");
+                invalid.blocks.push_back(block);
+                EXPECT_EQ(plan_prepared_bundle_jpeg_edit(input, invalid).status,
+                          TransferStatus::InvalidArgument);
+                const std::vector sentinel = { std::byte { 0xA5 } };
+                auto output                = sentinel;
+                EXPECT_NE(apply_prepared_bundle_jpeg_edit(input, invalid, valid,
+                                                          &output)
+                              .status,
+                          TransferStatus::Ok);
+                EXPECT_EQ(output, sentinel);
+            }
+            removal.target_format = TransferTargetFormat::Tiff;
+            EXPECT_EQ(
+                build_prepared_transfer_adapter_view(removal, &adapter).status,
+                TransferStatus::InvalidArgument);
+        }
+    }
+
+    TEST(MetadataEditingTransfer, JpegLastExifDeletionRemovesOldCarrier)
+    {
+        const std::vector<std::byte> bare
+            = { std::byte { 0xFF }, std::byte { 0xD8 }, std::byte { 0xFF },
+                std::byte { 0xD9 } };
+        PrepareTransferRequest request;
+        request.include_xmp_app1 = false;
+        MetaStore source;
+        Entry entry;
+        entry.key   = make_exif_tag_key(source.arena(), "ifd0", 0x013BU);
+        entry.value = make_text(source.arena(), "Author", TextEncoding::Ascii);
+        ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+        source.finalize();
+        PreparedTransferBundle original;
+        ASSERT_EQ(prepare_metadata_for_target(source, request, &original).status,
+                  TransferStatus::Ok);
+        ASSERT_EQ(original.blocks.size(), 1U);
+        const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(bare,
+                                                                 original);
+        std::vector<std::byte> input;
+        ASSERT_EQ(apply_prepared_bundle_jpeg_edit(bare, original, plan, &input)
+                      .status,
+                  TransferStatus::Ok);
+        for (const bool dirty : { false, true }) {
+            MetaStore edited;
+            entry.key   = make_exif_tag_key(edited.arena(), "ifd0", 0x013BU);
+            entry.value = make_text(edited.arena(), "Author",
+                                    TextEncoding::Ascii);
+            entry.flags = EntryFlags::Deleted;
+            if (dirty) {
+                entry.flags |= EntryFlags::Dirty;
+            }
+            ASSERT_NE(edited.add_entry(entry), kInvalidEntryId);
+            edited.finalize();
+            PreparedTransferBundle removed;
+            ASSERT_EQ(
+                prepare_metadata_for_target(edited, request, &removed).status,
+                TransferStatus::Ok);
+            expect_jpeg_edit_bytes(input, removed, dirty ? bare : input);
+        }
     }
 
 }  // namespace

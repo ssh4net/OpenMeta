@@ -24,6 +24,21 @@ namespace {
         return { make_exif_tag_key_view("exififd", tag), value };
     }
 
+    static MetadataAuthoringEntry exif_in(std::string_view ifd, uint16_t tag,
+                                          std::string_view value)
+    {
+        return { make_exif_tag_key_view(ifd, tag),
+                 make_value_view_text(value, TextEncoding::Ascii) };
+    }
+
+    static MetadataAuthoringEntry xmp_in(std::string_view schema,
+                                         std::string_view path,
+                                         std::string_view value)
+    {
+        return { make_xmp_property_key_view(schema, path),
+                 make_value_view_text(value, TextEncoding::Ascii) };
+    }
+
     static MetadataAuthoringEntry native(uint32_t part, std::string_view name,
                                          MetaValueView value)
     {
@@ -99,6 +114,17 @@ namespace {
         ASSERT_EQ(decode_exif_tiff(wire, *out, {}, {}).status,
                   ExifDecodeStatus::Ok);
         out->finalize();
+    }
+
+    static bool has_exif_tag(const MetaStore& store, uint16_t tag)
+    {
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind == MetaKeyKind::ExifTag
+                && entry.key.data.exif_tag.tag == tag) {
+                return true;
+            }
+        }
+        return false;
     }
 
     TEST(MetadataProjection, RequiredExifProfilesSurviveActualWireRoundTrip)
@@ -707,6 +733,162 @@ namespace {
         EXPECT_EQ(prepare_metadata_for_target(source, request, &bundle).code,
                   PrepareTransferCode::PropertyLoss);
         EXPECT_TRUE(bundle.blocks.empty());
+    }
+
+    TEST(MetadataProjection,
+         PersonalExifAliasesAreOmittedFromNativeAndPortableXmp)
+    {
+        static constexpr std::string_view kTiff
+            = "http://ns.adobe.com/tiff/1.0/";
+        static constexpr std::string_view kExif
+            = "http://ns.adobe.com/exif/1.0/";
+        static constexpr std::string_view kExifEx = "http://cipa.jp/exif/1.0/";
+        static constexpr std::string_view kAux
+            = "http://ns.adobe.com/exif/1.0/aux/";
+        static constexpr std::string_view kDng = "http://ns.adobe.com/dng/1.0/";
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+
+        const std::array fields {
+            exif_in("exififd", 0xA437U, "photographer-private"),
+            exif_in("exififd", 0xA438U, "editor-private"),
+            exif_in("ifd1", 0x5034U, "thumbnail-artist-private"),
+            exif_in("ifd1", 0x503BU, "thumbnail-copyright-private"),
+            exif_in("ifd0", 0xFDE8U, "owner-private"),
+            exif_in("ifd0", 0xFDE9U, "serial-private"),
+            exif_in("ifd0", 0x010FU, "Example Camera"),
+            exif_in("ifd0", 0x0110U, "Example Model"),
+            xmp_in(kTiff, "Artist", "tiff-artist-private"),
+            xmp_in(kTiff, "Copyright", "tiff-copyright-private"),
+            xmp_in(kTiff, "OwnerName", "tiff-owner-private"),
+            xmp_in(kTiff, "SerialNumber", "tiff-serial-private"),
+            xmp_in(kTiff, "ThumbnailArtist", "tiff-thumbnail-artist-private"),
+            xmp_in(kTiff, "ThumbnailCopyright",
+                   "tiff-thumbnail-copyright-private"),
+            xmp_in(kExif, "Photographer", "exif-photographer-private"),
+            xmp_in(kExif, "ImageEditor", "exif-editor-private"),
+            xmp_in(kExif, "OwnerName", "exif-owner-private"),
+            xmp_in(kExif, "SerialNumber", "exif-serial-private"),
+            xmp_in(kExifEx, "Photographer", "exifex-photographer-private"),
+            xmp_in(kExifEx, "ImageEditor", "exifex-editor-private"),
+            xmp_in(kExifEx, "OwnerName", "exifex-owner-private"),
+            xmp_in(kExifEx, "SerialNumber", "exifex-serial-private"),
+            xmp_in(kAux, "OwnerName", "aux-owner-private"),
+            xmp_in(kAux, "SerialNumber", "aux-serial-private"),
+            xmp_in(kDng, "OwnerName", "dng-owner-private"),
+            xmp_in(kDng, "SerialNumber", "dng-serial-private"),
+            xmp_in(kDng, "CameraSerialNumber", "camera-serial-private"),
+            xmp_in(kAux, "Photographer", "aux-photographer-private"),
+            xmp_in(kTiff, "ImageEditor", "tiff-editor-private"),
+            xmp_in(kTiff, "OwnerNameExtra", "safe-tiff-extension"),
+            xmp_in(kTiff, "SerialNumberFormat", "safe-serial-format"),
+            xmp_in(kTiff, "ThumbnailArtistCredit", "safe-thumbnail-credit"),
+            xmp_in(kTiff, "Model", "safe-camera-model"),
+            xmp_in(kExif, "LensModel", "safe-lens-model"),
+            xmp_in(kDc, "subject[1]", "safe-keyword"),
+            xmp_in("https://example.test/vendor/", "OwnerName",
+                   "safe-vendor-owner")
+        };
+        MetaStore source;
+        ASSERT_TRUE(create_metadata_store(fields, &source).ok());
+
+        PrepareTransferRequest request;
+        request.target_format        = TransferTargetFormat::Jpeg;
+        request.xmp_portable_profile = XmpPortableProfile::Standard;
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        request.omit_personal = true;
+        PreparedTransferBundle bundle;
+        const PrepareTransferResult result
+            = prepare_metadata_for_target(source, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        ASSERT_FALSE(bundle.generated_xmp_sidecar.empty());
+
+        MetaStore decoded_exif;
+        read_exif(bundle, &decoded_exif);
+        const std::array<uint16_t, 6U> private_native_tags { 0xA437U, 0xA438U,
+                                                             0x5034U, 0x503BU,
+                                                             0xFDE8U, 0xFDE9U };
+        for (const uint16_t tag : private_native_tags) {
+            EXPECT_FALSE(has_exif_tag(decoded_exif, tag)) << tag;
+        }
+        EXPECT_TRUE(has_exif_tag(decoded_exif, 0x010FU));
+        EXPECT_TRUE(has_exif_tag(decoded_exif, 0x0110U));
+
+        MetaStore decoded_xmp;
+        ASSERT_EQ(
+            decode_xmp_packet(bundle.generated_xmp_sidecar, decoded_xmp).status,
+            XmpDecodeStatus::Ok);
+        decoded_xmp.finalize();
+        struct ScopedField final {
+            std::string_view schema;
+            std::string_view path;
+        };
+        const std::array private_fields {
+            ScopedField { kTiff, "Artist" },
+            ScopedField { kTiff, "Copyright" },
+            ScopedField { kTiff, "OwnerName" },
+            ScopedField { kTiff, "SerialNumber" },
+            ScopedField { kTiff, "ThumbnailArtist" },
+            ScopedField { kTiff, "ThumbnailCopyright" },
+            ScopedField { kExif, "Photographer" },
+            ScopedField { kExif, "ImageEditor" },
+            ScopedField { kExif, "OwnerName" },
+            ScopedField { kExif, "SerialNumber" },
+            ScopedField { kExifEx, "Photographer" },
+            ScopedField { kExifEx, "ImageEditor" },
+            ScopedField { kExifEx, "OwnerName" },
+            ScopedField { kExifEx, "SerialNumber" },
+            ScopedField { kAux, "OwnerName" },
+            ScopedField { kAux, "SerialNumber" },
+            ScopedField { kDng, "OwnerName" },
+            ScopedField { kDng, "SerialNumber" },
+            ScopedField { kDng, "CameraSerialNumber" },
+            ScopedField { kAux, "Photographer" },
+            ScopedField { kTiff, "ImageEditor" },
+        };
+        for (const ScopedField& field : private_fields) {
+            EXPECT_TRUE(decoded_xmp
+                            .find_all(make_xmp_property_key_view(field.schema,
+                                                                 field.path))
+                            .empty())
+                << field.schema << field.path;
+        }
+        const std::array safe_fields {
+            ScopedField { kTiff, "OwnerNameExtra" },
+            ScopedField { kTiff, "SerialNumberFormat" },
+            ScopedField { kTiff, "ThumbnailArtistCredit" },
+            ScopedField { kTiff, "Model" },
+            ScopedField { kExif, "LensModel" },
+            ScopedField { kDc, "subject[1]" },
+            ScopedField { "https://example.test/vendor/", "OwnerName" },
+        };
+        for (const ScopedField& field : safe_fields) {
+            EXPECT_EQ(decoded_xmp
+                          .find_all(make_xmp_property_key_view(field.schema,
+                                                               field.path))
+                          .size(),
+                      1U)
+                << field.schema << field.path;
+        }
+
+        const std::array native_owner_fields {
+            exif_in("ifd0", 0xFDE8U, "projected-owner-private"),
+            exif_in("ifd0", 0xFDE9U, "projected-serial-private")
+        };
+        MetaStore native_owner_source;
+        ASSERT_TRUE(
+            create_metadata_store(native_owner_fields, &native_owner_source)
+                .ok());
+        PreparedTransferBundle native_owner_bundle;
+        ASSERT_EQ(prepare_metadata_for_target(native_owner_source, request,
+                                              &native_owner_bundle)
+                      .status,
+                  TransferStatus::Ok);
+        EXPECT_TRUE(native_owner_bundle.generated_xmp_sidecar.empty());
+        EXPECT_TRUE(native_owner_bundle.blocks.empty());
+        EXPECT_TRUE(native_owner_bundle.remove_existing_exif);
+        EXPECT_TRUE(native_owner_bundle.remove_existing_xmp);
     }
 
 

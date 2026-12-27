@@ -781,26 +781,34 @@ struct PreparedTransferBundle final {
     /// With no merge intent, GPS payloads retain whole-IFD replacement behavior.
     bool tiff_merge_existing_gps = false;
     /// Remove the managed IPTC carrier (JPEG APP13 or PSD 0x0404, or TIFF/
-    /// DNG tag 33723) during an edit. Preparation derives this only when IPTC
+    /// DNG tag 33723) during an edit. Preparation derives this when IPTC
     /// output is enabled, no active native IPTC datasets remain, and at least
-    /// one native IPTC dataset is marked Dirty|Deleted. It is mutually
-    /// exclusive with prepared IPTC blocks and is not representable by fresh
-    /// emit, adapter, payload, or codec handoff APIs.
+    /// one native IPTC dataset is marked Dirty|Deleted. JPEG preparation also
+    /// requests removal when privacy filtering empties the enabled carrier.
+    /// Removal conflicts with prepared IPTC blocks. Fresh
+    /// emit, adapter, payload, and codec handoff APIs reject this intent.
     bool remove_existing_iptc = false;
     std::vector<TimePatchSlot> time_patch_map;
     std::vector<std::byte> generated_xmp_sidecar;
-    /// Remove the primary ICC carrier (JPEG leading ICC_PROFILE APP2 chain,
+    /// Remove the primary ICC carrier (JPEG ICC_PROFILE APP2 chain,
     /// TIFF/DNG IFD0 tag 34675, PSD 0x040F, PNG iCCP, WebP ICCP, JP2/JPH jp2h/colr
     /// methods 2 and 3, or a primary HEIF/AVIF item prof/rICC colr property)
     /// during an edit. JP2/JPH removal requires another colr box to remain.
-    /// This is explicit whole-carrier intent; preparation does not infer it
-    /// from omitted ICC output or native ICC tombstones. Fresh emit and
-    /// non-edit consumers reject this intent.
+    /// JPEG preparation also requests removal when ICC output is enabled,
+    /// all header fields and tags are gone and a native ICC entry was
+    /// explicitly deleted. Fresh emit and non-edit consumers reject this intent.
     bool remove_existing_icc = false;
     /// Source had no entries or requested target facts. An edit with no
     /// remaining operations preserves a validated destination. This does
     /// not authorize ignoring a block, a removal or a signing request.
     bool empty_source = false;
+    /// Remove all JPEG EXIF or XMP APP1 segments during a destination edit.
+    /// Preparation requests removal when filtering empties a selected carrier
+    /// or the last native EXIF entry is deleted. Absence alone is insufficient.
+    /// Each flag conflicts with a replacement of the same kind and requires
+    /// an edit.
+    bool remove_existing_exif = false;
+    bool remove_existing_xmp  = false;
 };
 
 /// One opt-in raw source carrier captured next to a decoded snapshot.

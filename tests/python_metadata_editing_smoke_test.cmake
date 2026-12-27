@@ -553,6 +553,9 @@ with tempfile.TemporaryDirectory() as temporary:
             target_bytes=deletion_path.read_bytes(), include_edited_bytes=True)
         assert removed['prepare_status'] == openmeta.TransferStatus.Ok, removed
         assert removed['remove_existing_iptc'] is enabled, removed
+        assert not removed['remove_existing_exif'], removed
+        assert not removed['remove_existing_xmp'], removed
+        assert not removed['remove_existing_icc'], removed
         assert removed['edit_apply_status'] == openmeta.TransferStatus.Ok, removed
         if enabled:
             assert removed['blocks'] == [], removed

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Remove stale JPEG metadata after deleting the last EXIF, IPTC or
+  ICC entry and when privacy filters empty EXIF, IPTC or XMP. Cover EXIF 3
+  photographer and editor fields, thumbnail credits, camera owner names
+  and serial numbers in EXIF and the standard XMP camera namespaces. Expose the
+  removal flags in the Python transfer probes. Rebuild consumers with the
+  matching development ABI 4 headers.
+
 - Speed up searches for standalone RAF and embedded EXIF XMP packets.
   Keep the existing scan windows, packet order and decode work limits.
 - Restrict Canon and Kodak MakerNote name lookups to tables with the matching

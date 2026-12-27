@@ -1701,9 +1701,19 @@ namespace {
         return false;
     }
 
+    static bool
+    has_carrier_removal(const PreparedTransferBundle& bundle) noexcept
+    {
+        return bundle.remove_existing_exif || bundle.remove_existing_xmp
+               || bundle.remove_existing_iptc || bundle.remove_existing_icc;
+    }
+
     static const char* prepared_carrier_removal_conflict_message(
         const PreparedTransferBundle& bundle) noexcept
     {
+        if (bundle.remove_existing_exif || bundle.remove_existing_xmp) {
+            return "prepared JPEG APP1 removal target or payload conflict is invalid";
+        }
         if (bundle.remove_existing_iptc && !bundle.remove_existing_icc) {
             return "prepared IPTC removal target or payload conflict is invalid";
         }
@@ -1795,7 +1805,11 @@ namespace {
         if (bundle.remove_existing_icc && existing.route == "jpeg:app2-icc") {
             return true;
         }
-        if (strip_existing_xmp && existing.route == "jpeg:app1-xmp") {
+        if (bundle.remove_existing_exif && existing.route == "jpeg:app1-exif") {
+            return true;
+        }
+        if ((strip_existing_xmp || bundle.remove_existing_xmp)
+            && existing.route == "jpeg:app1-xmp") {
             return true;
         }
         if (existing.route == "jpeg:app11-jumbf") {
@@ -1805,8 +1819,7 @@ namespace {
                    && decision->matched_entries > 0U;
         }
         if (existing.route == "jpeg:app11-c2pa") {
-            if (!desired.empty() || bundle.remove_existing_iptc
-                || bundle.remove_existing_icc) {
+            if (!desired.empty() || has_carrier_removal(bundle)) {
                 return true;
             }
             const PreparedTransferPolicyDecision* decision
@@ -2225,7 +2238,8 @@ namespace {
         }
 
         JpegScanResult scan = scan_leading_jpeg_segments(
-            input_jpeg, route_in_desired("jpeg:app1-xmp", desired));
+            input_jpeg, bundle.remove_existing_xmp
+                            || route_in_desired("jpeg:app1-xmp", desired));
         if (scan.status != TransferStatus::Ok) {
             if (failure_status) {
                 *failure_status = scan.status;
@@ -8883,28 +8897,38 @@ namespace {
         return false;
     }
 
-    static bool has_dirty_deleted_iptc_dataset(const MetaStore& store) noexcept
-    {
-        for (const Entry& entry : store.entries()) {
-            if (entry.key.kind == MetaKeyKind::IptcDataset
-                && any(entry.flags, EntryFlags::Dirty)
-                && any(entry.flags, EntryFlags::Deleted)) {
-                return true;
-            }
-        }
-        return false;
-    }
+    struct NativeCarrierState final {
+        bool active = false;
+        bool dirty  = false;
 
-    static bool has_dirty_icc_entry(const MetaStore& store) noexcept
+        bool removed() const noexcept { return dirty && !active; }
+    };
+
+    struct NativeCarrierStates final {
+        NativeCarrierState exif;
+        NativeCarrierState iptc;
+        NativeCarrierState icc;
+    };
+
+    // Read edit intent before projecting the store. An empty projection by
+    // itself says nothing about whether to erase a destination carrier.
+    static NativeCarrierStates
+    native_carrier_states(const MetaStore& store) noexcept
     {
+        NativeCarrierStates states;
         for (const Entry& entry : store.entries()) {
-            if ((entry.key.kind == MetaKeyKind::IccHeaderField
-                 || entry.key.kind == MetaKeyKind::IccTag)
-                && any(entry.flags, EntryFlags::Dirty)) {
-                return true;
+            NativeCarrierState* state = nullptr;
+            switch (entry.key.kind) {
+            case MetaKeyKind::ExifTag: state = &states.exif; break;
+            case MetaKeyKind::IptcDataset: state = &states.iptc; break;
+            case MetaKeyKind::IccHeaderField:
+            case MetaKeyKind::IccTag: state = &states.icc; break;
+            default: continue;
             }
+            state->active |= !any(entry.flags, EntryFlags::Deleted);
+            state->dirty |= any(entry.flags, EntryFlags::Dirty);
         }
-        return false;
+        return states;
     }
 
     static bool has_photoshop_iptc_resource(const MetaStore& store) noexcept
@@ -12607,6 +12631,9 @@ namespace {
         uint32_t raw_color_calibration = 0U;
         uint32_t camera_raw_settings   = 0U;
         bool normalize_camera_identity = false;
+        bool omitted_exif              = false;
+        bool omitted_xmp               = false;
+        bool omitted_iptc              = false;
     };
 
     static std::vector<uint8_t>
@@ -12709,9 +12736,10 @@ namespace {
             const std::string_view ifd = arena_string(arena,
                                                       key.data.exif_tag.ifd);
             const uint16_t tag         = key.data.exif_tag.tag;
-            // TIFF carriers can contain original XMP or IIM as opaque bytes.
-            // Emit the filtered carriers without embedding a second copy.
-            if (is_nested_portable_metadata_carrier(tag)) {
+            // Embedded packets and raw MakerNotes can reintroduce private
+            // fields. Drop their decoded vendor aliases in lossless XMP too.
+            if (is_nested_portable_metadata_carrier(tag) || tag == 0x927CU
+                || is_decoded_makernote_ifd_name(ifd)) {
                 return true;
             }
             if (gps
@@ -12721,8 +12749,10 @@ namespace {
             }
             return personal
                    && (tag == 0x013BU || tag == 0x8298U || tag == 0xA430U
-                       || tag == 0xA431U || tag == 0xA435U || tag == 0xC62FU
-                       || tag == 0x9C9DU);
+                       || tag == 0xA431U || tag == 0xA435U || tag == 0xA437U
+                       || tag == 0xA438U || tag == 0x5034U || tag == 0x503BU
+                       || tag == 0xC62FU || tag == 0x9C9DU || tag == 0xFDE8U
+                       || tag == 0xFDE9U);
         }
         if (key.kind == MetaKeyKind::IptcDataset) {
             const auto& iim = key.data.iptc_dataset;
@@ -12775,14 +12805,16 @@ namespace {
         if (ns == "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/") {
             return name == "CreatorContactInfo";
         }
-        return (tiff && (name == "Artist" || name == "Copyright"))
-               || (exif
-                   && (name == "CameraOwnerName" || name == "BodySerialNumber"
-                       || name == "LensSerialNumber" || name == "SerialNumber"
-                       || name == "OwnerName"))
-               || (ns == "http://ns.adobe.com/exif/1.0/aux/"
-                   && (name == "OwnerName" || name == "SerialNumber"
-                       || name == "LensSerialNumber"));
+        const bool camera_schema = tiff || exif
+                                   || ns == "http://ns.adobe.com/exif/1.0/aux/"
+                                   || ns == "http://ns.adobe.com/dng/1.0/";
+        return camera_schema
+               && (name == "Artist" || name == "Copyright"
+                   || name == "ThumbnailArtist" || name == "ThumbnailCopyright"
+                   || name == "Photographer" || name == "ImageEditor"
+                   || name == "OwnerName" || name == "CameraOwnerName"
+                   || name == "SerialNumber" || name == "CameraSerialNumber"
+                   || name == "BodySerialNumber" || name == "LensSerialNumber");
     }
 
     static bool build_target_safe_transfer_store(
@@ -12817,8 +12849,17 @@ namespace {
         for (size_t i = 0U; i < src.entries().size(); ++i) {
             const Entry& entry = src.entries()[i];
             if (omit_private_transfer_entry(src, entry, request.omit_gps,
-                                            request.omit_personal))
+                                            request.omit_personal)) {
+                if (out_counts && !any(entry.flags, EntryFlags::Deleted)) {
+                    const MetaKeyKind kind = entry.key.kind;
+                    out_counts->omitted_exif |= kind == MetaKeyKind::ExifTag;
+                    out_counts->omitted_xmp |= kind == MetaKeyKind::XmpProperty;
+                    out_counts->omitted_iptc
+                        |= kind == MetaKeyKind::IptcDataset
+                           || kind == MetaKeyKind::PhotoshopIrb;
+                }
                 continue;
+            }
             // Keep explicit provider deletions in the scratch store. Otherwise
             // EXR projection, editorial fallback or a saved IIM block can
             // restore values the caller explicitly removed.
@@ -13967,17 +14008,28 @@ namespace {
     static bool prepared_carrier_removal_intents_are_valid(
         const PreparedTransferBundle& bundle) noexcept
     {
-        if (!bundle.remove_existing_iptc && !bundle.remove_existing_icc) {
+        if (!has_carrier_removal(bundle)) {
             return true;
         }
-        if ((bundle.remove_existing_iptc
-             && !transfer_target_has_native_iptc_carrier(bundle.target_format))
+        if (((bundle.remove_existing_exif || bundle.remove_existing_xmp)
+             && bundle.target_format != TransferTargetFormat::Jpeg)
+            || (bundle.remove_existing_iptc
+                && !transfer_target_has_native_iptc_carrier(
+                    bundle.target_format))
             || (bundle.remove_existing_icc
                 && !target_supports_primary_icc_removal(bundle.target_format))) {
             return false;
         }
         for (size_t i = 0U; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
+            if ((bundle.remove_existing_exif
+                 && (block.kind == TransferBlockKind::Exif
+                     || block.route == "jpeg:app1-exif"))
+                || (bundle.remove_existing_xmp
+                    && (block.kind == TransferBlockKind::Xmp
+                        || block.route == "jpeg:app1-xmp"))) {
+                return false;
+            }
             if (block.kind == TransferBlockKind::IptcIim
                 || block.route == "jpeg:app13-iptc"
                 || block.route == "tiff:tag-33723-iptc") {
@@ -14003,7 +14055,7 @@ namespace {
     reject_carrier_removal_for_non_edit(const PreparedTransferBundle& bundle,
                                         EmitTransferResult* result) noexcept
     {
-        if (!bundle.remove_existing_iptc && !bundle.remove_existing_icc) {
+        if (!has_carrier_removal(bundle)) {
             return false;
         }
         if (!result) {
@@ -14014,6 +14066,9 @@ namespace {
         if (!prepared_carrier_removal_intents_are_valid(bundle)) {
             result->status = TransferStatus::InvalidArgument;
             result->message = prepared_carrier_removal_conflict_message(bundle);
+        } else if (bundle.remove_existing_exif || bundle.remove_existing_xmp) {
+            result->status  = TransferStatus::Unsupported;
+            result->message = "fresh emit cannot represent JPEG APP1 removal";
         } else {
             result->status = TransferStatus::Unsupported;
             result->message
@@ -14346,8 +14401,7 @@ namespace {
                                     bool strip_existing_xmp) noexcept
     {
         return bundle.empty_source && bundle.blocks.empty()
-               && !strip_existing_xmp && !bundle.remove_existing_icc
-               && !bundle.remove_existing_iptc
+               && !strip_existing_xmp && !has_carrier_removal(bundle)
                && !bundle_has_tiff_destination_edit_intent(bundle)
                && !bundle.tiff_merge_existing_exif
                && bundle.c2pa_rewrite.state
@@ -17268,7 +17322,8 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         = request.has_source_raw_data_descriptor
               ? &request.source_raw_data_descriptor
               : nullptr;
-    const bool dirty_icc_input = has_dirty_icc_entry(store);
+    const NativeCarrierStates carriers = native_carrier_states(store);
+    const bool dirty_icc_input         = carriers.icc.dirty;
     if (uses_portable_image_sidecar(request.target_format)
         && request.include_xmp_app1 && !request.xmp_portable) {
         r.status    = TransferStatus::Unsupported;
@@ -17307,7 +17362,10 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         *out_bundle = std::move(bundle);
         return r;
     }
-    bundle.remove_existing_icc = request.remove_existing_icc;
+    const bool jpeg = request.target_format == TransferTargetFormat::Jpeg;
+    bundle.remove_existing_icc = request.remove_existing_icc
+                                 || (jpeg && request.include_icc_app2
+                                     && carriers.icc.removed());
 
     std::string target_spec_error;
     bool add_version = false;
@@ -17521,10 +17579,14 @@ prepare_metadata_for_target_impl(const MetaStore& store,
         = count_kind_entries(prepared_store, MetaKeyKind::IptcDataset);
     const bool native_iptc_carrier_target
         = transfer_target_has_native_iptc_carrier(request.target_format);
-    bundle.remove_existing_iptc
-        = request.include_iptc_app13 && native_iptc_carrier_target
-          && count_kind_entries(store, MetaKeyKind::IptcDataset) == 0U
-          && has_dirty_deleted_iptc_dataset(store);
+    bundle.remove_existing_iptc = request.include_iptc_app13
+                                  && native_iptc_carrier_target
+                                  && (carriers.iptc.removed()
+                                      || (jpeg && filter_counts.omitted_iptc
+                                          && iptc_dataset_count == 0U));
+    bundle.remove_existing_exif
+        = jpeg && request.include_exif_app1 && exif_entry_count == 0U
+          && (carriers.exif.removed() || filter_counts.omitted_exif);
     // Timestamp intents address individual tags, even when every source
     // ExifIFD member is deleted. Do not also request a whole-directory clear.
     const bool explicit_empty_exif_ifd
@@ -18286,7 +18348,17 @@ prepare_metadata_for_target_impl(const MetaStore& store,
                   : detail::dump_xmp_sidecar_tracked(prepared_store,
                                                      &xmp_packet, xmp_req,
                                                      trace.portable);
-        if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()) {
+        // A portable dump can contain an RDF envelope with zero properties.
+        // A deliberate empty packet is still available through emit_empty_xmp.
+        if (jpeg && xr.status == XmpDumpStatus::Ok && xr.entries == 0U
+            && !request.emit_empty_xmp) {
+            bundle.remove_existing_xmp
+                = (request.xmp_include_existing && filter_counts.omitted_xmp)
+                  || (request.xmp_project_exif && filter_counts.omitted_exif)
+                  || (request.xmp_project_iptc && filter_counts.omitted_iptc);
+        }
+        if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()
+            && !bundle.remove_existing_xmp) {
             if (xr.text_sanitized) {
                 r.xmp_text_sanitized = true;
                 r.warnings += 1U;
@@ -23623,15 +23695,8 @@ namespace {
             r.message = prepared_carrier_removal_conflict_message(bundle);
             return r;
         }
-        if ((bundle.remove_existing_iptc || bundle.remove_existing_icc)
-            && !allow_destination_edit) {
-            r.status = TransferStatus::Unsupported;
-            r.code   = EmitTransferCode::InvalidArgument;
-            r.errors = 1U;
-            r.message
-                = bundle.remove_existing_icc
-                      ? "fresh JPEG emit cannot represent native ICC destination removal"
-                      : "fresh JPEG emit cannot represent native IPTC destination removal";
+        if (!allow_destination_edit
+            && reject_carrier_removal_for_non_edit(bundle, &r)) {
             return r;
         }
         if (bundle.target_format != TransferTargetFormat::Jpeg) {
@@ -25884,7 +25949,7 @@ plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     plan.emitted_segments = static_cast<uint32_t>(desired.size());
 
     JpegScanResult scan = scan_leading_jpeg_segments(
-        input_jpeg, options.strip_existing_xmp
+        input_jpeg, options.strip_existing_xmp || bundle.remove_existing_xmp
                         || route_in_desired("jpeg:app1-xmp", desired));
     plan.leading_scan_end   = static_cast<uint64_t>(scan.scan_end);
     plan.strip_existing_xmp = options.strip_existing_xmp;
@@ -25954,8 +26019,8 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     }
 
     JpegScanResult scan = scan_leading_jpeg_segments(
-        input_jpeg,
-        plan.strip_existing_xmp || route_in_desired("jpeg:app1-xmp", desired));
+        input_jpeg, plan.strip_existing_xmp || bundle.remove_existing_xmp
+                        || route_in_desired("jpeg:app1-xmp", desired));
     if (scan.status != TransferStatus::Ok) {
         out.status  = scan.status;
         out.code    = EmitTransferCode::InvalidArgument;
@@ -26671,8 +26736,8 @@ build_prepared_bundle_jpeg_package(
     }
 
     JpegScanResult scan = scan_leading_jpeg_segments(
-        input_jpeg,
-        plan.strip_existing_xmp || route_in_desired("jpeg:app1-xmp", desired));
+        input_jpeg, plan.strip_existing_xmp || bundle.remove_existing_xmp
+                        || route_in_desired("jpeg:app1-xmp", desired));
     if (scan.status != TransferStatus::Ok) {
         out.status  = scan.status;
         out.code    = EmitTransferCode::InvalidArgument;
@@ -30450,6 +30515,13 @@ finish_descriptive_sync_exif(bool destination_authority,
 {
     if (destination_authority && request.include_exif_app1
         && request.target_format == TransferTargetFormat::Jpeg) {
+        // Overlaying the original TIFF can reintroduce names or coordinates,
+        // even in bytes made unreachable by the updated directory.
+        if (request.omit_gps || request.omit_personal) {
+            return true;
+        }
+        // Descriptive synchronization removes selected target tags only.
+        bundle->remove_existing_exif = false;
         return prepare_descriptive_sync_jpeg_exif_overlay(destination, store,
                                                           bundle, result);
     }
@@ -44561,8 +44633,7 @@ namespace {
 
         const bool has_tiff_edit_only_intent
             = bundle_has_tiff_destination_edit_intent(*bundle);
-        const bool has_iptc_edit_only_intent = bundle->remove_existing_iptc;
-        const bool has_icc_edit_only_intent  = bundle->remove_existing_icc;
+        const bool removes_carrier = has_carrier_removal(*bundle);
         if (!prepared_tiff_removals_are_valid(*bundle)) {
             out.compile.status = TransferStatus::InvalidArgument;
             out.compile.code   = EmitTransferCode::InvalidArgument;
@@ -44583,17 +44654,19 @@ namespace {
         const bool invalid_edit_target
             = (has_tiff_edit_only_intent
                && !transfer_target_is_tiff_family(bundle->target_format))
-              || (has_iptc_edit_only_intent
+              || ((bundle->remove_existing_exif || bundle->remove_existing_xmp)
+                  && bundle->target_format != TransferTargetFormat::Jpeg)
+              || (bundle->remove_existing_iptc
                   && !transfer_target_has_native_iptc_carrier(
                       bundle->target_format))
-              || (has_icc_edit_only_intent
+              || (bundle->remove_existing_icc
                   && !target_supports_primary_icc_removal(
                       bundle->target_format));
         const bool psd = bundle->target_format == TransferTargetFormat::Psd;
         const bool portable_image = uses_portable_image_sidecar(
             bundle->target_format);
-        if ((has_tiff_edit_only_intent || has_iptc_edit_only_intent
-             || has_icc_edit_only_intent || psd || portable_image)
+        if ((has_tiff_edit_only_intent || removes_carrier || psd
+             || portable_image)
             && options.edit_requested
             && (invalid_edit_target || options.emit_output_writer
                 || compiled_plan)) {
@@ -44651,10 +44724,10 @@ namespace {
 
         PreparedTransferExecutionPlan local_plan;
         const PreparedTransferExecutionPlan* effective_plan = compiled_plan;
-        const bool destination_edit_only
-            = (has_tiff_edit_only_intent || has_iptc_edit_only_intent
-               || has_icc_edit_only_intent || psd || portable_image)
-              && options.edit_requested;
+        const bool destination_edit_only = (has_tiff_edit_only_intent
+                                            || removes_carrier || psd
+                                            || portable_image)
+                                           && options.edit_requested;
         if (destination_edit_only) {
             out.compile.status = TransferStatus::Ok;
             out.compile.code   = EmitTransferCode::None;

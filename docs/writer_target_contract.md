@@ -259,6 +259,30 @@ edited native IPTC cannot be shadowed by stale raw bytes.
 
 ## JPEG
 
+Preparation distinguishes an absent source from an intentional removal.
+For enabled EXIF, IPTC or ICC, deleting the last native entry sets the
+`PreparedTransferBundle` flag. At least one entry must be marked both dirty
+and deleted. Clean tombstones and unrelated input do not authorize removal.
+
+| Flag | What a JPEG edit removes |
+| --- | --- |
+| `remove_existing_exif` | EXIF APP1 when all EXIF entries were deleted or privacy filtering emptied EXIF |
+| `remove_existing_xmp` | Standard and extended XMP APP1 when privacy filtering leaves no selected properties |
+| `remove_existing_iptc` | IPTC resource 0x0404 when the last dataset was deleted or personal data filtering emptied IPTC |
+| `remove_existing_icc` | ICC APP2 segments on explicit request or after deletion of all native profile fields and tags |
+
+Ordinary XMP property deletions can still produce an empty packet.
+An emitted replacement takes precedence over inferred removal. In particular,
+`emit_empty_xmp` can request an empty packet. A caller-supplied removal flag
+and a replacement for the same carrier conflict. A removal requires an edit
+and cannot be passed to fresh emit or a carrier adapter.
+
+Use `omit_gps` and `omit_personal` with the relevant output kinds enabled.
+The filters cover recognized fields. They do not redact free-form text,
+arbitrary private namespaces, image content or disabled carriers. When a
+privacy filter is active, descriptive synchronization uses regenerated EXIF
+so the target's original bytes cannot restore omitted fields.
+
 The JPEG edit path finds metadata marker segments, including segments after
 image tables or scans. Replacement or stripping removes selected XMP segments
 and preserves all other bytes. Ambiguous or truncated layouts fail before an

@@ -1172,6 +1172,40 @@ namespace {
         EXPECT_EQ(only_tombstones_preparation.code,
                   PrepareTransferCode::IccPackFailed);
         EXPECT_EQ(find_icc_transfer_block(only_tombstones_bundle), nullptr);
+
+        // A JPEG edit can remove a whole carrier when *all* typed ICC
+        // entries were explicitly deleted, including the profile header.
+        PrepareTransferRequest jpeg = jxl_request;
+        jpeg.target_format          = TransferTargetFormat::Jpeg;
+        PreparedTransferBundle old_profile;
+        ASSERT_EQ(
+            prepare_metadata_for_target(clean_store, jpeg, &old_profile).status,
+            TransferStatus::Ok);
+        const JpegFixture input = make_jpeg_fixture();
+        const auto add          = plan_prepared_bundle_jpeg_edit(input.bytes,
+                                                                 old_profile);
+        std::vector<std::byte> tagged;
+        ASSERT_EQ(apply_prepared_bundle_jpeg_edit(input.bytes, old_profile, add,
+                                                  &tagged)
+                      .status,
+                  TransferStatus::Ok);
+        ASSERT_GT(tagged.size(), input.bytes.size());
+        for (const bool enabled : { false, true }) {
+            jpeg.include_icc_app2 = enabled;
+            PreparedTransferBundle removed;
+            ASSERT_EQ(prepare_metadata_for_target(only_tombstones, jpeg,
+                                                  &removed)
+                          .status,
+                      TransferStatus::Ok);
+            EXPECT_EQ(removed.remove_existing_icc, enabled);
+            const auto plan = plan_prepared_bundle_jpeg_edit(tagged, removed);
+            std::vector<std::byte> output;
+            ASSERT_EQ(apply_prepared_bundle_jpeg_edit(tagged, removed, plan,
+                                                      &output)
+                          .status,
+                      TransferStatus::Ok);
+            EXPECT_EQ(output, enabled ? input.bytes : tagged);
+        }
     }
 
 }  // namespace
