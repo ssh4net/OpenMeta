@@ -762,6 +762,182 @@ namespace {
         }
     }
 
+    TEST(MetadataProjection, ImageBoundXmpRequiresAnUnchangedJpeg)
+    {
+        constexpr std::string_view mwg
+            = "http://www.metadataworkinggroup.com/schemas/regions/";
+        constexpr std::string_view dd
+            = "http://ns.google.com/photos/dd/1.0/device/";
+        constexpr std::string_view camera
+            = "http://ns.google.com/photos/1.0/camera/";
+        const std::array fields {
+            make_xmp_container_entry(mwg, "Regions", XmpContainerKind::Struct),
+            make_xmp_container_entry(mwg, "Regions/RegionList",
+                                     XmpContainerKind::Bag),
+            make_xmp_container_entry(mwg, "Regions/RegionList[1]",
+                                     XmpContainerKind::Struct),
+            xmp_in(mwg, "Regions/RegionList[1]/Name", "original-face"),
+            make_xmp_container_entry(dd, "Container", XmpContainerKind::Struct),
+            make_xmp_container_entry(dd, "Container/Directory",
+                                     XmpContainerKind::Seq),
+            xmp_in(dd, "Container/Directory[1]", "original-aux"),
+            xmp_in("http://ns.microsoft.com/photo/1.2/", "RegionInfo",
+                   "original-person"),
+            xmp_in("http://ns.adobe.com/hdr-gain-map/1.0/", "Version",
+                   "original-version"),
+            xmp_in("http://ns.google.com/photos/1.0/container/", "Directory",
+                   "original-directory"),
+            xmp_in(camera, "MotionPhoto", "original-motion"),
+            xmp_in(camera, "MicroVideoVersion", "original-version"),
+            xmp_in("http://ns.google.com/photos/1.0/panorama/",
+                   "FullPanoWidthPixels", "original-width"),
+            xmp_in("http://ns.google.com/photos/1.0/depthmap/", "Data",
+                   "original-depth"),
+            xmp_in(mwg, "Regions.Other", "keep-dotted"),
+            xmp_in(camera, "BurstID", "keep-burst"),
+            xmp("Regions", "keep-other-namespace"),
+        };
+        MetaStore store;
+        ASSERT_TRUE(create_metadata_store(fields, &store).ok());
+        const auto audit = transfer_safety_audit_from_store(
+            store, TransferSafetyMode::CompatibleFile);
+        EXPECT_EQ(audit.source_image_properties, 14U);
+        PrepareTransferRequest request;
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        request.max_omission_details             = 2U;
+        request.target_image_spec.has_dimensions = true;
+        request.target_image_spec.width          = 480U;
+        request.target_image_spec.height         = 320U;
+        PreparedTransferBundle bundle;
+        auto result = prepare_metadata_for_target(store, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        const auto& packet = bundle.generated_xmp_sidecar;
+        ASSERT_FALSE(packet.empty());
+        const std::string_view xml(reinterpret_cast<const char*>(packet.data()),
+                                   packet.size());
+        EXPECT_EQ(xml.find("original-"), std::string_view::npos);
+        EXPECT_EQ(xml.find("RegionList"), std::string_view::npos);
+        EXPECT_EQ(xml.find("Directory"), std::string_view::npos);
+        EXPECT_NE(xml.find("keep-dotted"), std::string_view::npos);
+        EXPECT_NE(xml.find("keep-burst"), std::string_view::npos);
+        EXPECT_NE(xml.find("keep-other-namespace"), std::string_view::npos);
+        EXPECT_EQ(result.property_report.target_image, 14U);
+        EXPECT_TRUE(result.property_report.truncated);
+        ASSERT_EQ(result.property_report.details.size(), 2U);
+        EXPECT_EQ(result.property_report.details.front().reason,
+                  TransferOmissionReason::TargetImage);
+        request.loss_policy = TransferLossPolicy::Exact;
+        result = prepare_metadata_for_target(store, request, &bundle);
+        EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+        EXPECT_TRUE(bundle.blocks.empty());
+        EXPECT_TRUE(packet.empty());
+
+        request.xmp_image_data_unchanged = true;
+        result = prepare_metadata_for_target(store, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(result.property_report.target_image, 0U);
+        ASSERT_FALSE(packet.empty());
+        const std::string_view same(reinterpret_cast<const char*>(packet.data()),
+                                    packet.size());
+        EXPECT_NE(same.find("original-face"), std::string_view::npos);
+        EXPECT_NE(same.find("original-aux"), std::string_view::npos);
+        EXPECT_NE(same.find("<rdf:Bag>"), std::string_view::npos);
+        EXPECT_NE(same.find("<rdf:Seq>"), std::string_view::npos);
+
+        request.omit_personal = true;
+        result = prepare_metadata_for_target(store, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        ASSERT_FALSE(packet.empty());
+        const std::string_view filtered(reinterpret_cast<const char*>(
+                                            packet.data()),
+                                        packet.size());
+        EXPECT_EQ(filtered.find("RegionList"), std::string_view::npos);
+        EXPECT_EQ(filtered.find("original-person"), std::string_view::npos);
+        EXPECT_EQ(filtered.find("original-face"), std::string_view::npos);
+        EXPECT_NE(filtered.find("original-aux"), std::string_view::npos);
+        request.omit_personal  = false;
+        request.profile.safety = TransferSafetyMode::RenderedImage;
+        EXPECT_EQ(prepare_metadata_for_target(store, request, &bundle).status,
+                  TransferStatus::InvalidArgument);
+        EXPECT_TRUE(packet.empty());
+        request.profile.safety = TransferSafetyMode::CompatibleFile;
+        request.target_format  = TransferTargetFormat::Png;
+        EXPECT_EQ(prepare_metadata_for_target(store, request, &bundle).status,
+                  TransferStatus::InvalidArgument);
+        request.target_format = TransferTargetFormat::Jpeg;
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::KnownPortableOnly;
+        EXPECT_EQ(prepare_metadata_for_target(store, request, &bundle).status,
+                  TransferStatus::InvalidArgument);
+    }
+
+    TEST(MetadataProjection, CheckOnlySuppliedXmpDimensions)
+    {
+        constexpr std::string_view pano
+            = "http://ns.google.com/photos/1.0/panorama/";
+        const std::array fields {
+            xmp_in(pano, "CroppedAreaImageWidthPixels", "480"),
+            xmp_in(pano, "CroppedAreaImageHeightPixels", "320"),
+        };
+        for (const auto& field : fields) {
+            MetaStore store;
+            ASSERT_TRUE(create_metadata_store({ &field, 1U }, &store).ok());
+            PrepareTransferRequest request;
+            request.xmp_existing_namespace_policy
+                = XmpExistingNamespacePolicy::PreserveCustom;
+            request.xmp_image_data_unchanged = true;
+            PreparedTransferBundle bundle;
+            EXPECT_EQ(
+                prepare_metadata_for_target(store, request, &bundle).status,
+                TransferStatus::InvalidArgument);
+            auto& spec          = request.target_image_spec;
+            spec.has_dimensions = true;
+            spec.width          = 480U;
+            spec.height         = 320U;
+            EXPECT_EQ(
+                prepare_metadata_for_target(store, request, &bundle).status,
+                TransferStatus::Ok);
+            EXPECT_FALSE(bundle.generated_xmp_sidecar.empty());
+            spec.width  = 320U;
+            spec.height = 480U;
+            EXPECT_EQ(
+                prepare_metadata_for_target(store, request, &bundle).status,
+                TransferStatus::InvalidArgument);
+            EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+        }
+    }
+
+    TEST(MetadataProjection, FlatResourceReferencesHaveNoImplicitChild)
+    {
+        constexpr std::string_view mm = "http://ns.adobe.com/xap/1.0/mm/";
+        const std::array fields {
+            xmp_in(mm, "DerivedFrom", "ambiguous-reference"),
+            xmp_in(mm, "DocumentID", "known-id"),
+        };
+        MetaStore store;
+        ASSERT_TRUE(create_metadata_store(fields, &store).ok());
+        PrepareTransferRequest request;
+        PreparedTransferBundle bundle;
+        auto result = prepare_metadata_for_target(store, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        ASSERT_EQ(result.property_report.details.size(), 1U);
+        EXPECT_EQ(result.property_report.details[0].reason,
+                  TransferOmissionReason::Invalid);
+        EXPECT_EQ(result.property_report.details[0].source_entry, 0U);
+        const auto& packet = bundle.generated_xmp_sidecar;
+        ASSERT_FALSE(packet.empty());
+        const std::string_view xml(reinterpret_cast<const char*>(packet.data()),
+                                   packet.size());
+        EXPECT_NE(xml.find("known-id"), std::string_view::npos);
+        EXPECT_EQ(xml.find("ambiguous-reference"), std::string_view::npos);
+        request.loss_policy = TransferLossPolicy::Strict;
+        result = prepare_metadata_for_target(store, request, &bundle);
+        EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+        EXPECT_TRUE(packet.empty());
+        EXPECT_TRUE(bundle.blocks.empty());
+    }
+
     TEST(MetadataProjection,
          ReindexingUsesActualEmittedPositionsAndBoundedOriginalKeys)
     {

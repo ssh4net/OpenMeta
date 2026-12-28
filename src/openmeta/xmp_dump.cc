@@ -8726,6 +8726,9 @@ namespace {
                       : PortablePropertyShape::Scalar;
             if (!standard_existing_xmp_base_accepts_shape(prefix, portable_name,
                                                           root_shape)) {
+                // A flat value such as xmpMM:DerivedFrom cannot identify
+                // which field of the required resource it represents.
+                w->record_projection(order, detail::ProjectionOutcome::Invalid);
                 return false;
             }
             if (options.existing_standard_namespace_policy

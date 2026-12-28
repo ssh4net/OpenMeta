@@ -1092,7 +1092,8 @@ struct TransferPropertyReport final {
     uint32_t affected_entries   = 0U;
     bool truncated              = false;
     std::vector<TransferPropertyOmission> details;
-    /// Subset of filtered omissions involving target-owned image facts.
+    /// Filtered entries tied to the target image, including region and
+    /// auxiliary image structures and their declarations.
     uint64_t target_image = 0U;
     /// XMP array items retained at a different index. Excluded from omitted.
     uint64_t reindexed = 0U;
@@ -1216,6 +1217,16 @@ struct PrepareTransferRequest final {
     /// supplement donor EXIF but cannot themselves replace the carrier.
     /// Leave false for an explicitly supplied target image specification.
     bool jpeg_inferred_target_facts = false;
+    /// The host guarantees that the JPEG retains the same image, geometry,
+    /// orientation and all referenced auxiliary data. This allows image-bound
+    /// custom XMP such as regions and depth directories in a compatible-file
+    /// transfer. Equal dimensions alone do not establish this. Requires
+    /// portable existing XMP with PreserveCustom. Privacy filters still apply.
+    /// Region and panorama pixel dimensions require matching target dimensions
+    /// from the JPEG frame or an explicit target image specification. Positive
+    /// auxiliary byte counts require target bytes with sufficient data after
+    /// the primary EOI. These checks cannot establish auxiliary image identity.
+    bool xmp_image_data_unchanged = false;
 };
 
 /// Result details for preparation.

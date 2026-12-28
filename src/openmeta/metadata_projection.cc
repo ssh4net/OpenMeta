@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "transfer_report_internal.h"
+#include "transfer_xmp_internal.h"
 
 #include "openmeta/exif_tag_names.h"
 
@@ -291,8 +292,25 @@ namespace {
             if (!to_exif && !to_xmp)
                 continue;
             const uint16_t tag = image_fact(source, original);
-            if (tag == 0U)
+            if (tag == 0U) {
+                if (to_xmp && original.key.kind == MetaKeyKind::XmpProperty) {
+                    const auto& key = original.key.data.xmp_property;
+                    if (detail::image_bound_xmp(text(source, key.schema_ns),
+                                                text(source,
+                                                     key.property_path))) {
+                        const bool selected
+                            = request.xmp_existing_namespace_policy
+                              == XmpExistingNamespacePolicy::PreserveCustom;
+                        record_change(report, request.max_omission_details,
+                                      source, id, Route::Xmp,
+                                      selected ? Reason::TargetImage
+                                               : Reason::Filtered,
+                                      false);
+                        ++report.affected_entries;
+                    }
+                }
                 continue;
+            }
             // This range contains only fields synthesized by the target
             // encoder. It is bounded by the target spec, not the input size.
             size_t slot = trace.target_begin;

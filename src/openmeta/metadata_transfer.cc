@@ -61,6 +61,7 @@
 #include "mrw_decode_internal.h"
 #include "raf_decode_internal.h"
 #include "transfer_report_internal.h"
+#include "transfer_xmp_internal.h"
 #include "x3f_decode_internal.h"
 #include "xmp_prefix_internal.h"
 #include "xmp_projection_internal.h"
@@ -13258,7 +13259,7 @@ namespace {
 
     static bool entry_is_image_dependent_for_target_transfer(
         const MetaStore& store, const Entry& entry, bool rendered,
-        bool plain_tiff = false) noexcept
+        bool plain_tiff = false, bool xmp_image_data_unchanged = false) noexcept
     {
         if (any(entry.flags, EntryFlags::Deleted)) {
             return false;
@@ -13319,6 +13320,8 @@ namespace {
                     return true;
                 }
             }
+            if (!xmp_image_data_unchanged && detail::image_bound_xmp(ns, path))
+                return true;
             if ((plain_tiff || rendered) && is_interop_property(ns, path))
                 return true;
             return is_xmp_image_dependent_transfer_property(ns, path);
@@ -13809,8 +13812,8 @@ namespace {
         std::span<const uint8_t> panasonic_rw2_raw_entries,
         TransferSafetyFilterCounts* out_counts,
         const DngBackingIdentity* dng     = nullptr,
-        bool normalize_projected_identity = false,
-        bool plain_tiff                   = false) noexcept
+        bool normalize_projected_identity = false, bool plain_tiff = false,
+        bool xmp_image_data_unchanged = false) noexcept
     {
         if (!out_counts) {
             return;
@@ -13829,9 +13832,9 @@ namespace {
                        == MetaValueKind::Text) {
                 out_counts->normalize_camera_identity = true;
             }
-            if (entry_is_image_dependent_for_target_transfer(store, entry,
-                                                             filter_raw,
-                                                             plain_tiff)) {
+            if (entry_is_image_dependent_for_target_transfer(
+                    store, entry, filter_raw, plain_tiff,
+                    xmp_image_data_unchanged)) {
                 out_counts->image_properties += 1U;
                 continue;
             }
@@ -13936,6 +13939,10 @@ namespace {
         if (!personal) {
             return false;
         }
+        // Region records can carry names, identifiers and face coordinates.
+        if (detail::xmp_region_group(ns, arena_string(arena,
+                                                      property.property_path)))
+            return true;
         if (ns == "http://purl.org/dc/elements/1.1/") {
             return name == "creator" || name == "rights"
                    || name == "contributor";
@@ -14020,7 +14027,8 @@ namespace {
             }
             if (entry_is_image_dependent_for_target_transfer(
                     src, entry, filter_raw,
-                    request.target_format == TransferTargetFormat::Tiff)) {
+                    request.target_format == TransferTargetFormat::Tiff,
+                    request.xmp_image_data_unchanged)) {
                 if (out_counts) {
                     out_counts->image_properties += 1U;
                 }
@@ -17772,10 +17780,143 @@ namespace {
                && request.xmp_portable;
     }
 
+    // The host establishes image identity and orientation. Check concrete
+    // claims independently where a wrong target would contradict the packet.
+    static const char*
+    check_unchanged_jpeg_xmp(const MetaStore& store,
+                             const detail::XmpStructureTree& tree,
+                             std::span<const uint8_t> declared,
+                             const PrepareTransferRequest& request,
+                             std::span<const std::byte> target) noexcept
+    {
+        constexpr std::string_view mwg
+            = "http://www.metadataworkinggroup.com/schemas/regions/";
+        constexpr std::string_view camera
+            = "http://ns.google.com/photos/1.0/camera/";
+        constexpr std::string_view pano
+            = "http://ns.google.com/photos/1.0/panorama/";
+        uint32_t width        = 0U;
+        uint32_t height       = 0U;
+        uint32_t motion_bytes = 0U;
+        for (size_t i = 0U; i < store.entries().size(); ++i) {
+            const Entry& entry = store.entries()[i];
+            if (entry.key.kind != MetaKeyKind::XmpProperty
+                || any(entry.flags, EntryFlags::Deleted))
+                continue;
+            const auto& key = entry.key.data.xmp_property;
+            const auto ns   = arena_string(store.arena(), key.schema_ns);
+            const auto path = arena_string(store.arena(), key.property_path);
+            if (!detail::image_bound_xmp(ns, path)
+                || (request.omit_personal && detail::xmp_region_group(ns, path)))
+                continue;
+            if (path.find_first_of("/[") != std::string_view::npos
+                && (declared.empty() || !declared[i]))
+                return "image-bound XMP needs structured decoding";
+            if (detail::xmp_structure_is_declaration(entry))
+                continue;
+            const auto value = entry.value.kind == MetaValueKind::Text
+                                   ? arena_string(store.arena(),
+                                                  entry.value.data.span)
+                                   : std::string_view {};
+            if (ns == camera) {
+                if (path == "MicroVideoOffset") {
+                    uint32_t offset = 0U;
+                    if (!parse_u32_decimal(value, &offset))
+                        return "invalid XMP video offset";
+                    motion_bytes = std::max(offset, motion_bytes);
+                }
+                if ((path == "MotionPhoto" || path == "MicroVideo")
+                    && value == "1" && motion_bytes == 0U)
+                    motion_bytes = 1U;
+                continue;
+            }
+            const bool w
+                = (ns == mwg && path == "Regions/AppliedToDimensions/stDim:w")
+                  || (ns == pano && path == "CroppedAreaImageWidthPixels");
+            const bool h
+                = (ns == mwg && path == "Regions/AppliedToDimensions/stDim:h")
+                  || (ns == pano && path == "CroppedAreaImageHeightPixels");
+            if (!w && !h)
+                continue;
+            // MWG dimensions may be written as an integral Real.
+            const size_t point = value.find('.');
+            uint32_t number    = 0U;
+            if (!parse_u32_decimal(value.substr(0, point), &number) || !number
+                || (point != std::string_view::npos
+                    && (point + 1U == value.size()
+                        || value.find_first_not_of('0', point + 1U)
+                               != std::string_view::npos)))
+                return "invalid XMP pixel dimensions";
+            uint32_t& expected = w ? width : height;
+            if (expected && expected != number)
+                return "conflicting XMP pixel dimensions";
+            expected = number;
+        }
+        if (width || height) {
+            const auto& spec = request.target_image_spec;
+            if (spec.has_dimensions
+                && ((width && width != spec.width)
+                    || (height && height != spec.height)))
+                return "XMP dimensions disagree with the target image specification";
+            EncodedJpegRasterFacts actual;
+            if ((!target.empty()
+                 && (parse_encoded_jpeg_raster_facts(target, &actual, nullptr)
+                         != TransferStatus::Ok
+                     || (width && width != actual.width)
+                     || (height && height != actual.height)))
+                || (target.empty() && !spec.has_dimensions))
+                return "XMP dimensions require a matching JPEG frame";
+        }
+
+        // A validated tree bounds the sum to 4096 unsigned 32-bit fields.
+        uint64_t directory_bytes = 0U;
+        for (const auto& node : tree.nodes) {
+            const auto name = node.last_segment.local_name;
+            if (name != "Length" && name != "Padding")
+                continue;
+            const auto schema = tree.namespaces[node.schema_namespace_index].ref;
+            const auto field = tree.namespaces[node.field_namespace_index].ref;
+            const bool container
+                = node.path.starts_with("Directory[")
+                  && detail::xmp_structure_namespace_equal(
+                      schema, { "http://ns.google.com/photos/1.0/container/" })
+                  && detail::xmp_structure_namespace_equal(
+                      field,
+                      { "http://ns.google.com/photos/1.0/container/item/" });
+            const bool depth
+                = node.path.starts_with("Container/")
+                  && detail::xmp_structure_namespace_equal(
+                      schema, { "http://ns.google.com/photos/dd/1.0/device/" })
+                  && detail::xmp_structure_namespace_equal(
+                      field, { "http://ns.google.com/photos/dd/1.0/item/" });
+            if (!container && !depth)
+                continue;
+            const MetaValue& value = store.entries()[node.entry].value;
+            uint32_t length        = 0U;
+            if (value.kind != MetaValueKind::Text
+                || !parse_u32_decimal(arena_string(store.arena(),
+                                                   value.data.span),
+                                      &length))
+                return "invalid XMP auxiliary item size";
+            directory_bytes += length;
+        }
+        if (directory_bytes || motion_bytes) {
+            auto scan = scan_leading_jpeg_segments(target);
+            if (scan.status == TransferStatus::Ok)
+                scan_later_jpeg_metadata(target, &scan);
+            if (scan.status != TransferStatus::Ok || !scan.eoi_end
+                || directory_bytes > target.size() - scan.eoi_end
+                || motion_bytes > target.size() - scan.eoi_end)
+                return "XMP references missing JPEG auxiliary image data";
+        }
+        return nullptr;
+    }
+
     static bool
     prepare_needs_target_bytes(const PrepareTransferRequest& request) noexcept
     {
-        if (project_backing_dng_identity(request))
+        if (project_backing_dng_identity(request)
+            || request.xmp_image_data_unchanged)
             return true;
         if (!request.xmp_sync_descriptive_to_native)
             return false;
@@ -18860,6 +19001,29 @@ prepare_metadata_for_target_impl(
     const bool filter_raw_processing
         = should_filter_raw_processing_for_transfer(raster_safety,
                                                     source_raw_descriptor);
+    if (request.xmp_image_data_unchanged
+        && (!jpeg || !custom_xmp_selected || filter_raw_processing
+            || raster_safety != TransferSafetyMode::CompatibleFile)) {
+        r.status = TransferStatus::InvalidArgument;
+        r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
+        r.errors = 1U;
+        r.message
+            = "unchanged image XMP requires compatible JPEG transfer with existing portable custom XMP";
+        *out_bundle = {};
+        return r;
+    }
+    if (request.xmp_image_data_unchanged) {
+        if (const char* error
+            = check_unchanged_jpeg_xmp(store, custom_structures, custom_entries,
+                                       request, target_bytes)) {
+            r.status    = TransferStatus::InvalidArgument;
+            r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
+            r.errors    = 1U;
+            r.message   = error;
+            *out_bundle = {};
+            return r;
+        }
+    }
     const std::vector<uint8_t> panasonic_rw2_raw_entries
         = panasonic_rw2_raw_ifd_entry_mask(
             store,
@@ -18882,7 +19046,8 @@ prepare_metadata_for_target_impl(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,
         panasonic_rw2_raw_entries, &filter_counts,
         backing_dng ? &identity : nullptr, normalize_projected_identity,
-        request.target_format == TransferTargetFormat::Tiff);
+        request.target_format == TransferTargetFormat::Tiff,
+        request.xmp_image_data_unchanged);
     if (filter_counts.image_properties > 0U
         || filter_counts.raw_color_calibration > 0U
         || filter_counts.camera_raw_settings > 0U
