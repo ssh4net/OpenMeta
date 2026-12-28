@@ -294,9 +294,12 @@ in EXIF and have no portable XMP mapping. A duplicate with an equivalent
 value can be represented once.
 
 ``target_image`` counts the subset of ``filtered`` omissions that concern
-encoder-owned primary image fields. These include dimensions, sample
-layout, orientation and EXIF color space. ``target_image`` as a reason
-means the selected output lacks the supplied field. ``target_override``
+the output image. These include dimensions, sample layout, orientation
+and EXIF color space. They also include selected custom XMP declarations
+and leaves that describe a specific image, such as regions or depth
+directories. See :doc:`transfer_editing` for the unchanged JPEG option.
+``target_image`` as a reason means the selected output lacks the supplied
+field. ``target_override``
 means the encoder supplied a different value. A matching generated field
 on that route counts as represented. Set ``target_image_spec`` from the
 output encoder and check it against the actual target.
@@ -321,6 +324,9 @@ defaults to 64 and accepts 0 through 4096. Totals remain available after
   route when another retained the value. The preparation code is
   ``PropertyLoss`` and no partial bundle or edited output is published.
   Explicit policy filtering is counted separately and is allowed.
+  For example, a selected ``xmpMM:DerivedFrom`` text value cannot replace
+  its required structured reference. The report marks it ``invalid``
+  and ``Strict`` refuses that loss.
 * ``Exact`` applies ``Strict`` and also refuses the target image omissions,
   overrides and flat array changes above. An exact request can still
   apply explicit privacy filters. It does not require identical packet

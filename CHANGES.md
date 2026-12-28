@@ -9,6 +9,18 @@
   changes before publishing a bundle. `Strict` keeps its existing
   policy for filtered properties. Both transfer commands accept
   `--loss-policy exact` and `--max-omission-details`.
+- Add `extract_xmp_store` in C++ and `Document.xmp_only()` in Python for
+  isolated edits of mixed documents. Python exposes read completeness,
+  custom container kinds and structured reads for additional providers.
+  The read, dump and transfer commands accept
+  `--preserve-custom-xmp-structures`. Python `metatransfer` also accepts
+  `--jpeg-extended-xmp-max-bytes` and `--xmp-prefix`.
+- Filter image-specific region, depth, panorama and auxiliary XMP during
+  transfer. A host can confirm an unchanged JPEG with
+  `xmp_image_data_unchanged`. Check declared dimensions and auxiliary
+  byte counts before publishing. Strict transfer rejects an invalid
+  scalar `xmpMM:DerivedFrom`. Rebuild against the new request layout
+  within development ABI 4.
 - Skip empty automatic portable XMP packets. Keep explicit empty packets,
   carrier removals and privacy decisions. Allow an ICC-only snapshot
   removal when no JUMBF carrier exists.

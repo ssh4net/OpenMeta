@@ -202,9 +202,42 @@ Decode with `XmpDecodeOptions::preserve_custom_structures=true` to retain kinds,
 empty containers and exact custom text, including boundary whitespace and CR.
 Default decoding keeps historical flat entries and whitespace behavior. The
 opt-in path also enforces the hard structure ceilings before copying nodes.
-Decoding appends to a store and may leave partial entries on failure; discard
-that scratch store when status is unsuccessful. Unsupported qualifiers,
-resources, typed nodes, non-language Alt arrays and mixed structural text fail;
-this is bounded XMP data support, not complete RDF fidelity or byte preservation.
-The new structured API is C++; existing Python wrappers retain their documented
-surface. Hosts synchronize access to shared mutable OpenMeta objects.
+Decoding appends to a store and can leave partial entries on failure. Discard
+that scratch store if the decode fails. Unsupported qualifiers, resource links,
+typed nodes, non-language Alt arrays and mixed structural text fail.
+
+## Isolate XMP from a camera file in 0.8.44
+
+A full-store edit validates metadata from all carriers. If the intended change
+only touches XMP, check that the source read completed and finalize the store.
+Then extract the entries before editing.
+
+```cpp
+openmeta::MetaStore selected;
+const auto result = openmeta::extract_xmp_store(source, &selected);
+if (result.ok()) {
+    // Use selected as the base for edit_metadata_typed or edit_metadata_xmp.
+}
+```
+
+The function copies the XMP entries into one new block, including declarations,
+duplicate keys, flags and tombstones. It preserves their order, assigns new IDs
+and validates the detached store. It does not project EXIF or IPTC into XMP.
+The original resource limits still apply. A lower limit or an invalid XMP tree
+can cause failure. The output then stays unchanged, even for aliased input.
+
+Python callers can read with `preserve_custom_xmp_structures=True` and use
+`doc.xmp_only()`. Inspect `doc.xmp_read_complete` and `entry.xmp_container_kind`.
+An entry can declare `Struct`, `Bag`, `Seq` or `LangAlt`. A leaf has kind
+`None_`. Use the schema URI and exact path of a leaf for `metadata_typed_set`.
+For example, two namespaces can each define `Record/Items[1]`. The path alone
+cannot identify the intended entry. Set the decode flag on snapshot reads
+and again when a transfer reads additional providers.
+
+Standalone portable dumps can retain supported region and depth structures.
+Image transfers exclude recognized image-specific trees by default. Only use
+`xmp_image_data_unchanged` for compatible JPEG edits with the same pixels,
+orientation, geometry and auxiliary data. See the
+[editing example and CLI options](sphinx/transfer_editing.rst). The public
+request layout changed within development ABI 4. Rebuild clients and Python
+bindings together. Hosts synchronize access to shared mutable objects.

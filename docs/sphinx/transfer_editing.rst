@@ -40,6 +40,109 @@ unchanged. The reader verifies the complete extension before exposing its
 properties. For a large Python property value, pass a sufficient
 ``max_bytes`` to ``Entry.value()``.
 
+Editing just the XMP
+--------------------
+
+A camera file can have usable XMP and EXIF entries that fail validation
+for new output. To change only XMP, use ``extract_xmp_store`` in C++ or
+``Document.xmp_only()`` in Python. This makes a detached copy of the
+XMP entries without serializing them first. Full-document editing still
+validates the other entries.
+
+Use a structured read for records and arrays. A default flat read cannot
+recover the difference between a bag and a sequence. The following
+example adds a new custom property. It requires a destination path that
+does not exist.
+
+.. code-block:: python
+
+   import openmeta as om
+
+   source = "input.jpg"
+   doc = om.read(source, preserve_custom_xmp_structures=True)
+   xmp = doc.xmp_only()
+   key = om.metadata_typed_xmp_key("urn:studio:review", "Reviewed")
+   entry = om.metadata_typed_entry(key, om.metadata_typed_text("yes"))
+   edited = xmp.edit_metadata_typed([om.metadata_typed_add(entry)])
+   result = om.transfer_snapshot_file(
+       edited.build_transfer_source_snapshot(),
+       edit_target_path=source, output_path="reviewed.jpg",
+       include_exif_app1=False, include_iptc_app13=False, include_icc_app2=False,
+       xmp_project_exif=False, xmp_project_iptc=False,
+       xmp_include_existing=True,
+       xmp_existing_namespace_policy=om.XmpExistingNamespacePolicy.PreserveCustom,
+   )
+   if result["overall_status"] != om.TransferStatus.Ok:
+       raise RuntimeError(result["error_message"])
+
+``xmp_only()`` refuses an incomplete read. ``doc.xmp_read_complete``
+also accepts a valid container with no XMP and a standalone XMP packet
+without an image container. ``Entry.xmp_container_kind`` identifies
+``Struct``, ``Bag``, ``Seq``, ``LangAlt`` or ``None_``. To change an
+existing text leaf, use its exact schema URI and ``xmp_path`` with
+``metadata_typed_set``. Use ``metadata_typed_add`` for an absent key.
+
+The example leaves native EXIF, IPTC and ICC output disabled. It replaces
+the portable packet, so inspect ``result["prepare_property_report"]``
+for omissions. An edit invalidates existing C2PA credentials. The JPEG
+writer removes the invalidated manifest. Configure a signing workflow
+separately if a replacement credential is required.
+
+``preserve_custom_xmp_structures=True`` is also available on
+``read_bytes``, snapshot readers and transfer helpers. For a snapshot
+transfer the option applies to any additional XMP providers read during
+execution. Set it when reading the original snapshot as well. An
+optional ``MergeIfPresent`` provider has a separate status. Check
+``xmp_existing_sidecar_loaded`` or
+``xmp_existing_destination_embedded_loaded`` and its corresponding status
+if that provider is required. A successful transfer can skip an unusable
+optional input.
+
+Regions, panoramas and auxiliary images
+---------------------------------------
+
+The example uses the default transfer policy. This excludes recognized
+region lists, panorama geometry, depth data, gain maps and auxiliary
+image references. A matching width and height alone cannot establish
+that the pixels, orientation or companion data are the same.
+
+When the host knows the JPEG image, geometry, orientation and referenced
+data are unchanged, set ``PrepareTransferRequest::xmp_image_data_unchanged``
+or ``TransferProjectionOptions.xmp_image_data_unchanged``. This requires
+compatible JPEG transfer with existing portable XMP and ``PreserveCustom``.
+Read custom trees in structured mode. Personal filtering still removes
+regions. Standard output image facts still follow :doc:`transfer_projection`.
+
+OpenMeta checks the available MWG applied dimensions and panorama crop
+dimensions against the target JPEG frame or an explicit image size.
+Recognized positive directory lengths, padding and video offsets require
+enough data after the primary JPEG end marker. Supply the actual target
+bytes or edit target path for those checks. OpenMeta does not decode
+companion images or verify their identities. These checks cannot repair
+a stale reference in the source.
+
+Both native and Python commands accept ``--preserve-custom-xmp-structures``.
+This flag controls reading. To include the existing custom fields in
+portable output, use ``--portable-include-existing-xmp`` with ``metadump``
+or ``--xmp-include-existing`` with ``metatransfer``. In either case select
+``--xmp-existing-namespace-policy preserve_custom``.
+
+For example, after checking the image and its auxiliary data, run
+
+.. code-block:: console
+
+   metatransfer --target-jpeg input.jpg --output reviewed.jpg --no-exif --no-iptc --no-icc \
+       --preserve-custom-xmp-structures --xmp-include-existing \
+       --xmp-existing-namespace-policy preserve_custom --xmp-image-data-unchanged \
+       --jpeg-extended-xmp-max-bytes 16777216 input.jpg
+
+The size option sets a 16 MiB limit for the complete portable packet.
+Use ``--xmp-prefix studio=urn:studio:review`` to request a custom prefix.
+The unchanged-image option requires the source and edit target to be
+the same JPEG. It excludes input sidecars and target image overrides.
+A direct portable XML dump has no image target and can retain these
+trees for inspection. See :doc:`structured_xmp_editing` for the tree limits.
+
 Camera MakerNotes in JPEG
 -------------------------
 

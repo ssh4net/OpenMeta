@@ -95,5 +95,20 @@ indexed structure can have one nonblank text qualifier at
 ``rdf:value`` followed by ``rdf:type``. Other general RDF qualifiers,
 resource links, typed nodes, non-language Alt and mixed structural text fail.
 Snapshot wire v1 retains declarations without a wire-version change.
-The new API is C++; hosts own synchronization. See the Markdown guide for exact
-options and a creation example.
+
+XMP-only editing in 0.8.44
+--------------------------
+
+Check the source decode status and finalize the store. Call
+``extract_xmp_store(source, &selected)`` to create a detached edit base.
+The function copies declarations, duplicate keys, flags and tombstones
+in source order to a new block. It assigns new entry IDs. It keeps the
+source resource limits and applies ``MetadataValidationOptions`` to the
+selected entries. The output stays unchanged on failure, including when
+source and output are the same store.
+
+In Python, read with ``preserve_custom_xmp_structures=True``. Use
+``doc.xmp_only()`` before a typed edit and inspect
+``entry.xmp_container_kind`` to distinguish declarations from leaves.
+See :doc:`transfer_editing` for an example and target-specific restrictions.
+The host synchronizes access to shared mutable objects.
