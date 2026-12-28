@@ -52668,7 +52668,7 @@ TEST(MetadataTransferApi, PrepareRebuildsDirtyIptcInsteadOfStalePhotoshopIrb)
     }
 }
 
-TEST(MetadataTransferApi, PrepareBuildsJxlXmlFromIptcWhenXmpDisabled)
+TEST(MetadataTransferApi, DisabledXmpDoesNotPublishIptcFallbacks)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -52685,131 +52685,56 @@ TEST(MetadataTransferApi, PrepareBuildsJxlXmlFromIptcWhenXmpDisabled)
     ASSERT_NE(store.add_entry(category), openmeta::kInvalidEntryId);
     store.finalize();
 
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Jxl;
-    request.include_exif_app1  = false;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = true;
-
-    openmeta::PreparedTransferBundle bundle;
-    const openmeta::PrepareTransferResult result
-        = openmeta::prepare_metadata_for_target(store, request, &bundle);
-
-    EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.errors, 0U);
-    EXPECT_EQ(result.warnings, 0U);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    EXPECT_EQ(bundle.blocks[0].kind, openmeta::TransferBlockKind::Xmp);
-    EXPECT_EQ(bundle.blocks[0].route, "jxl:box-xml");
-    EXPECT_EQ(bundle.blocks[0].box_type,
-              (std::array<char, 4> { 'x', 'm', 'l', ' ' }));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "photoshop:Category"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "ART"));
-
-    const openmeta::PreparedTransferPolicyDecision* decision
-        = find_policy_decision(
+    using Format = openmeta::TransferTargetFormat;
+    using Action = openmeta::TransferPolicyAction;
+    using Reason = openmeta::TransferPolicyReason;
+    for (const auto target : { Format::Png, Format::Webp, Format::Jxl,
+                               Format::Jp2, Format::Heif, Format::Avif }) {
+        SCOPED_TRACE(static_cast<unsigned>(target));
+        openmeta::PrepareTransferRequest request;
+        request.target_format      = target;
+        request.include_xmp_app1   = false;
+        request.include_iptc_app13 = true;
+        openmeta::PreparedTransferBundle bundle;
+        auto result = openmeta::prepare_metadata_for_target(store, request,
+                                                            &bundle);
+        ASSERT_EQ(result.status, openmeta::TransferStatus::Ok)
+            << result.message;
+        EXPECT_TRUE(bundle.blocks.empty());
+        EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+        ASSERT_EQ(result.property_report.details.size(), 1U);
+        EXPECT_EQ(result.property_report.details[0].route,
+                  openmeta::TransferPropertyRoute::Iptc);
+        EXPECT_EQ(result.property_report.details[0].reason,
+                  openmeta::TransferOmissionReason::Unrepresentable);
+        EXPECT_EQ(result.property_report.omitted, 1U);
+        const auto* decision = find_policy_decision(
             bundle, openmeta::TransferPolicySubject::XmpIptcProjection);
-    ASSERT_NE(decision, nullptr);
-    EXPECT_EQ(decision->requested, openmeta::TransferPolicyAction::Keep);
-    EXPECT_EQ(decision->effective, openmeta::TransferPolicyAction::Keep);
-    EXPECT_EQ(decision->reason,
-              openmeta::TransferPolicyReason::ProjectedPayload);
-    EXPECT_EQ(decision->matched_entries, 1U);
-}
+        ASSERT_NE(decision, nullptr);
+        EXPECT_EQ(decision->requested, Action::Keep);
+        EXPECT_EQ(decision->effective, Action::Drop);
+        EXPECT_EQ(decision->reason, Reason::CarrierDisabled);
+        EXPECT_EQ(decision->matched_entries, 1U);
 
-TEST(MetadataTransferApi, PrepareBuildsWebpXmpFromIptcWhenXmpDisabled)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
+        request.loss_policy = openmeta::TransferLossPolicy::Strict;
+        result = openmeta::prepare_metadata_for_target(store, request, &bundle);
+        EXPECT_EQ(result.code, openmeta::PrepareTransferCode::PropertyLoss);
+        EXPECT_TRUE(bundle.blocks.empty());
+        EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
 
-    openmeta::Entry category;
-    category.key   = openmeta::make_iptc_dataset_key(2U, 15U);
-    category.value = openmeta::make_bytes(
-        store.arena(),
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>("ART"),
-                                   3U));
-    category.origin.block          = block;
-    category.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(category), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Webp;
-    request.include_exif_app1  = false;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = true;
-
-    openmeta::PreparedTransferBundle bundle;
-    const openmeta::PrepareTransferResult result
-        = openmeta::prepare_metadata_for_target(store, request, &bundle);
-
-    EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.errors, 0U);
-    EXPECT_EQ(result.warnings, 0U);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    EXPECT_EQ(bundle.blocks[0].kind, openmeta::TransferBlockKind::Xmp);
-    EXPECT_EQ(bundle.blocks[0].route, "webp:chunk-xmp");
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "photoshop:Category"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "ART"));
-}
-
-TEST(MetadataTransferApi, PrepareCanDisableIptcProjectionFallbackXmp)
-{
-    openmeta::MetaStore store;
-    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
-    ASSERT_NE(block, openmeta::kInvalidBlockId);
-
-    openmeta::Entry category;
-    category.key   = openmeta::make_iptc_dataset_key(2U, 15U);
-    category.value = openmeta::make_bytes(
-        store.arena(),
-        std::span<const std::byte>(reinterpret_cast<const std::byte*>("ART"),
-                                   3U));
-    category.origin.block          = block;
-    category.origin.order_in_block = 0U;
-    ASSERT_NE(store.add_entry(category), openmeta::kInvalidEntryId);
-    store.finalize();
-
-    openmeta::PrepareTransferRequest request;
-    request.target_format      = openmeta::TransferTargetFormat::Jxl;
-    request.include_exif_app1  = false;
-    request.include_xmp_app1   = false;
-    request.include_icc_app2   = false;
-    request.include_iptc_app13 = true;
-    request.xmp_project_iptc   = false;
-
-    openmeta::PreparedTransferBundle bundle;
-    const openmeta::PrepareTransferResult result
-        = openmeta::prepare_metadata_for_target(store, request, &bundle);
-
-    EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    EXPECT_EQ(result.errors, 0U);
-    EXPECT_EQ(result.warnings, 0U);
-    EXPECT_TRUE(bundle.blocks.empty());
-
-    const openmeta::PreparedTransferPolicyDecision* decision
-        = find_policy_decision(
+        request.xmp_project_iptc = false;
+        result = openmeta::prepare_metadata_for_target(store, request, &bundle);
+        ASSERT_EQ(result.status, openmeta::TransferStatus::Ok);
+        EXPECT_EQ(result.property_report.omitted, 0U);
+        EXPECT_TRUE(bundle.blocks.empty());
+        decision = find_policy_decision(
             bundle, openmeta::TransferPolicySubject::XmpIptcProjection);
-    ASSERT_NE(decision, nullptr);
-    EXPECT_EQ(decision->requested, openmeta::TransferPolicyAction::Drop);
-    EXPECT_EQ(decision->effective, openmeta::TransferPolicyAction::Drop);
-    EXPECT_EQ(decision->reason, openmeta::TransferPolicyReason::ExplicitDrop);
-    EXPECT_EQ(decision->matched_entries, 1U);
+        ASSERT_NE(decision, nullptr);
+        EXPECT_EQ(decision->requested, Action::Drop);
+        EXPECT_EQ(decision->effective, Action::Drop);
+        EXPECT_EQ(decision->reason, Reason::ExplicitDrop);
+        EXPECT_EQ(decision->matched_entries, 1U);
+    }
 }
 
 TEST(MetadataTransferApi, PrepareJxlWithXmpAndIptcAvoidsDuplicateXml)

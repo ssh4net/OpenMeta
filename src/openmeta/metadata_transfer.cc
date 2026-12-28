@@ -13959,6 +13959,9 @@ namespace {
         if (ns == "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/") {
             return name == "CreatorContactInfo";
         }
+        if (ns == "http://iptc.org/std/Iptc4xmpExt/2008-02-29/") {
+            return name == "PersonInImage" || name == "PersonInImageWDetails";
+        }
         const bool camera_schema = tiff || exif
                                    || ns == "http://ns.adobe.com/exif/1.0/aux/"
                                    || ns == "http://ns.adobe.com/dng/1.0/";
@@ -19612,8 +19615,6 @@ prepare_metadata_for_target_impl(
         if (iptc_dataset_count > 0U) {
             const bool native_iptc = transfer_target_has_native_iptc_carrier(
                 request.target_format);
-            const bool fallback_xmp = !native_iptc && request.include_iptc_app13
-                                      && request.xmp_project_iptc;
             const TransferPolicyAction requested_xmp_iptc
                 = request.xmp_project_iptc ? TransferPolicyAction::Keep
                                            : TransferPolicyAction::Drop;
@@ -19635,11 +19636,11 @@ prepare_metadata_for_target_impl(
                         = "iptc datasets will be transferred via generated "
                           "xmp because target has no native iptc carrier";
                 }
-            } else if (fallback_xmp) {
-                xmp_iptc_message
-                    = "iptc datasets will be transferred via fallback xmp "
-                      "because target has no native iptc carrier";
             } else {
+                // A disabled XMP carrier cannot serve as an implicit IPTC
+                // fallback. Account for requested datasets with no other route.
+                trace.iptc_unavailable = !native_iptc
+                                         && request.include_iptc_app13;
                 effective_xmp_iptc = TransferPolicyAction::Drop;
                 xmp_iptc_reason    = TransferPolicyReason::CarrierDisabled;
                 xmp_iptc_message
@@ -20399,104 +20400,6 @@ prepare_metadata_for_target_impl(
                     PrepareTransferCode::IptcPackFailed,
                     "IPTC packer could not serialize current iptc set");
             }
-        } else {
-            if (!request.include_xmp_app1 && request.xmp_project_iptc) {
-                XmpSidecarRequest xmp_req;
-                xmp_req.format               = XmpSidecarFormat::Portable;
-                xmp_req.include_exif         = false;
-                xmp_req.include_iptc         = true;
-                xmp_req.include_existing_xmp = false;
-                xmp_req.portable_existing_namespace_policy
-                    = request.xmp_existing_namespace_policy;
-                xmp_req.portable_existing_standard_namespace_policy
-                    = request.xmp_existing_standard_namespace_policy;
-                xmp_req.portable_conflict_policy = request.xmp_conflict_policy;
-                xmp_req.portable_structures      = request.xmp_structures;
-
-                std::vector<std::byte> xmp_packet;
-                xmp_req.portable_profile = request.xmp_portable_profile;
-                trace.iptc_only          = true;
-                if (tracking)
-                    trace.portable.resize(prepared_store.entries().size());
-                const XmpDumpResult xr
-                    = trace.portable.empty()
-                          ? dump_xmp_sidecar(prepared_store, &xmp_packet,
-                                             xmp_req)
-                          : detail::dump_xmp_sidecar_tracked(prepared_store,
-                                                             &xmp_packet,
-                                                             xmp_req,
-                                                             trace.portable);
-                if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()) {
-                    if (xr.text_sanitized) {
-                        r.xmp_text_sanitized = true;
-                        r.warnings += 1U;
-                        append_message(&r.message, "xmp/text_sanitized");
-                    }
-                    bundle.generated_xmp_sidecar = xmp_packet;
-                    PreparedTransferBlock b;
-                    b.kind  = TransferBlockKind::Xmp;
-                    b.order = 130U;
-                    if (request.target_format == TransferTargetFormat::Webp) {
-                        b.route   = "webp:chunk-xmp";
-                        b.payload = std::move(xmp_packet);
-                    } else if (request.target_format
-                               == TransferTargetFormat::Png) {
-                        b.route = "png:chunk-xmp";
-                        build_png_xmp_itxt_payload(
-                            std::span<const std::byte>(xmp_packet.data(),
-                                                       xmp_packet.size()),
-                            &b.payload);
-                    } else if (request.target_format
-                               == TransferTargetFormat::Jp2) {
-                        b.route    = "jp2:box-xml";
-                        b.box_type = { 'x', 'm', 'l', ' ' };
-                        b.payload  = std::move(xmp_packet);
-                    } else if (transfer_target_is_bmff(request.target_format)) {
-                        b.route   = "bmff:item-xmp";
-                        b.payload = std::move(xmp_packet);
-                    } else {
-                        b.route    = "jxl:box-xml";
-                        b.box_type = { 'x', 'm', 'l', ' ' };
-                        b.payload  = std::move(xmp_packet);
-                    }
-                    bundle.blocks.push_back(std::move(b));
-                } else {
-                    PreparedTransferPolicyDecision* iptc_xmp_decision
-                        = find_policy_decision(
-                            &bundle, TransferPolicySubject::XmpIptcProjection);
-                    if (iptc_xmp_decision
-                        && iptc_xmp_decision->effective
-                               == TransferPolicyAction::Keep) {
-                        iptc_xmp_decision->effective
-                            = TransferPolicyAction::Drop;
-                        iptc_xmp_decision->reason
-                            = TransferPolicyReason::TargetSerializationUnavailable;
-                        iptc_xmp_decision->message
-                            = "fallback xmp packet could not serialize "
-                              "requested iptc projection";
-                    }
-                    std::string_view message
-                        = "jxl iptc projection to xml could not serialize "
-                          "current iptc set";
-                    if (request.target_format == TransferTargetFormat::Webp) {
-                        message = "webp iptc projection to xmp could not "
-                                  "serialize current iptc set";
-                    } else if (request.target_format
-                               == TransferTargetFormat::Png) {
-                        message = "png iptc projection to xmp could not "
-                                  "serialize current iptc set";
-                    } else if (request.target_format
-                               == TransferTargetFormat::Jp2) {
-                        message = "jp2 iptc projection to xml could not "
-                                  "serialize current iptc set";
-                    } else if (transfer_target_is_bmff(request.target_format)) {
-                        message = "bmff iptc projection to xmp could not "
-                                  "serialize current iptc set";
-                    }
-                    return pack_failure(PrepareTransferCode::IptcPackFailed,
-                                        message);
-                }
-            }
         }
     }
 
@@ -20686,6 +20589,10 @@ prepare_metadata_for_target_impl(
 
     if (!finish_projection())
         return r;
+    if (trace.iptc_unavailable && bundle.blocks.empty()
+        && bundle.generated_xmp_sidecar.empty()
+        && !requested_present_but_unpacked)
+        bundle.empty_source = true;
     const auto missing = [&](TransferBlockKind kind) noexcept {
         return std::none_of(bundle.blocks.begin(), bundle.blocks.end(),
                             [kind](const PreparedTransferBlock& block) {

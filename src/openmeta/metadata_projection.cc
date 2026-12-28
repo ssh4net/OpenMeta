@@ -325,7 +325,6 @@ namespace {
                                         && represented(trace.native[slot]);
             const bool portable_written = slot < trace.target_end
                                           && request.xmp_project_exif
-                                          && !trace.iptc_only
                                           && !trace.portable.empty()
                                           && represented(trace.portable[slot]);
             const bool lost_exif = to_exif && !(same && native_written);
@@ -370,12 +369,11 @@ detail::TransferProjectionTrace::finish(
         const bool native_selected = !native.empty()
                                      && ((native_exif && exif)
                                          || (native_iptc && iptc));
-        const bool portable_selected
-            = !portable.empty()
-              && ((exif && !iptc_only && request.xmp_project_exif)
-                  || (iptc && request.xmp_project_iptc)
-                  || (kind == MetaKeyKind::XmpProperty && !iptc_only
-                      && request.xmp_include_existing));
+        const bool portable_selected = !portable.empty()
+                                       && ((exif && request.xmp_project_exif)
+                                           || (iptc && request.xmp_project_iptc)
+                                           || (kind == MetaKeyKind::XmpProperty
+                                               && request.xmp_include_existing));
         const bool retained = (native_selected && represented(native[i]))
                               || (portable_selected
                                   && represented(portable[i]));
@@ -384,6 +382,9 @@ detail::TransferProjectionTrace::finish(
         if (!exr.empty() && !represented(exr[i]))
             record_change(report, request.max_omission_details, source, id,
                           Route::Exr, omission_reason(exr[i]), false);
+        if (iptc && iptc_unavailable)
+            record_change(report, request.max_omission_details, source, id,
+                          Route::Iptc, Reason::Unrepresentable, false);
         if (native_selected && !represented(native[i]))
             record_change(report, request.max_omission_details, source, id,
                           exif ? Route::Exif : Route::Iptc,

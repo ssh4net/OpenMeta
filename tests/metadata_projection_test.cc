@@ -1265,6 +1265,44 @@ namespace {
         EXPECT_TRUE(bundle.blocks.empty());
     }
 
+    TEST(MetadataProjection, PersonalFilterCoversIptcPersonRecords)
+    {
+        constexpr std::string_view ext
+            = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+        const std::array fields {
+            xmp_in(ext, "PersonInImage[1]", "private-name"),
+            xmp_in(ext, "PersonInImageWDetails[1]/PersonName", "private-detail"),
+            xmp_in(ext, "PersonInImageWDetails[1]/PersonId[1]", "private-id"),
+            xmp_in(ext, "PersonInImageExtra", "keep-suffix"),
+            xmp("PersonInImage", "keep-other-schema"),
+        };
+        MetaStore source;
+        ASSERT_TRUE(create_metadata_store(fields, &source).ok());
+        PrepareTransferRequest request;
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        for (const bool personal : { false, true }) {
+            request.omit_personal = personal;
+            request.omit_gps      = !personal;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(source, request,
+                                                            &bundle);
+            ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+            const auto& packet = bundle.generated_xmp_sidecar;
+            ASSERT_FALSE(packet.empty());
+            const std::string_view xml(reinterpret_cast<const char*>(
+                                           packet.data()),
+                                       packet.size());
+            EXPECT_NE(xml.find("keep-suffix"), std::string_view::npos);
+            EXPECT_NE(xml.find("keep-other-schema"), std::string_view::npos);
+            for (const auto value :
+                 { "private-name", "private-detail", "private-id" })
+                EXPECT_EQ(xml.find(value) == std::string_view::npos, personal)
+                    << value;
+            EXPECT_EQ(result.message.find("private-"), std::string::npos);
+        }
+    }
+
     TEST(MetadataProjection,
          PersonalExifAliasesAreOmittedFromNativeAndPortableXmp)
     {

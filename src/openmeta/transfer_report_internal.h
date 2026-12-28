@@ -20,7 +20,7 @@ struct TransferProjectionTrace final {
     bool copied      = false;
     bool native_exif = false;
     bool native_iptc = false;
-    bool iptc_only   = false;
+    bool iptc_unavailable = false;
 
     bool finish(const MetaStore& source, const MetaStore& store,
                 const PrepareTransferRequest& request,
