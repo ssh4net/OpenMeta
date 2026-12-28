@@ -1,14 +1,10 @@
 # OpenMeta Changes
 
-## Unreleased
+## 0.8.45 - 2026-12-28
 
-- OpenMeta 0.8.44 keeps development ABI 4. Rebuild clients and Python
-  bindings with matching headers and libraries. The transfer report
-  now identifies missing or overridden primary image fields and
-  reindexed flat XMP arrays. The new `Exact` policy refuses these
-  changes before publishing a bundle. `Strict` keeps its existing
-  policy for filtered properties. Both transfer commands accept
-  `--loss-policy exact` and `--max-omission-details`.
+- The transfer request and prepared bundle have new fields. Rebuild
+  clients and Python bindings with matching headers and libraries.
+  The development ABI remains 4.
 - Require replacement or explicit removal of destination-only EXIF and
   XMP during PNG and WebP privacy edits. Use `--remove-missing exif`
   and `--remove-missing xmp` to authorize removal. Honor last-field
@@ -19,6 +15,16 @@
   suppresses IPTC fallback packets and reports unrepresentable datasets.
 - Check the ICC header against the PNG color type before replacing a
   profile. Writing `iCCP` removes the old `sRGB` declaration.
+
+## 0.8.44 - 2026-12-28
+
+- OpenMeta 0.8.44 keeps development ABI 4. Rebuild clients and Python
+  bindings with matching headers and libraries. The transfer report
+  now identifies missing or overridden primary image fields and
+  reindexed flat XMP arrays. The new `Exact` policy refuses these
+  changes before publishing a bundle. `Strict` keeps its existing
+  policy for filtered properties. Both transfer commands accept
+  `--loss-policy exact` and `--max-omission-details`.
 - Add `extract_xmp_store` in C++ and `Document.xmp_only()` in Python for
   isolated edits of mixed documents. Python exposes read completeness,
   custom container kinds and structured reads for additional providers.

@@ -36,6 +36,10 @@ See also [SECURITY.md](SECURITY.md).
 - Split unrelated refactors from behavior changes.
 - Update docs when you change public APIs, CLI behavior, or user-visible
   output.
+- Increment the patch number in `VERSION` once per commit that changes
+  code. Include the increment in that commit. Leave `VERSION` unchanged
+  for commits without code changes. CMake and the Python wheel both read
+  this file. The ABI number is separate.
 
 ## Reporting Bugs
 
