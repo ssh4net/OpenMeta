@@ -2,6 +2,8 @@
 
 #include "openmeta/metadata_xmp_editing.h"
 
+#include "meta_edit_internal.h"
+#include "meta_store_resource_internal.h"
 #include "metadata_logical_field_internal.h"
 #include "metadata_validation_options_internal.h"
 #include "metadata_xmp_editing_internal.h"
@@ -15,6 +17,7 @@
 #include <cstdint>
 #include <limits>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace openmeta {
@@ -436,6 +439,76 @@ namespace {
     }
 
 }  // namespace
+
+MetadataValidationResult
+extract_xmp_store(const MetaStore& source, MetaStore* output,
+                  const MetadataValidationOptions& options) noexcept
+{
+    MetadataValidationResult failure;
+    failure.error_count = 1U;
+    if (!output || !detail::metadata_validation_options_are_valid(options)) {
+        failure.status = MetadataValidationStatus::InvalidArgument;
+        return failure;
+    }
+    if (!source.is_finalized()) {
+        failure.status = MetadataValidationStatus::InvalidMetadata;
+        failure.issues.push_back(
+            { ValidateIssueSeverity::Error,
+              MetadataValidationIssueCode::StoreNotFinalized });
+        return failure;
+    }
+    failure.status = MetadataValidationStatus::LimitExceeded;
+    if (source.resource_limit_exceeded())
+        return failure;
+
+    MetaStore candidate;
+    MetaStoreResourceAccess::inherit(source, candidate);
+    candidate.constrain_resources(options.max_entries, options.max_arena_bytes);
+    BlockId block = kInvalidBlockId;
+    for (const Entry& entry : source.entries()) {
+        if (entry.key.kind != MetaKeyKind::XmpProperty)
+            continue;
+        if (entry.origin.block != kInvalidBlockId
+            && entry.origin.block >= source.block_count()) {
+            failure.status = MetadataValidationStatus::InvalidMetadata;
+            failure.issues.push_back(
+                { ValidateIssueSeverity::Error,
+                  MetadataValidationIssueCode::InvalidOrigin,
+                  static_cast<EntryId>(candidate.entries().size()) });
+            return failure;
+        }
+        if (block == kInvalidBlockId) {
+            block = candidate.add_block({});
+            if (block == kInvalidBlockId)
+                return failure;
+        }
+        const auto kind = entry.value.kind;
+        if ((kind == MetaValueKind::Text || kind == MetaValueKind::Bytes
+             || kind == MetaValueKind::Array)
+            && entry.value.data.span.size > options.max_value_bytes)
+            return failure;
+        if (!candidate.check_entry_capacity())
+            return failure;
+        Entry copied;
+        if (!detail::copy_entry_to_arena(entry, source.arena(),
+                                         candidate.arena(), &copied)) {
+            if (!candidate.resource_limit_exceeded())
+                failure.status = MetadataValidationStatus::InvalidMetadata;
+            return failure;
+        }
+        copied.origin.block          = block;
+        copied.origin.order_in_block = static_cast<uint32_t>(
+            candidate.entries().size());
+        if (candidate.add_entry(copied) == kInvalidEntryId)
+            return failure;
+    }
+    candidate.finalize();
+    auto result = validate_store(candidate, options);
+    if (result.ok())
+        *output = std::move(candidate);
+    return result;
+}
+
 
 MetadataXmpEditingResult
 edit_metadata_xmp(const MetaStore& base,

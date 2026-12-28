@@ -86,6 +86,21 @@ struct MetadataXmpEditingResult final {
 };
 
 /**
+ * Build a detached, validated XMP store for editing a mixed document. Copy
+ * XMP entries in source order, including duplicate keys, declarations, flags
+ * and tombstones. Rebase them to one block with new entry IDs. No other
+ * metadata or source image bytes are copied. No portable conversion occurs.
+ *
+ * Check the source decode status first. The source must be finalized and
+ * within its resource limits. The validation policy applies to the selected
+ * XMP only. On failure the output is unchanged, including for aliased input.
+ */
+MetadataValidationResult
+extract_xmp_store(const MetaStore& source, MetaStore* output,
+                  const MetadataValidationOptions& options
+                  = MetadataValidationOptions {}) noexcept;
+
+/**
  * Applies ordered Add/Replace/Remove operations to supported standard scopes
  * and explicitly declared custom XMP trees. Entries borrow complete exact XMP
  * keys and values. Custom containers use make_xmp_container_entry(); leaves

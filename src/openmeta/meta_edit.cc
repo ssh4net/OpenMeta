@@ -2,6 +2,8 @@
 
 #include "openmeta/meta_edit.h"
 
+#include "meta_edit_internal.h"
+
 #include <cstring>
 
 namespace openmeta {
@@ -301,6 +303,23 @@ commit(const MetaStore& base, std::span<const MetaEdit> edits)
 }
 
 
+bool
+detail::copy_entry_to_arena(const Entry& entry, const ByteArena& src,
+                            ByteArena& dst, Entry* copied) noexcept
+{
+    *copied     = entry;
+    bool ok     = false;
+    copied->key = copy_key(entry.key, src, dst, &ok);
+    if (!ok)
+        return false;
+    copied->value = copy_value(entry.value, src, dst, &ok);
+    if (!ok)
+        return false;
+    copied->origin = copy_origin(entry.origin, src, dst, &ok);
+    return ok;
+}
+
+
 MetaStore
 compact(const MetaStore& base)
 {
@@ -322,25 +341,9 @@ compact(const MetaStore& base)
         if (any(entry.flags, EntryFlags::Deleted)) {
             continue;
         }
-        Entry copied  = entry;
-        bool copy_succeeded = false;
-        copied.key = copy_key(entry.key, base.arena(), out.arena(),
-                              &copy_succeeded);
-        if (!copy_succeeded) {
-            MetaStore unchanged = base;
-            unchanged.entry_limit_exceeded_ = true;
-            return unchanged;
-        }
-        copied.value = copy_value(entry.value, base.arena(), out.arena(),
-                                  &copy_succeeded);
-        if (!copy_succeeded) {
-            MetaStore unchanged = base;
-            unchanged.entry_limit_exceeded_ = true;
-            return unchanged;
-        }
-        copied.origin = copy_origin(entry.origin, base.arena(), out.arena(),
-                                    &copy_succeeded);
-        if (!copy_succeeded) {
+        Entry copied;
+        if (!detail::copy_entry_to_arena(entry, base.arena(), out.arena(),
+                                         &copied)) {
             MetaStore unchanged = base;
             unchanged.entry_limit_exceeded_ = true;
             return unchanged;

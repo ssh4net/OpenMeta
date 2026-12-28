@@ -264,6 +264,141 @@ namespace {
         return xmp_container_kind(store.entry(ids[0]));
     }
 
+    TEST(MetadataXmpEditing, DetachedXmpPreservesTreeDuplicatesAndHistory)
+    {
+        MetaStore source;
+        const BlockId first  = source.add_block({});
+        const BlockId second = source.add_block({});
+        Entry invalid;
+        invalid.key   = make_exif_tag_key(source.arena(), "exififd", 0x829dU);
+        invalid.value = make_urational(1U, 0U);
+        invalid.origin.block = first;
+        ASSERT_NE(source.add_entry(invalid), kInvalidEntryId);
+        Entry declaration;
+        declaration.key = make_xmp_property_key(source.arena(), kCustomFixture,
+                                                "Samples");
+        declaration.origin.block = second;
+        declaration.origin.wire_type
+            = make_xmp_container_entry(kCustomFixture, "Samples",
+                                       XmpContainerKind::Seq)
+                  .wire_type;
+        ASSERT_NE(source.add_entry(declaration), kInvalidEntryId);
+        add_xmp_text(&source, kCustomFixture, "Samples[1]", "one", 1U,
+                     EntryFlags::Dirty, second);
+        add_xmp_text(&source, kCustomFixture, "Old", "gone", 2U,
+                     EntryFlags::Deleted | EntryFlags::Dirty, second);
+        add_xmp_text(&source, kCustomFixture, "Repeat", "first", 3U);
+        add_xmp_text(&source, kCustomFixture, "Repeat", "second", 4U);
+        source.finalize();
+        ASSERT_FALSE(validate_store(source).ok());
+
+        MetaStore selected;
+        ASSERT_TRUE(extract_xmp_store(source, &selected).ok());
+        EXPECT_EQ(source.entries().size(), 6U);
+        EXPECT_EQ(source.block_count(), 2U);
+        EXPECT_NE(source.arena().bytes().data(),
+                  selected.arena().bytes().data());
+        EXPECT_LT(selected.arena().bytes().size(),
+                  source.arena().bytes().size());
+        source = MetaStore {};
+        ASSERT_EQ(selected.entries().size(), 5U);
+        ASSERT_EQ(selected.block_count(), 1U);
+        EXPECT_TRUE(selected.is_finalized());
+        for (EntryId id = 0U; id < selected.entries().size(); ++id) {
+            EXPECT_EQ(selected.entry(id).key.kind, MetaKeyKind::XmpProperty);
+            EXPECT_EQ(selected.entry(id).origin.block, 0U);
+            EXPECT_EQ(selected.entry(id).origin.order_in_block, id);
+        }
+        EXPECT_EQ(active_container_kind(selected, kCustomFixture, "Samples"),
+                  XmpContainerKind::Seq);
+        EXPECT_EQ(active_value_for(selected, kCustomFixture, "Samples[1]"),
+                  "one");
+        EXPECT_EQ(selected.entry(1U).flags, EntryFlags::Dirty);
+        EXPECT_EQ(selected.entry(2U).flags,
+                  EntryFlags::Deleted | EntryFlags::Dirty);
+        EXPECT_TRUE(
+            selected.find_all(make_xmp_property_key_view(kCustomFixture, "Old"))
+                .empty());
+        const auto repeat = selected.find_all(
+            make_xmp_property_key_view(kCustomFixture, "Repeat"));
+        ASSERT_EQ(repeat.size(), 2U);
+        EXPECT_EQ(repeat[0], 3U);
+        EXPECT_EQ(repeat[1], 4U);
+        const auto replacement = authoring_text(kCustomFixture, "Samples[1]",
+                                                "edited");
+        const auto op = make_operation(MetadataXmpEditingOperationKind::Replace,
+                                       kCustomFixture, "Samples[1]",
+                                       { &replacement, 1U });
+        MetaStore edited;
+        ASSERT_TRUE(edit_metadata_xmp(selected, { &op, 1U }, &edited).ok());
+        EXPECT_EQ(active_value_for(edited, kCustomFixture, "Samples[1]"),
+                  "edited");
+        EXPECT_EQ(active_value_for(selected, kCustomFixture, "Samples[1]"),
+                  "one");
+    }
+
+    TEST(MetadataXmpEditing,
+         DetachedXmpRejectsIncompleteOrInvalidStoreAtomically)
+    {
+        MetaStore output;
+        add_sentinel(&output);
+        MetaStore source;
+        add_xmp_text(&source, kCustomFixture, "One", "value", 0U);
+        add_xmp_text(&source, kCustomFixture, "Two", "second", 1U);
+        EXPECT_EQ(extract_xmp_store(source, &output).status,
+                  MetadataValidationStatus::InvalidMetadata);
+        expect_sentinel(output);
+        source.finalize();
+        EXPECT_EQ(extract_xmp_store(source, nullptr).status,
+                  MetadataValidationStatus::InvalidArgument);
+        MetadataValidationOptions options;
+        options.max_entries = 1U;
+        EXPECT_EQ(extract_xmp_store(source, &source, options).status,
+                  MetadataValidationStatus::LimitExceeded);
+        ASSERT_EQ(source.entries().size(), 2U);
+        EXPECT_EQ(active_value_for(source, kCustomFixture, "Two"), "second");
+        options                 = {};
+        options.max_value_bytes = 5U;
+        EXPECT_EQ(extract_xmp_store(source, &output, options).status,
+                  MetadataValidationStatus::LimitExceeded);
+        expect_sentinel(output);
+        options                 = {};
+        options.max_arena_bytes = 8U;
+        EXPECT_EQ(extract_xmp_store(source, &output, options).status,
+                  MetadataValidationStatus::InvalidArgument);
+        expect_sentinel(output);
+        options.max_value_bytes = 8U;
+        EXPECT_EQ(extract_xmp_store(source, &output, options).status,
+                  MetadataValidationStatus::LimitExceeded);
+        expect_sentinel(output);
+        ASSERT_TRUE(extract_xmp_store(source, &source).ok());
+        EXPECT_EQ(active_value_for(source, kCustomFixture, "One"), "value");
+
+        MetaStore bad_origin;
+        add_xmp_text(&bad_origin, kCustomFixture, "One", "value", 0U,
+                     EntryFlags::None, 9U);
+        bad_origin.finalize();
+        EXPECT_EQ(extract_xmp_store(bad_origin, &output).status,
+                  MetadataValidationStatus::InvalidMetadata);
+        expect_sentinel(output);
+        MetaStore malformed;
+        add_xmp_text(&malformed, kCustomFixture, "Items", "wrong shape", 0U,
+                     EntryFlags::None, kInvalidBlockId,
+                     make_xmp_container_entry(kCustomFixture, "Items",
+                                              XmpContainerKind::Seq)
+                         .wire_type);
+        malformed.finalize();
+        EXPECT_EQ(extract_xmp_store(malformed, &output).status,
+                  MetadataValidationStatus::InvalidMetadata);
+        expect_sentinel(output);
+        MetaStore empty;
+        empty.finalize();
+        ASSERT_TRUE(extract_xmp_store(empty, &output).ok());
+        EXPECT_TRUE(output.is_finalized());
+        EXPECT_TRUE(output.entries().empty());
+        EXPECT_EQ(output.block_count(), 0U);
+    }
+
     TEST(MetadataXmpEditing, ItemScopeOneDoesNotSelectItemTen)
     {
         MetaStore base;
