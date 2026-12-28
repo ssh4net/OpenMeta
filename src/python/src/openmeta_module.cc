@@ -19,6 +19,7 @@
 #include "openmeta/metadata_concepts.h"
 #include "openmeta/metadata_creation.h"
 #include "openmeta/metadata_editing.h"
+#include "openmeta/metadata_xmp_editing.h"
 #include "openmeta/metadata_fuzzy_search.h"
 #include "openmeta/metadata_interpretation.h"
 #include "openmeta/metadata_query.h"
@@ -32,6 +33,7 @@
 #include "openmeta/validate.h"
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
+#include "openmeta/xmp_structure.h"
 #include "../../openmeta/atomic_file_internal.h"
 #include "array_bytes.h"
 #include "../../openmeta/xmp_sidecar_read_internal.h"
@@ -4551,7 +4553,8 @@ namespace {
         nb::object target_image_spec_obj,
         nb::object source_raw_data_descriptor_obj,
         TransferSafetyMode transfer_safety,
-        const PyTransferProjectionOptions* projection)
+        const PyTransferProjectionOptions* projection,
+        bool preserve_custom_xmp_structures)
     {
         PrepareTransferFileOptions prepare_options;
         apply_projection(prepare_options.prepare, projection);
@@ -4559,6 +4562,8 @@ namespace {
         prepare_options.decode_makernote           = decode_makernote;
         prepare_options.decode_embedded_containers = decode_embedded_containers;
         prepare_options.decompress                 = decompress;
+        prepare_options.preserve_custom_xmp_structures
+            = preserve_custom_xmp_structures;
         prepare_options.prepare.target_format      = target_format;
         prepare_options.prepare.dng_target_mode    = dng_target_mode;
         prepare_options.prepare.xmp_portable       = (format
@@ -5979,9 +5984,11 @@ namespace {
         nb::object source_raw_data_descriptor_obj,
         TransferSafetyMode transfer_safety,
         TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
-        const PyTransferProjectionOptions* projection)
+        const PyTransferProjectionOptions* projection,
+        bool preserve_custom_xmp_structures)
     {
         ExecutePreparedTransferSnapshotOptions options;
+        options.preserve_custom_xmp_structures = preserve_custom_xmp_structures;
         apply_projection(options.prepare, projection);
         options.prepare.target_format   = target_format;
         options.prepare.dng_target_mode = dng_target_mode;
@@ -6314,6 +6321,7 @@ struct PyDocument final {
     std::vector<uint32_t> payload_parts;
     MetaStore store;
     SimpleMetaResult result;
+    bool xmp_sidecars_complete = true;
     bool has_translation_result = false;
     std::string translation_family;
     uint32_t translation_source_properties  = 0U;
@@ -6326,6 +6334,24 @@ struct PyDocument final {
     bool has_translation_utf8_charset_added = false;
     bool translation_utf8_charset_added     = false;
 };
+
+static bool
+document_xmp_read_complete(const PyDocument& document) noexcept
+{
+    if (!document.xmp_sidecars_complete
+        || !detail::structured_xmp_read_complete(document.result))
+        return false;
+    // In flat mode a disabled decoder reports Unsupported even for a
+    // present packet. Distinguish it from a scan that found no XMP.
+    if (document.result.xmp.status == XmpDecodeStatus::Unsupported) {
+        for (const auto& block : document.blocks) {
+            if (block.kind == ContainerBlockKind::Xmp
+                || block.kind == ContainerBlockKind::XmpExtended)
+                return false;
+        }
+    }
+    return true;
+}
 
 static uint64_t
 document_decode_work_bytes(const PyDocument& document) noexcept
@@ -8982,6 +9008,12 @@ struct PyEntry final {
     EntryId id = kInvalidEntryId;
 };
 
+static XmpContainerKind
+entry_xmp_container_kind(const PyEntry& e) noexcept
+{
+    return xmp_container_kind(e.doc->store.entry(e.id));
+}
+
 static OpenMetaResourcePolicy
 make_read_resource_policy(uint64_t max_file_bytes,
                           const OpenMetaResourcePolicy* policy_ptr)
@@ -9003,7 +9035,8 @@ make_read_decode_options(const OpenMetaResourcePolicy& policy,
                          bool decompress, bool verify_c2pa,
                          C2paVerifyBackend verify_backend,
                          bool verify_require_trusted_chain,
-                         bool verify_require_resolved_references)
+                         bool verify_require_resolved_references,
+                         bool preserve_custom_xmp_structures)
 {
     SimpleMetaDecodeOptions decode_options;
     apply_resource_policy(policy, &decode_options.exif,
@@ -9011,7 +9044,12 @@ make_read_decode_options(const OpenMetaResourcePolicy& policy,
     apply_resource_policy(policy, &decode_options.xmp, &decode_options.exr,
                           &decode_options.jumbf, &decode_options.icc,
                           &decode_options.iptc, &decode_options.photoshop_irb);
-    decode_options.xmp.malformed_mode = XmpDecodeMalformedMode::OutputTruncated;
+    decode_options.xmp.malformed_mode
+        = preserve_custom_xmp_structures
+              ? XmpDecodeMalformedMode::Malformed
+              : XmpDecodeMalformedMode::OutputTruncated;
+    decode_options.xmp.preserve_custom_structures
+        = preserve_custom_xmp_structures;
     decode_options.exif.include_pointer_tags       = include_pointer_tags;
     decode_options.exif.decode_makernote           = decode_makernote;
     decode_options.exif.decode_embedded_containers = true;
@@ -9070,7 +9108,8 @@ read_document_bytes(nb::handle input, bool include_pointer_tags,
                     bool verify_require_trusted_chain,
                     bool verify_require_resolved_references,
                     uint64_t max_file_bytes,
-                    const OpenMetaResourcePolicy* policy_ptr)
+                    const OpenMetaResourcePolicy* policy_ptr,
+                    bool preserve_custom_xmp_structures)
 {
     const OpenMetaResourcePolicy policy
         = make_read_resource_policy(max_file_bytes, policy_ptr);
@@ -9103,7 +9142,8 @@ read_document_bytes(nb::handle input, bool include_pointer_tags,
         = make_read_decode_options(policy, include_pointer_tags,
                                    decode_makernote, decompress, verify_c2pa,
                                    verify_backend, verify_require_trusted_chain,
-                                   verify_require_resolved_references);
+                                   verify_require_resolved_references,
+                                   preserve_custom_xmp_structures);
     {
         nb::gil_scoped_release gil_release;
         decode_document_bytes(*doc, doc->owned_file_bytes, decode_options);
@@ -9118,7 +9158,8 @@ read_document(const std::string& path, bool include_pointer_tags,
               bool verify_c2pa, C2paVerifyBackend verify_backend,
               bool verify_require_trusted_chain,
               bool verify_require_resolved_references, uint64_t max_file_bytes,
-              const OpenMetaResourcePolicy* policy_ptr)
+              const OpenMetaResourcePolicy* policy_ptr,
+              bool preserve_custom_xmp_structures)
 {
     auto doc  = std::make_shared<PyDocument>();
     doc->path = path;
@@ -9129,7 +9170,8 @@ read_document(const std::string& path, bool include_pointer_tags,
         = make_read_decode_options(policy, include_pointer_tags,
                                    decode_makernote, decompress, verify_c2pa,
                                    verify_backend, verify_require_trusted_chain,
-                                   verify_require_resolved_references);
+                                   verify_require_resolved_references,
+                                   preserve_custom_xmp_structures);
 
     // Release the GIL while performing file I/O and metadata decoding so callers
     // (and internal comparison tools) can read in parallel from multiple Python
@@ -9173,6 +9215,8 @@ read_document(const std::string& path, bool include_pointer_tags,
             const XmpDecodeResult one
                 = detail::decode_xmp_sidecar(sidecar.bytes(), doc->store,
                                              decode_options, doc->result);
+            if (one.status != XmpDecodeStatus::Ok)
+                doc->xmp_sidecars_complete = false;
             if (one.status == XmpDecodeStatus::LimitExceeded)
                 break;
         }
@@ -10140,6 +10184,13 @@ NB_MODULE(_openmeta, m)
         .value("None", WireFamily::None)
         .value("Tiff", WireFamily::Tiff)
         .value("Other", WireFamily::Other);
+
+    nb::enum_<XmpContainerKind>(m, "XmpContainerKind")
+        .value("None_", XmpContainerKind::None)
+        .value("Struct", XmpContainerKind::Struct)
+        .value("Bag", XmpContainerKind::Bag)
+        .value("Seq", XmpContainerKind::Seq)
+        .value("LangAlt", XmpContainerKind::LangAlt);
 
     nb::enum_<MetaValueKind>(m, "MetaValueKind")
         .value("Empty", MetaValueKind::Empty)
@@ -12032,6 +12083,9 @@ NB_MODULE(_openmeta, m)
                      [](const PyDocument& d) {
                          return static_cast<uint64_t>(d.result.payload.needed);
                      })
+        .def_prop_ro("xmp_read_complete", &document_xmp_read_complete,
+                     "The scan and requested XMP reads completed, including "
+                     "a valid container with no XMP. Decode options still apply.")
         .def_prop_ro("xmp_status",
                      [](const PyDocument& d) { return d.result.xmp.status; })
         .def_prop_ro("xmp_entries_decoded",
@@ -12134,6 +12188,10 @@ NB_MODULE(_openmeta, m)
              "max_text_bytes_per_operation"_a
              = kMetadataEditingMaxTextBytesPerOperation,
              "max_total_text_bytes"_a = kMetadataEditingMaxTotalTextBytes)
+        .def("xmp_only", &xmp_only_document,
+             "Copy XMP entries into a detached Document without conversion. "
+             "Require a complete read and validate only the selected XMP. "
+             "The source document, other carriers and original file stay unchanged.")
         .def("edit_metadata_typed", &edit_metadata_typed_document,
              "operations"_a,
              "add_policy"_a      = MetadataTypedEditingAddPolicy::FailIfPresent,
@@ -13119,6 +13177,7 @@ NB_MODULE(_openmeta, m)
                              en.key.data.xmp_property.property_path);
                          return sv_to_py(s);
                      })
+        .def_prop_ro("xmp_container_kind", &entry_xmp_container_kind)
         .def_prop_ro("png_text_keyword",
                      [](const PyEntry& e) -> nb::object {
                          const Entry& en = e.doc->store.entry(e.id);
@@ -13351,7 +13410,7 @@ NB_MODULE(_openmeta, m)
            bool verify_c2pa, C2paVerifyBackend verify_backend,
            bool verify_require_trusted_chain,
            bool verify_require_resolved_references, uint64_t max_file_bytes,
-           nb::object policy_obj) {
+           nb::object policy_obj, bool preserve_custom_xmp_structures) {
             OpenMetaResourcePolicy policy;
             const OpenMetaResourcePolicy* policy_ptr = nullptr;
             if (!policy_obj.is_none()) {
@@ -13362,7 +13421,8 @@ NB_MODULE(_openmeta, m)
                                  decompress, include_xmp_sidecar, verify_c2pa,
                                  verify_backend, verify_require_trusted_chain,
                                  verify_require_resolved_references,
-                                 max_file_bytes, policy_ptr);
+                                 max_file_bytes, policy_ptr,
+                                 preserve_custom_xmp_structures);
         },
         "path"_a, "include_pointer_tags"_a = true, "decode_makernote"_a = false,
         "decompress"_a = true, "include_xmp_sidecar"_a = false,
@@ -13370,9 +13430,12 @@ NB_MODULE(_openmeta, m)
         "verify_require_trusted_chain"_a       = false,
         "verify_require_resolved_references"_a = false,
         "max_file_bytes"_a = 0ULL, "policy"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false,
         "Read a metadata document from a file path. "
         "XMP sidecars are read only when include_xmp_sidecar is true. "
-        "max_file_bytes and policy bound decoding.");
+        "max_file_bytes and policy bound decoding. "
+        "preserve_custom_xmp_structures retains bounded custom XMP containers. "
+        "check xmp_status for decode failures.");
 
     m.def(
         "read_bytes",
@@ -13380,7 +13443,7 @@ NB_MODULE(_openmeta, m)
            bool decompress, bool verify_c2pa, C2paVerifyBackend verify_backend,
            bool verify_require_trusted_chain,
            bool verify_require_resolved_references, uint64_t max_file_bytes,
-           nb::object policy_obj) {
+           nb::object policy_obj, bool preserve_custom_xmp_structures) {
             OpenMetaResourcePolicy policy;
             const OpenMetaResourcePolicy* policy_ptr = nullptr;
             if (!policy_obj.is_none()) {
@@ -13392,7 +13455,8 @@ NB_MODULE(_openmeta, m)
                                        verify_c2pa, verify_backend,
                                        verify_require_trusted_chain,
                                        verify_require_resolved_references,
-                                       max_file_bytes, policy_ptr);
+                                       max_file_bytes, policy_ptr,
+                                       preserve_custom_xmp_structures);
         },
         "buffer"_a, "include_pointer_tags"_a = true,
         "decode_makernote"_a = false, "decompress"_a = true,
@@ -13400,9 +13464,12 @@ NB_MODULE(_openmeta, m)
         "verify_require_trusted_chain"_a       = false,
         "verify_require_resolved_references"_a = false,
         "max_file_bytes"_a = 0ULL, "policy"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false,
         "Decode a contiguous bytes-like buffer using the read() decode and "
         "resource policies. The document owns an immutable snapshot. "
-        "This call never discovers sidecars.");
+        "This call never discovers sidecars. "
+        "preserve_custom_xmp_structures retains bounded custom XMP containers. "
+        "check xmp_status for decode failures.");
 
     m.def(
         "validate",
@@ -13441,7 +13508,8 @@ NB_MODULE(_openmeta, m)
         [](const std::string& path, bool include_pointer_tags,
            bool decode_makernote, bool decode_embedded_containers,
            bool decompress, uint64_t max_file_bytes, nb::object policy_obj,
-           bool preserve_raw_carriers, uint64_t max_raw_carrier_bytes) {
+           bool preserve_raw_carriers, uint64_t max_raw_carrier_bytes,
+           bool preserve_custom_xmp_structures) {
             ReadTransferSourceSnapshotFileOptions options;
             options.include_pointer_tags       = include_pointer_tags;
             options.decode_makernote           = decode_makernote;
@@ -13449,6 +13517,8 @@ NB_MODULE(_openmeta, m)
             options.decompress                 = decompress;
             options.preserve_raw_carriers      = preserve_raw_carriers;
             options.max_raw_carrier_bytes      = max_raw_carrier_bytes;
+            options.preserve_custom_xmp_structures
+                = preserve_custom_xmp_structures;
             options.policy.max_file_bytes      = max_file_bytes;
             if (!policy_obj.is_none()) {
                 options.policy = nb::cast<OpenMetaResourcePolicy>(policy_obj);
@@ -13468,14 +13538,16 @@ NB_MODULE(_openmeta, m)
         "decode_embedded_containers"_a = true, "decompress"_a = true,
         "max_file_bytes"_a = 0ULL, "policy"_a = nb::none(),
         "preserve_raw_carriers"_a = false,
-        "max_raw_carrier_bytes"_a = 64ULL * 1024ULL * 1024ULL);
+        "max_raw_carrier_bytes"_a = 64ULL * 1024ULL * 1024ULL,
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def(
         "read_transfer_source_snapshot_bytes",
         [](nb::object bytes_obj, bool include_pointer_tags,
            bool decode_makernote, bool decode_embedded_containers,
            bool decompress, uint64_t max_file_bytes, nb::object policy_obj,
-           bool preserve_raw_carriers, uint64_t max_raw_carrier_bytes) {
+           bool preserve_raw_carriers, uint64_t max_raw_carrier_bytes,
+           bool preserve_custom_xmp_structures) {
             ReadTransferSourceSnapshotOptions options;
             options.include_pointer_tags       = include_pointer_tags;
             options.decode_makernote           = decode_makernote;
@@ -13483,6 +13555,8 @@ NB_MODULE(_openmeta, m)
             options.decompress                 = decompress;
             options.preserve_raw_carriers      = preserve_raw_carriers;
             options.max_raw_carrier_bytes      = max_raw_carrier_bytes;
+            options.preserve_custom_xmp_structures
+                = preserve_custom_xmp_structures;
             options.policy.max_file_bytes      = max_file_bytes;
             if (!policy_obj.is_none()) {
                 options.policy = nb::cast<OpenMetaResourcePolicy>(policy_obj);
@@ -13505,7 +13579,8 @@ NB_MODULE(_openmeta, m)
         "decode_makernote"_a = false, "decode_embedded_containers"_a = true,
         "decompress"_a = true, "max_file_bytes"_a = 0ULL,
         "policy"_a = nb::none(), "preserve_raw_carriers"_a = false,
-        "max_raw_carrier_bytes"_a = 64ULL * 1024ULL * 1024ULL);
+        "max_raw_carrier_bytes"_a = 64ULL * 1024ULL * 1024ULL,
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def(
         "build_transfer_source_snapshot",
@@ -13564,7 +13639,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
            bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13596,7 +13672,8 @@ NB_MODULE(_openmeta, m)
                 xmp_conflict_policy, xmp_writeback_mode,
                 xmp_destination_embedded_mode, xmp_destination_sidecar_mode,
                 nb::none(), false, false, true, target_image_spec,
-                source_raw_data_descriptor, transfer_safety, projection);
+                source_raw_data_descriptor, transfer_safety, projection,
+                preserve_custom_xmp_structures);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -13656,7 +13733,8 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a  = nb::none(),
         "transfer_safety"_a             = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def(
         "unsafe_transfer_probe",
@@ -13708,7 +13786,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
            bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13739,8 +13818,8 @@ NB_MODULE(_openmeta, m)
                 include_transfer_package_batch_bytes, true, xmp_conflict_policy,
                 xmp_writeback_mode, xmp_destination_embedded_mode,
                 xmp_destination_sidecar_mode, nb::none(), false, false, true,
-                target_image_spec, source_raw_data_descriptor, transfer_safety,
-                projection);
+                target_image_spec, source_raw_data_descriptor, transfer_safety, projection,
+                preserve_custom_xmp_structures);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -13800,7 +13879,8 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a  = nb::none(),
         "transfer_safety"_a             = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def(
         "transfer_file",
@@ -13854,7 +13934,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
            bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -13888,7 +13969,8 @@ NB_MODULE(_openmeta, m)
                 nb::str(output_path.c_str(), output_path.size()),
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
-                source_raw_data_descriptor, transfer_safety, projection);
+                source_raw_data_descriptor, transfer_safety, projection,
+                preserve_custom_xmp_structures);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -13952,6 +14034,7 @@ NB_MODULE(_openmeta, m)
         "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a    = false,
         "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false,
         "Transfer metadata from a source file into output_path. "
         "XMP-to-EXIF GPS translation uses DirtyOnly by default. "
         "Some target writers replace the whole EXIF carrier, including JPEG APP1 and PNG eXIf. "
@@ -14009,7 +14092,8 @@ NB_MODULE(_openmeta, m)
            nb::object target_image_spec, nb::object source_raw_data_descriptor,
            TransferSafetyMode transfer_safety, bool xmp_merge_standard_lang_alt,
            bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_probe_to_python(
                 path, target_format, dng_target_mode, format,
                 include_pointer_tags, decode_makernote,
@@ -14043,7 +14127,8 @@ NB_MODULE(_openmeta, m)
                 nb::str(output_path.c_str(), output_path.size()),
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
-                source_raw_data_descriptor, transfer_safety, projection);
+                source_raw_data_descriptor, transfer_safety, projection,
+                preserve_custom_xmp_structures);
         },
         "path"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a      = DngTargetMode::MinimalFreshScaffold,
@@ -14106,7 +14191,8 @@ NB_MODULE(_openmeta, m)
         "source_raw_data_descriptor"_a     = nb::none(),
         "transfer_safety"_a                = TransferSafetyMode::CompatibleFile,
         "xmp_merge_standard_lang_alt"_a    = false,
-        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def(
         "transfer_snapshot_probe",
@@ -14147,7 +14233,8 @@ NB_MODULE(_openmeta, m)
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
            bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14171,7 +14258,8 @@ NB_MODULE(_openmeta, m)
                 xmp_destination_embedded_mode, xmp_destination_sidecar_mode,
                 nb::none(), false, false, true, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode, projection);
+                raw_carrier_passthrough_mode, projection,
+                preserve_custom_xmp_structures);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14218,7 +14306,8 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def(
         "unsafe_transfer_snapshot_probe",
@@ -14259,7 +14348,8 @@ NB_MODULE(_openmeta, m)
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
            bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14283,7 +14373,8 @@ NB_MODULE(_openmeta, m)
                 xmp_destination_embedded_mode, xmp_destination_sidecar_mode,
                 nb::none(), false, false, true, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode, projection);
+                raw_carrier_passthrough_mode, projection,
+                preserve_custom_xmp_structures);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14330,7 +14421,8 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def(
         "transfer_snapshot_file",
@@ -14373,7 +14465,8 @@ NB_MODULE(_openmeta, m)
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
            bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14399,7 +14492,8 @@ NB_MODULE(_openmeta, m)
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode, projection);
+                raw_carrier_passthrough_mode, projection,
+                preserve_custom_xmp_structures);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14450,7 +14544,9 @@ NB_MODULE(_openmeta, m)
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
         "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false,
         "Transfer a metadata snapshot into output_path. "
+        "preserve_custom_xmp_structures applies to additional XMP providers. "
         "XMP-to-EXIF GPS translation uses DirtyOnly by default. "
         "Some target writers replace the whole EXIF carrier, including JPEG APP1 and PNG eXIf. "
         "The result reports replaced_exif_carriers and replaced_xmp_carriers.");
@@ -14496,7 +14592,8 @@ NB_MODULE(_openmeta, m)
            TransferSafetyMode transfer_safety,
            TransferRawCarrierPassthroughMode raw_carrier_passthrough_mode,
            bool xmp_merge_standard_lang_alt, bool xmp_merge_custom_lang_alt,
-           const PyTransferProjectionOptions* projection) {
+           const PyTransferProjectionOptions* projection,
+           bool preserve_custom_xmp_structures) {
             return transfer_snapshot_to_python(
                 snapshot, target_format, dng_target_mode, format,
                 include_exif_app1, include_xmp_app1, include_icc_app2,
@@ -14522,7 +14619,8 @@ NB_MODULE(_openmeta, m)
                 overwrite_output, overwrite_xmp_sidecar,
                 remove_destination_xmp_sidecar, target_image_spec,
                 source_raw_data_descriptor, transfer_safety,
-                raw_carrier_passthrough_mode, projection);
+                raw_carrier_passthrough_mode, projection,
+                preserve_custom_xmp_structures);
         },
         "snapshot"_a, "target_format"_a = TransferTargetFormat::Jpeg,
         "dng_target_mode"_a = DngTargetMode::MinimalFreshScaffold,
@@ -14572,7 +14670,8 @@ NB_MODULE(_openmeta, m)
         "raw_carrier_passthrough_mode"_a
         = TransferRawCarrierPassthroughMode::Disabled,
         "xmp_merge_standard_lang_alt"_a = false,
-        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none());
+        "xmp_merge_custom_lang_alt"_a = false, "projection"_a = nb::none(),
+        "preserve_custom_xmp_structures"_a = false);
 
     m.def("dng_sdk_adapter_available",
           []() { return dng_sdk_adapter_available(); });

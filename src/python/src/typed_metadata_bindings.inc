@@ -648,6 +648,30 @@ create_metadata_store_python(nb::handle entries, uint32_t max_entries,
 }
 
 static std::shared_ptr<PyDocument>
+xmp_only_document(std::shared_ptr<PyDocument> source)
+{
+    if (!document_xmp_read_complete(*source)) {
+        throw std::invalid_argument(
+            "XMP extraction requires a complete scan, payload and XMP decode");
+    }
+    auto document = std::make_shared<PyDocument>();
+    MetadataValidationResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = extract_xmp_store(source->store, &document->store);
+        if (result.ok())
+            document->result.xmp.entries_decoded = active_xmp_entry_count(
+                document->store);
+    }
+    if (!result.ok()) {
+        std::string message = "XMP extraction failed: ";
+        message += metadata_validation_status_name(result.status);
+        throw std::invalid_argument(message);
+    }
+    return document;
+}
+
+static std::shared_ptr<PyDocument>
 edit_metadata_typed_document(std::shared_ptr<PyDocument> source,
                              nb::handle operations,
                              MetadataTypedEditingAddPolicy add_policy,
@@ -719,6 +743,12 @@ edit_metadata_typed_document(std::shared_ptr<PyDocument> source,
     if (!result.ok()) {
         std::string message = "typed metadata editing failed: ";
         message += metadata_typed_editing_status_name(result.status);
+        if (result.validation_issue != MetadataValidationIssueCode::None) {
+            message += " (";
+            message += metadata_validation_issue_code_name(
+                result.validation_issue);
+            message += ")";
+        }
         if (result.failed_operation_index
             != kInvalidMetadataEditingOperationIndex) {
             message += " at operation ";

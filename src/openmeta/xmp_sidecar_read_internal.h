@@ -36,6 +36,21 @@ read_limit_reached(const SimpleMetaResult& read) noexcept
            || read.exr.status == ExrDecodeStatus::LimitExceeded;
 }
 
+// A complete container scan can legitimately find no XMP. Conversely a
+// standalone packet has no recognized image container. In structured mode
+// a present, unsupported packet is reported as malformed during decode.
+inline bool
+structured_xmp_read_complete(const SimpleMetaResult& read) noexcept
+{
+    if (read_limit_reached(read) || read.payload.status != PayloadStatus::Ok)
+        return false;
+    if (read.scan.status == ScanStatus::Unsupported)
+        return read.xmp.status == XmpDecodeStatus::Ok;
+    return read.scan.status == ScanStatus::Ok
+           && (read.xmp.status == XmpDecodeStatus::Ok
+               || read.xmp.status == XmpDecodeStatus::Unsupported);
+}
+
 inline uint64_t
 sidecar_byte_limit(const XmpDecodeLimits& limits, uint64_t file_limit) noexcept
 {
@@ -85,6 +100,10 @@ decode_xmp_sidecar(std::span<const std::byte> data, MetaStore& store,
         read.decode_work_bytes += one.decode_work_bytes;
         read.xmp.decode_work_bytes += one.decode_work_bytes;
         read.xmp.entries_decoded += one.entries_decoded;
+    }
+    if (xmp.preserve_custom_structures
+        && one.status == XmpDecodeStatus::Unsupported) {
+        one.status = XmpDecodeStatus::Malformed;
     }
     if (sidecar_status_rank(one.status)
         > sidecar_status_rank(read.xmp.status)) {

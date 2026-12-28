@@ -15,6 +15,7 @@ NOTE = "{http://ns.adobe.com/xmp/note/}HasExtendedXMP"
 URI = "urn:studio:render"
 TAG = "{" + URI + "}"
 CUSTOM = om.XmpExistingNamespacePolicy.PreserveCustom
+DECODE = {"preserve_custom_xmp_structures": True}
 OPTIONS = {"xmp_include_existing": True, "xmp_existing_namespace_policy": CUSTOM}
 JPEG = bytes.fromhex(
     "ffd8 fffe 0006 6b656570 "
@@ -62,7 +63,29 @@ def app1(payload):
     return b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
 
 
-def inspect_markers(data):
+def custom_structure_packet(studio_value=b"studio item", other_value=b"other item"):
+    return (
+        b"""<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>
+<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"
+ xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"
+ xmlns:studio=\"urn:studio:render\" xmlns:other=\"urn:studio:other\">
+ <rdf:RDF><rdf:Description>
+  <studio:Record rdf:parseType=\"Resource\">
+   <studio:Items><rdf:Bag><rdf:li>"""
+        + studio_value
+        + b"""</rdf:li></rdf:Bag></studio:Items>
+  </studio:Record>
+  <other:Record rdf:parseType=\"Resource\">
+   <other:Items><rdf:Seq><rdf:li>"""
+        + other_value
+        + b"""</rdf:li></rdf:Seq></other:Items>
+  </other:Record>
+ </rdf:Description></rdf:RDF>
+</x:xmpmeta><?xpacket end=\"w\"?>"""
+    )
+
+
+def inspect_markers(data, original=JPEG):
     pos = 2
     main = []
     chunks = []
@@ -80,7 +103,7 @@ def inspect_markers(data):
         else:
             rest += data[pos:end]
         pos = end
-    assert rest + data[pos:] == JPEG
+    assert rest + data[pos:] == original
     return main, chunks
 
 
@@ -130,6 +153,338 @@ def check_read(data, expected):
     assert values(doc, "Samples") == [b"256"]
     assert not any(e.xmp_path == "HasExtendedXMP" for e in doc)
     assert sum(e.xmp_path == "XMPToolkit" for e in doc) == 1
+
+
+def check_xmp_only_edit():
+    # A camera-supplied XResolution rational with a zero denominator fails
+    # full-store validation. Copy only the XMP into a new edit transaction.
+    exif = app1(
+        b"Exif\0\0II*\0\x08\0\0\0\1\0"
+        + struct.pack("<HHII", 0x011A, 5, 1, 26)
+        + bytes(4)
+        + struct.pack("<II", 1, 0)
+    )
+    data = JPEG[:2] + exif + app1(MAIN + custom_structure_packet()) + JPEG[2:]
+    source = om.read_bytes(data, preserve_custom_xmp_structures=True)
+    change = om.metadata_typed_set(
+        om.metadata_typed_entry(
+            om.metadata_typed_xmp_key(URI, "Record/Items[1]"),
+            om.metadata_typed_text("modified"),
+        )
+    )
+    try:
+        source.edit_metadata_typed([change])
+    except ValueError as error:
+        assert "rational_denominator_zero" in str(error), str(error)
+    else:
+        raise AssertionError("full editing overlooked invalid EXIF")
+    detached = source.xmp_only()
+    assert detached.file_size == 0 and not detached.path
+    # The original also carries one EXIF field and a JPEG comment.
+    assert len(source) == 8
+    assert len(detached) == detached.xmp_entries_decoded == 6
+    assert all(e.xmp_schema_ns for e in detached)
+    assert [e.xmp_container_kind for e in detached if e.xmp_path == "Record/Items"] == [
+        om.XmpContainerKind.Bag, om.XmpContainerKind.Seq,
+    ]
+    edited = detached.edit_metadata_typed([change])
+    assert values(edited, "Record/Items[1]") == [b"modified"]
+    assert values(detached, "Record/Items[1]") == [b"studio item"]
+    assert values(source, "Record/Items[1]") == [b"studio item"]
+    output = edit(
+        edited.build_transfer_source_snapshot(),
+        data,
+        include_exif_app1=False,
+        include_iptc_app13=False,
+        include_icc_app2=False,
+        xmp_project_exif=False,
+        xmp_project_iptc=False,
+    )
+    assert output.count(exif) == 1 and output.endswith(JPEG[2:])
+    restored = om.read_bytes(output, preserve_custom_xmp_structures=True)
+    assert values(restored, "Record/Items[1]") == [b"modified"]
+
+
+def check_custom_structure_read(directory):
+    packet = custom_structure_packet()
+    data = JPEG[:2] + app1(MAIN + packet) + JPEG[2:]
+    packet_doc = om.read_bytes(packet, **DECODE)
+    assert packet_doc.xmp_read_complete
+    assert values(packet_doc.xmp_only(), "Record/Items[1]") == [b"studio item"]
+    flat = om.read_bytes(data)
+    assert flat.xmp_status == om.XmpDecodeStatus.Ok
+    assert all(e.xmp_container_kind == om.XmpContainerKind.None_ for e in flat)
+
+    def check(document):
+        assert document.xmp_status == om.XmpDecodeStatus.Ok
+        kinds = {
+            (e.xmp_schema_ns, e.xmp_path): e.xmp_container_kind
+            for e in document if e.xmp_schema_ns in (URI, "urn:studio:other")
+        }
+        for ns, kind in ((URI, "Bag"), ("urn:studio:other", "Seq")):
+            assert kinds[ns, "Record"] == om.XmpContainerKind.Struct
+            assert kinds[ns, "Record/Items"].name == kind
+            assert kinds[ns, "Record/Items[1]"] == om.XmpContainerKind.None_
+        assert values(document, "Record/Items[1]") == [b"studio item"]
+        assert [
+            e.value() for e in document
+            if e.xmp_schema_ns == "urn:studio:other" and e.xmp_path == "Record/Items[1]"
+        ] == [b"other item"]
+
+    # The decode flag follows every existing positional argument.
+    check(om.read_bytes(
+        data, True, False, True, False, om.C2paVerifyBackend.Auto, False, False, 0, None, True
+    ))
+    source = directory / "input.jpg"
+    source.write_bytes(data)
+    check(om.read(str(source), **DECODE))
+    legacy = packet.replace(b"x:xmpmeta", b"x:xapmeta")
+    assert legacy != packet
+    check(om.read_bytes(legacy, **DECODE))
+    check(om.read_bytes(JPEG[:2] + app1(MAIN + legacy) + JPEG[2:], **DECODE))
+    side = directory / "provider.jpg"
+    side.write_bytes(JPEG)
+    side.with_suffix(".xmp").write_bytes(packet)
+    check(om.read(str(side), include_xmp_sidecar=True, **DECODE))
+
+    options = dict(target_format=om.TransferTargetFormat.Jpeg, **OPTIONS)
+    for index, read in enumerate((
+        om.read_transfer_source_snapshot_bytes(data, **DECODE),
+        om.read_transfer_source_snapshot_file(str(source), **DECODE),
+    )):
+        assert read["xmp_status"] == om.XmpDecodeStatus.Ok
+        assert read["snapshot"] is not None
+        output = directory / f"snapshot-{index}.jpg"
+        result = om.transfer_snapshot_file(
+            read["snapshot"], edit_target_path=str(side), output_path=str(output), **options
+        )
+        assert result["overall_status"] == om.TransferStatus.Ok
+        check(om.read(str(output), **DECODE))
+
+    for probe, write in (
+        (om.transfer_probe, om.transfer_file),
+        (om.unsafe_transfer_probe, om.unsafe_transfer_file),
+    ):
+        args = dict(edit_target_path=str(source), **options, **DECODE)
+        assert probe(str(source), **args)["overall_status"] == om.TransferStatus.Ok
+        output = directory / (write.__name__ + ".jpg")
+        result = write(str(source), output_path=str(output), **args)
+        assert result["overall_status"] == om.TransferStatus.Ok
+        check(om.read(str(output), **DECODE))
+
+    # Existing embedded destination XMP has its own decode option path.
+    output = directory / "structured-destination.jpg"
+    merged = om.transfer_file(
+        str(side), edit_target_path=str(source), output_path=str(output),
+        xmp_existing_destination_embedded_mode=om.XmpExistingDestinationEmbeddedMode.MergeIfPresent,
+        **options, **DECODE,
+    )
+    assert merged["overall_status"] == om.TransferStatus.Ok
+    assert merged["xmp_existing_destination_embedded_loaded"]
+    check(om.read(str(output), **DECODE))
+
+    # A snapshot keeps decoded kinds. Reading another provider at execution
+    # time is independent, as with a direct file transfer.
+    empty = om.read_bytes(JPEG, **DECODE).xmp_only().build_transfer_source_snapshot()
+    provider = dict(
+        edit_target_path=str(side),
+        xmp_existing_sidecar_base_path=str(side),
+        xmp_existing_sidecar_mode=om.XmpExistingSidecarMode.MergeIfPresent,
+        **DECODE,
+        **options,
+    )
+    for probe in (om.transfer_snapshot_probe, om.unsafe_transfer_snapshot_probe):
+        result = probe(empty, **provider)
+        assert result["overall_status"] == om.TransferStatus.Ok
+        assert result["xmp_existing_sidecar_loaded"]
+    for write in (om.transfer_snapshot_file, om.unsafe_transfer_snapshot_file):
+        dest = directory / (write.__name__ + ".jpg")
+        result = write(empty, output_path=str(dest), **provider)
+        assert result["overall_status"] == om.TransferStatus.Ok
+        check(om.read(str(dest), **DECODE))
+
+    malformed_packet = packet[: packet.index(b"</x:xmpmeta>")]
+    malformed = JPEG[:2] + app1(MAIN + malformed_packet) + JPEG[2:]
+    source.write_bytes(malformed)
+    side.with_suffix(".xmp").write_bytes(malformed_packet)
+    diagnostic = om.read_bytes(malformed, **DECODE)
+    assert diagnostic.xmp_status == om.XmpDecodeStatus.Malformed
+    side.write_bytes(data)  # A valid primary must not mask a failed sidecar.
+    for incomplete in (diagnostic, om.read(str(side), include_xmp_sidecar=True, **DECODE)):
+        assert not incomplete.xmp_read_complete
+        assert incomplete.xmp_status != om.XmpDecodeStatus.Ok
+        try:
+            incomplete.xmp_only()
+        except ValueError as error:
+            assert "complete scan" in str(error)
+        else:
+            raise AssertionError("extracted XMP after an incomplete decode")
+    for failed in (
+        om.read_transfer_source_snapshot_bytes(malformed, **DECODE),
+        om.read_transfer_source_snapshot_file(str(source), **DECODE),
+    ):
+        assert failed["snapshot"] is None and failed["xmp_status"] != om.XmpDecodeStatus.Ok
+    output.write_bytes(b"keep")
+    failed = om.transfer_file(
+        str(source), edit_target_path=str(source), output_path=str(output),
+        overwrite_output=True, **options, **DECODE
+    )
+    assert failed["overall_status"] != om.TransferStatus.Ok
+    assert failed["file_status"] == om.TransferFileStatus.ReadFailed
+    assert output.read_bytes() == b"keep" and not output.with_suffix(".xmp").exists()
+
+
+def check_custom_extended_transfer(directory):
+    source = directory / "large-input.jpg"
+    source.write_bytes(JPEG)
+    detail = b"exact text " + b"x" * 72000 + b" "
+    source.with_suffix(".xmp").write_bytes(custom_structure_packet(studio_value=detail))
+    options = dict(
+        target_format=om.TransferTargetFormat.Jpeg, edit_target_path=str(source),
+        xmp_existing_sidecar_base_path=str(source),
+        xmp_existing_sidecar_mode=om.XmpExistingSidecarMode.MergeIfPresent,
+        projection=settings(100000), **OPTIONS, **DECODE,
+    )
+    for mode in (om.XmpWritebackMode.EmbeddedOnly, om.XmpWritebackMode.SidecarOnly):
+        output = directory / (mode.name + ".jpg")
+        result = om.transfer_file(
+            str(source), output_path=str(output), xmp_sidecar_base_path=str(output),
+            xmp_writeback_mode=mode, **options,
+        )
+        assert result["overall_status"] == om.TransferStatus.Ok
+        assert result["xmp_existing_sidecar_loaded"]
+        sidecar = mode == om.XmpWritebackMode.SidecarOnly
+        assert (EXT in output.read_bytes()) != sidecar
+        assert output.with_suffix(".xmp").exists() == sidecar
+        restored = om.read(str(output), include_xmp_sidecar=sidecar, **DECODE)
+        assert restored.xmp_status == om.XmpDecodeStatus.Ok
+        assert values(restored, "Record/Items[1]") == [detail]
+        assert any(
+            e.xmp_schema_ns == URI and e.xmp_path == "Record/Items"
+            and e.xmp_container_kind == om.XmpContainerKind.Bag for e in restored
+        )
+
+    # Optional providers keep their separate status. No partial tree may leak.
+    packet = custom_structure_packet()
+    source.with_suffix(".xmp").write_bytes(packet[: packet.index(b"</x:xmpmeta>")])
+    output = directory / "skipped-provider.jpg"
+    result = om.transfer_file(str(source), output_path=str(output), **options)
+    assert result["xmp_existing_sidecar_status"] == om.TransferStatus.Malformed
+    assert not result["xmp_existing_sidecar_loaded"]
+    assert result["overall_status"] == om.TransferStatus.Ok
+    assert output.read_bytes() == JPEG and not output.with_suffix(".xmp").exists()
+
+
+def depth_fixture(kind):
+    from cli_jpeg_extended_xmp_test import gray_frame
+
+    main, auxiliary = gray_frame(False), gray_frame(True)
+    dd = "http://ns.google.com/photos/dd/1.0/"
+    ns = {
+        "rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+        "rs": "http://www.metadataworkinggroup.com/schemas/regions/",
+        "dim": "http://ns.adobe.com/xap/1.0/sType/Dimensions#",
+        "d": dd + "device/",
+        "c": dd + "container/",
+        "i": dd + "item/",
+        "p": dd + "profile/",
+    }
+    declarations = " ".join(f'xmlns:{key}="{value}"' for key, value in ns.items())
+    packet = f"""<rdf:RDF {declarations}><rdf:Description>
+ <rs:Regions rdf:parseType="Resource">
+  <rs:AppliedToDimensions dim:w="3" dim:h="2" dim:unit="pixel"/>
+  <rs:RegionList><rdf:{kind}>
+   <rdf:li rdf:parseType="Resource"><rs:Name>first</rs:Name></rdf:li>
+   <rdf:li rdf:parseType="Resource"><rs:Name>second</rs:Name></rdf:li>
+  </rdf:{kind}></rs:RegionList>
+ </rs:Regions>
+ <d:Container rdf:parseType="Resource"><c:Directory><rdf:Seq>
+  <rdf:li rdf:parseType="Resource"><c:Item i:Length="0" i:Mime="image/jpeg" i:Padding="2"/></rdf:li>
+  <rdf:li rdf:parseType="Resource"><c:Item i:Length="{len(auxiliary)}" i:Mime="image/jpeg"/></rdf:li>
+ </rdf:Seq></c:Directory></d:Container>
+ <d:Profiles><rdf:Seq><rdf:li rdf:parseType="Resource">
+  <rdf:value rdf:parseType="Resource">
+   <p:Type>wide</p:Type><p:CameraIndices><rdf:Seq><rdf:li>0</rdf:li></rdf:Seq></p:CameraIndices>
+  </rdf:value><rdf:type>DeviceProfile</rdf:type>
+ </rdf:li></rdf:Seq></d:Profiles>
+</rdf:Description></rdf:RDF>""".encode()
+    target = main + bytes(2) + auxiliary
+    return ns, target, target[:2] + app1(MAIN + packet) + target[2:]
+
+
+def check_structured_depth(directory):
+    for kind in ("Bag", "Seq"):
+        ns, target, data = depth_fixture(kind)
+        source = om.read_bytes(data, **DECODE).xmp_only()
+        # Take the exact qualified path from the reader. Two different
+        # namespace URIs can use the same local name.
+        (profile,) = [
+            e for e in source if e.xmp_schema_ns == ns["d"] and e.xmp_path.endswith(":Type")
+        ]
+
+        def field(schema, path, value):
+            return om.metadata_typed_entry(
+                om.metadata_typed_xmp_key(schema, path), om.metadata_typed_text(value)
+            )
+
+        detail = "kept " + "x" * 140000
+        edited = source.edit_metadata_typed([
+            om.metadata_typed_set(field(ns["rs"], "Regions/RegionList[2]/Name", "edited")),
+            om.metadata_typed_set(field(ns["d"], profile.xmp_path, "portrait")),
+            om.metadata_typed_add(field(URI, "Detail", detail)),
+        ])
+        snapshot = edited.build_transfer_source_snapshot()
+        cfg = settings(200000)
+        cfg.xmp_image_data_unchanged = True
+        options = dict(
+            **OPTIONS, projection=cfg, xmp_writeback_mode=om.XmpWritebackMode.EmbeddedAndSidecar,
+            xmp_sidecar_base_path=str(directory / "depth.jpg"),
+        )
+        result = om.unsafe_transfer_snapshot_probe(
+            snapshot, target_bytes=data, include_edited_bytes=True, **options
+        )
+        assert result["overall_status"] == om.TransferStatus.Ok, result.get("error_message")
+        output = result["edited_bytes"]
+        (main,), chunks = inspect_markers(output, target)
+        assert len(chunks) >= 2
+        extension = b"".join(chunk[75:] for chunk in chunks)
+        roots = [ET.fromstring(main), ET.fromstring(extension)]
+        sidecar = ET.fromstring(result["xmp_sidecar_output"])
+        for packets in (roots, [sidecar]):
+            def texts(path):
+                return [e.text for xml in packets for e in xml.findall(".//" + path, ns)]
+
+            assert texts(f"rs:RegionList/rdf:{kind}/rdf:li/rs:Name") == ["first", "edited"]
+            assert texts("d:Profiles/rdf:Seq/rdf:li/rdf:value/p:Type") == ["portrait"]
+            assert texts("p:CameraIndices/rdf:Seq/rdf:li") == ["0"]
+            assert texts("d:Profiles/rdf:Seq/rdf:li/rdf:type") == ["DeviceProfile"]
+            assert texts("c:Directory/rdf:Seq/rdf:li/c:Item/i:Length") == [
+                "0", str(len(target.split(b"\xff\xd9", 1)[1]) - 2)
+            ]
+            assert texts(TAG + "Detail") == [detail]
+        restored = om.read_bytes(output, **DECODE)
+        assert restored.xmp_read_complete
+        assert values(restored, "Detail") == [detail.encode()]
+        assert any(
+            e.xmp_schema_ns == ns["rs"] and e.xmp_path == "Regions/RegionList"
+            and e.xmp_container_kind.name == kind for e in restored
+        )
+
+        # The same operation on a truncated target must publish neither output.
+        bad = directory / "short.jpg"
+        bad.write_bytes(data[:-1])
+        dest = directory / "depth.jpg"
+        side = dest.with_suffix(".xmp")
+        dest.write_bytes(b"old image")
+        side.write_bytes(b"old sidecar")
+        failed = om.transfer_snapshot_file(
+            snapshot, edit_target_path=str(bad), output_path=str(dest),
+            overwrite_output=True, overwrite_xmp_sidecar=True, **options,
+        )
+        assert failed["overall_status"] != om.TransferStatus.Ok
+        assert "missing JPEG auxiliary" in failed["prepare_message"]
+        assert dest.read_bytes() == b"old image" and side.read_bytes() == b"old sidecar"
+        assert bad.read_bytes() == data[:-1]
 
 
 def check_damage(main, chunks):
@@ -259,6 +614,17 @@ if __name__ == "__main__":
         raise SystemExit("The JPEG regression checks require assertions")
     with tempfile.TemporaryDirectory() as folder:
         check_transfer(Path(folder))
+        blank = om.read_bytes(JPEG, **DECODE)
+        assert blank.xmp_read_complete and len(blank.xmp_only()) == 0
+        if not HAS_EXPAT:
+            unsupported = JPEG[:2] + app1(MAIN + custom_structure_packet()) + JPEG[2:]
+            for opts in (DECODE, {}):
+                assert not om.read_bytes(unsupported, **opts).xmp_read_complete
+        if HAS_EXPAT:
+            check_xmp_only_edit()
+            check_structured_depth(Path(folder))
+            check_custom_structure_read(Path(folder))
+            check_custom_extended_transfer(Path(folder))
     print(
         "JPEG Extended XMP serialization, limits and editing passed. Decode enabled",
         HAS_EXPAT,

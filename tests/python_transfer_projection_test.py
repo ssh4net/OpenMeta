@@ -280,6 +280,11 @@ def test_projection_cli(directory):
         text=True,
     )
     assert "--xmp-profile" in help_text and "--loss-policy" in help_text
+    assert "--preserve-custom-xmp-structures" in help_text
+    assert "--xmp-existing-namespace-policy" in help_text
+    assert "preserve_custom" in help_text
+    assert "--xmp-image-data-unchanged" in help_text
+    assert "--jpeg-extended-xmp-max-bytes" in help_text and "--xmp-prefix" in help_text
     frame = directory / "blank.jpg"
     source = directory / "source.jpg"
     output = directory / "cli.jpg"
@@ -310,6 +315,13 @@ def test_projection_cli(directory):
     assert status == 1 and "code=property_loss" in log.getvalue(), log.getvalue()
     assert "truncated=yes target_image=2" in log.getvalue() and "  omission:" not in log.getvalue()
     assert output.read_bytes() == previous
+
+    from cli_jpeg_extended_xmp_test import check
+
+    extended = directory / "custom-xmp"
+    extended.mkdir()
+    check([sys.executable, "-Werror", "-m", "openmeta.python.metatransfer"],
+          extended, om.build_info()["has_expat"])
 
 
 def test_exact_projection(directory):

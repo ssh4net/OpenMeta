@@ -489,10 +489,23 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--lossless", action="store_true", help="alias for --format lossless")
     ap.add_argument("--xmp-profile", choices=("compatibility", "standard"),
                     help="select portable XMP property names and date handling")
+    ap.add_argument("--xmp-prefix", action="append", default=[], metavar="PREFIX=URI",
+                    help="prefer a custom namespace prefix for portable XMP (repeatable)")
+    ap.add_argument("--jpeg-extended-xmp-max-bytes", type=int, metavar="N",
+                    help="allow Extended XMP with a portable JPEG packet limit of 1 to 67108864 bytes")
     ap.add_argument("--emit-empty-xmp", action="store_true",
                     help="generate a packet even with no source fields")
     ap.add_argument("--xmp-include-existing", action="store_true", help="include existing decoded XMP in generated transfer XMP")
     ap.add_argument("--xmp-existing-namespace-policy", choices=["known_portable_only", "preserve_custom"], default="known_portable_only", help="existing XMP namespace writeback policy for generated portable XMP")
+    ap.add_argument(
+        "--preserve-custom-xmp-structures",
+        action="store_true",
+        help=(
+            "decode bounded custom XMP containers. For portable output "
+            "also select --xmp-include-existing "
+            "--xmp-existing-namespace-policy preserve_custom"
+        ),
+    )
     ap.add_argument("--xmp-existing-standard-namespace-policy", choices=["preserve_all", "canonicalize_managed"], default="preserve_all", help="reconcile existing managed standard portable XMP properties against canonical EXIF/IPTC mappings")
     ap.add_argument("--xmp-merge-standard-lang-alt", action="store_true", help="merge direct dc:title, dc:description, and dc:rights language alternatives across XMP providers")
     ap.add_argument("--xmp-merge-custom-lang-alt", action="store_true", help="merge direct custom XMP language alternatives across providers")
@@ -524,6 +537,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--jumbf-policy", choices=["keep", "drop", "invalidate", "rewrite"], default="keep", help="transfer policy for JUMBF payloads")
     ap.add_argument("--c2pa-policy", choices=["keep", "drop", "invalidate", "rewrite"], default="keep", help="transfer policy for C2PA payloads")
     ap.add_argument("--transfer-safety", choices=["compatible", "rendered"], default="compatible", help="coarse metadata safety mode for compatible repackage or rendered-image export")
+    ap.add_argument(
+        "--xmp-image-data-unchanged",
+        action="store_true",
+        help=(
+            "retain existing XMP image regions and depth only when editing the "
+            "same JPEG with compatible safety and no sidecar or target image changes"
+        ),
+    )
     ap.add_argument("--no-decompress", action="store_true", help="disable payload decompression in read phase")
     ap.add_argument(
         "--unsafe-write-payloads",
@@ -740,8 +761,32 @@ def main(argv: list[str]) -> int:
         ap.error(str(ex))
     if args.max_omission_details is not None and not 0 <= args.max_omission_details <= 4096:
         ap.error("--max-omission-details must be between 0 and 4096")
+    limit = args.jpeg_extended_xmp_max_bytes
+    if limit is not None and not 1 <= limit <= 67108864:
+        ap.error("--jpeg-extended-xmp-max-bytes must be between 1 and 67108864")
+    prefixes = {}
+    if len(args.xmp_prefix) > 64:
+        ap.error("--xmp-prefix accepts at most 64 preferences")
+    for pair in args.xmp_prefix:
+        prefix, _, uri = pair.partition("=")
+        try:
+            uri_bytes = len(uri.encode("utf-8"))
+        except UnicodeEncodeError:
+            ap.error("--xmp-prefix needs a UTF-8 namespace URI")
+        if not 1 <= uri_bytes <= 4096 or not prefix.isascii() or not 1 <= len(prefix) <= 64:
+            ap.error("--xmp-prefix limits PREFIX=URI to 64 ASCII prefix bytes and 4096 URI bytes")
+        if uri in prefixes or prefix in prefixes.values():
+            ap.error("--xmp-prefix requires unique prefixes and namespace URIs")
+        prefixes[uri] = prefix
     reporting = args.loss_policy is not None or args.max_omission_details is not None
-    customize_projection = reporting or args.xmp_profile is not None or args.emit_empty_xmp
+    customize_projection = (
+        reporting
+        or args.xmp_profile is not None
+        or limit is not None
+        or bool(prefixes)
+        or args.emit_empty_xmp
+        or args.xmp_image_data_unchanged
+    )
     if inspect_mode_count > 0 and customize_projection:
         ap.error("projection options require a transfer or edit")
     if inspect_mode_count > 0 and target_image_spec is not None:
@@ -953,6 +998,28 @@ def main(argv: list[str]) -> int:
     ):
         target_path = input_paths[0]
     edit_requested = bool(target_path)
+    if args.xmp_image_data_unchanged:
+        if target_format != openmeta.TransferTargetFormat.Jpeg:
+            ap.error("--xmp-image-data-unchanged requires a JPEG target")
+        if not args.target_jpeg or not edit_requested:
+            ap.error("--xmp-image-data-unchanged requires --target-jpeg for an edit")
+        if transfer_safety != openmeta.TransferSafetyMode.CompatibleFile:
+            ap.error("--xmp-image-data-unchanged requires --transfer-safety compatible")
+        if args.xmp_include_existing_sidecar:
+            ap.error("--xmp-image-data-unchanged does not accept an input sidecar")
+        if target_image_spec is not None:
+            ap.error("--xmp-image-data-unchanged does not accept target image spec changes")
+        for source_candidate in input_paths:
+            source_candidate = args.source_meta or source_candidate
+            try:
+                same_jpeg = os.path.samefile(source_candidate, target_path)
+            except OSError:
+                same_jpeg = False
+            if not same_jpeg:
+                ap.error(
+                    "--xmp-image-data-unchanged requires the source and edit "
+                    "target to refer to the same file"
+                )
     edit_apply = bool(edit_requested and not args.dry_run)
     persist_output = bool(edit_apply and args.output)
     need_edited_bytes = False
@@ -1199,12 +1266,18 @@ def main(argv: list[str]) -> int:
         if args.xmp_profile:
             projection.xmp_portable_profile = getattr(openmeta.XmpPortableProfile, args.xmp_profile.capitalize())
         projection.emit_empty_xmp = args.emit_empty_xmp
+        if limit is not None:
+            projection.jpeg_extended_xmp_max_bytes = limit
+        if prefixes:
+            projection.xmp_preferred_prefixes = prefixes
         if args.loss_policy:
             projection.loss_policy = getattr(openmeta.TransferLossPolicy, args.loss_policy.capitalize())
         if args.max_omission_details is not None:
             projection.max_omission_details = args.max_omission_details
         projection.omit_gps = bool(args.omit_gps)
         projection.omit_personal = bool(args.omit_personal)
+        if args.xmp_image_data_unchanged:
+            projection.xmp_image_data_unchanged = True
         projection.jpeg_remove_missing_exif = "exif" in args.jpeg_remove_missing
         projection.jpeg_remove_missing_xmp = "xmp" in args.jpeg_remove_missing
         projection.jpeg_remove_missing_iptc = "iptc" in args.jpeg_remove_missing
@@ -1248,6 +1321,9 @@ def main(argv: list[str]) -> int:
             xmp_existing_standard_namespace_policy=xmp_existing_standard_namespace_policy,
             xmp_merge_standard_lang_alt=bool(args.xmp_merge_standard_lang_alt),
             xmp_merge_custom_lang_alt=bool(args.xmp_merge_custom_lang_alt),
+            preserve_custom_xmp_structures=bool(
+                args.preserve_custom_xmp_structures
+            ),
             xmp_conflict_policy=xmp_conflict_policy,
             xmp_exiftool_gpsdatetime_alias=bool(args.xmp_exiftool_gpsdatetime_alias),
             makernote_policy=makernote_policy,

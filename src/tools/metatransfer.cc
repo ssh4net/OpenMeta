@@ -70,6 +70,12 @@ namespace {
             "  --emit-empty-xmp          generate a packet even with no source fields\n"
             "  --loss-policy <ignore|report|strict|exact>\n"
             "  --max-omission-details N  Limit the list of omitted keys (0..4096)\n"
+            "  --preserve-custom-xmp-structures\n"
+            "                         Retain custom RDF containers while reading. For portable output\n"
+            "                         use --xmp-include-existing and --xmp-existing-namespace-policy preserve_custom.\n"
+            "  --xmp-image-data-unchanged\n"
+            "                         Keep image-bound custom XMP on the same JPEG, without\n"
+            "                         a donor, input sidecar or target image overrides.\n"
             "  --xmp-include-existing Include existing decoded XMP in generated XMP\n"
             "  --xmp-existing-namespace-policy <known_portable_only|preserve_custom>\n"
             "                         Existing XMP namespace writeback policy\n"
@@ -2098,6 +2104,14 @@ main(int argc, char** argv)
             ++i;
             continue;
         }
+        if (std::strcmp(arg, "--preserve-custom-xmp-structures") == 0) {
+            options.preserve_custom_xmp_structures = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--xmp-image-data-unchanged") == 0) {
+            options.prepare.xmp_image_data_unchanged = true;
+            continue;
+        }
         if (std::strcmp(arg, "--xmp-include-existing") == 0) {
             options.prepare.xmp_include_existing = true;
             continue;
@@ -2955,6 +2969,17 @@ main(int argc, char** argv)
         input_paths.emplace_back(arg);
     }
 
+    if (options.prepare.xmp_image_data_unchanged
+        && (target_image_spec_requested || xmp_include_existing_sidecar
+            || !transfer_payload_batch_input_path.empty()
+            || !transfer_package_batch_input_path.empty()
+            || !jxl_encoder_handoff_input_path.empty()
+            || !transfer_artifact_input_path.empty())) {
+        std::fprintf(
+            stderr,
+            "--xmp-image-data-unchanged requires the same JPEG without sidecar input or target overrides\n");
+        return 2;
+    }
     if (target_width_set != target_height_set) {
         std::fprintf(
             stderr,
@@ -3682,6 +3707,13 @@ main(int argc, char** argv)
         options.prepare.target_format = TransferTargetFormat::Jpeg;
     }
     options.prepare.dng_target_mode = dng_target_mode;
+    if (options.prepare.xmp_image_data_unchanged
+        && (options.prepare.target_format != TransferTargetFormat::Jpeg
+            || (output_path.empty() && !dry_run && target_jpeg_path.empty()))) {
+        std::fprintf(stderr,
+                     "--xmp-image-data-unchanged requires a JPEG edit target\n");
+        return 2;
+    }
     if (!jpeg_jumbf_path.empty()
         && options.prepare.target_format != TransferTargetFormat::Jpeg) {
         std::fprintf(stderr,
@@ -3798,6 +3830,13 @@ main(int argc, char** argv)
             target_path = job_path;
         }
 
+        if (options.prepare.xmp_image_data_unchanged
+            && !detail::paths_refer_to_same_file(source_path, target_path)) {
+            std::fprintf(
+                stderr,
+                "--xmp-image-data-unchanged requires source and target to be the same JPEG\n");
+            return 2;
+        }
         const std::string display_source = console_path(source_path);
         const std::string display_target = console_path(target_path);
         const std::string display_output = console_path(output_path);
@@ -3952,8 +3991,9 @@ main(int argc, char** argv)
               && options.prepare.target_format == TransferTargetFormat::Dng
               && dng_target_mode != DngTargetMode::MinimalFreshScaffold
               && options.prepare.include_xmp_app1;
-        const bool prepare_against_target = sync_prepare_against_target
-                                            || dng_prepare_against_target;
+        const bool prepare_against_target
+            = sync_prepare_against_target || dng_prepare_against_target
+              || options.prepare.xmp_image_data_unchanged;
         MappedFile mapped_edit_file;
         if (preflight_edit_target || inspect_jpeg_target
             || prepare_against_target) {

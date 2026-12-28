@@ -56,6 +56,7 @@ struct PyTransferProjectionOptions final {
     std::vector<XmpNamespacePrefix> xmp_preferred_prefixes;
     bool emit_empty_xmp = false;
     uint32_t jpeg_extended_xmp_max_bytes = 0U;
+    bool xmp_image_data_unchanged        = false;
 };
 
 static void
@@ -68,6 +69,7 @@ apply_projection(PrepareTransferRequest& request,
     request.xmp_preferred_prefixes = options->xmp_preferred_prefixes;
     request.emit_empty_xmp         = options->emit_empty_xmp;
     request.jpeg_extended_xmp_max_bytes = options->jpeg_extended_xmp_max_bytes;
+    request.xmp_image_data_unchanged    = options->xmp_image_data_unchanged;
     request.loss_policy            = options->loss_policy;
     request.max_omission_details   = options->max_omission_details;
     request.exr_mode               = options->exr_mode;
@@ -229,6 +231,9 @@ bind_projection_options(nb::module_& m)
         .def_rw("xmp_portable_profile", &Options::xmp_portable_profile)
         .def_rw("emit_empty_xmp", &Options::emit_empty_xmp)
         .def_rw(
+            "xmp_image_data_unchanged", &Options::xmp_image_data_unchanged,
+            "Retain image-bound custom XMP only when the JPEG image, geometry, orientation and referenced auxiliary data are unchanged. Requires compatible portable transfer with PreserveCustom.")
+        .def_rw(
             "jpeg_extended_xmp_max_bytes",
             &Options::jpeg_extended_xmp_max_bytes,
             "Portable JPEG XMP byte limit. Set 1 to 67108864 to allow Extended XMP, or 0 for ordinary APP1 only.")
@@ -258,6 +263,7 @@ bind_projection_options(nb::module_& m)
         .def_rw("jpeg_remove_missing_exif", &Options::jpeg_remove_missing_exif)
         .def_rw("jpeg_remove_missing_xmp", &Options::jpeg_remove_missing_xmp)
         .def_rw("jpeg_remove_missing_iptc", &Options::jpeg_remove_missing_iptc)
-        .def_rw("jpeg_inferred_target_facts", &Options::jpeg_inferred_target_facts)
+        .def_rw("jpeg_inferred_target_facts",
+                &Options::jpeg_inferred_target_facts)
         .def_rw("exif_requirements", &Options::exif_requirements);
 }
