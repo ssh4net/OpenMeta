@@ -59,6 +59,12 @@ off. With ``--no-xmp`` the destination packet stays in place.
 identifiers in their records. Review comments and other free text
 separately.
 
+Deleting an EXIF field with ``MetaEdit`` does not delete a previous
+copy in XMP. For example, an XMP creator can remain after you delete
+EXIF ``Artist``. For a privacy edit, enable ``omit_personal`` and keep
+both carriers enabled. Supply replacement XMP to keep unrelated fields.
+Use ``remove_missing_xmp`` only if you can discard the whole packet.
+
 Large JPEG XMP packets
 ----------------------
 

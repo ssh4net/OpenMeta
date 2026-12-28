@@ -348,6 +348,13 @@ may describe a different frame and have no properties that can transfer.
 If you intend to discard it, request `--remove-missing xmp`. Otherwise
 supply a replacement that describes the output image.
 
+A direct `MetaEdit` deletion also applies to one carrier. Removing the
+last EXIF field removes the enabled EXIF carrier. If an earlier export
+copied `Artist` to XMP, a separate XMP creator can remain. For a privacy
+edit, enable `omit_personal` and keep both carriers enabled. Replace the
+XMP packet to preserve unrelated properties, or authorize its removal
+with `remove_missing_xmp` if the whole packet can be discarded.
+
 The filters cover recognized fields. They do not redact free-form text,
 arbitrary private namespaces, image content or disabled carriers. When a
 privacy filter is active, descriptive synchronization uses regenerated EXIF
