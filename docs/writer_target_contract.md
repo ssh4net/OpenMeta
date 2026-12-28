@@ -294,18 +294,18 @@ IFDs with a Canon make. These checks do not authorize rewriting a note.
 
 Without privacy filters, preparation distinguishes an absent source from
 an intentional removal.
-For enabled EXIF, IPTC or ICC, deleting the last native entry sets the
+For enabled EXIF, XMP, IPTC or ICC, deleting the last native entry sets the
 `PreparedTransferBundle` flag. At least one entry must be marked both dirty
 and deleted. Clean tombstones and unrelated input do not authorize removal.
 
 | Flag | What a JPEG edit removes |
 | --- | --- |
 | `remove_existing_exif` | EXIF APP1 when all EXIF entries were deleted or privacy filtering emptied EXIF |
-| `remove_existing_xmp` | Standard and extended XMP APP1 when privacy filtering leaves no selected properties |
+| `remove_existing_xmp` | Standard and extended XMP APP1 when deletion or privacy filtering empties the selected XMP |
 | `remove_existing_iptc` | IPTC resource 0x0404 when the last dataset was deleted or personal data filtering emptied IPTC |
 | `remove_existing_icc` | ICC APP2 segments on explicit request or after deletion of all native profile fields and tags |
 
-Ordinary XMP property deletions can still produce an empty packet.
+A remaining native or projected property can still produce a replacement.
 An emitted replacement takes precedence over inferred removal. In particular,
 `emit_empty_xmp` can request an empty packet. A caller-supplied removal flag
 and a replacement for the same carrier conflict. A removal requires an edit
@@ -335,11 +335,18 @@ there is no replacement. Both command-line tools accept
 privacy filter and an enabled output. A serialization failure still
 stops the operation.
 
-The C++ CLI infers image dimensions, orientation and color space from
-the destination. Those defaults do not authorize an EXIF replacement
-when the source lacks EXIF. Hosts that infer all target image facts
-can set `jpeg_inferred_target_facts` for the same behavior. Explicit
-target specifications retain their normal authoring behavior.
+For JPEG, PNG and WebP, `target_image_spec` can supplement a donor
+record. Dimensions, orientation or color space alone cannot replace a
+camera record when the donor lacks EXIF. An explicit EXIF version or
+profile can create a record. Explicit geometry translations with source
+EXIF remain available. The C++ CLI marks inferred JPEG facts with
+`jpeg_inferred_target_facts`. These facts alone cannot replace XMP either.
+
+Each privacy decision applies to one carrier. Removing GPS tags from
+EXIF cannot authorize the loss of XMP. For example, a panorama packet
+may describe a different frame and have no properties that can transfer.
+If you intend to discard it, request `--remove-missing xmp`. Otherwise
+supply a replacement that describes the output image.
 
 The filters cover recognized fields. They do not redact free-form text,
 arbitrary private namespaces, image content or disabled carriers. When a
@@ -546,34 +553,73 @@ dirty version is supplied in CompatibleFile mode. A physical RAW DNG keeps
 its own version. Existing/template removal-only preparation can use the
 target's core metadata.
 
-## PNG
+## PNG and WebP edits
 
-The PNG edit path requires a valid PNG signature, an `IHDR` chunk, and a
-terminal `IEND` chunk.
+With `omit_gps` or `omit_personal`, OpenMeta checks the actual destination
+for enabled EXIF and XMP. If the donor has no replacement for a destination
+carrier, the writer returns `Unsupported` before writing. This check also
+applies when rebuilding a package for another input. Disabled carriers
+stay in place. If the filter or a dirty deletion removes the last selected
+entry, OpenMeta removes the corresponding carrier. Clean tombstones do
+not request removal. Filtering the last XMP value also requests removal
+when `xmp_include_existing` is false. Disabling XMP output preserves the
+packet.
 
-Prepared `eXIf`, XMP `iTXt`, and `iCCP` chunks are inserted immediately after
-`IHDR`. Existing chunks from those managed families are removed when a
-replacement or strip policy targets that family. XMP matching is limited to
-`iTXt` chunks using the `XML:com.adobe.xmp` keyword.
+Personal filtering covers the IPTC Extension properties `PersonInImage`
+and `PersonInImageWDetails`, including names and identifiers in their
+records. An unrelated namespace can have a property with the same local
+name. OpenMeta keeps that property.
 
-All unrelated chunks are preserved. Bytes following the terminal `IEND` are
-preserved as part of the kept terminal range.
+Use `remove_missing_exif` or `remove_missing_xmp` on the C++ request or
+Python projection options to discard a carrier with no replacement. Both
+CLIs accept `--remove-missing exif` and `--remove-missing xmp`. These
+options also work on JPEG. Each requires an enabled carrier and an active
+privacy filter. They never override a serialization error. For an already
+prepared edit, use `remove_existing_exif` or `remove_existing_xmp` and
+replan. A replacement and removal for the same carrier conflict.
 
-## WebP
+When `include_xmp_app1` is false, OpenMeta generates no XMP carrier from
+IPTC. If IPTC output and projection are requested on a target without a
+native IPTC carrier, the property report lists the uncopied datasets as
+`unrepresentable`. Strict and exact preparation refuse this loss. To
+exclude IPTC projection deliberately, set `xmp_project_iptc` to false.
+
+A change removes existing PNG `caBX` or WebP `C2PA` chunks. An empty
+edit or a request that changes no chunks or flags preserves the original
+bytes, including any credentials. Arrange signing separately.
+
+### PNG
+
+The editor requires the PNG signature, `IHDR` and a terminal `IEND`.
+It inserts prepared `eXIf`, XMP `iTXt` and `iCCP` chunks after `IHDR`.
+It recognizes XMP in PNG text by the keyword `XML:com.adobe.xmp`.
+
+The editor checks the new ICC header against the IHDR color type.
+Types 0 and 4 require GRAY. Types 2, 3 and 6 require RGB. An incompatible
+profile stops the edit. Inserting `iCCP` removes `sRGB`. Other edits
+keep `sRGB`. This check does not validate the full ICC tag table or
+convert pixels. See the [PNG profile rules](https://www.w3.org/TR/png-3/#11iCCP).
+
+The PNG writer reads the keyword of `tEXt`, `zTXt` and `iTXt` without
+inflating the text. Personal filtering removes `Author`, `Artist` and
+`Copyright`. With EXIF enabled it also removes recognized `exif:` owner,
+artist, copyright and serial keys. GPS filtering removes `exif:GPS` keys
+when EXIF is enabled. For enabled carriers, either filter removes opaque
+`Raw profile type exif`, `APP1` or `xmp` copies. Personal filtering with
+IPTC enabled removes raw `iptc` and `8bim` profile copies. These filters
+cannot identify names or coordinates in arbitrary comments.
+
+The editor preserves unrelated chunks and any bytes after `IEND`.
+
+### WebP
 
 The WebP edit path requires a valid RIFF/WebP stream whose RIFF size consumes
-the input bytes.
+the input bytes. Prepared `EXIF`, XMP, `ICCP` and bounded `C2PA` chunks
+replace existing chunks from the same family. The editor preserves unrelated
+chunks and updates the `VP8X` metadata flags. Prepared `EXIF` chunks start
+with the TIFF byte stream. They omit the JPEG APP1 `Exif\0\0` preamble.
 
-Prepared `EXIF`, XMP, `ICCP`, and bounded `C2PA` chunks replace existing
-chunks from the same managed family. Unrelated chunks are preserved. When
-EXIF, XMP, or ICC is present after rewrite, OpenMeta patches the existing
-`VP8X` feature flags to match the final metadata state.
-
-Prepared WebP `EXIF` chunks carry the TIFF byte stream directly. They do not
-include the JPEG APP1 `Exif\0\0` preamble.
-
-The current WebP edit contract requires an existing `VP8X` chunk for EXIF,
-XMP, or ICC metadata edits. It does not synthesize `VP8X`.
+The editor requires an existing `VP8X` chunk for EXIF, XMP or ICC output.
 
 ## JP2
 

@@ -25,6 +25,40 @@ verify that a decoder can read every pixel.
   follows the selected loss policy. Inspect the property report as described
   in :doc:`transfer_projection`.
 
+For JPEG, PNG and WebP, a target specification can supplement donor
+metadata. Dimensions and orientation alone cannot replace a camera
+record when the donor has no EXIF. Use an explicit EXIF version or
+profile to create one. An explicit translation of existing EXIF
+geometry still works.
+
+Privacy edits with a separate donor
+------------------------------------
+
+When the donor has no EXIF, an enabled privacy filter stops an edit
+that would retain the destination EXIF. To preserve unrelated values,
+read and edit the destination metadata. To discard all EXIF if there
+is no replacement, use ``--remove-missing exif``. Make the XMP decision
+separately. For example, this command permits removal of both carriers
+when the donor cannot replace them.
+
+.. code-block:: console
+
+   metatransfer --target-png --source-meta donor.jpg --omit-gps --omit-personal \
+       --remove-missing exif --remove-missing xmp --output shared.png original.png
+
+The same switches work on JPEG and WebP. The C++ request and Python
+``TransferProjectionOptions`` expose ``remove_missing_exif`` and
+``remove_missing_xmp``. See :doc:`writer_target_contract` for the
+recognized PNG text keys and the separate JPEG IPTC option.
+
+If the filter removes the last donor XMP value, the editor removes the
+enabled destination XMP carrier even when ``xmp_include_existing`` is
+off. With ``--no-xmp`` the destination packet stays in place.
+``--omit-personal`` filters the IPTC Extension properties
+``PersonInImage`` and ``PersonInImageWDetails``, including the names and
+identifiers in their records. Review comments and other free text
+separately.
+
 Large JPEG XMP packets
 ----------------------
 

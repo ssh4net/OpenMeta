@@ -792,8 +792,10 @@ Current behavior:
 - that destination-embedded merge path has its own explicit precedence
   against source-embedded existing XMP instead of relying on implicit decode
   order
-- some targets without a native IPTC carrier can still use XMP as the bounded
-  fallback carrier when IPTC projection is enabled
+- targets without a native IPTC carrier can project IPTC into XMP when
+  both XMP output and IPTC projection are enabled. Disabling XMP prevents
+  fallback packets. The property report identifies requested IPTC datasets
+  with no output route.
 - file-helper export can now strip prepared embedded XMP blocks and return
   canonical sidecar output guidance instead
 - file-helper export can also keep generated embedded XMP while emitting the

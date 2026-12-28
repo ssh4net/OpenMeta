@@ -9,6 +9,16 @@
   changes before publishing a bundle. `Strict` keeps its existing
   policy for filtered properties. Both transfer commands accept
   `--loss-policy exact` and `--max-omission-details`.
+- Require replacement or explicit removal of destination-only EXIF and
+  XMP during PNG and WebP privacy edits. Use `--remove-missing exif`
+  and `--remove-missing xmp` to authorize removal. Honor last-field
+  deletions, filter recognized PNG text and IPTC person records, and
+  remove invalidated C2PA chunks when editing PNG or WebP.
+- Keep existing camera metadata when a JPEG, PNG or WebP donor has no
+  EXIF and only target image facts are available. Disabling XMP now
+  suppresses IPTC fallback packets and reports unrepresentable datasets.
+- Check the ICC header against the PNG color type before replacing a
+  profile. Writing `iCCP` removes the old `sRGB` declaration.
 - Add `extract_xmp_store` in C++ and `Document.xmp_only()` in Python for
   isolated edits of mixed documents. Python exposes read completeness,
   custom container kinds and structured reads for additional providers.

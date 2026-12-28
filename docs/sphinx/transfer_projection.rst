@@ -342,6 +342,13 @@ leaves an existing destination packet alone. Use ``emit_empty_xmp`` for
 a deliberate empty packet. Explicit removals and privacy edits retain
 their own replacement rules.
 
+Disabling XMP output with ``include_xmp_app1 = false`` or ``--no-xmp``
+also disables the IPTC fallback packet. If IPTC and its projection are
+requested on a target without a native IPTC carrier, the report lists
+those datasets as ``unrepresentable``. ``Strict`` and ``Exact`` refuse
+the loss. Set ``xmp_project_iptc`` to false to exclude this projection
+deliberately. Native IPTC remains available on targets that support it.
+
 The CLI options ``--loss-policy strict`` and ``--max-omission-details 0``
 reject unplanned omissions and keep only the totals. Omit the second
 option to see which fields failed.

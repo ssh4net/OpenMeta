@@ -467,7 +467,7 @@ place. Copying the earlier bytes could restore a field the host removed.
 New stores and version 1 snapshots can lack position information. Check
 the vendor fields your application needs after rewriting.
 
-Deleting the last native EXIF, IPTC or ICC entry requests removal of the
+Deleting the last native EXIF, XMP, IPTC or ICC entry requests removal of the
 enabled carrier. Without a privacy filter, an absent source alone leaves
 destination metadata in place.
 
@@ -493,6 +493,40 @@ With EXIF enabled the writer also clears the selected GPS or serial
 fields in recognized FLIR APP1 records. Unsupported checksums or
 incomplete records can prevent the edit. Check the status before
 publishing any file.
+
+PNG and WebP
+------------
+
+With ``omit_gps`` or ``omit_personal``, each enabled EXIF or XMP
+carrier on the destination requires a replacement or a removal. Deleting
+or filtering the last selected field requests removal. If the donor
+never contained a matching carrier, the writer returns ``Unsupported``
+before writing. This also applies to package replay. A disabled carrier
+stays in place.
+
+Set ``remove_missing_exif`` or ``remove_missing_xmp`` on the C++ request
+or Python projection options to discard an enabled carrier when no
+replacement is available. Both CLIs accept ``--remove-missing exif`` and
+``--remove-missing xmp``. These options also work on JPEG. They require
+an active privacy filter and never override a serialization failure.
+
+A change removes existing ``caBX`` or ``C2PA`` chunks. A no-op preserves
+the original bytes, including credentials. Arrange signing separately.
+
+The PNG editor checks the input color space of a new ICC profile against
+``IHDR``. Color types 0 and 4 require GRAY. Types 2, 3 and 6 require
+RGB. Writing ``iCCP`` removes ``sRGB``. Other edits preserve ``sRGB``.
+This check covers the profile header. It does not convert pixels.
+
+For PNG ``tEXt``, ``zTXt`` and ``iTXt``, personal filtering removes
+``Author``, ``Artist`` and ``Copyright``. With EXIF enabled, the writer
+also removes selected ``exif:`` GPS or personal keywords. It drops opaque
+ImageMagick raw EXIF, APP1 and XMP profile copies for enabled carriers.
+With IPTC enabled, personal filtering drops raw IPTC and 8BIM copies.
+Check other text and private metadata separately.
+
+WebP metadata output requires an existing ``VP8X`` chunk. The editor
+updates the EXIF, XMP and ICC flags. The RIFF length must cover the file.
 
 TIFF And DNG
 ------------

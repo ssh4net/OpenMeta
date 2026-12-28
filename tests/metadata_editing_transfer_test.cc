@@ -907,6 +907,65 @@ namespace {
         return bytes;
     }
 
+    TEST(MetadataEditingTransfer, FilteringGpsCannotClearUnprojectedXmp)
+    {
+        // A panorama property bound to the original image has no portable
+        // replacement. Removing GPS must not authorize dropping that packet.
+        MetaStore source;
+        Entry field;
+        field.key   = make_exif_tag_key(source.arena(), "gpsifd", 0x0012U);
+        field.value = make_text(source.arena(), "WGS-84", TextEncoding::Ascii);
+        ASSERT_NE(source.add_entry(field), kInvalidEntryId);
+        field.key
+            = make_xmp_property_key(source.arena(),
+                                    "http://ns.google.com/photos/1.0/panorama/",
+                                    "ProjectionType");
+        field.value = make_text(source.arena(), "equirectangular",
+                                TextEncoding::Utf8);
+        ASSERT_NE(source.add_entry(field), kInvalidEntryId);
+        source.finalize();
+
+        using Format        = TransferTargetFormat;
+        const auto original = private_carriers(false);
+        for (const auto format : { Format::Jpeg, Format::Png, Format::Webp }) {
+            SCOPED_TRACE(static_cast<unsigned>(format));
+            PrepareTransferRequest request;
+            request.target_format = format;
+            PreparedTransferBundle bundle;
+            ASSERT_EQ(
+                prepare_metadata_for_target(original, request, &bundle).status,
+                TransferStatus::Ok);
+            ExecutePreparedTransferOptions options;
+            options.edit_requested = options.edit_apply = true;
+            const auto bare    = carrier_target(format);
+            const auto initial = execute_prepared_transfer(&bundle, bare,
+                                                           options);
+            ASSERT_EQ(initial.edit_apply.status, TransferStatus::Ok);
+            const auto& input = initial.edited_output;
+
+            request.omit_gps = true;
+            ASSERT_EQ(
+                prepare_metadata_for_target(source, request, &bundle).status,
+                TransferStatus::Ok);
+            EXPECT_TRUE(bundle.remove_existing_exif);
+            EXPECT_FALSE(bundle.remove_existing_xmp);
+            EXPECT_TRUE(bundle.blocks.empty());
+            const auto refused = execute_prepared_transfer(&bundle, input,
+                                                           options);
+            EXPECT_EQ(refused.edit_plan_status, TransferStatus::Unsupported);
+            EXPECT_NE(refused.edit_plan_message.find("destination XMP"),
+                      std::string::npos);
+            EXPECT_TRUE(refused.edited_output.empty());
+
+            request.remove_missing_xmp = true;
+            ASSERT_EQ(
+                prepare_metadata_for_target(source, request, &bundle).status,
+                TransferStatus::Ok);
+            EXPECT_TRUE(bundle.remove_existing_xmp);
+            expect_carrier_output(input, bundle, bare);
+        }
+    }
+
     TEST(MetadataEditingTransfer, ChunkChangesDiscardOnlyInvalidatedCredentials)
     {
         using Format = TransferTargetFormat;
