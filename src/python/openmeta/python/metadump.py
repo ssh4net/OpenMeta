@@ -121,7 +121,24 @@ def main(argv: list[str]) -> int:
     ap.add_argument(
         "--portable-include-existing-xmp",
         action="store_true",
-        help="portable mode: include decoded standard XMP properties",
+        help="portable mode: include decoded existing XMP properties",
+    )
+    ap.add_argument(
+        "--xmp-existing-namespace-policy",
+        choices=("known_portable_only", "preserve_custom"),
+        default="known_portable_only",
+        help=(
+            "select the namespaces to write with --portable-include-existing-xmp"
+        ),
+    )
+    ap.add_argument(
+        "--preserve-custom-xmp-structures",
+        action="store_true",
+        help=(
+            "decode bounded custom XMP containers. For portable output "
+            "also select --portable-include-existing-xmp "
+            "--xmp-existing-namespace-policy preserve_custom"
+        ),
     )
     ap.add_argument(
         "--portable-exiftool-gpsdatetime-alias",
@@ -272,7 +289,26 @@ def main(argv: list[str]) -> int:
                 args.c2pa_verify_require_resolved_references
             ),
             max_file_bytes=int(args.max_file_bytes),
+            preserve_custom_xmp_structures=bool(
+                args.preserve_custom_xmp_structures
+            ),
         )
+
+        if args.preserve_custom_xmp_structures and not doc.xmp_read_complete:
+            _console_stderr_write(
+                f"metadump: refusing structured XMP output for '{path}': "
+                f"xmp_status={doc.xmp_status.name.lower()}\n"
+            )
+            rc = 1
+            continue
+
+        existing_namespace_policy = (
+            openmeta.XmpExistingNamespacePolicy.KnownPortableOnly
+        )
+        if args.xmp_existing_namespace_policy == "preserve_custom":
+            existing_namespace_policy = (
+                openmeta.XmpExistingNamespacePolicy.PreserveCustom
+            )
 
         sidecar_format = (
             openmeta.XmpSidecarFormat.Portable
@@ -285,6 +321,7 @@ def main(argv: list[str]) -> int:
             max_entries=int(args.max_entries),
             include_exif=not args.portable_no_exif,
             include_existing_xmp=bool(args.portable_include_existing_xmp),
+            existing_namespace_policy=existing_namespace_policy,
             portable_exiftool_gpsdatetime_alias=bool(
                 args.portable_exiftool_gpsdatetime_alias
             ),

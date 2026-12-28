@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../openmeta/crt_file_compat.h"
+#include "../openmeta/xmp_sidecar_read_internal.h"
 #include "cli_output_safety.h"
 #include "cli_parse.h"
 
@@ -61,7 +62,11 @@ namespace {
             "  --portable             Alias for --format portable\n"
             "  --portable-no-exif     Portable mode: skip EXIF/TIFF/GPS mapped fields\n"
             "  --portable-include-existing-xmp\n"
-            "                         Portable mode: include decoded standard XMP properties\n"
+            "                         Portable mode: include decoded XMP properties\n"
+            "  --preserve-custom-xmp-structures\n"
+            "                         Retain custom RDF containers while reading\n"
+            "  --xmp-existing-namespace-policy <known_portable_only|preserve_custom>\n"
+            "                         Select namespaces with --portable-include-existing-xmp\n"
             "  --portable-exiftool-gpsdatetime-alias\n"
             "                         Portable mode: emit exif:GPSDateTime alias for GPS time\n"
             "  --xmp-sidecar           Also read sidecar XMP (<file>.xmp, <basename>.xmp)\n"
@@ -360,6 +365,8 @@ main(int argc, char** argv)
     XmpSidecarFormat format                  = XmpSidecarFormat::Lossless;
     bool portable_include_exif               = true;
     bool portable_include_existing_xmp       = false;
+    XmpExistingNamespacePolicy portable_namespaces
+        = XmpExistingNamespacePolicy::KnownPortableOnly;
     bool portable_exiftool_gpsdatetime_alias = false;
     std::string out_path;
     std::string out_dir;
@@ -419,6 +426,27 @@ main(int argc, char** argv)
         if (std::strcmp(arg, "--portable-no-exif") == 0) {
             portable_include_exif = false;
             first_path += 1;
+            continue;
+        }
+        if (std::strcmp(arg, "--preserve-custom-xmp-structures") == 0) {
+            decode_options.xmp.preserve_custom_structures = true;
+            first_path += 1;
+            continue;
+        }
+        if (std::strcmp(arg, "--xmp-existing-namespace-policy") == 0) {
+            const char* value = i + 1 < argc ? argv[i + 1] : "";
+            if (std::strcmp(value, "preserve_custom") == 0) {
+                portable_namespaces = XmpExistingNamespacePolicy::PreserveCustom;
+            } else if (std::strcmp(value, "known_portable_only") == 0) {
+                portable_namespaces
+                    = XmpExistingNamespacePolicy::KnownPortableOnly;
+            } else {
+                std::fprintf(stderr,
+                             "invalid --xmp-existing-namespace-policy value\n");
+                return 2;
+            }
+            ++i;
+            first_path += 2;
             continue;
         }
         if (std::strcmp(arg, "--portable-include-existing-xmp") == 0) {
@@ -689,10 +717,10 @@ main(int argc, char** argv)
         break;
     }
 
-    // For standard/portable outputs, treat malformed XMP as best-effort partial
-    // output rather than a hard failure.
+    // Partial XML cannot establish the container kinds of a custom tree.
+    const bool structured = decode_options.xmp.preserve_custom_structures;
     decode_options.xmp.malformed_mode
-        = (format == XmpSidecarFormat::Portable)
+        = (format == XmpSidecarFormat::Portable && !structured)
               ? XmpDecodeMalformedMode::OutputTruncated
               : XmpDecodeMalformedMode::Malformed;
 
@@ -925,18 +953,15 @@ main(int argc, char** argv)
         SimpleMetaResult read
             = simple_meta_read_growing(file.bytes(), store, blocks, ifd_refs,
                                        payload, payload_parts, decode_options);
-        if (read.scan.status == ScanStatus::LimitExceeded
-            || read.payload.status == PayloadStatus::LimitExceeded
-            || read.xmp.status == XmpDecodeStatus::LimitExceeded
-            || read.exif.status == ExifDecodeStatus::LimitExceeded
-            || read.jumbf.status == JumbfDecodeStatus::LimitExceeded
-            || read.exr.status == ExrDecodeStatus::LimitExceeded) {
+        if (detail::read_limit_reached(read)) {
             std::fprintf(stderr, "metadump: metadata read limit exceeded\n");
             exit_code = 1;
             continue;
         }
 
-        if (xmp_sidecar) {
+        bool incomplete_xmp = structured
+                              && !detail::structured_xmp_read_complete(read);
+        if (xmp_sidecar && !incomplete_xmp) {
             std::string sidecar_a;
             std::string sidecar_b;
             xmp_sidecar_candidates(path, &sidecar_a, &sidecar_b);
@@ -950,11 +975,29 @@ main(int argc, char** argv)
                 }
                 std::vector<std::byte> xmp_bytes;
                 if (!read_file_bytes(sp, &xmp_bytes, max_file_bytes)) {
+                    if (structured && tool_cli::file_exists(sp)) {
+                        incomplete_xmp = true;
+                        break;
+                    }
                     continue;
                 }
-                (void)decode_xmp_packet(xmp_bytes, store, EntryFlags::None,
-                                        decode_options.xmp);
+                const XmpDecodeResult decoded
+                    = structured
+                          ? detail::decode_xmp_sidecar(xmp_bytes, store,
+                                                       decode_options, read)
+                          : decode_xmp_packet(xmp_bytes, store,
+                                              EntryFlags::None,
+                                              decode_options.xmp);
+                if (structured && decoded.status != XmpDecodeStatus::Ok) {
+                    incomplete_xmp = true;
+                    break;
+                }
             }
+        }
+        if (incomplete_xmp) {
+            std::fprintf(stderr, "metadump: incomplete structured XMP input\n");
+            exit_code = 1;
+            continue;
         }
 
         store.finalize();
@@ -966,6 +1009,7 @@ main(int argc, char** argv)
         dump_request.limits.max_entries      = max_entries;
         dump_request.include_exif            = portable_include_exif;
         dump_request.include_existing_xmp    = portable_include_existing_xmp;
+        dump_request.portable_existing_namespace_policy = portable_namespaces;
         dump_request.portable_exiftool_gpsdatetime_alias
             = portable_exiftool_gpsdatetime_alias;
 

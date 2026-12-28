@@ -20,6 +20,7 @@
 #include "openmeta/simple_meta.h"
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_decode.h"
+#include "openmeta/xmp_structure.h"
 
 #include <algorithm>
 #include <cctype>
@@ -105,6 +106,19 @@ namespace {
         case XmpDecodeStatus::LimitExceeded: return "limit_exceeded";
         }
         return "unknown";
+    }
+
+
+    static const char* xmp_container_kind_name(XmpContainerKind kind) noexcept
+    {
+        switch (kind) {
+        case XmpContainerKind::None: return nullptr;
+        case XmpContainerKind::Struct: return "Struct";
+        case XmpContainerKind::Bag: return "Bag";
+        case XmpContainerKind::Seq: return "Seq";
+        case XmpContainerKind::LangAlt: return "LangAlt";
+        }
+        return nullptr;
     }
 
 
@@ -1609,7 +1623,11 @@ namespace {
                 }
             }
 
-            row.type_s = value_type_string(store.arena(), entry.value);
+            const char* container_type = xmp_container_kind_name(
+                xmp_container_kind(entry));
+            row.type_s = container_type
+                             ? container_type
+                             : value_type_string(store.arena(), entry.value);
             format_value_pair(store, entry.value, max_elements, max_bytes,
                               &row.raw_s, &row.val_s);
 
@@ -1719,6 +1737,8 @@ namespace {
         std::printf(
             "  --xmp-sidecar         also read sidecar XMP (<file>.xmp and <basename>.xmp)\n");
         std::printf(
+            "  --preserve-custom-xmp-structures retain custom containers and fail on incomplete XMP\n");
+        std::printf(
             "  --no-pointer-tags     do not store pointer tags (0x8769/0x8825/0xA005/0x014A)\n");
         std::printf(
             "  --makernotes          attempt MakerNote decode (best-effort)\n");
@@ -1817,6 +1837,13 @@ main(int argc, char** argv)
         }
         if (std::strcmp(arg, "--xmp-sidecar") == 0) {
             xmp_sidecar = true;
+            first_path += 1;
+            continue;
+        }
+        if (std::strcmp(arg, "--preserve-custom-xmp-structures") == 0) {
+            decode_options.xmp.preserve_custom_structures = true;
+            decode_options.xmp.malformed_mode
+                = XmpDecodeMalformedMode::Malformed;
             first_path += 1;
             continue;
         }
@@ -2014,6 +2041,15 @@ main(int argc, char** argv)
         SimpleMetaResult read
             = simple_meta_read_growing(bytes, store, blocks, ifd_refs, payload,
                                        payload_parts, decode_options);
+        if (decode_options.xmp.preserve_custom_structures
+            && !detail::structured_xmp_read_complete(read)) {
+            std::fprintf(
+                stderr,
+                "metaread: incomplete structured XMP read for `%s` (scan=%s xmp=%s)\n",
+                display_path.c_str(), scan_status_name(read.scan.status),
+                xmp_status_name(read.xmp.status));
+            exit_code = 1;
+        }
         if (detail::read_limit_reached(read)) {
             std::fprintf(stderr, "metaread: metadata read limit exceeded\n");
             exit_code = 1;
@@ -2057,6 +2093,14 @@ main(int argc, char** argv)
                 std::printf("xmp_sidecar=%s status=%s entries=%u\n",
                             display_sp.c_str(), xmp_status_name(one.status),
                             static_cast<unsigned>(one.entries_decoded));
+                if (decode_options.xmp.preserve_custom_structures
+                    && one.status != XmpDecodeStatus::Ok) {
+                    std::fprintf(
+                        stderr,
+                        "metaread: structured XMP sidecar decode failed for `%s` (status=%s)\n",
+                        display_sp.c_str(), xmp_status_name(one.status));
+                    exit_code = 1;
+                }
                 if (one.status == XmpDecodeStatus::LimitExceeded) {
                     exit_code = 1;
                     break;

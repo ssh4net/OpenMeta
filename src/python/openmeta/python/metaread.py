@@ -154,6 +154,10 @@ def _looks_ascii(data: bytes) -> bool:
 
 
 def _val_type(e: openmeta.Entry) -> str:
+    if e.key_kind == openmeta.MetaKeyKind.XmpProperty:
+        container_kind = e.xmp_container_kind
+        if container_kind != openmeta.XmpContainerKind.None_:
+            return container_kind.name
     k = e.value_kind
     if k == openmeta.MetaValueKind.Empty:
         return "-"
@@ -390,6 +394,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--makernotes", action="store_true", help="attempt MakerNote decode (best-effort)")
     ap.add_argument("--no-decompress", action="store_true", help="do not decompress payloads")
     ap.add_argument("--xmp-sidecar", action="store_true", help="also read sidecar XMP (<file>.xmp, <basename>.xmp)")
+    ap.add_argument(
+        "--preserve-custom-xmp-structures",
+        action="store_true",
+        help="decode bounded custom XMP containers and report strict XMP failures",
+    )
     ap.add_argument("--max-elements", type=int, default=16, help="max array elements to print")
     ap.add_argument("--max-bytes", type=int, default=256, help="max bytes to print for text/bytes")
     ap.add_argument("--max-cell-chars", type=int, default=32, help="max chars per table cell")
@@ -409,6 +418,7 @@ def main(argv: list[str]) -> int:
         _console_print(l2)
         _console_print(openmeta.python_info_line())
 
+    exit_code = 0
     for path in args.files:
         doc = openmeta.read(
             path,
@@ -417,6 +427,9 @@ def main(argv: list[str]) -> int:
             decompress=not args.no_decompress,
             include_xmp_sidecar=bool(args.xmp_sidecar),
             max_file_bytes=int(args.max_file_bytes),
+            preserve_custom_xmp_structures=bool(
+                args.preserve_custom_xmp_structures
+            ),
         )
 
         _console_print(f"== {path}")
@@ -447,6 +460,12 @@ def main(argv: list[str]) -> int:
             f"xmp={_snake(doc.xmp_status.name)} xmp_entries={doc.xmp_entries_decoded} "
             f"entries={doc.entry_count} blocks={doc.block_count}"
         )
+        if args.preserve_custom_xmp_structures and not doc.xmp_read_complete:
+            _console_stderr_write(
+                f"metaread: incomplete structured XMP read for '{path}' "
+                f"(scan={_snake(doc.scan_status.name)} xmp={_snake(doc.xmp_status.name)})\n"
+            )
+            exit_code = 1
         if (
             doc.exif_status == openmeta.ExifDecodeStatus.LimitExceeded
             and doc.exif_limit_reason != openmeta.ExifLimitReason.None_
@@ -569,7 +588,7 @@ def main(argv: list[str]) -> int:
                 )
             _console_print("=" * width)
 
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -83,7 +84,90 @@ def _test_link_destination(command: list[str], case: Path, source: Path,
             _require(not list(case.glob("*.openmeta-tmp-*")), f"{label} left a temp file")
 
 
+def _test_structured_xmp(command: list[str], root: Path, label: str) -> None:
+    if len(command) == 1:
+        tool = Path(command[0])
+        reader = [str(tool.with_name("metaread" + tool.suffix))]
+        info = _run(label, [*command, "--version"], root)
+        _require(info.returncode == 0, f"{label}: version check failed")
+        if b"expat" not in info.stdout + info.stderr:
+            return
+    else:
+        import openmeta
+
+        reader = [*command[:-1], "openmeta.python.metaread"]
+        if not openmeta.build_info()["has_expat"]:
+            return
+
+    case = root / f"{label}-structured"
+    case.mkdir()
+    rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    packet = (
+        f'<rdf:RDF xmlns:rdf="{rdf}" xmlns:p="urn:studio:pass">'
+        '<rdf:Description><p:Layers><rdf:Seq>'
+        '<rdf:li rdf:parseType="Resource"><p:Name> first </p:Name></rdf:li>'
+        '<rdf:li rdf:parseType="Resource"><p:Name>second</p:Name></rdf:li>'
+        '</rdf:Seq></p:Layers><p:Empty><rdf:Bag/></p:Empty>'
+        '</rdf:Description></rdf:RDF>'
+    ).encode()
+    source = case / "source.jpg"
+    sidecar = case / "source.xmp"
+    output = case / "result.xmp"
+    source.write_bytes(_jpeg())
+    read = [*reader, "--no-build-info", "--preserve-custom-xmp-structures"]
+    empty = _run(label, [*read, str(source)], case)
+    _require(empty.returncode == 0, f"{label}: a valid blank JPEG was rejected")
+    sidecar.write_bytes(packet)
+    viewed = _run(label, [*read, "--xmp-sidecar", str(source)], case)
+    _require(viewed.returncode == 0, f"{label}: structured sidecar read failed")
+    _require(all(k in viewed.stdout for k in (b"Seq", b"Bag", b"Struct")),
+             f"{label}: table lost custom container kinds")
+    standalone = _run(label, [*read, str(sidecar)], case)
+    _require(standalone.returncode == 0 and b"Seq" in standalone.stdout,
+             f"{label}: standalone structured XMP read failed")
+    options = [
+        *command, "--no-build-info", "--portable", "--preserve-custom-xmp-structures",
+        "--portable-include-existing-xmp", "--xmp-existing-namespace-policy",
+        "preserve_custom", "--force", "--out", str(output),
+    ]
+    result = _run(label, [*options, "--xmp-sidecar", str(source)], case)
+    _require(result.returncode == 0, f"{label}: structured sidecar was rejected")
+    xml = ET.fromstring(output.read_bytes())
+    names = {"p": "urn:studio:pass", "rdf": rdf}
+    records = xml.findall(".//p:Layers/rdf:Seq/rdf:li/p:Name", names)
+    _require([item.text for item in records] == [" first ", "second"],
+             f"{label}: lost record order or exact text")
+    _require(xml.find(".//p:Empty/rdf:Bag", names) is not None,
+             f"{label}: lost empty container")
+    _require(sidecar.read_bytes() == packet, f"{label}: input sidecar changed")
+
+    omit = [arg for arg in options if arg != "--portable-include-existing-xmp"]
+    result = _run(label, [*omit, "--xmp-sidecar", str(source)], case)
+    _require(result.returncode == 0, f"{label}: decode-only dump failed")
+    xml = ET.fromstring(output.read_bytes())
+    _require(xml.find(".//p:Layers", names) is None,
+             f"{label}: structured decode implicitly enabled custom output")
+
+    partial = packet.split(b"</rdf:Seq>")[0]
+    for embedded in (False, True):
+        if embedded:
+            payload = b"http://ns.adobe.com/xap/1.0/\0" + partial
+            source.write_bytes(b"\xff\xd8\xff\xe1" + (len(payload) + 2).to_bytes(2, "big")
+                               + payload + b"\xff\xd9")
+        else:
+            sidecar.write_bytes(partial)
+        output.write_bytes(b"previous packet")
+        extra = [] if embedded else ["--xmp-sidecar"]
+        failed = _run(label, [*read, *extra, str(source)], case, expect_success=False)
+        _require(failed.returncode > 0, f"{label}: reader accepted incomplete XMP")
+        result = _run(label, [*options, *extra, str(source)], case, expect_success=False)
+        _require(result.returncode > 0, f"{label}: incomplete structured XML accepted")
+        _require(output.read_bytes() == b"previous packet",
+                 f"{label}: failed structured dump replaced output")
+
+
 def _test_metadump(command: list[str], root: Path, label: str) -> None:
+    _test_structured_xmp(command, root, label)
     case = root / f"{label}-two-inputs"
     case.mkdir()
     first = case / "first.jpg"
