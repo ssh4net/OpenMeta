@@ -791,13 +791,17 @@ namespace {
                 request.omit_personal    = !gps;
                 request.omit_gps         = gps;
                 PreparedTransferBundle bundle;
-                ASSERT_EQ(prepare_metadata_for_target(source, request, &bundle)
-                              .status,
-                          TransferStatus::Ok);
-                EXPECT_TRUE(bundle.remove_existing_exif);
-                EXPECT_TRUE(bundle.remove_existing_xmp);
-                EXPECT_TRUE(bundle.blocks.empty());
-                expect_carrier_output(input, bundle, bare);
+                for (const bool copy_existing : { false, true }) {
+                    request.xmp_include_existing = copy_existing;
+                    ASSERT_EQ(prepare_metadata_for_target(source, request,
+                                                          &bundle)
+                                  .status,
+                              TransferStatus::Ok);
+                    EXPECT_TRUE(bundle.remove_existing_exif);
+                    EXPECT_TRUE(bundle.remove_existing_xmp);
+                    EXPECT_TRUE(bundle.blocks.empty());
+                    expect_carrier_output(input, bundle, bare);
+                }
 
                 for (const bool exif : { true, false }) {
                     SCOPED_TRACE(exif);
@@ -1106,6 +1110,16 @@ namespace {
                     expect_jpeg_edit_bytes(input, absent, input);
                     continue;
                 }
+                // The Python CLI defaults to projecting new XMP only.
+                auto project_only                 = request;
+                project_only.xmp_include_existing = false;
+                ASSERT_EQ(prepare_metadata_for_target(source, project_only,
+                                                      &filtered)
+                              .status,
+                          TransferStatus::Ok);
+                EXPECT_TRUE(filtered.remove_existing_xmp);
+                expect_jpeg_edit_bytes(input, filtered, bare);
+
                 const auto check_refusal = [&](std::string_view kind) {
                     const auto plan = plan_prepared_bundle_jpeg_edit(input,
                                                                      absent);

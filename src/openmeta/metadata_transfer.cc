@@ -20105,13 +20105,14 @@ prepare_metadata_for_target_impl(
                                              && carriers.xmp_deleted
                                              && xr.entries == 0U;
             if (managed && no_properties && !empty_jpeg_deletion) {
-                // Emptying a different carrier does not grant permission
-                // to clear destination XMP. Only selected XMP edits do.
+                // Filtering the last XMP value selects removal even when
+                // copying existing values is off. Filtering a different
+                // carrier cannot authorize clearing the destination XMP.
                 bundle.remove_existing_xmp
-                    = request.xmp_include_existing
-                      && (filter_counts.omitted_xmp
-                          || (carriers.xmp_deleted
-                              && !has_kind(store, MetaKeyKind::XmpProperty)));
+                    = (filter_counts.omitted_xmp
+                       && !has_kind(prepared_store, MetaKeyKind::XmpProperty))
+                      || (request.xmp_include_existing && carriers.xmp_deleted
+                          && !has_kind(store, MetaKeyKind::XmpProperty));
                 if (request.xmp_portable || privacy
                     || bundle.remove_existing_xmp)
                     xmp_packet.clear();
