@@ -2,6 +2,7 @@
 """Verify the public JPEG edit API against physical APP1 bytes and parsed XML."""
 
 import hashlib
+import runpy
 import struct
 import tempfile
 import xml.etree.ElementTree as ET
@@ -376,8 +377,8 @@ def check_custom_extended_transfer(directory):
 
 
 def depth_fixture(kind):
-    from cli_jpeg_extended_xmp_test import gray_frame
-
+    helpers = runpy.run_path(str(Path(__file__).with_name("cli_jpeg_extended_xmp_test.py")))
+    gray_frame = helpers["gray_frame"]
     main, auxiliary = gray_frame(False), gray_frame(True)
     dd = "http://ns.google.com/photos/dd/1.0/"
     ns = {

@@ -4,6 +4,7 @@
 import contextlib
 import io
 import math
+import runpy
 import struct
 import subprocess
 import sys
@@ -275,10 +276,11 @@ def test_profile_and_files(directory):
 
 
 def test_projection_cli(directory):
-    help_text = subprocess.check_output(
-        [sys.executable, "-Werror", "-m", "openmeta.python.metatransfer", "--help"],
-        text=True,
-    )
+    command = [sys.executable, "-Werror"]
+    if sys.flags.isolated:
+        command.append("-I")
+    command.extend(["-m", "openmeta.python.metatransfer"])
+    help_text = subprocess.check_output([*command, "--help"], text=True)
     assert "--xmp-profile" in help_text and "--loss-policy" in help_text
     assert "--preserve-custom-xmp-structures" in help_text
     assert "--xmp-existing-namespace-policy" in help_text
@@ -316,12 +318,11 @@ def test_projection_cli(directory):
     assert "truncated=yes target_image=2" in log.getvalue() and "  omission:" not in log.getvalue()
     assert output.read_bytes() == previous
 
-    from cli_jpeg_extended_xmp_test import check
-
+    # Isolated wheel tests omit the tests directory from the import path.
+    helpers = runpy.run_path(str(Path(__file__).with_name("cli_jpeg_extended_xmp_test.py")))
     extended = directory / "custom-xmp"
     extended.mkdir()
-    check([sys.executable, "-Werror", "-m", "openmeta.python.metatransfer"],
-          extended, om.build_info()["has_expat"])
+    helpers["check"](command, extended, om.build_info()["has_expat"])
 
 
 def test_exact_projection(directory):

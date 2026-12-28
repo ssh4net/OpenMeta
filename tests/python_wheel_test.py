@@ -29,7 +29,8 @@ def test_wheel(path):
              if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
     for name in ("read_bytes", "create_metadata_store", "metadata_typed_exif_key",
                  "metadata_creation_angle", "GpsPositionEditResult", "GpsXmpPolicy",
-                 "edit_gps_position_file", "edit_gps_position_bytes", "Document"):
+                 "edit_gps_position_file", "edit_gps_position_bytes", "Document",
+                 "XmpContainerKind", "TransferProjectionOptions", "Entry"):
         assert name in names and hasattr(openmeta, name), name
     for name in ("edit_gps_position_file", "edit_gps_position_bytes"):
         function = names[name]
@@ -42,9 +43,25 @@ def test_wheel(path):
         assert ast.unparse(arg.annotation) == expected
     document = {node.name: node for node in names["Document"].body
                 if isinstance(node, ast.FunctionDef)}
-    for name in ("edit_metadata_typed", "translate_gps_metadata", "translation_result"):
+    for name in ("edit_metadata_typed", "translate_gps_metadata", "translation_result",
+                 "xmp_only", "xmp_read_complete"):
         assert name in document and hasattr(openmeta.Document, name), name
     assert "dict" in ast.unparse(document["translation_result"].returns)
+    assert "Document" in ast.unparse(document["xmp_only"].returns)
+    for function in ("read", "read_bytes", "read_transfer_source_snapshot_bytes",
+                     "read_transfer_source_snapshot_file", "transfer_probe", "transfer_file",
+                     "unsafe_transfer_probe", "unsafe_transfer_file", "transfer_snapshot_probe",
+                     "transfer_snapshot_file", "unsafe_transfer_snapshot_probe",
+                     "unsafe_transfer_snapshot_file"):
+        arguments = names[function].args
+        last = (arguments.args + arguments.kwonlyargs)[-1]
+        assert last.arg == "preserve_custom_xmp_structures", function
+        assert ast.unparse(last.annotation) == "bool", function
+    for cls, member in (("Entry", "xmp_container_kind"),
+                        ("TransferProjectionOptions", "xmp_image_data_unchanged")):
+        assert hasattr(getattr(openmeta, cls), member)
+        assert any(isinstance(node, ast.FunctionDef) and node.name == member
+                   for node in names[cls].body)
     print("Verified Python wheel", path.name, len(names), "public definitions")
 
 
