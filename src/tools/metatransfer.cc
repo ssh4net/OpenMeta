@@ -127,9 +127,13 @@ namespace {
             "  --xmp-exiftool-gpsdatetime-alias\n"
             "                         Emit exif:GPSDateTime alias in portable mode\n"
             "  --omit-gps             Omit known GPS fields from prepared metadata\n"
-            "  --omit-personal        Omit known creator, owner, rights, contacts and serials\n"
-            "                         JPEG privacy edits require replacement or explicit removal\n"
-            "                         of enabled EXIF and XMP, plus IPTC for --omit-personal.\n"
+            "  --omit-personal        Omit known creators, people, owners, rights, contacts and serials\n"
+            "                         JPEG, PNG and WebP privacy edits require replacement or explicit\n"
+            "                         removal of enabled EXIF and XMP. For --omit-personal on JPEG,\n"
+            "                         this rule also applies to enabled IPTC.\n"
+            "  --remove-missing <exif|xmp>\n"
+            "                         Allow removal of this carrier if a JPEG, PNG or WebP\n"
+            "                         privacy edit supplies no replacement. Repeat per carrier.\n"
             "  --jpeg-remove-missing <exif|xmp|iptc>\n"
             "                         Allow removal of this carrier if the privacy edit supplies\n"
             "                         no replacement. Repeat for each selected carrier.\n"
@@ -2355,6 +2359,18 @@ main(int argc, char** argv)
         }
         if (std::strcmp(arg, "--omit-personal") == 0) {
             options.prepare.omit_personal = true;
+            continue;
+        }
+        if (std::strcmp(arg, "--remove-missing") == 0) {
+            const std::string_view kind = i + 1 < argc ? argv[++i] : "";
+            if (kind == "exif")
+                options.prepare.remove_missing_exif = true;
+            else if (kind == "xmp")
+                options.prepare.remove_missing_xmp = true;
+            else {
+                std::fprintf(stderr, "--remove-missing expects exif or xmp\n");
+                return 2;
+            }
             continue;
         }
         if (std::strcmp(arg, "--jpeg-remove-missing") == 0) {

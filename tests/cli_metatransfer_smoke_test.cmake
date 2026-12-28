@@ -1917,6 +1917,9 @@ endfunction()
 include("${CMAKE_CURRENT_LIST_DIR}/jpeg_privacy_cli.cmake")
 check_jpeg_privacy_decision("${_jpeg_no_exif_target}" "${_jpeg_facts_target}"
                             "${METATRANSFER_BIN}")
+include("${CMAKE_CURRENT_LIST_DIR}/png_webp_privacy_cli.cmake")
+check_png_webp_privacy_cli("${WORK_DIR}" "${_openmeta_test_python}"
+                           "${METATRANSFER_BIN}")
 check_jpeg_target_facts("target JPEG facts" "${_jpeg_facts_target}"
                         "${_jpeg_facts_output}" 6 1)
 check_jpeg_target_facts("matching repeated JPEG fields" "${_jpeg_equal_target}"

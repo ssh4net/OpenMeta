@@ -529,8 +529,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--no-xmp", action="store_true", help="skip XMP APP1 preparation")
     ap.add_argument("--no-icc", action="store_true", help="skip ICC APP2 preparation")
     ap.add_argument("--no-iptc", action="store_true", help="skip IPTC APP13 preparation")
-    ap.add_argument("--omit-gps", action="store_true", help="omit known GPS fields, including enabled TIFF/DNG EXIF and JPEG FLIR locations. JPEG edits require replacement or explicit removal of enabled EXIF and XMP")
-    ap.add_argument("--omit-personal", action="store_true", help="omit known creator, owner, rights, contacts and serial fields, including enabled TIFF/DNG EXIF and JPEG FLIR serials. JPEG edits require replacement or explicit removal of enabled EXIF, XMP and IPTC")
+    ap.add_argument("--omit-gps", action="store_true", help="omit known GPS fields, including enabled TIFF/DNG EXIF and JPEG FLIR locations. JPEG, PNG and WebP edits require replacement or explicit removal of enabled EXIF and XMP")
+    ap.add_argument("--omit-personal", action="store_true", help="omit known creators, people, owners, rights, contacts and serials, including enabled TIFF/DNG EXIF and JPEG FLIR serials. JPEG, PNG and WebP edits require replacement or explicit removal of enabled EXIF and XMP. On JPEG this also applies to enabled IPTC")
+    ap.add_argument("--remove-missing", action="append", choices=("exif", "xmp"), default=[], help="allow removal of this carrier if a PNG, WebP or JPEG privacy edit supplies no replacement. Repeat for each selected carrier")
     ap.add_argument("--jpeg-remove-missing", action="append", choices=("exif", "xmp", "iptc"), default=[], help="allow removal of this carrier if the JPEG privacy edit supplies no replacement. Repeat for each selected carrier")
     ap.add_argument("--makernotes", action="store_true", help="enable best-effort MakerNote decode in read phase")
     ap.add_argument("--makernote-policy", choices=["keep", "drop", "invalidate", "rewrite"], default="keep", help="transfer policy for MakerNote payloads")
@@ -1261,7 +1262,7 @@ def main(argv: list[str]) -> int:
         dng_target_mode = openmeta.DngTargetMode.TemplateTarget
 
     projection = None
-    if customize_projection or args.omit_gps or args.omit_personal or args.jpeg_remove_missing:
+    if customize_projection or args.omit_gps or args.omit_personal or args.remove_missing or args.jpeg_remove_missing:
         projection = openmeta.TransferProjectionOptions()
         if args.xmp_profile:
             projection.xmp_portable_profile = getattr(openmeta.XmpPortableProfile, args.xmp_profile.capitalize())
@@ -1276,6 +1277,8 @@ def main(argv: list[str]) -> int:
             projection.max_omission_details = args.max_omission_details
         projection.omit_gps = bool(args.omit_gps)
         projection.omit_personal = bool(args.omit_personal)
+        projection.remove_missing_exif = "exif" in args.remove_missing
+        projection.remove_missing_xmp = "xmp" in args.remove_missing
         if args.xmp_image_data_unchanged:
             projection.xmp_image_data_unchanged = True
         projection.jpeg_remove_missing_exif = "exif" in args.jpeg_remove_missing

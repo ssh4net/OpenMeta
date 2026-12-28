@@ -48,6 +48,8 @@ struct PyTransferProjectionOptions final {
     bool exr_focal_length_is_pinhole        = false;
     bool omit_gps                           = false;
     bool omit_personal                      = false;
+    bool remove_missing_exif                = false;
+    bool remove_missing_xmp                 = false;
     bool jpeg_remove_missing_exif           = false;
     bool jpeg_remove_missing_xmp            = false;
     bool jpeg_remove_missing_iptc           = false;
@@ -79,6 +81,8 @@ apply_projection(PrepareTransferRequest& request,
     request.exr_focal_length_is_pinhole = options->exr_focal_length_is_pinhole;
     request.omit_gps                    = options->omit_gps;
     request.omit_personal               = options->omit_personal;
+    request.remove_missing_exif         = options->remove_missing_exif;
+    request.remove_missing_xmp          = options->remove_missing_xmp;
     request.jpeg_remove_missing_exif    = options->jpeg_remove_missing_exif;
     request.jpeg_remove_missing_xmp     = options->jpeg_remove_missing_xmp;
     request.jpeg_remove_missing_iptc    = options->jpeg_remove_missing_iptc;
@@ -260,6 +264,8 @@ bind_projection_options(nb::module_& m)
                 &Options::exr_focal_length_is_pinhole)
         .def_rw("omit_gps", &Options::omit_gps)
         .def_rw("omit_personal", &Options::omit_personal)
+        .def_rw("remove_missing_exif", &Options::remove_missing_exif)
+        .def_rw("remove_missing_xmp", &Options::remove_missing_xmp)
         .def_rw("jpeg_remove_missing_exif", &Options::jpeg_remove_missing_exif)
         .def_rw("jpeg_remove_missing_xmp", &Options::jpeg_remove_missing_xmp)
         .def_rw("jpeg_remove_missing_iptc", &Options::jpeg_remove_missing_iptc)

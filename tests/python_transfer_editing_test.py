@@ -113,6 +113,35 @@ def test_thermal_privacy():
     assert artist not in result["edited_bytes"]
 
 
+def test_chunk_privacy_decisions():
+    snapshot = om.create_metadata([]).build_transfer_source_snapshot()
+    for fmt in (om.TransferTargetFormat.Png, om.TransferTargetFormat.Webp):
+        png = fmt == om.TransferTargetFormat.Png
+        projection = om.TransferProjectionOptions()
+        projection.omit_personal = projection.omit_gps = True
+        for exif, xmp in ((False, False), (True, False), (False, True)):
+            projection.remove_missing_exif = exif
+            projection.remove_missing_xmp = xmp
+            result = om.transfer_snapshot_probe(
+                snapshot, target_format=fmt, projection=projection
+            )
+            assert result["prepare_status"] == om.TransferStatus.Ok
+            assert result["require_chunk_exif_action"]
+            assert result["require_chunk_xmp_action"]
+            assert result["remove_existing_exif"] == exif
+            assert result["remove_existing_xmp"] == xmp
+            assert result["redact_png_gps"] == png
+            assert result["redact_png_personal"] == png
+            assert result["redact_png_iptc"] == png
+            # A fresh emit has no destination from which to remove a carrier.
+            if exif or xmp:
+                assert result["overall_status"] == om.TransferStatus.Unsupported
+        refused = om.transfer_snapshot_probe(
+            snapshot, target_format=fmt, projection=projection, include_xmp_app1=False
+        )
+        assert refused["prepare_status"] == om.TransferStatus.InvalidArgument
+
+
 def test_logical_fields():
     assert om.METADATA_CREATION_CONTRACT_VERSION == 3
     assert om.METADATA_EDITING_CONTRACT_VERSION == 3
@@ -442,6 +471,7 @@ def test_flat_namespaces():
 
 if __name__ == "__main__":
     test_thermal_privacy()
+    test_chunk_privacy_decisions()
     test_logical_fields()
     test_prefixes()
     if "expat" in om.info_lines()[0]:

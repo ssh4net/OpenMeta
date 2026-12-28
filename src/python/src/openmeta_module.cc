@@ -3357,6 +3357,11 @@ namespace {
         out["require_jpeg_exif_action"] = bundle.require_jpeg_exif_action;
         out["require_jpeg_xmp_action"]  = bundle.require_jpeg_xmp_action;
         out["require_jpeg_iptc_action"] = bundle.require_jpeg_iptc_action;
+        out["require_chunk_exif_action"] = bundle.require_chunk_exif_action;
+        out["require_chunk_xmp_action"]  = bundle.require_chunk_xmp_action;
+        out["redact_png_gps"]            = bundle.redact_png_gps;
+        out["redact_png_personal"]       = bundle.redact_png_personal;
+        out["redact_png_iptc"]           = bundle.redact_png_iptc;
     }
 
     static nb::dict transfer_snapshot_result_to_python(
