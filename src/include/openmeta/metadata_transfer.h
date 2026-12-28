@@ -812,9 +812,9 @@ struct PreparedTransferBundle final {
     /// remaining operations preserves a validated destination. This does
     /// not authorize ignoring a block, a removal or a signing request.
     bool empty_source = false;
-    /// Remove all JPEG EXIF or XMP APP1 segments during a destination edit.
+    /// Remove the EXIF or XMP carrier during a JPEG, PNG or WebP edit.
     /// Preparation requests removal when filtering empties a selected carrier
-    /// or the last native EXIF entry is deleted. Absence alone is insufficient.
+    /// or its last native entry is deleted. Absence alone is insufficient.
     /// Each flag conflicts with a replacement of the same kind and requires
     /// an edit.
     bool remove_existing_exif = false;
@@ -828,6 +828,15 @@ struct PreparedTransferBundle final {
     /// Fresh output has no destination records to redact.
     bool redact_tiff_gps      = false;
     bool redact_tiff_personal = false;
+    /// On PNG and WebP, refuse to retain a destination-only EXIF or XMP
+    /// chunk under a selected privacy filter. Check the actual edit input.
+    bool require_chunk_exif_action = false;
+    bool require_chunk_xmp_action  = false;
+    /// Remove recognized private PNG text and opaque profile copies.
+    /// The raw EXIF, XMP and IPTC aliases follow their carrier selections.
+    bool redact_png_gps      = false;
+    bool redact_png_personal = false;
+    bool redact_png_iptc     = false;
 };
 
 /// One opt-in raw source carrier captured next to a decoded snapshot.
@@ -1135,7 +1144,9 @@ struct PrepareTransferRequest final {
     /// Request native EXIF. JPEG APP1 has a 16-bit length. Other native
     /// containers use the bounded TIFF payload limit. A whole payload
     /// serialization failure prevents publishing a partial bundle.
-    bool include_exif_app1    = true;
+    bool include_exif_app1 = true;
+    /// Enable the target's XMP carrier, including any IPTC projection.
+    /// When disabled, requested IPTC with no native route is reported as lost.
     bool include_xmp_app1     = true;
     bool include_icc_app2     = true;
     bool include_iptc_app13   = true;
@@ -1171,14 +1182,17 @@ struct PrepareTransferRequest final {
     bool xmp_sync_descriptive_to_native = false;
     /// Omit known GPS fields from regenerated metadata, including EXR
     /// projection and EXIF/XMP aliases. With JPEG EXIF enabled, also
-    /// remove recognized GPS records from retained FLIR APP1 data. JPEG
-    /// edits require replacement or removal of enabled EXIF and XMP.
+    /// remove recognized GPS records from retained FLIR APP1 data. JPEG,
+    /// PNG and WebP edits require replacement or removal of enabled EXIF
+    /// and XMP. PNG also removes known GPS text and raw profile copies.
     /// TIFF and DNG EXIF edits remove the primary GPS directory and opaque notes.
     bool omit_gps = false;
-    /// Omit recognized creator, copyright, owner, contact and serial fields
-    /// from regenerated metadata. With JPEG EXIF enabled, also clear
-    /// FLIR camera, lens and filter serials in the destination. JPEG edits
-    /// require replacement or removal of enabled EXIF, XMP and IPTC.
+    /// Omit recognized creator, copyright, owner, contact, person and serial
+    /// fields from regenerated metadata. With JPEG EXIF enabled, also clear
+    /// FLIR camera, lens and filter serials in the destination. JPEG, PNG
+    /// and WebP edits require replacement or removal of enabled EXIF and
+    /// XMP. JPEG also requires an IPTC decision. PNG removes recognized
+    /// personal text and opaque profile copies for enabled carriers.
     /// TIFF and DNG EXIF edits clear recognized personal fields and opaque notes.
     /// Review free-form text and other retained target data separately.
     bool omit_personal = false;
@@ -1213,9 +1227,8 @@ struct PrepareTransferRequest final {
     bool jpeg_remove_missing_exif = false;
     bool jpeg_remove_missing_xmp  = false;
     bool jpeg_remove_missing_iptc = false;
-    /// In JPEG privacy mode, destination facts inferred by a host can
-    /// supplement donor EXIF but cannot themselves replace the carrier.
-    /// Leave false for an explicitly supplied target image specification.
+    /// Mark facts inferred from a JPEG destination. These facts supplement
+    /// donor EXIF only. Leave false for explicitly supplied target facts.
     bool jpeg_inferred_target_facts = false;
     /// The host guarantees that the JPEG retains the same image, geometry,
     /// orientation and all referenced auxiliary data. This allows image-bound
@@ -1227,6 +1240,12 @@ struct PrepareTransferRequest final {
     /// auxiliary byte counts require target bytes with sufficient data after
     /// the primary EOI. These checks cannot establish auxiliary image identity.
     bool xmp_image_data_unchanged = false;
+    /// During a JPEG, PNG or WebP privacy edit, explicitly remove the
+    /// selected destination carrier if no replacement is prepared. Requires
+    /// the corresponding enabled output and omit_gps or omit_personal.
+    /// Preparation failures still stop the edit.
+    bool remove_missing_exif = false;
+    bool remove_missing_xmp  = false;
 };
 
 /// Result details for preparation.

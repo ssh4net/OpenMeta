@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "metadata_container_test_fixture.h"
 #include "openmeta/exif_tiff_decode.h"
+#include "openmeta/meta_edit.h"
 #include "openmeta/metadata_creation.h"
 #include "openmeta/metadata_editing.h"
 #include "openmeta/metadata_transfer.h"
@@ -621,6 +623,406 @@ namespace {
                       .status,
                   TransferStatus::Ok);
         EXPECT_EQ(replay, expected);
+    }
+
+    static std::vector<std::byte> carrier_target(TransferTargetFormat format)
+    {
+        if (format == TransferTargetFormat::Png)
+            return container_test::make_png_fixture();
+        if (format == TransferTargetFormat::Webp)
+            return container_test::make_webp_fixture();
+        return container_test::make_jpeg_fixture().bytes;
+    }
+
+    static MetaStore private_carriers(bool gps)
+    {
+        MetaStore store;
+        Entry field;
+        field.key   = gps ? make_exif_tag_key(store.arena(), "gpsifd", 0x0012U)
+                          : make_exif_tag_key(store.arena(), "ifd0", 0x013BU);
+        field.value = make_text(store.arena(), gps ? "WGS-84" : "Test Author",
+                                TextEncoding::Ascii);
+        EXPECT_NE(store.add_entry(field), kInvalidEntryId);
+        field.key
+            = gps ? make_xmp_property_key(store.arena(),
+                                          "http://ns.adobe.com/exif/1.0/",
+                                          "GPSMapDatum")
+                  : make_xmp_property_key(store.arena(),
+                                          "http://purl.org/dc/elements/1.1/",
+                                          "creator[1]");
+        EXPECT_NE(store.add_entry(field), kInvalidEntryId);
+        store.finalize();
+        return store;
+    }
+
+    static void expect_carrier_output(const std::vector<std::byte>& input,
+                                      PreparedTransferBundle& bundle,
+                                      const std::vector<std::byte>& expected)
+    {
+        ExecutePreparedTransferOptions options;
+        options.edit_requested = true;
+        options.edit_apply     = true;
+        const auto result = execute_prepared_transfer(&bundle, input, options);
+        ASSERT_EQ(result.edit_plan_status, TransferStatus::Ok)
+            << result.edit_plan_message;
+        ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+            << result.edit_apply.message;
+        EXPECT_EQ(result.edited_output, expected);
+
+        PreparedTransferPackageBatch replay;
+        ASSERT_EQ(build_executed_transfer_package_batch(input, bundle, result,
+                                                        &replay)
+                      .status,
+                  TransferStatus::Ok);
+        std::vector<std::byte> bytes(expected.size());
+        SpanTransferByteWriter writer(bytes);
+        ASSERT_EQ(write_prepared_transfer_package_batch(replay, writer).status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(writer.bytes_written(), expected.size());
+        EXPECT_EQ(bytes, expected);
+    }
+
+    TEST(MetadataEditingTransfer, DestinationFactsCannotReplaceCameraRecords)
+    {
+        using Format      = TransferTargetFormat;
+        const auto source = private_carriers(false);
+        MetaStore empty;
+        empty.finalize();
+        for (const auto format : { Format::Jpeg, Format::Png, Format::Webp }) {
+            SCOPED_TRACE(static_cast<unsigned>(format));
+            const auto bare = carrier_target(format);
+            PrepareTransferRequest request;
+            request.target_format = format;
+            PreparedTransferBundle bundle;
+            ASSERT_EQ(
+                prepare_metadata_for_target(source, request, &bundle).status,
+                TransferStatus::Ok);
+            ExecutePreparedTransferOptions options;
+            options.edit_requested = options.edit_apply = true;
+            const auto inserted = execute_prepared_transfer(&bundle, bare,
+                                                            options);
+            ASSERT_EQ(inserted.edit_apply.status, TransferStatus::Ok);
+            const auto& input = inserted.edited_output;
+            ASSERT_GT(input.size(), bare.size());
+
+            auto& spec          = request.target_image_spec;
+            spec.has_dimensions = spec.has_orientation = true;
+            spec.width = spec.height           = 2U;
+            spec.orientation                   = 1U;
+            request.jpeg_inferred_target_facts = format == Format::Jpeg;
+            ASSERT_EQ(
+                prepare_metadata_for_target(empty, request, &bundle).status,
+                TransferStatus::Ok);
+            EXPECT_TRUE(bundle.blocks.empty());
+            EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+            expect_carrier_output(input, bundle, input);
+
+            // A real XMP edit is allowed, but its target facts cannot
+            // create an independent EXIF replacement.
+            MetaStore label;
+            Entry entry;
+            entry.key   = make_xmp_property_key(label.arena(),
+                                                "http://ns.adobe.com/xap/1.0/",
+                                                "Label");
+            entry.value = make_text(label.arena(), "Reviewed",
+                                    TextEncoding::Utf8);
+            ASSERT_NE(label.add_entry(entry), kInvalidEntryId);
+            label.finalize();
+            request.jpeg_inferred_target_facts = false;
+            for (const auto mode :
+                 { TransferLossPolicy::Ignore, TransferLossPolicy::Report }) {
+                request.loss_policy = mode;
+                ASSERT_EQ(
+                    prepare_metadata_for_target(label, request, &bundle).status,
+                    TransferStatus::Ok);
+                ASSERT_EQ(bundle.blocks.size(), 1U);
+                EXPECT_EQ(bundle.blocks[0].kind, TransferBlockKind::Xmp);
+                const auto changed = execute_prepared_transfer(&bundle, input,
+                                                               options);
+                ASSERT_EQ(changed.edit_apply.status, TransferStatus::Ok);
+                const std::string_view bytes(reinterpret_cast<const char*>(
+                                                 changed.edited_output.data()),
+                                             changed.edited_output.size());
+                EXPECT_NE(bytes.find("Reviewed"), std::string_view::npos);
+                EXPECT_NE(bytes.find("Test Author"), std::string_view::npos);
+            }
+
+            request.exif_requirements.version = 310U;
+            ASSERT_EQ(
+                prepare_metadata_for_target(empty, request, &bundle).status,
+                TransferStatus::Ok);
+            ASSERT_FALSE(bundle.blocks.empty());
+            EXPECT_EQ(bundle.blocks.front().kind, TransferBlockKind::Exif);
+        }
+    }
+
+    TEST(MetadataEditingTransfer,
+         ChunkPrivacyRequiresASeparateDecisionPerCarrier)
+    {
+        using Format = TransferTargetFormat;
+        MetaStore empty;
+        empty.finalize();
+        for (const auto format : { Format::Png, Format::Webp }) {
+            SCOPED_TRACE(static_cast<unsigned>(format));
+            const auto bare = carrier_target(format);
+            for (const bool gps : { false, true }) {
+                SCOPED_TRACE(gps);
+                const auto source = private_carriers(gps);
+                PrepareTransferRequest request;
+                request.target_format = format;
+                PreparedTransferBundle original;
+                ASSERT_EQ(prepare_metadata_for_target(source, request, &original)
+                              .status,
+                          TransferStatus::Ok);
+                ExecutePreparedTransferOptions options;
+                options.edit_requested = options.edit_apply = true;
+                const auto inserted = execute_prepared_transfer(&original, bare,
+                                                                options);
+                ASSERT_EQ(inserted.edit_apply.status, TransferStatus::Ok);
+                const auto& input = inserted.edited_output;
+                ASSERT_GT(input.size(), bare.size());
+                if (format == Format::Webp) {
+                    EXPECT_EQ(input[20], std::byte { 0x2C });
+                }
+
+                auto& spec          = request.target_image_spec;
+                spec.has_dimensions = true;
+                spec.width = spec.height = 2U;
+                request.omit_personal    = !gps;
+                request.omit_gps         = gps;
+                PreparedTransferBundle bundle;
+                ASSERT_EQ(prepare_metadata_for_target(source, request, &bundle)
+                              .status,
+                          TransferStatus::Ok);
+                EXPECT_TRUE(bundle.remove_existing_exif);
+                EXPECT_TRUE(bundle.remove_existing_xmp);
+                EXPECT_TRUE(bundle.blocks.empty());
+                expect_carrier_output(input, bundle, bare);
+
+                for (const bool exif : { true, false }) {
+                    SCOPED_TRACE(exif);
+                    request.remove_missing_exif = !exif;
+                    request.remove_missing_xmp  = exif;
+                    ASSERT_EQ(prepare_metadata_for_target(empty, request,
+                                                          &bundle)
+                                  .status,
+                              TransferStatus::Ok);
+                    std::array<std::byte, 2048> sentinel {};
+                    sentinel.fill(std::byte { 0xA5 });
+                    const auto before = sentinel;
+                    SpanTransferByteWriter writer(sentinel);
+                    auto writer_options               = options;
+                    writer_options.edit_output_writer = &writer;
+                    const auto refused
+                        = execute_prepared_transfer(&bundle, input,
+                                                    writer_options);
+                    EXPECT_EQ(refused.edit_plan_status,
+                              TransferStatus::Unsupported);
+                    EXPECT_NE(refused.edit_plan_message.find(
+                                  exif ? "destination EXIF" : "destination XMP"),
+                              std::string::npos);
+                    EXPECT_TRUE(refused.edited_output.empty());
+                    EXPECT_EQ(writer.bytes_written(), 0U);
+                    EXPECT_EQ(sentinel, before);
+
+                    // Replay has to inspect the supplied destination again.
+                    const auto allowed
+                        = execute_prepared_transfer(&bundle, bare, options);
+                    ASSERT_EQ(allowed.edit_plan_status, TransferStatus::Ok);
+                    EXPECT_EQ(allowed.edited_output, bare);
+                    PreparedTransferPackageBatch replay;
+                    EXPECT_EQ(build_executed_transfer_package_batch(
+                                  input, bundle, allowed, &replay)
+                                  .status,
+                              TransferStatus::Unsupported);
+                    EXPECT_TRUE(replay.chunks.empty());
+                }
+                request.remove_missing_exif = request.remove_missing_xmp = true;
+                ASSERT_EQ(
+                    prepare_metadata_for_target(empty, request, &bundle).status,
+                    TransferStatus::Ok);
+                expect_carrier_output(input, bundle, bare);
+                PreparedTransferPackagePlan fresh;
+                EXPECT_EQ(
+                    build_prepared_transfer_emit_package(bundle, &fresh).status,
+                    TransferStatus::Unsupported);
+                request.include_exif_app1 = request.include_xmp_app1 = false;
+                EXPECT_EQ(
+                    prepare_metadata_for_target(empty, request, &bundle).status,
+                    TransferStatus::InvalidArgument);
+                request.remove_missing_exif = request.remove_missing_xmp = false;
+                ASSERT_EQ(
+                    prepare_metadata_for_target(empty, request, &bundle).status,
+                    TransferStatus::Ok);
+                expect_carrier_output(input, bundle, input);
+
+                // Removing the last native values through MetaEdit is an
+                // explicit decision, even with no privacy filter.
+                MetaEdit edit;
+                edit.tombstone(0U);
+                edit.tombstone(1U);
+                const MetaStore deleted = commit(source, { &edit, 1U });
+                ASSERT_FALSE(deleted.resource_limit_exceeded());
+                request.include_exif_app1 = request.include_xmp_app1 = true;
+                request.omit_gps = request.omit_personal = false;
+                ASSERT_EQ(prepare_metadata_for_target(deleted, request, &bundle)
+                              .status,
+                          TransferStatus::Ok);
+                EXPECT_TRUE(bundle.remove_existing_exif);
+                EXPECT_TRUE(bundle.remove_existing_xmp);
+                expect_carrier_output(input, bundle, bare);
+                bundle.blocks       = original.blocks;
+                const auto conflict = execute_prepared_transfer(&bundle, input,
+                                                                options);
+                EXPECT_NE(conflict.edit_plan_status, TransferStatus::Ok);
+                EXPECT_TRUE(conflict.edited_output.empty());
+            }
+        }
+    }
+
+    static std::vector<std::byte> with_credentials(TransferTargetFormat format)
+    {
+        auto bytes = carrier_target(format);
+        const std::array signature { std::byte { 'c' }, std::byte { '2' },
+                                     std::byte { 'p' }, std::byte { 'a' },
+                                     std::byte { '!' } };
+        if (format == TransferTargetFormat::Png) {
+            std::vector<std::byte> chunk;
+            container_test::append_png_chunk(&chunk, fourcc('c', 'a', 'B', 'X'),
+                                             signature);
+            bytes.insert(bytes.begin() + 33, chunk.begin(), chunk.end());
+        } else {
+            container_test::append_webp_chunk(&bytes,
+                                              fourcc('C', '2', 'P', 'A'),
+                                              signature);
+            const auto length = static_cast<uint32_t>(bytes.size() - 8U);
+            for (uint32_t i = 0U; i < 4U; ++i)
+                bytes[4U + i] = static_cast<std::byte>((length >> (8U * i))
+                                                       & 0xFFU);
+        }
+        return bytes;
+    }
+
+    TEST(MetadataEditingTransfer, ChunkChangesDiscardOnlyInvalidatedCredentials)
+    {
+        using Format = TransferTargetFormat;
+        for (const auto format : { Format::Png, Format::Webp }) {
+            SCOPED_TRACE(static_cast<unsigned>(format));
+            const auto target = with_credentials(format);
+            const auto bare   = carrier_target(format);
+            ASSERT_GT(target.size(), bare.size());
+            MetaStore empty;
+            empty.finalize();
+            PrepareTransferRequest request;
+            request.target_format = format;
+            PreparedTransferBundle bundle;
+            ASSERT_EQ(
+                prepare_metadata_for_target(empty, request, &bundle).status,
+                TransferStatus::Ok);
+            expect_carrier_output(target, bundle, target);
+            bundle.remove_existing_exif = true;
+            expect_carrier_output(target, bundle, target);
+            const auto donor = private_carriers(false);
+            ASSERT_EQ(
+                prepare_metadata_for_target(donor, request, &bundle).status,
+                TransferStatus::Ok);
+            ExecutePreparedTransferOptions options;
+            options.edit_requested = options.edit_apply = true;
+            const auto expected = execute_prepared_transfer(&bundle, bare,
+                                                            options);
+            ASSERT_EQ(expected.edit_apply.status, TransferStatus::Ok);
+            expect_carrier_output(target, bundle, expected.edited_output);
+
+            // Stripping ICC is also a real edit on this WebP fixture.
+            if (format == Format::Webp) {
+                PreparedTransferBundle remove;
+                remove.target_format       = format;
+                remove.remove_existing_icc = true;
+                const auto removed = execute_prepared_transfer(&remove, bare,
+                                                               options);
+                ASSERT_EQ(removed.edit_apply.status, TransferStatus::Ok);
+                ASSERT_LT(removed.edited_output.size(), bare.size());
+                expect_carrier_output(target, remove, removed.edited_output);
+            }
+        }
+    }
+
+    static void append_png_text(std::vector<std::byte>& chunks, uint32_t type,
+                                std::string_view key)
+    {
+        std::vector<std::byte> payload;
+        container_test::append_bytes(&payload,
+                                     std::as_bytes(
+                                         std::span(key.data(), key.size())));
+        payload.push_back(std::byte { 0U });
+        if (type == fourcc('i', 'T', 'X', 't'))
+            payload.insert(payload.end(), 4U, std::byte { 0U });
+        if (type == fourcc('z', 'T', 'X', 't')) {
+            // Compression method 0 followed by zlib-compressed "hidden".
+            constexpr std::array<uint8_t, 15> compressed {
+                0U,    0x78U, 0x9CU, 0xCBU, 0xC8U, 0x4CU, 0x49U, 0x49U,
+                0xCDU, 0x03U, 0x00U, 0x08U, 0x77U, 0x02U, 0x6DU
+            };
+            container_test::append_bytes(&payload,
+                                         std::as_bytes(std::span(compressed)));
+        } else {
+            constexpr std::string_view value = "example";
+            container_test::append_bytes(&payload,
+                                         std::as_bytes(std::span(value)));
+        }
+        container_test::append_png_chunk(&chunks, type, payload);
+    }
+
+    TEST(MetadataEditingTransfer, PngPrivacySelectsKnownTextWithoutInflatingIt)
+    {
+        constexpr auto text = fourcc('t', 'E', 'X', 't');
+        constexpr auto itxt = fourcc('i', 'T', 'X', 't');
+        constexpr auto ztxt = fourcc('z', 'T', 'X', 't');
+        std::vector<std::byte> personal;
+        append_png_text(personal, text, "Author");
+        append_png_text(personal, itxt, "Artist");
+        append_png_text(personal, ztxt, "Copyright");
+        append_png_text(personal, ztxt, "exif:BodySerialNumber");
+        append_png_text(personal, itxt, "Raw profile type iptc");
+        std::vector<std::byte> gps;
+        append_png_text(gps, text, "exif:GPSLatitude");
+        append_png_text(gps, itxt, "EXIF:GPSLongitude");
+        std::vector<std::byte> opaque;
+        append_png_text(opaque, ztxt, "Raw profile type exif");
+        append_png_text(opaque, text, "Raw profile type APP1");
+        append_png_text(opaque, itxt, "Raw profile type xmp");
+        std::vector<std::byte> safe;
+        append_png_text(safe, text, "Authoring");
+        append_png_text(safe, itxt, "exif:LensModel");
+        append_png_text(safe, ztxt, "Comment");
+        auto input = with_credentials(TransferTargetFormat::Png);
+        for (const auto* group : { &personal, &gps, &opaque, &safe })
+            input.insert(input.end() - 12, group->begin(), group->end());
+        MetaStore empty;
+        empty.finalize();
+        PrepareTransferRequest request;
+        request.target_format = TransferTargetFormat::Png;
+        PreparedTransferBundle bundle;
+        for (unsigned mask = 0U; mask < 4U; ++mask) {
+            SCOPED_TRACE(mask);
+            request.omit_personal = (mask & 1U) != 0U;
+            request.omit_gps      = (mask & 2U) != 0U;
+            ASSERT_EQ(
+                prepare_metadata_for_target(empty, request, &bundle).status,
+                TransferStatus::Ok);
+            if (mask == 0U) {
+                expect_carrier_output(input, bundle, input);
+                continue;
+            }
+            auto expected = container_test::make_png_fixture();
+            if (!request.omit_personal)
+                expected.insert(expected.end() - 12, personal.begin(),
+                                personal.end());
+            if (!request.omit_gps)
+                expected.insert(expected.end() - 12, gps.begin(), gps.end());
+            expected.insert(expected.end() - 12, safe.begin(), safe.end());
+            expect_carrier_output(input, bundle, expected);
+        }
     }
 
     TEST(MetadataEditingTransfer, JpegFiltersRemoveEmptyCarriers)

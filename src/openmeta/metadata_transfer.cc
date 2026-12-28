@@ -15,6 +15,7 @@
 #include "metadata_text_fields_internal.h"
 #include "netpbm_transfer_internal.h"
 #include "olympus_ifd_internal.h"
+#include "png_icc_transfer_internal.h"
 #include "psd_edit_internal.h"
 
 #include "openmeta/metadata_transfer.h"
@@ -135,6 +136,9 @@ enum class PngRewriteFamily : uint8_t {
     Exif,
     Xmp,
     Icc,
+    Srgb,
+    PrivateText,
+    C2pa,
 };
 
 enum class WebpRewriteFamily : uint8_t {
@@ -2000,7 +2004,7 @@ namespace {
         const PreparedTransferBundle& bundle) noexcept
     {
         if (bundle.remove_existing_exif || bundle.remove_existing_xmp) {
-            return "prepared JPEG APP1 removal target or payload conflict is invalid";
+            return "prepared EXIF or XMP removal target or payload conflict is invalid";
         }
         if (bundle.remove_existing_iptc && !bundle.remove_existing_icc) {
             return "prepared IPTC removal target or payload conflict is invalid";
@@ -4377,6 +4381,14 @@ namespace {
             return false;
         }
         return true;
+    }
+
+    static bool
+    target_supports_exif_xmp_removal(TransferTargetFormat target) noexcept
+    {
+        return target == TransferTargetFormat::Jpeg
+               || target == TransferTargetFormat::Png
+               || target == TransferTargetFormat::Webp;
     }
 
     static bool transfer_target_has_native_iptc_carrier(
@@ -9761,8 +9773,8 @@ namespace {
     }
 
     // The reader exposes directory links as entries. A link with no surviving
-    // target cannot produce a new JPEG segment or cancel an explicit removal.
-    static bool has_jpeg_exif_value(const MetaStore& store) noexcept
+    // target cannot produce a new EXIF carrier or cancel an explicit removal.
+    static bool has_transfer_exif_value(const MetaStore& store) noexcept
     {
         for (const Entry& entry : store.entries()) {
             if (entry.key.kind == MetaKeyKind::ExifTag
@@ -13762,6 +13774,7 @@ namespace {
         uint32_t raw_color_calibration = 0U;
         uint32_t camera_raw_settings   = 0U;
         bool normalize_camera_identity = false;
+        bool exif_image_properties     = false;
         bool omitted_exif              = false;
         bool omitted_xmp               = false;
         bool omitted_iptc              = false;
@@ -14035,6 +14048,11 @@ namespace {
                     request.xmp_image_data_unchanged)) {
                 if (out_counts) {
                     out_counts->image_properties += 1U;
+                    out_counts->exif_image_properties
+                        |= entry.key.kind == MetaKeyKind::ExifTag
+                           && !any(entry.flags, EntryFlags::Deleted)
+                           && !is_standard_tiff_ifd_pointer_tag(
+                               entry.key.data.exif_tag.tag);
                 }
                 if (trace && request.target_format != TransferTargetFormat::Exr)
                     trace->image_ids.push_back(static_cast<EntryId>(i));
@@ -15175,7 +15193,7 @@ namespace {
             return true;
         }
         if (((bundle.remove_existing_exif || bundle.remove_existing_xmp)
-             && bundle.target_format != TransferTargetFormat::Jpeg)
+             && !target_supports_exif_xmp_removal(bundle.target_format))
             || (bundle.remove_existing_iptc
                 && !transfer_target_has_native_iptc_carrier(
                     bundle.target_format))
@@ -15187,10 +15205,14 @@ namespace {
             const PreparedTransferBlock& block = bundle.blocks[i];
             if ((bundle.remove_existing_exif
                  && (block.kind == TransferBlockKind::Exif
-                     || block.route == "jpeg:app1-exif"))
+                     || block.route == "jpeg:app1-exif"
+                     || block.route == "png:chunk-exif"
+                     || block.route == "webp:chunk-exif"))
                 || (bundle.remove_existing_xmp
                     && (block.kind == TransferBlockKind::Xmp
-                        || block.route == "jpeg:app1-xmp"))) {
+                        || block.route == "jpeg:app1-xmp"
+                        || block.route == "png:chunk-xmp"
+                        || block.route == "webp:chunk-xmp"))) {
                 return false;
             }
             if (block.kind == TransferBlockKind::IptcIim
@@ -15231,7 +15253,8 @@ namespace {
             result->message = prepared_carrier_removal_conflict_message(bundle);
         } else if (bundle.remove_existing_exif || bundle.remove_existing_xmp) {
             result->status  = TransferStatus::Unsupported;
-            result->message = "fresh emit cannot represent JPEG APP1 removal";
+            result->message
+                = "fresh emit cannot represent EXIF or XMP destination removal";
         } else {
             result->status = TransferStatus::Unsupported;
             result->message
@@ -18887,8 +18910,30 @@ prepare_metadata_for_target_impl(
         return r;
     }
     const bool jpeg = request.target_format == TransferTargetFormat::Jpeg;
-    const bool jpeg_privacy = jpeg
-                              && (request.omit_gps || request.omit_personal);
+    const bool png     = request.target_format == TransferTargetFormat::Png;
+    const bool managed = target_supports_exif_xmp_removal(
+        request.target_format);
+    const bool privacy = managed && (request.omit_gps || request.omit_personal);
+    const bool jpeg_privacy          = privacy && jpeg;
+    bundle.require_chunk_exif_action = privacy && !jpeg
+                                       && request.include_exif_app1;
+    bundle.require_chunk_xmp_action = privacy && !jpeg
+                                      && request.include_xmp_app1;
+    bundle.redact_png_gps      = png && request.omit_gps;
+    bundle.redact_png_personal = png && request.omit_personal;
+    bundle.redact_png_iptc     = png && request.include_iptc_app13
+                             && request.omit_personal;
+    if ((request.remove_missing_exif && !(privacy && request.include_exif_app1))
+        || (request.remove_missing_xmp
+            && !(privacy && request.include_xmp_app1))) {
+        r.status = TransferStatus::InvalidArgument;
+        r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
+        r.errors = 1U;
+        r.message
+            = "missing carrier removal requires a JPEG, PNG or WebP privacy edit with the matching output enabled";
+        *out_bundle = {};
+        return r;
+    }
     bundle.require_jpeg_exif_action = jpeg_privacy && request.include_exif_app1;
     bundle.require_jpeg_xmp_action  = jpeg_privacy && request.include_xmp_app1;
     bundle.require_jpeg_iptc_action = jpeg && request.omit_personal
@@ -18975,13 +19020,10 @@ prepare_metadata_for_target_impl(
 
     MetaStore target_safe_store;
     const MetaStore* prepared_store_ptr = &store;
-    const bool skip_inferred_facts      = jpeg_privacy
-                                     && request.jpeg_inferred_target_facts
-                                     && !add_version
-                                     && !has_jpeg_exif_value(store);
-    const bool has_target_image_spec = !skip_inferred_facts
-                                       && transfer_target_image_spec_has_any(
-                                           request.target_image_spec);
+    bool has_target_image_spec          = transfer_target_image_spec_has_any(
+        request.target_image_spec);
+    bool facts_without_exif = false;
+    bool authored_geometry  = false;
     TransferSafetyFilterCounts filter_counts;
     const bool backing_dng = request.target_format == TransferTargetFormat::Dng
                              && request.dng_target_mode
@@ -19081,7 +19123,29 @@ prepare_metadata_for_target_impl(
             return r;
         }
         trace.target_begin = target_safe_store.entries().size();
-        if (!skip_inferred_facts
+        // The dimensions and orientation of the destination are supplements,
+        // not an instruction to discard an unrelated camera record. Check
+        // after filtering and before any target fields enter the store.
+        if (managed && has_target_image_spec && !add_version
+            && !has_transfer_exif_value(target_safe_store)) {
+            // An explicitly translated geometry-only EXIF source can
+            // still request the corresponding target facts.
+            const bool inferred = jpeg && request.jpeg_inferred_target_facts;
+            authored_geometry   = !inferred
+                                && built_filter_counts.exif_image_properties;
+            facts_without_exif = !authored_geometry;
+            if (facts_without_exif)
+                has_target_image_spec
+                    = !inferred && request.include_xmp_app1
+                      && request.xmp_portable && request.xmp_project_exif
+                      && ((request.xmp_include_existing
+                           && has_kind(target_safe_store,
+                                       MetaKeyKind::XmpProperty))
+                          || (request.xmp_project_iptc
+                              && has_kind(target_safe_store,
+                                          MetaKeyKind::IptcDataset)));
+        }
+        if ((has_target_image_spec || add_version)
             && !append_transfer_target_image_spec(&target_safe_store,
                                                   request.target_image_spec,
                                                   request.exif_requirements,
@@ -19184,9 +19248,10 @@ prepare_metadata_for_target_impl(
     bundle.redact_jpeg_flir_serials = jpeg && request.include_exif_app1
                                       && request.omit_personal;
     bundle.remove_existing_exif
-        = jpeg && request.include_exif_app1
+        = managed && request.include_exif_app1
           && (carriers.exif_deleted || filter_counts.omitted_exif)
-          && (exif_entry_count == 0U || !has_jpeg_exif_value(prepared_store));
+          && (facts_without_exif || exif_entry_count == 0U
+              || !has_transfer_exif_value(prepared_store));
     bundle.redact_tiff_gps      = native_tiff_exif_enabled && request.omit_gps;
     bundle.redact_tiff_personal = native_tiff_exif_enabled
                                   && request.omit_personal;
@@ -19201,7 +19266,7 @@ prepare_metadata_for_target_impl(
           && !bundle.tiff_merge_existing_exif
           && bundle.tiff_exif_removals.empty()
           && exif_ifd_is_explicitly_removed(store);
-    const bool has_exif = (exif_entry_count > 0U
+    const bool has_exif = (exif_entry_count > 0U && !facts_without_exif
                            && !bundle.remove_existing_exif)
                           || explicit_empty_exif_ifd
                           || request.target_format == TransferTargetFormat::Dng;
@@ -20004,9 +20069,14 @@ prepare_metadata_for_target_impl(
             *out_bundle = {};
             return r;
         }
-        if (tracking && request.xmp_portable) {
+        // The decision to replace XMP must not depend on reporting mode.
+        const bool check_facts = managed && !add_version && !authored_geometry
+                                 && request.xmp_portable
+                                 && request.xmp_project_exif
+                                 && trace.target_end > trace.target_begin;
+        if ((tracking && request.xmp_portable) || check_facts) {
             trace.portable.resize(prepared_store.entries().size());
-            trace.indices.limit = request.max_omission_details;
+            trace.indices.limit = tracking ? request.max_omission_details : 0U;
         }
         const XmpDumpResult xr
             = trace.portable.empty()
@@ -20015,30 +20085,43 @@ prepare_metadata_for_target_impl(
                                                      &xmp_packet, xmp_req,
                                                      trace.portable,
                                                      &trace.indices);
-        // A portable dump can contain an RDF envelope with zero properties.
-        // A deliberate empty packet is still available through emit_empty_xmp.
-        if (jpeg && xr.status == XmpDumpStatus::Ok && xr.entries == 0U
-            && !request.emit_empty_xmp) {
-            // Filtering a different carrier does not by itself authorize
-            // deletion of destination-only XMP. An automatic empty RDF
-            // envelope is not a replacement either.
-            if (jpeg_privacy && !has_kind(store, MetaKeyKind::XmpProperty))
+        if (xr.status == XmpDumpStatus::Ok && !request.emit_empty_xmp) {
+            bool no_properties = xr.entries == 0U;
+            if (check_facts && !no_properties) {
+                no_properties = true;
+                for (size_t i = 0U; i < trace.target_begin; ++i) {
+                    if (trace.portable[i] == detail::ProjectionOutcome::Emitted
+                        || trace.portable[i]
+                               == detail::ProjectionOutcome::Equivalent) {
+                        no_properties = false;
+                        break;
+                    }
+                }
+            }
+            // JPEG provider merges use an explicit empty RDF packet to
+            // carry a dirty XMP deletion through sidecar precedence.
+            const bool empty_jpeg_deletion = jpeg && !privacy
+                                             && request.xmp_include_existing
+                                             && carriers.xmp_deleted
+                                             && xr.entries == 0U;
+            if (managed && no_properties && !empty_jpeg_deletion) {
+                // Emptying a different carrier does not grant permission
+                // to clear destination XMP. Only selected XMP edits do.
+                bundle.remove_existing_xmp
+                    = request.xmp_include_existing
+                      && (filter_counts.omitted_xmp
+                          || (carriers.xmp_deleted
+                              && !has_kind(store, MetaKeyKind::XmpProperty)));
+                if (request.xmp_portable || privacy
+                    || bundle.remove_existing_xmp)
+                    xmp_packet.clear();
+            } else if (request.xmp_portable && no_properties
+                       && !request.omit_gps && !request.omit_personal
+                       && !carriers.xmp_deleted && !carriers.exif_deleted
+                       && !carriers.iptc.removed()) {
                 xmp_packet.clear();
-            else
-                bundle.remove_existing_xmp = (request.xmp_include_existing
-                                              && filter_counts.omitted_xmp)
-                                             || (request.xmp_project_exif
-                                                 && filter_counts.omitted_exif)
-                                             || (request.xmp_project_iptc
-                                                 && filter_counts.omitted_iptc);
+            }
         }
-        // An empty projection must not erase an unrelated destination packet.
-        // Explicit deletions and privacy edits still need their replacement.
-        if (xr.status == XmpDumpStatus::Ok && request.xmp_portable
-            && xr.entries == 0U && !request.emit_empty_xmp && !request.omit_gps
-            && !request.omit_personal && !carriers.xmp_deleted
-            && !carriers.exif_deleted && !carriers.iptc.removed())
-            xmp_packet.clear();
         if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()
             && !bundle.remove_existing_xmp) {
             if (xr.text_sanitized) {
@@ -20599,9 +20682,11 @@ prepare_metadata_for_target_impl(
                                 return block.kind == kind;
                             });
     };
-    if (request.jpeg_remove_missing_exif && missing(TransferBlockKind::Exif))
+    if ((request.remove_missing_exif || request.jpeg_remove_missing_exif)
+        && missing(TransferBlockKind::Exif))
         bundle.remove_existing_exif = true;
-    if (request.jpeg_remove_missing_xmp && missing(TransferBlockKind::Xmp))
+    if ((request.remove_missing_xmp || request.jpeg_remove_missing_xmp)
+        && missing(TransferBlockKind::Xmp))
         bundle.remove_existing_xmp = true;
     if (request.jpeg_remove_missing_iptc && missing(TransferBlockKind::IptcIim))
         bundle.remove_existing_iptc = true;
@@ -36320,7 +36405,9 @@ namespace {
                                bool strip_existing_xmp) noexcept
     {
         PngRewritePolicy policy;
-        policy.icc = bundle.remove_existing_icc;
+        policy.exif = bundle.remove_existing_exif;
+        policy.xmp  = bundle.remove_existing_xmp || strip_existing_xmp;
+        policy.icc  = bundle.remove_existing_icc;
         for (size_t i = 0; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
             if (block.payload.empty()) {
@@ -36338,9 +36425,6 @@ namespace {
                 policy.icc = true;
             }
         }
-        if (strip_existing_xmp) {
-            policy.xmp = true;
-        }
         return policy;
     }
 
@@ -36349,7 +36433,9 @@ namespace {
                                 bool strip_existing_xmp) noexcept
     {
         WebpRewritePolicy policy;
-        policy.icc = bundle.remove_existing_icc;
+        policy.exif = bundle.remove_existing_exif;
+        policy.xmp  = bundle.remove_existing_xmp || strip_existing_xmp;
+        policy.icc  = bundle.remove_existing_icc;
         for (size_t i = 0; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
             if (block.payload.empty()) {
@@ -36370,9 +36456,6 @@ namespace {
             if (block.route == "webp:chunk-c2pa") {
                 policy.c2pa = true;
             }
-        }
-        if (strip_existing_xmp) {
-            policy.xmp = true;
         }
         return policy;
     }
@@ -36485,63 +36568,102 @@ namespace {
         return true;
     }
 
-    static bool png_itxt_is_xmp(std::span<const std::byte> bytes,
-                                const TransferPngChunk& chunk) noexcept
+    // All three PNG text forms start with a 1..79 byte keyword followed by
+    // NUL. The keyword stays uncompressed, even for zTXt and compressed iTXt.
+    static bool
+    private_png_keyword(std::string_view key,
+                        const PreparedTransferBundle& bundle) noexcept
     {
-        if (chunk.type != fourcc('i', 'T', 'X', 't')) {
+        if (bundle.redact_png_personal
+            && (key == "author" || key == "artist" || key == "copyright"))
+            return true;
+        if (key.starts_with("raw profile type ")) {
+            key.remove_prefix(sizeof("raw profile type ") - 1U);
+            if (key == "iptc" || key == "8bim")
+                return bundle.redact_png_iptc;
+            if (key == "xmp")
+                return bundle.require_chunk_xmp_action;
+            return bundle.require_chunk_exif_action
+                   && (key == "exif" || key == "app1");
+        }
+        if (!bundle.require_chunk_exif_action || !key.starts_with("exif:"))
             return false;
-        }
-        if (chunk.data_offset + chunk.data_size > bytes.size()) {
-            return false;
-        }
-
-        const uint64_t begin = chunk.data_offset;
-        const uint64_t end   = chunk.data_offset + chunk.data_size;
-        uint64_t p           = begin;
-        while (p < end
-               && std::to_integer<uint8_t>(bytes[static_cast<size_t>(p)])
-                      != 0U) {
-            p += 1U;
-        }
-        if (p + 3U > end) {
-            return false;
-        }
-
-        static constexpr char kXmpKeyword[]      = "XML:com.adobe.xmp";
-        static constexpr uint64_t kXmpKeywordLen = static_cast<uint64_t>(
-            sizeof(kXmpKeyword) - 1U);
-        if ((p - begin) != kXmpKeywordLen) {
-            return false;
-        }
-        return png_bytes_equal(bytes, begin, kXmpKeyword, kXmpKeywordLen);
+        key.remove_prefix(5U);
+        if (bundle.redact_png_gps && key.starts_with("gps"))
+            return true;
+        return bundle.redact_png_personal
+               && (key == "artist" || key == "copyright" || key == "ownername"
+                   || key == "cameraownername" || key == "photographer"
+                   || key == "imageeditor" || key == "serialnumber"
+                   || key == "cameraserialnumber" || key == "bodyserialnumber"
+                   || key == "lensserialnumber");
     }
 
-    static PngRewriteFamily
-    classify_source_png_rewrite_family(std::span<const std::byte> bytes,
-                                       const TransferPngChunk& chunk) noexcept
-    {
-        if (chunk.type == fourcc('e', 'X', 'I', 'f')) {
-            return PngRewriteFamily::Exif;
-        }
-        if (chunk.type == fourcc('i', 'C', 'C', 'P')) {
-            return PngRewriteFamily::Icc;
-        }
-        if (png_itxt_is_xmp(bytes, chunk)) {
-            return PngRewriteFamily::Xmp;
-        }
-        return PngRewriteFamily::Unknown;
-    }
-
-    static bool png_source_chunk_matches_rewrite_policy(
+    static PngRewriteFamily classify_source_png_rewrite_family(
         std::span<const std::byte> bytes, const TransferPngChunk& chunk,
-        const PngRewritePolicy& policy) noexcept
+        const PreparedTransferBundle& bundle) noexcept
     {
-        switch (classify_source_png_rewrite_family(bytes, chunk)) {
-        case PngRewriteFamily::Exif: return policy.exif;
-        case PngRewriteFamily::Xmp: return policy.xmp;
-        case PngRewriteFamily::Icc: return policy.icc;
-        case PngRewriteFamily::Unknown: break;
+        switch (chunk.type) {
+        case fourcc('e', 'X', 'I', 'f'): return PngRewriteFamily::Exif;
+        case fourcc('i', 'C', 'C', 'P'): return PngRewriteFamily::Icc;
+        case fourcc('s', 'R', 'G', 'B'): return PngRewriteFamily::Srgb;
+        case fourcc('c', 'a', 'B', 'X'): return PngRewriteFamily::C2pa;
+        case fourcc('i', 'T', 'X', 't'):
+        case fourcc('t', 'E', 'X', 't'):
+        case fourcc('z', 'T', 'X', 't'): break;
+        default: return PngRewriteFamily::Unknown;
         }
+        const auto data = bytes.subspan(static_cast<size_t>(chunk.data_offset),
+                                        static_cast<size_t>(chunk.data_size));
+        const size_t limit = std::min<size_t>(data.size(), 80U);
+        size_t n           = 0U;
+        while (n < limit && data[n] != std::byte { 0U })
+            ++n;
+        if (n == 0U || n == limit)
+            return PngRewriteFamily::Unknown;
+        const std::string_view keyword(reinterpret_cast<const char*>(
+                                           data.data()),
+                                       n);
+        if (keyword == "XML:com.adobe.xmp")
+            return PngRewriteFamily::Xmp;
+        if (!bundle.redact_png_personal && !bundle.redact_png_gps)
+            return PngRewriteFamily::Unknown;
+        std::array<char, 79U> lower;
+        for (size_t i = 0U; i < n; ++i) {
+            const char c = keyword[i];
+            lower[i] = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a')
+                                            : c;
+        }
+        return private_png_keyword({ lower.data(), n }, bundle)
+                   ? PngRewriteFamily::PrivateText
+                   : PngRewriteFamily::Unknown;
+    }
+
+    // Check the destination on every plan, including replay with a different
+    // input. Absence in a donor does not authorize dropping a target carrier.
+    static bool validate_chunk_edit(const PreparedTransferBundle& bundle,
+                                    bool retained_exif, bool retained_xmp,
+                                    EmitTransferResult* result) noexcept
+    {
+        if (!prepared_carrier_removal_intents_are_valid(bundle)) {
+            result->status  = TransferStatus::InvalidArgument;
+            result->message = prepared_carrier_removal_conflict_message(bundle);
+        } else if ((retained_exif && bundle.require_chunk_exif_action)
+                   || (retained_xmp && bundle.require_chunk_xmp_action)) {
+            result->status  = TransferStatus::Unsupported;
+            result->message = bundle.target_format == TransferTargetFormat::Png
+                                  ? "PNG"
+                                  : "WebP";
+            result->message
+                += " privacy edit requires replacement or explicit removal of destination ";
+            result->message += retained_exif && bundle.require_chunk_exif_action
+                                   ? "EXIF"
+                                   : "XMP";
+        } else {
+            return true;
+        }
+        result->code   = EmitTransferCode::InvalidArgument;
+        result->errors = 1U;
         return false;
     }
 
@@ -46233,7 +46355,7 @@ namespace {
                 || bundle->redact_tiff_personal)
                && !transfer_target_is_tiff_family(bundle->target_format))
               || ((bundle->remove_existing_exif || bundle->remove_existing_xmp)
-                  && bundle->target_format != TransferTargetFormat::Jpeg)
+                  && !target_supports_exif_xmp_removal(bundle->target_format))
               || (bundle->remove_existing_iptc
                   && !transfer_target_has_native_iptc_carrier(
                       bundle->target_format))
@@ -47256,8 +47378,8 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
         return out;
     }
 
-    const WebpRewritePolicy policy
-        = collect_webp_rewrite_policy(bundle, strip_existing_xmp);
+    WebpRewritePolicy policy = collect_webp_rewrite_policy(bundle,
+                                                           strip_existing_xmp);
 
     std::vector<TransferWebpChunk> chunks;
     chunks.reserve(32U);
@@ -47266,6 +47388,7 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
     bool retained_exif = false;
     bool retained_xmp  = false;
     bool retained_icc  = false;
+    bool has_removal   = false;
     uint64_t offset    = 12U;
     while (offset < logical_end) {
         TransferWebpChunk chunk;
@@ -47294,8 +47417,17 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
             }
             saw_vp8x   = true;
             vp8x_index = chunks.size();
+            // A selected carrier can be absent while VP8X still claims
+            // it is present. Clearing that flag changes the signed bytes.
+            const auto flags = std::to_integer<uint8_t>(
+                input_webp[static_cast<size_t>(chunk.data_offset)]);
+            has_removal |= (policy.icc && (flags & kWebpVp8xIccBit))
+                           || (policy.exif && (flags & kWebpVp8xExifBit))
+                           || (policy.xmp && (flags & kWebpVp8xXmpBit));
         }
-        if (!webp_source_chunk_matches_rewrite_policy(chunk, policy)) {
+        if (webp_source_chunk_matches_rewrite_policy(chunk, policy)) {
+            has_removal = true;
+        } else {
             switch (classify_source_webp_rewrite_family(chunk)) {
             case WebpRewriteFamily::Exif: retained_exif = true; break;
             case WebpRewriteFamily::Xmp: retained_xmp = true; break;
@@ -47318,11 +47450,8 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
         return out;
     }
 
-    if (preserve_empty_edit(bundle, strip_existing_xmp)) {
-        if (out_removed_chunks)
-            *out_removed_chunks = 0U;
-        return unchanged_edit_package(input_webp.size(), bundle, out_plan);
-    }
+    if (!validate_chunk_edit(bundle, retained_exif, retained_xmp, &out))
+        return out;
     uint32_t appended_chunks = 0U;
     bool inserted_exif       = false;
     bool inserted_xmp        = false;
@@ -47351,6 +47480,24 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
         appended_chunks += 1U;
     }
 
+    // A request to remove an absent carrier does not invalidate credentials.
+    if (appended_chunks == 0U && !has_removal) {
+        if (!preserve_empty_edit(bundle, strip_existing_xmp)
+            && !has_carrier_removal(bundle) && !strip_existing_xmp
+            && !bundle.require_chunk_exif_action
+            && !bundle.require_chunk_xmp_action) {
+            out.status = TransferStatus::InvalidArgument;
+            out.code   = EmitTransferCode::InvalidArgument;
+            out.errors = 1U;
+            out.message
+                = "webp edit requires at least one metadata chunk update";
+            return out;
+        }
+        if (out_removed_chunks)
+            *out_removed_chunks = 0U;
+        return unchanged_edit_package(input_webp.size(), bundle, out_plan);
+    }
+    policy.c2pa           = true;
     const bool final_exif = retained_exif || inserted_exif;
     const bool final_xmp  = retained_xmp || inserted_xmp;
     const bool final_icc  = retained_icc || inserted_icc;
@@ -47442,15 +47589,6 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
             continue;
         }
         append_package_source_chunk(&plan, chunk.offset, chunk.size);
-    }
-
-    if (appended_chunks == 0U && removed_chunks == 0U
-        && !bundle.remove_existing_icc) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.code    = EmitTransferCode::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "webp edit requires at least one metadata chunk update";
-        return out;
     }
 
     plan.output_size = package_plan_next_output_offset(plan);
@@ -47559,6 +47697,8 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
 
     append_package_source_chunk(&plan, 0U, ihdr.offset + ihdr.size);
     bool emits_xmp = false;
+    bool emits_icc           = false;
+    bool emits_exif          = false;
     uint32_t appended_chunks = 0U;
     for (uint32_t i = 0U; i < bundle.blocks.size(); ++i) {
         const PreparedTransferBlock& block = bundle.blocks[i];
@@ -47574,8 +47714,33 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
             out.message            = "unsupported png route: " + block.route;
             return out;
         }
+        if (block.route == "png:chunk-iccp") {
+            if (emits_icc || ihdr.data_size != 13U) {
+                out.status  = TransferStatus::Malformed;
+                out.code    = EmitTransferCode::InvalidPayload;
+                out.errors  = 1U;
+                out.message = emits_icc
+                                  ? "duplicate png iCCP replacement"
+                                  : "invalid png IHDR for iCCP replacement";
+                return out;
+            }
+            const uint8_t color_type = std::to_integer<uint8_t>(
+                input_png[static_cast<size_t>(ihdr.data_offset) + 9U]);
+            out.status = detail::validate_png_iccp_for_edit(block.payload,
+                                                            color_type);
+            if (out.status != TransferStatus::Ok) {
+                out.code               = EmitTransferCode::InvalidPayload;
+                out.errors             = 1U;
+                out.failed_block_index = i;
+                out.message
+                    = "invalid png iCCP payload or incompatible profile color space";
+                return out;
+            }
+            emits_icc = true;
+        }
         append_package_prepared_block_chunk(
             &plan, i, 12U + static_cast<uint64_t>(block.payload.size()));
+        emits_exif |= block.route == "png:chunk-exif";
         emits_xmp |= block.route == "png:chunk-xmp";
         appended_chunks += 1U;
     }
@@ -47583,6 +47748,9 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
     uint32_t replaced_exif  = 0U;
     uint32_t replaced_xmp   = 0U;
     uint32_t removed_chunks = 0U;
+    uint32_t credentials    = 0U;
+    bool retained_exif      = false;
+    bool retained_xmp       = false;
     bool saw_iend           = false;
     uint64_t offset         = ihdr.offset + ihdr.size;
     while (offset < input_png.size()) {
@@ -47595,13 +47763,35 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
             return out;
         }
 
-        if (png_source_chunk_matches_rewrite_policy(input_png, chunk, policy)) {
-            removed_chunks += 1U;
-            if (chunk.type == fourcc('e', 'X', 'I', 'f')) {
+        const auto family = classify_source_png_rewrite_family(input_png, chunk,
+                                                               bundle);
+        bool remove       = false;
+        switch (family) {
+        case PngRewriteFamily::Exif:
+            remove = policy.exif;
+            retained_exif |= !remove;
+            if (emits_exif)
                 ++replaced_exif;
-            } else if (emits_xmp && chunk.type == fourcc('i', 'T', 'X', 't')) {
+            break;
+        case PngRewriteFamily::Xmp:
+            remove = policy.xmp;
+            retained_xmp |= !remove;
+            if (emits_xmp)
                 ++replaced_xmp;
-            }
+            break;
+        case PngRewriteFamily::Icc: remove = policy.icc; break;
+        case PngRewriteFamily::Srgb: remove = emits_icc; break;
+        case PngRewriteFamily::PrivateText: remove = true; break;
+        case PngRewriteFamily::C2pa:
+            // Drop credentials with a real change. The no-op path below
+            // preserves the entire original stream, including these chunks.
+            remove = true;
+            ++credentials;
+            break;
+        case PngRewriteFamily::Unknown: break;
+        }
+        if (remove) {
+            ++removed_chunks;
         } else {
             const uint64_t keep_size
                 = chunk.type == fourcc('I', 'E', 'N', 'D')
@@ -47627,18 +47817,21 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
         out.message = "png rewrite requires a terminal iend chunk";
         return out;
     }
-    if (preserve_empty_edit(bundle, strip_existing_xmp)) {
+    if (!validate_chunk_edit(bundle, retained_exif, retained_xmp, &out))
+        return out;
+    if (appended_chunks == 0U && removed_chunks == credentials) {
+        if (!preserve_empty_edit(bundle, strip_existing_xmp)
+            && !has_carrier_removal(bundle) && !strip_existing_xmp
+            && !bundle.redact_png_gps && !bundle.redact_png_personal) {
+            out.status = TransferStatus::InvalidArgument;
+            out.code   = EmitTransferCode::InvalidArgument;
+            out.errors = 1U;
+            out.message = "png edit requires at least one metadata chunk update";
+            return out;
+        }
         if (counts)
             *counts = {};
         return unchanged_edit_package(input_png.size(), bundle, out_plan);
-    }
-    if (appended_chunks == 0U && removed_chunks == 0U
-        && !bundle.remove_existing_icc) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.code    = EmitTransferCode::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "png edit requires at least one metadata chunk update";
-        return out;
     }
 
     plan.output_size = package_plan_next_output_offset(plan);

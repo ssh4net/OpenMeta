@@ -50,7 +50,7 @@
 #endif
 
 #if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
-#    include <zlib.h>
+#    include "icc_authoring_test_fixture.h"
 #endif
 
 namespace {
@@ -1621,39 +1621,6 @@ build_png_itxt_xmp_chunk_data(const char* text)
                 static_cast<std::byte>(static_cast<uint8_t>(text[i])));
         }
     }
-    return out;
-}
-
-static std::vector<std::byte>
-build_test_png_iccp_chunk_data(std::span<const std::byte> icc_profile)
-{
-    std::vector<std::byte> out;
-    static constexpr char kProfileName[] = "icc";
-    for (size_t i = 0; i + 1U < sizeof(kProfileName); ++i) {
-        out.push_back(
-            static_cast<std::byte>(static_cast<uint8_t>(kProfileName[i])));
-    }
-    out.push_back(std::byte { 0x00 });
-    out.push_back(std::byte { 0x00 });
-
-#if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
-    const uLong src_size = static_cast<uLong>(icc_profile.size());
-    const uLongf cap     = compressBound(src_size);
-    std::vector<std::byte> compressed(static_cast<size_t>(cap));
-    uLongf actual = cap;
-    const int zr  = compress2(reinterpret_cast<Bytef*>(compressed.data()),
-                              &actual,
-                              reinterpret_cast<const Bytef*>(icc_profile.data()),
-                              src_size, Z_BEST_COMPRESSION);
-    if (zr != Z_OK || actual > compressed.size()) {
-        return {};
-    }
-    const std::span<const std::byte> payload(compressed.data(),
-                                             static_cast<size_t>(actual));
-    out.insert(out.end(), payload.begin(), payload.end());
-#else
-    (void)icc_profile;
-#endif
     return out;
 }
 
@@ -56039,145 +56006,67 @@ TEST(MetadataTransferApi, ExecutePreparedTransferPngEditRewritesMetadataChunks)
 }
 
 #if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
-TEST(MetadataTransferApi, ExecutePreparedTransferPngEditRewritesIccChunk)
+TEST(MetadataTransferApi, BuildExecutedTransferPackageBatchPngIccMatchesEdit)
 {
-    openmeta::PreparedTransferBundle bundle;
-    bundle.target_format = openmeta::TransferTargetFormat::Png;
-
-    static const std::array<std::byte, 6> kNewIcc = {
-        std::byte { 'N' }, std::byte { 'E' }, std::byte { 'W' },
-        std::byte { 'I' }, std::byte { 'C' }, std::byte { 'C' },
-    };
-    openmeta::PreparedTransferBlock icc;
-    icc.route   = "png:chunk-iccp";
-    icc.payload = build_test_png_iccp_chunk_data(
-        std::span<const std::byte>(kNewIcc.data(), kNewIcc.size()));
-    ASSERT_FALSE(icc.payload.empty());
-    bundle.blocks.push_back(std::move(icc));
-
-    std::vector<std::byte> png = {
-        std::byte { 0x89 }, std::byte { 0x50 }, std::byte { 0x4E },
-        std::byte { 0x47 }, std::byte { 0x0D }, std::byte { 0x0A },
-        std::byte { 0x1A }, std::byte { 0x0A },
-    };
-    std::vector<std::byte> ihdr;
-    append_u32be(&ihdr, 1U);
-    append_u32be(&ihdr, 1U);
-    ihdr.push_back(std::byte { 8U });
-    ihdr.push_back(std::byte { 2U });
-    ihdr.push_back(std::byte { 0U });
-    ihdr.push_back(std::byte { 0U });
-    ihdr.push_back(std::byte { 0U });
-    append_png_chunk(&png, openmeta::fourcc('I', 'H', 'D', 'R'), ihdr);
-
-    static const std::array<std::byte, 6> kOldIcc = {
-        std::byte { 'O' }, std::byte { 'L' }, std::byte { 'D' },
-        std::byte { 'I' }, std::byte { 'C' }, std::byte { 'C' },
-    };
-    const std::vector<std::byte> old_iccp = build_test_png_iccp_chunk_data(
-        std::span<const std::byte>(kOldIcc.data(), kOldIcc.size()));
-    ASSERT_FALSE(old_iccp.empty());
-    append_png_chunk(&png, openmeta::fourcc('i', 'C', 'C', 'P'),
-                     std::span<const std::byte>(old_iccp.data(),
-                                                old_iccp.size()));
-    const std::vector<std::byte> text = ascii_z("Comment");
-    append_png_chunk(&png, openmeta::fourcc('t', 'E', 'X', 't'),
-                     std::span<const std::byte>(text.data(), text.size()));
-    append_png_chunk(&png, openmeta::fourcc('I', 'E', 'N', 'D'), {});
-
-    openmeta::ExecutePreparedTransferOptions options;
+    using namespace openmeta;
+    test::IccAuthoringFixtureData data;
+    PrepareTransferRequest request;
+    request.target_format      = TransferTargetFormat::Png;
+    request.include_xmp_app1   = false;
+    request.include_exif_app1  = false;
+    request.include_iptc_app13 = false;
+    PreparedTransferBundle bundle;
+    std::vector<std::byte> metadata;
+    // Use real RGB profile headers for both the old and replacement iCCP.
+    for (const bool old : { true, false }) {
+        data.second_tag[8] = old ? std::byte { 'o' } : std::byte { 'n' };
+        const auto entries = test::icc_authoring_fixture_entries(data);
+        MetaStore store;
+        ASSERT_TRUE(create_metadata_store(entries, &store).ok());
+        ASSERT_EQ(prepare_metadata_for_target(store, request, &bundle).status,
+                  TransferStatus::Ok);
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        ASSERT_EQ(bundle.blocks[0].route, "png:chunk-iccp");
+        if (old)
+            append_png_chunk(&metadata, fourcc('i', 'C', 'C', 'P'),
+                             bundle.blocks[0].payload);
+    }
+    append_png_chunk(&metadata, fourcc('t', 'E', 'X', 't'), ascii_z("Comment"));
+    const auto input = build_minimal_png_file(metadata);
+    ExecutePreparedTransferOptions options;
     options.edit_requested = true;
-    options.edit_apply     = true;
-    const openmeta::ExecutePreparedTransferResult applied
-        = openmeta::execute_prepared_transfer(
-            &bundle, std::span<const std::byte>(png.data(), png.size()),
-            options);
-    ASSERT_EQ(applied.edit_plan_status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(applied.edit_apply.status, openmeta::TransferStatus::Ok);
+    const auto plan        = execute_prepared_transfer(&bundle, input, options);
+    ASSERT_EQ(plan.edit_plan_status, TransferStatus::Ok)
+        << plan.edit_plan_message;
 
-    const std::span<const std::byte> edited(applied.edited_output.data(),
-                                            applied.edited_output.size());
-    std::array<openmeta::ContainerBlockRef, 16> blocks {};
-    const openmeta::ScanResult scan = openmeta::scan_png(edited, blocks);
-    ASSERT_EQ(scan.status, openmeta::ScanStatus::Ok);
+    PreparedTransferPackageBatch batch;
+    ASSERT_EQ(build_executed_transfer_package_batch(input, bundle, plan, &batch)
+                  .status,
+              TransferStatus::Ok);
+    options.edit_apply = true;
+    const auto applied = execute_prepared_transfer(&bundle, input, options);
+    ASSERT_EQ(applied.edit_apply.status, TransferStatus::Ok);
+    EXPECT_NE(applied.edited_output, input);
+    EXPECT_EQ(batch.output_size, applied.edited_output.size());
+    EmitTransferResult write_result;
+    const auto replay = materialize_transfer_package_batch(batch,
+                                                           &write_result);
+    ASSERT_EQ(write_result.status, TransferStatus::Ok);
+    EXPECT_EQ(replay, applied.edited_output);
 
+    std::array<ContainerBlockRef, 16> blocks {};
+    const auto scan = scan_png(applied.edited_output, blocks);
+    ASSERT_EQ(scan.status, ScanStatus::Ok);
     uint32_t icc_blocks  = 0U;
     uint32_t text_blocks = 0U;
     for (uint32_t i = 0U; i < scan.written; ++i) {
-        if (blocks[i].kind == openmeta::ContainerBlockKind::Icc) {
-            icc_blocks += 1U;
-        } else if (blocks[i].kind == openmeta::ContainerBlockKind::Text) {
-            text_blocks += 1U;
-        }
+        if (blocks[i].kind == ContainerBlockKind::Icc)
+            ++icc_blocks;
+        if (blocks[i].kind == ContainerBlockKind::Text)
+            ++text_blocks;
     }
     EXPECT_EQ(icc_blocks, 1U);
     EXPECT_EQ(text_blocks, 1U);
-}
-
-TEST(MetadataTransferApi, BuildExecutedTransferPackageBatchPngIccMatchesEdit)
-{
-    openmeta::PreparedTransferBundle bundle;
-    bundle.target_format = openmeta::TransferTargetFormat::Png;
-
-    static const std::array<std::byte, 6> kNewIcc = {
-        std::byte { 'N' }, std::byte { 'E' }, std::byte { 'W' },
-        std::byte { 'I' }, std::byte { 'C' }, std::byte { 'C' },
-    };
-    openmeta::PreparedTransferBlock icc;
-    icc.route   = "png:chunk-iccp";
-    icc.payload = build_test_png_iccp_chunk_data(
-        std::span<const std::byte>(kNewIcc.data(), kNewIcc.size()));
-    ASSERT_FALSE(icc.payload.empty());
-    bundle.blocks.push_back(std::move(icc));
-
-    std::vector<std::byte> metadata;
-    static const std::array<std::byte, 6> kOldIcc = {
-        std::byte { 'O' }, std::byte { 'L' }, std::byte { 'D' },
-        std::byte { 'I' }, std::byte { 'C' }, std::byte { 'C' },
-    };
-    const std::vector<std::byte> old_iccp = build_test_png_iccp_chunk_data(
-        std::span<const std::byte>(kOldIcc.data(), kOldIcc.size()));
-    ASSERT_FALSE(old_iccp.empty());
-    append_png_chunk(&metadata, openmeta::fourcc('i', 'C', 'C', 'P'),
-                     std::span<const std::byte>(old_iccp.data(),
-                                                old_iccp.size()));
-    const std::vector<std::byte> input = build_minimal_png_file(
-        std::span<const std::byte>(metadata.data(), metadata.size()));
-
-    openmeta::ExecutePreparedTransferOptions plan_only_options;
-    plan_only_options.edit_requested = true;
-    const openmeta::ExecutePreparedTransferResult plan_only
-        = openmeta::execute_prepared_transfer(
-            &bundle, std::span<const std::byte>(input.data(), input.size()),
-            plan_only_options);
-    ASSERT_EQ(plan_only.edit_plan_status, openmeta::TransferStatus::Ok);
-
-    openmeta::PreparedTransferPackageBatch batch;
-    const openmeta::EmitTransferResult batch_result
-        = openmeta::build_executed_transfer_package_batch(
-            std::span<const std::byte>(input.data(), input.size()), bundle,
-            plan_only, &batch);
-    ASSERT_EQ(batch_result.status, openmeta::TransferStatus::Ok);
-
-    openmeta::ExecutePreparedTransferOptions apply_options;
-    apply_options.edit_requested = true;
-    apply_options.edit_apply     = true;
-    const openmeta::ExecutePreparedTransferResult applied
-        = openmeta::execute_prepared_transfer(
-            &bundle, std::span<const std::byte>(input.data(), input.size()),
-            apply_options);
-    ASSERT_EQ(applied.edit_apply.status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(batch.output_size,
-              static_cast<uint64_t>(applied.edited_output.size()));
-
-    openmeta::EmitTransferResult write_result;
-    const std::vector<std::byte> batch_bytes
-        = materialize_transfer_package_batch(batch, &write_result);
-    ASSERT_EQ(write_result.status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(batch_bytes.size(), applied.edited_output.size());
-    EXPECT_EQ(std::memcmp(batch_bytes.data(), applied.edited_output.data(),
-                          applied.edited_output.size()),
-              0);
 }
 #endif
 

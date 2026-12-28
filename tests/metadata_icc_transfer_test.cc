@@ -3,6 +3,7 @@
 #include "icc_authoring_test_fixture.h"
 #include "metadata_container_test_fixture.h"
 
+#include "../src/openmeta/png_icc_transfer_internal.h"
 #include "openmeta/container_payload.h"
 #include "openmeta/container_scan.h"
 #include "openmeta/icc_decode.h"
@@ -21,7 +22,12 @@
 #include <cstring>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
+
+#if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
+#    include <zlib.h>
+#endif
 
 namespace openmeta {
 namespace {
@@ -378,6 +384,263 @@ namespace {
         ASSERT_EQ(unpacked.written, expected_profile.size());
         EXPECT_TRUE(std::equal(expected_profile.begin(), expected_profile.end(),
                                profile_bytes.begin()));
+    }
+#endif
+
+    static std::vector<std::byte>
+    make_png_iccp_test_payload(uint32_t color_space)
+    {
+        std::array<std::byte, 132U> profile {};
+        profile[3U] = std::byte { 132U };
+        for (size_t index = 0U; index < 4U; ++index) {
+            const uint32_t shift = 24U - static_cast<uint32_t>(index) * 8U;
+            profile[16U + index] = static_cast<std::byte>((color_space >> shift)
+                                                          & 0xFFU);
+        }
+        profile[36U] = std::byte { 'a' };
+        profile[37U] = std::byte { 'c' };
+        profile[38U] = std::byte { 's' };
+        profile[39U] = std::byte { 'p' };
+
+        std::vector<std::byte> payload = {
+            std::byte { 'i' }, std::byte { 'c' }, std::byte { 'c' },
+            std::byte { 0U },  std::byte { 0U },
+        };
+#if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
+        std::array<std::byte, 256U> compressed {};
+        uLongf compressed_size = static_cast<uLongf>(compressed.size());
+        const int result
+            = compress2(reinterpret_cast<Bytef*>(compressed.data()),
+                        &compressed_size,
+                        reinterpret_cast<const Bytef*>(profile.data()),
+                        static_cast<uLong>(profile.size()), Z_BEST_SPEED);
+        if (result != Z_OK
+            || compressed_size > static_cast<uLongf>(compressed.size())) {
+            return {};
+        }
+        const std::span<const std::byte> compressed_payload(
+            compressed.data(), static_cast<size_t>(compressed_size));
+        payload.insert(payload.end(), compressed_payload.begin(),
+                       compressed_payload.end());
+#else
+        payload.push_back(std::byte { 1U });
+#endif
+        return payload;
+    }
+
+#if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
+    static constexpr std::array<std::byte, 14U> kRgbPngRaster = {
+        std::byte { 0U },    std::byte { 0x11U }, std::byte { 0x22U },
+        std::byte { 0x33U }, std::byte { 0x44U }, std::byte { 0x55U },
+        std::byte { 0x66U }, std::byte { 0U },    std::byte { 0x77U },
+        std::byte { 0x88U }, std::byte { 0x99U }, std::byte { 0xAAU },
+        std::byte { 0xBBU }, std::byte { 0xCCU },
+    };
+
+    static std::vector<std::byte> make_png_rgb_fixture_with_srgb()
+    {
+        std::vector<std::byte> png = {
+            std::byte { 0x89U }, std::byte { 'P' },   std::byte { 'N' },
+            std::byte { 'G' },   std::byte { 0x0DU }, std::byte { 0x0AU },
+            std::byte { 0x1AU }, std::byte { 0x0AU },
+        };
+        const std::array<std::byte, 13U> ihdr = {
+            std::byte { 0U }, std::byte { 0U }, std::byte { 0U },
+            std::byte { 2U }, std::byte { 0U }, std::byte { 0U },
+            std::byte { 0U }, std::byte { 2U }, std::byte { 8U },
+            std::byte { 2U }, std::byte { 0U }, std::byte { 0U },
+            std::byte { 0U },
+        };
+        container_test::append_png_chunk(&png, fourcc('I', 'H', 'D', 'R'),
+                                         ihdr);
+        const std::array<std::byte, 1U> srgb_intent = { std::byte { 0U } };
+        container_test::append_png_chunk(&png, fourcc('s', 'R', 'G', 'B'),
+                                         srgb_intent);
+
+        std::array<std::byte, 256U> compressed {};
+        uLongf compressed_size = static_cast<uLongf>(compressed.size());
+        const int result
+            = compress2(reinterpret_cast<Bytef*>(compressed.data()),
+                        &compressed_size,
+                        reinterpret_cast<const Bytef*>(kRgbPngRaster.data()),
+                        static_cast<uLong>(kRgbPngRaster.size()), Z_BEST_SPEED);
+        if (result != Z_OK
+            || compressed_size > static_cast<uLongf>(compressed.size())) {
+            return {};
+        }
+        const std::span<const std::byte> compressed_idat(compressed.data(),
+                                                         static_cast<size_t>(
+                                                             compressed_size));
+        container_test::append_png_chunk(&png, fourcc('I', 'D', 'A', 'T'),
+                                         compressed_idat);
+        container_test::append_png_chunk(&png, fourcc('t', 'E', 'X', 't'),
+                                         container_test::kPngText);
+        container_test::append_png_chunk(&png, fourcc('I', 'E', 'N', 'D'), {});
+        return png;
+    }
+
+    static std::vector<std::byte> make_png_gray_fixture_with_srgb()
+    {
+        std::vector<std::byte> png = make_png_fixture();
+        std::span<const std::byte> ihdr;
+        if (!find_png_chunk(png, fourcc('I', 'H', 'D', 'R'), &ihdr)) {
+            return {};
+        }
+        const size_t insertion_offset
+            = static_cast<size_t>(ihdr.data() - png.data()) + ihdr.size() + 4U;
+        const std::array<std::byte, 1U> srgb_intent = { std::byte { 0U } };
+        std::vector<std::byte> srgb_chunk;
+        container_test::append_png_chunk(&srgb_chunk,
+                                         fourcc('s', 'R', 'G', 'B'),
+                                         srgb_intent);
+        png.insert(png.begin() + static_cast<std::ptrdiff_t>(insertion_offset),
+                   srgb_chunk.begin(), srgb_chunk.end());
+        return png;
+    }
+#endif
+
+    TEST(MetadataIccTransfer, PngIccpValidationChecksProfileColorSpace)
+    {
+        const std::vector<std::byte> rgb = make_png_iccp_test_payload(
+            0x52474220U);
+        const std::vector<std::byte> gray = make_png_iccp_test_payload(
+            0x47524159U);
+        ASSERT_FALSE(rgb.empty());
+        ASSERT_FALSE(gray.empty());
+
+#if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(rgb, 2U),
+                  TransferStatus::Ok);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(rgb, 3U),
+                  TransferStatus::Ok);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(rgb, 6U),
+                  TransferStatus::Ok);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(gray, 0U),
+                  TransferStatus::Ok);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(gray, 4U),
+                  TransferStatus::Ok);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(rgb, 0U),
+                  TransferStatus::Unsupported);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(gray, 2U),
+                  TransferStatus::Unsupported);
+
+        const std::vector<std::byte> cmyk = make_png_iccp_test_payload(
+            0x434D594BU);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(cmyk, 2U),
+                  TransferStatus::Unsupported);
+
+        std::vector<std::byte> bad_name = rgb;
+        bad_name[0U]                    = std::byte { ' ' };
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(bad_name, 2U),
+                  TransferStatus::Malformed);
+
+        std::vector<std::byte> bad_method = rgb;
+        bad_method[4U]                    = std::byte { 1U };
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(bad_method, 2U),
+                  TransferStatus::Unsupported);
+
+        const std::array<std::byte, 7U> malformed = {
+            std::byte { 'i' }, std::byte { 'c' }, std::byte { 'c' },
+            std::byte { 0U },  std::byte { 0U },  std::byte { 0U },
+            std::byte { 0U },
+        };
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(malformed, 2U),
+                  TransferStatus::Malformed);
+#else
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(rgb, 2U),
+                  TransferStatus::Unsupported);
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(gray, 0U),
+                  TransferStatus::Unsupported);
+#endif
+
+        const std::array<std::byte, 5U> missing_compressed_data = {
+            std::byte { 'i' }, std::byte { 'c' }, std::byte { 'c' },
+            std::byte { 0U },  std::byte { 0U },
+        };
+        EXPECT_EQ(detail::validate_png_iccp_for_edit(missing_compressed_data,
+                                                     2U),
+                  TransferStatus::Malformed);
+    }
+
+#if defined(OPENMETA_HAS_ZLIB) && OPENMETA_HAS_ZLIB
+    TEST(MetadataIccTransfer, UnrelatedPngEditPreservesSrgb)
+    {
+        const MetadataAuthoringEntry exif_entry {
+            make_exif_tag_key_view("ifd0", 0x010FU),
+            make_value_view_text("OpenMeta test camera", TextEncoding::Ascii),
+        };
+        MetaStore source;
+        ASSERT_TRUE(create_metadata_store({ &exif_entry, 1U }, &source).ok());
+
+        PrepareTransferRequest request;
+        request.target_format      = TransferTargetFormat::Png;
+        request.include_exif_app1  = true;
+        request.include_xmp_app1   = false;
+        request.include_icc_app2   = false;
+        request.include_iptc_app13 = false;
+        PreparedTransferBundle bundle;
+        ASSERT_EQ(prepare_metadata_for_target(source, request, &bundle).status,
+                  TransferStatus::Ok);
+        ASSERT_FALSE(bundle.blocks.empty());
+        bool saw_exif_block = false;
+        for (const PreparedTransferBlock& block : bundle.blocks) {
+            EXPECT_NE(block.kind, TransferBlockKind::Icc);
+            saw_exif_block |= block.route == "png:chunk-exif";
+        }
+        ASSERT_TRUE(saw_exif_block);
+
+        const std::vector<std::byte> input = make_png_gray_fixture_with_srgb();
+        ASSERT_FALSE(input.empty());
+        ASSERT_TRUE(find_png_chunk(input, fourcc('s', 'R', 'G', 'B'), nullptr));
+        ExecutePreparedTransferOptions options;
+        options.edit_requested = true;
+        options.edit_apply     = true;
+        const ExecutePreparedTransferResult edited
+            = execute_prepared_transfer(&bundle, input, options);
+        ASSERT_EQ(edited.edit_plan_status, TransferStatus::Ok);
+        ASSERT_EQ(edited.edit_apply.status, TransferStatus::Ok);
+        EXPECT_TRUE(find_png_chunk(edited.edited_output,
+                                   fourcc('s', 'R', 'G', 'B'), nullptr));
+        EXPECT_FALSE(find_png_chunk(edited.edited_output,
+                                    fourcc('i', 'C', 'C', 'P'), nullptr));
+    }
+
+    TEST(MetadataIccTransfer, IncompatibleAndMalformedPngIccpHaveNoOutput)
+    {
+        const std::vector<std::byte> input = make_png_gray_fixture_with_srgb();
+        ASSERT_FALSE(input.empty());
+
+        PreparedTransferBundle incompatible_bundle;
+        incompatible_bundle.target_format = TransferTargetFormat::Png;
+        PreparedTransferBlock incompatible_icc;
+        incompatible_icc.kind    = TransferBlockKind::Icc;
+        incompatible_icc.route   = "png:chunk-iccp";
+        incompatible_icc.payload = make_png_iccp_test_payload(0x52474220U);
+        ASSERT_FALSE(incompatible_icc.payload.empty());
+        incompatible_bundle.blocks.push_back(std::move(incompatible_icc));
+
+        ExecutePreparedTransferOptions options;
+        options.edit_requested = true;
+        options.edit_apply     = true;
+        const ExecutePreparedTransferResult incompatible
+            = execute_prepared_transfer(&incompatible_bundle, input, options);
+        EXPECT_EQ(incompatible.edit_plan_status, TransferStatus::Unsupported);
+        EXPECT_TRUE(incompatible.edited_output.empty());
+
+        PreparedTransferBundle malformed_bundle;
+        malformed_bundle.target_format = TransferTargetFormat::Png;
+        PreparedTransferBlock malformed_icc;
+        malformed_icc.kind    = TransferBlockKind::Icc;
+        malformed_icc.route   = "png:chunk-iccp";
+        malformed_icc.payload = {
+            std::byte { 'i' }, std::byte { 'c' }, std::byte { 'c' },
+            std::byte { 0U },  std::byte { 0U },
+        };
+        malformed_bundle.blocks.push_back(std::move(malformed_icc));
+        const ExecutePreparedTransferResult malformed
+            = execute_prepared_transfer(&malformed_bundle, input, options);
+        EXPECT_EQ(malformed.edit_plan_status, TransferStatus::Malformed);
+        EXPECT_TRUE(malformed.edited_output.empty());
     }
 #endif
 
@@ -871,13 +1134,19 @@ namespace {
         ASSERT_NE(png_icc, nullptr);
         expect_png_icc_prepared_payload(*png_icc, canonical_profile);
 
-        const std::vector<std::byte> png_input = make_png_fixture();
+        const std::vector<std::byte> png_input
+            = make_png_rgb_fixture_with_srgb();
+        ASSERT_FALSE(png_input.empty());
         std::span<const std::byte> input_idat;
         std::span<const std::byte> input_text;
+        std::span<const std::byte> input_srgb;
         ASSERT_TRUE(
             find_png_chunk(png_input, fourcc('I', 'D', 'A', 'T'), &input_idat));
         ASSERT_TRUE(
             find_png_chunk(png_input, fourcc('t', 'E', 'X', 't'), &input_text));
+        ASSERT_TRUE(
+            find_png_chunk(png_input, fourcc('s', 'R', 'G', 'B'), &input_srgb));
+        ASSERT_EQ(input_srgb.size(), 1U);
         std::span<const std::byte> input_ihdr;
         ASSERT_TRUE(
             find_png_chunk(png_input, fourcc('I', 'H', 'D', 'R'), &input_ihdr));
@@ -885,7 +1154,21 @@ namespace {
         EXPECT_EQ(read_u32_be(input_ihdr, 0U), 2U);
         EXPECT_EQ(read_u32_be(input_ihdr, 4U), 2U);
         EXPECT_EQ(input_ihdr[8U], std::byte { 8U });
-        EXPECT_EQ(input_ihdr[9U], std::byte { 0U });
+        EXPECT_EQ(input_ihdr[9U], std::byte { 2U });
+
+        ContainerBlockRef raster_block;
+        raster_block.compression = BlockCompression::Deflate;
+        raster_block.data_size   = input_idat.size();
+        const std::array<ContainerBlockRef, 1U> raster_blocks = { raster_block };
+        std::array<std::byte, kRgbPngRaster.size()> decoded_raster {};
+        std::array<uint32_t, 8U> raster_scratch {};
+        const PayloadResult raster_result
+            = extract_payload(input_idat, raster_blocks, 0U, decoded_raster,
+                              raster_scratch, PayloadOptions {});
+        ASSERT_EQ(raster_result.status, PayloadStatus::Ok);
+        ASSERT_EQ(raster_result.written, kRgbPngRaster.size());
+        EXPECT_TRUE(std::equal(kRgbPngRaster.begin(), kRgbPngRaster.end(),
+                               decoded_raster.begin()));
 
         const ExecutePreparedTransferResult png_edit
             = execute_prepared_transfer(&png_bundle, png_input,
@@ -902,6 +1185,8 @@ namespace {
                                    &output_text));
         ASSERT_TRUE(find_png_chunk(png_output, fourcc('I', 'H', 'D', 'R'),
                                    &output_ihdr));
+        EXPECT_FALSE(
+            find_png_chunk(png_output, fourcc('s', 'R', 'G', 'B'), nullptr));
         ASSERT_EQ(output_idat.size(), input_idat.size());
         ASSERT_EQ(output_text.size(), input_text.size());
         ASSERT_EQ(output_ihdr.size(), input_ihdr.size());
