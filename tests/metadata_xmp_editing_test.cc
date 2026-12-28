@@ -5,6 +5,9 @@
 #include "openmeta/meta_store.h"
 #include "openmeta/meta_value.h"
 #include "openmeta/metadata_xmp_editing.h"
+#include "openmeta/xmp_decode.h"
+#include "openmeta/xmp_dump.h"
+#include "openmeta/xmp_structure.h"
 
 #include <gtest/gtest.h>
 
@@ -12,7 +15,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
+#include <vector>
 
 namespace openmeta {
 namespace {
@@ -27,6 +32,15 @@ namespace {
         = "http://purl.org/dc/elements/1.1/";
     static constexpr std::string_view kXmpRights
         = "http://ns.adobe.com/xap/1.0/rights/";
+    static constexpr std::string_view kMwgRegions
+        = "http://www.metadataworkinggroup.com/schemas/regions/";
+    static constexpr std::string_view kStArea
+        = "http://ns.adobe.com/xmp/sType/Area#";
+    static constexpr std::string_view kDeviceDepth
+        = "http://ns.google.com/photos/dd/1.0/device/";
+    static constexpr std::string_view kDeviceProfile
+        = "http://ns.google.com/photos/dd/1.0/profile/";
+    static constexpr std::string_view kCustomFixture = "urn:example:safe";
 
     static void add_xmp_text(
         MetaStore* store, std::string_view schema, std::string_view path,
@@ -108,10 +122,7 @@ namespace {
                                              std::string_view schema,
                                              std::string_view path)
     {
-        MetaKeyView key;
-        key.kind = MetaKeyKind::XmpProperty;
-        key.data.xmp_property.schema_ns     = schema;
-        key.data.xmp_property.property_path = path;
+        const MetaKeyView key = make_xmp_property_key_view(schema, path);
         const std::span<const EntryId> ids = store.find_all(key);
         if (ids.size() != 1U)
             return {};
@@ -137,6 +148,120 @@ namespace {
                                    "LocationShown[9]/City"),
                   "sentinel");
         EXPECT_EQ(store.entries().size(), 1U);
+    }
+
+    static std::string unknown_qualified_name(std::string_view schema,
+                                              std::string_view local_name)
+    {
+        static constexpr char kHex[] = "0123456789abcdef";
+        std::string path             = "nsu_";
+        for (const char character : schema) {
+            const uint8_t value = static_cast<uint8_t>(character);
+            path.push_back(kHex[(value >> 4U) & 0x0fU]);
+            path.push_back(kHex[value & 0x0fU]);
+        }
+        path.push_back(':');
+        path.append(local_name);
+        return path;
+    }
+
+    static std::string make_mwg_regions_packet(std::string_view container)
+    {
+        std::string packet
+            = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+              "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+              "xmlns:mwg-rs='http://www.metadataworkinggroup.com/schemas/regions/' "
+              "xmlns:stArea='http://ns.adobe.com/xmp/sType/Area#' "
+              "xmlns:stDim='http://ns.adobe.com/xap/1.0/sType/Dimensions#' "
+              "xmlns:test='urn:example:safe'><rdf:RDF><rdf:Description>"
+              "<mwg-rs:Regions rdf:parseType='Resource'>"
+              "<mwg-rs:AppliedToDimensions stDim:w='640' stDim:h='480' "
+              "stDim:unit='pixel'/>"
+              "<mwg-rs:RegionList><rdf:";
+        packet.append(container);
+        packet.append(">");
+        for (int i = 1; i <= 3; ++i) {
+            packet.append("<rdf:li><rdf:Description mwg-rs:Type='Person ");
+            packet.append(std::to_string(i));
+            packet.append("'><mwg-rs:Area stArea:x='0.");
+            packet.append(std::to_string(2 * i - 1));
+            packet.append("' stArea:y='0.");
+            packet.append(std::to_string(2 * i));
+            packet.append(
+                "' stArea:w='0.2' stArea:h='0.3' stArea:unit='normalized'/>"
+                "<mwg-rs:Extensions test:ConfidenceLevel='");
+            packet.append(std::to_string(i));
+            packet.append("'/></rdf:Description></rdf:li>");
+        }
+        packet.append("</rdf:");
+        packet.append(container);
+        packet.append("></mwg-rs:RegionList></mwg-rs:Regions>"
+                      "</rdf:Description></rdf:RDF></x:xmpmeta>");
+        return packet;
+    }
+
+    static std::string make_device_profiles_packet()
+    {
+        return "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+               "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+               "xmlns:device='http://ns.google.com/photos/dd/1.0/device/' "
+               "xmlns:profile='http://ns.google.com/photos/dd/1.0/profile/' "
+               "xmlns:test='urn:example:safe'><rdf:RDF><rdf:Description>"
+               "<device:Group rdf:parseType='Resource'>"
+               "<device:Make>Depth lens</device:Make>"
+               "<device:Profiles><rdf:Seq>"
+               "<rdf:li rdf:parseType='Resource'><rdf:value "
+               "rdf:parseType='Resource'><profile:Type>Wide</profile:Type>"
+               "<profile:CameraIndices><rdf:Seq><rdf:li>0</rdf:li>"
+               "<rdf:li>1</rdf:li></rdf:Seq></profile:CameraIndices>"
+               "</rdf:value><rdf:type>test:DeviceProfile</rdf:type>"
+               "</rdf:li>"
+               "<rdf:li rdf:parseType='Resource'><rdf:value "
+               "rdf:parseType='Resource'><profile:Type>Portrait</profile:Type>"
+               "<profile:CameraIndices><rdf:Seq><rdf:li>4</rdf:li>"
+               "<rdf:li>5</rdf:li><rdf:li>6</rdf:li></rdf:Seq>"
+               "</profile:CameraIndices></rdf:value>"
+               "<rdf:type>test:DeviceProfile</rdf:type></rdf:li>"
+               "</rdf:Seq></device:Profiles></device:Group>"
+               "</rdf:Description></rdf:RDF></x:xmpmeta>";
+    }
+
+    static bool decode_custom_packet(std::span<const std::byte> packet,
+                                     MetaStore* store)
+    {
+        XmpDecodeOptions options;
+        options.preserve_custom_structures = true;
+        const auto result = decode_xmp_packet(packet, *store, EntryFlags::None,
+                                              options);
+        if (result.status != XmpDecodeStatus::Ok)
+            return false;
+        store->finalize();
+        return true;
+    }
+
+    static bool roundtrip_custom_packet(const MetaStore& store,
+                                        MetaStore* decoded)
+    {
+        XmpSidecarRequest request;
+        request.format               = XmpSidecarFormat::Portable;
+        request.include_existing_xmp = true;
+        request.portable_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        std::vector<std::byte> packet;
+        return dump_xmp_sidecar(store, &packet, request).status
+                   == XmpDumpStatus::Ok
+               && decode_custom_packet(packet, decoded);
+    }
+
+    static XmpContainerKind active_container_kind(const MetaStore& store,
+                                                  std::string_view schema,
+                                                  std::string_view path)
+    {
+        const MetaKeyView key = make_xmp_property_key_view(schema, path);
+        const std::span<const EntryId> ids = store.find_all(key);
+        if (ids.size() != 1U)
+            return XmpContainerKind::None;
+        return xmp_container_kind(store.entry(ids[0]));
     }
 
     TEST(MetadataXmpEditing, ItemScopeOneDoesNotSelectItemTen)
@@ -776,6 +901,234 @@ namespace {
             = edit_metadata_xmp(base, operations, &output);
         EXPECT_EQ(invalid_result.status, MetadataXmpEditingStatus::InvalidEntry);
         EXPECT_EQ(invalid_result.failed_operation_index, 1U);
+        expect_sentinel(output);
+    }
+
+    TEST(MetadataXmpEditing,
+         EditsMwgRegionsAndPortableRoundtripPreservesMembers)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured decode readback.";
+#endif
+        static constexpr std::array<std::string_view, 2U> kContainerNames {
+            "Seq",
+            "Bag",
+        };
+        static constexpr std::array<XmpContainerKind, 2U> kContainerKinds {
+            XmpContainerKind::Seq,
+            XmpContainerKind::Bag,
+        };
+        const std::string area_x    = unknown_qualified_name(kStArea, "x");
+        const std::string area_y    = unknown_qualified_name(kStArea, "y");
+        const std::string area_unit = unknown_qualified_name(kStArea, "unit");
+        const std::string confidence
+            = unknown_qualified_name(kCustomFixture, "ConfidenceLevel");
+        const std::string review = unknown_qualified_name(kCustomFixture,
+                                                          "ReviewNote");
+
+        for (size_t index = 0U; index < kContainerNames.size(); ++index) {
+            const std::string packet_text = make_mwg_regions_packet(
+                kContainerNames[index]);
+            MetaStore base;
+            ASSERT_TRUE(
+                decode_custom_packet(std::as_bytes(std::span(packet_text)),
+                                     &base));
+            ASSERT_EQ(active_container_kind(base, kMwgRegions,
+                                            "Regions/RegionList"),
+                      kContainerKinds[index]);
+
+            const std::string item_1         = "Regions/RegionList[1]";
+            const std::string item_2         = "Regions/RegionList[2]";
+            const std::string item_3         = "Regions/RegionList[3]";
+            const std::string review_path    = item_2 + "/Extensions/" + review;
+            const std::string updated_x_path = item_3 + "/Area/" + area_x;
+            const MetadataAuthoringEntry added_review
+                = authoring_text(kMwgRegions, review_path, "reviewed");
+            const MetadataAuthoringEntry updated_x
+                = authoring_text(kMwgRegions, updated_x_path, "0.75");
+            const std::array<MetadataXmpEditingOperation, 3U> operations {
+                make_operation(MetadataXmpEditingOperationKind::Add,
+                               kMwgRegions, review_path, { &added_review, 1U }),
+                make_operation(MetadataXmpEditingOperationKind::Replace,
+                               kMwgRegions, updated_x_path, { &updated_x, 1U }),
+                make_operation(MetadataXmpEditingOperationKind::Remove,
+                               kMwgRegions, item_1),
+            };
+            MetaStore edited;
+            const MetadataXmpEditingResult edit_result
+                = edit_metadata_xmp(base, operations, &edited);
+            ASSERT_TRUE(edit_result.ok())
+                << metadata_xmp_editing_status_name(edit_result.status)
+                << " op=" << edit_result.failed_operation_index
+                << " container=" << kContainerNames[index];
+            EXPECT_EQ(edit_result.operations_applied, 3U);
+
+            MetaStore roundtrip;
+            ASSERT_TRUE(roundtrip_custom_packet(edited, &roundtrip));
+            EXPECT_EQ(active_container_kind(roundtrip, kMwgRegions,
+                                            "Regions/RegionList"),
+                      kContainerKinds[index]);
+            EXPECT_EQ(active_container_kind(roundtrip, kMwgRegions, item_1),
+                      XmpContainerKind::Struct);
+            EXPECT_EQ(active_container_kind(roundtrip, kMwgRegions, item_2),
+                      XmpContainerKind::Struct);
+            EXPECT_EQ(find_any(roundtrip, kMwgRegions, item_3), nullptr);
+            EXPECT_EQ(active_value_for(roundtrip, kMwgRegions,
+                                       "Regions/AppliedToDimensions/stDim:w"),
+                      "640");
+            const std::string item_1_type = item_1 + "/Type";
+            const std::string item_2_type = item_2 + "/Type";
+            const auto item_1_value = active_value_for(roundtrip, kMwgRegions,
+                                                       item_1_type);
+            const auto item_2_value = active_value_for(roundtrip, kMwgRegions,
+                                                       item_2_type);
+            ASSERT_TRUE(
+                (item_1_value == "Person 2" && item_2_value == "Person 3")
+                || (item_1_value == "Person 3" && item_2_value == "Person 2"))
+                << item_1_value << ", " << item_2_value;
+            const std::string person_2 = item_1_value == "Person 2" ? item_1
+                                                                    : item_2;
+            const std::string person_3 = item_1_value == "Person 3" ? item_1
+                                                                    : item_2;
+            EXPECT_EQ(active_value_for(roundtrip, kMwgRegions,
+                                       person_2 + "/Extensions/" + review),
+                      "reviewed");
+            EXPECT_EQ(active_value_for(roundtrip, kMwgRegions,
+                                       person_3 + "/Area/" + area_x),
+                      "0.75");
+            EXPECT_EQ(active_value_for(roundtrip, kMwgRegions,
+                                       person_3 + "/Area/" + area_y),
+                      "0.6");
+            EXPECT_EQ(active_value_for(roundtrip, kMwgRegions,
+                                       person_3 + "/Area/" + area_unit),
+                      "normalized");
+            EXPECT_EQ(active_value_for(roundtrip, kMwgRegions,
+                                       person_3 + "/Extensions/" + confidence),
+                      "3");
+            if (kContainerKinds[index] == XmpContainerKind::Seq) {
+                EXPECT_EQ(item_1_value, "Person 2");
+                EXPECT_EQ(item_2_value, "Person 3");
+            }
+        }
+    }
+
+    TEST(MetadataXmpEditing,
+         EditsGoogleDynamicDepthProfilesAndKeepsQualifiedSiblings)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured decode readback.";
+#endif
+        const std::string packet_text = make_device_profiles_packet();
+        MetaStore base;
+        ASSERT_TRUE(
+            decode_custom_packet(std::as_bytes(std::span(packet_text)), &base));
+        ASSERT_EQ(active_container_kind(base, kDeviceDepth, "Group/Profiles"),
+                  XmpContainerKind::Seq);
+
+        const std::string profile_type = unknown_qualified_name(kDeviceProfile,
+                                                                "Type");
+        const std::string profile_role = unknown_qualified_name(kDeviceProfile,
+                                                                "Role");
+        const std::string camera_indices
+            = unknown_qualified_name(kDeviceProfile, "CameraIndices");
+        const std::string profile_2       = "Group/Profiles[2]";
+        const std::string role_path       = profile_2 + "/" + profile_role;
+        const std::string type_path       = profile_2 + "/" + profile_type;
+        const MetadataAuthoringEntry role = authoring_text(kDeviceDepth,
+                                                           role_path, "main");
+        const MetadataAuthoringEntry type
+            = authoring_text(kDeviceDepth, type_path, "Edited portrait");
+        const std::array<MetadataXmpEditingOperation, 3U> operations {
+            make_operation(MetadataXmpEditingOperationKind::Add, kDeviceDepth,
+                           role_path, { &role, 1U }),
+            make_operation(MetadataXmpEditingOperationKind::Replace,
+                           kDeviceDepth, type_path, { &type, 1U }),
+            make_operation(MetadataXmpEditingOperationKind::Remove,
+                           kDeviceDepth, "Group/Profiles[1]"),
+        };
+        MetaStore edited;
+        const MetadataXmpEditingResult edit_result
+            = edit_metadata_xmp(base, operations, &edited);
+        ASSERT_TRUE(edit_result.ok())
+            << metadata_xmp_editing_status_name(edit_result.status)
+            << " op=" << edit_result.failed_operation_index;
+        EXPECT_EQ(edit_result.operations_applied, operations.size());
+
+        MetaStore roundtrip;
+        ASSERT_TRUE(roundtrip_custom_packet(edited, &roundtrip));
+        EXPECT_EQ(active_container_kind(roundtrip, kDeviceDepth,
+                                        "Group/Profiles"),
+                  XmpContainerKind::Seq);
+        EXPECT_EQ(active_container_kind(roundtrip, kDeviceDepth,
+                                        "Group/Profiles[1]"),
+                  XmpContainerKind::Struct);
+        EXPECT_EQ(find_any(roundtrip, kDeviceDepth, "Group/Profiles[2]"),
+                  nullptr);
+        EXPECT_EQ(active_value_for(roundtrip, kDeviceDepth, "Group/Make"),
+                  "Depth lens");
+        const std::string profile_1 = "Group/Profiles[1]";
+        EXPECT_EQ(active_value_for(roundtrip, kDeviceDepth,
+                                   profile_1 + "/" + profile_type),
+                  "Edited portrait");
+        EXPECT_EQ(active_value_for(roundtrip, kDeviceDepth,
+                                   profile_1 + "/" + profile_role),
+                  "main");
+        EXPECT_EQ(active_value_for(roundtrip, kDeviceDepth,
+                                   profile_1 + "/?rdf:type"),
+                  "test:DeviceProfile");
+        const std::string camera_indices_path = profile_1 + "/"
+                                                + camera_indices;
+        EXPECT_EQ(active_container_kind(roundtrip, kDeviceDepth,
+                                        camera_indices_path),
+                  XmpContainerKind::Seq);
+        EXPECT_EQ(active_value_for(roundtrip, kDeviceDepth,
+                                   camera_indices_path + "[1]"),
+                  "4");
+        EXPECT_EQ(active_value_for(roundtrip, kDeviceDepth,
+                                   camera_indices_path + "[2]"),
+                  "5");
+        EXPECT_EQ(active_value_for(roundtrip, kDeviceDepth,
+                                   camera_indices_path + "[3]"),
+                  "6");
+        EXPECT_EQ(find_any(roundtrip, kDeviceDepth, camera_indices_path + "[4]"),
+                  nullptr);
+    }
+
+    TEST(MetadataXmpEditing, MalformedLaterCustomOperationKeepsPriorOutput)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured decode readback.";
+#endif
+        const std::string packet_text = make_mwg_regions_packet("Seq");
+        MetaStore base;
+        ASSERT_TRUE(
+            decode_custom_packet(std::as_bytes(std::span(packet_text)), &base));
+
+        const std::string area_x       = unknown_qualified_name(kStArea, "x");
+        const std::string first_area_x = "Regions/RegionList[1]/Area/" + area_x;
+        const std::string mismatched_area_x = "Regions/RegionList[3]/Area/"
+                                              + area_x;
+        const std::string second_area_scope = "Regions/RegionList[2]/Area";
+        const MetadataAuthoringEntry first_replacement
+            = authoring_text(kMwgRegions, first_area_x, "would-not-publish");
+        const MetadataAuthoringEntry mismatched_replacement
+            = authoring_text(kMwgRegions, mismatched_area_x, "wrong-item");
+        const std::array<MetadataXmpEditingOperation, 2U> operations {
+            make_operation(MetadataXmpEditingOperationKind::Replace,
+                           kMwgRegions, first_area_x,
+                           { &first_replacement, 1U }),
+            make_operation(MetadataXmpEditingOperationKind::Replace,
+                           kMwgRegions, second_area_scope,
+                           { &mismatched_replacement, 1U }),
+        };
+        MetaStore output;
+        add_sentinel(&output);
+
+        const MetadataXmpEditingResult result
+            = edit_metadata_xmp(base, operations, &output);
+
+        EXPECT_EQ(result.status, MetadataXmpEditingStatus::InvalidEntry);
+        EXPECT_EQ(result.failed_operation_index, 1U);
         expect_sentinel(output);
     }
 
