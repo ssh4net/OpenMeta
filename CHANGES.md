@@ -15,6 +15,11 @@
   The read, dump and transfer commands accept
   `--preserve-custom-xmp-structures`. Python `metatransfer` also accepts
   `--jpeg-extended-xmp-max-bytes` and `--xmp-prefix`.
+- Preserve a selected RDF subject on `rdf:Description` in portable and
+  linked XMP. Reject conflicting identifiers and omit the subject on
+  transfer to a different image or with `omit_personal`. Report repeated
+  equal custom properties as equivalent and different values for the
+  same key as a conflict.
 - Filter image-specific region, depth, panorama and auxiliary XMP during
   transfer. A host can confirm an unchanged JPEG with
   `xmp_image_data_unchanged`. Check declared dimensions and auxiliary

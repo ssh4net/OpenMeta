@@ -13939,9 +13939,10 @@ namespace {
         if (!personal) {
             return false;
         }
-        // Region records can carry names, identifiers and face coordinates.
-        if (detail::xmp_region_group(ns, arena_string(arena,
-                                                      property.property_path)))
+        // Subjects can identify the original file. Regions can name people.
+        if (detail::xmp_region_or_subject(ns,
+                                          arena_string(arena,
+                                                       property.property_path)))
             return true;
         if (ns == "http://purl.org/dc/elements/1.1/") {
             return name == "creator" || name == "rights"
@@ -17807,7 +17808,8 @@ namespace {
             const auto ns   = arena_string(store.arena(), key.schema_ns);
             const auto path = arena_string(store.arena(), key.property_path);
             if (!detail::image_bound_xmp(ns, path)
-                || (request.omit_personal && detail::xmp_region_group(ns, path)))
+                || (request.omit_personal
+                    && detail::xmp_region_or_subject(ns, path)))
                 continue;
             if (path.find_first_of("/[") != std::string_view::npos
                 && (declared.empty() || !declared[i]))

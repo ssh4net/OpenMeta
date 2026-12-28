@@ -8,8 +8,10 @@ namespace openmeta::detail {
 // Match the complete root, including its declaration and all descendants.
 // Dots in custom XML names are legal and do not separate path components.
 inline bool
-xmp_region_group(std::string_view ns, std::string_view path) noexcept
+xmp_region_or_subject(std::string_view ns, std::string_view path) noexcept
 {
+    if (ns == "http://www.w3.org/1999/02/22-rdf-syntax-ns#")
+        return path == "About";
     if (ns == "http://www.metadataworkinggroup.com/schemas/regions/")
         return path.substr(0, path.find_first_of("/[")) == "Regions";
     if (ns == "http://ns.microsoft.com/photo/1.2/")
@@ -17,12 +19,12 @@ xmp_region_group(std::string_view ns, std::string_view path) noexcept
     return false;
 }
 
-// Coordinates and auxiliary image directories describe one specific image.
+// Identity, coordinates and auxiliary directories describe a specific image.
 // Keep linked records together so a transfer cannot leave half a directory.
 inline bool
 image_bound_xmp(std::string_view ns, std::string_view path) noexcept
 {
-    if (xmp_region_group(ns, path)
+    if (xmp_region_or_subject(ns, path)
         || ns == "http://ns.adobe.com/hdr-gain-map/1.0/")
         return true;
 

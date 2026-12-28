@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <initializer_list>
 #include <limits>
 #include <string>
 #include <vector>
@@ -51,6 +52,32 @@ namespace {
         return { make_xmp_property_key_view("https://example.test/renderer/",
                                             name),
                  make_value_view_text(value, TextEncoding::Utf8) };
+    }
+
+    struct ScalarXmpField final {
+        std::string_view schema;
+        std::string_view path;
+        std::string_view value;
+    };
+
+    static MetaStore
+    xmp_scalar_store(std::initializer_list<ScalarXmpField> fields)
+    {
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        for (const ScalarXmpField& field : fields) {
+            Entry entry;
+            entry.key   = make_xmp_property_key(store.arena(), field.schema,
+                                                field.path);
+            entry.value = make_text(store.arena(), field.value,
+                                    TextEncoding::Utf8);
+            entry.origin.block      = block;
+            entry.origin.wire_type  = WireType { WireFamily::Other, 0U };
+            entry.origin.wire_count = static_cast<uint32_t>(field.value.size());
+            (void)store.add_entry(entry);
+        }
+        store.finalize();
+        return store;
     }
 
     static MetaValueView fp(float value)
@@ -608,6 +635,99 @@ namespace {
                 build_prepared_exr_attribute_batch(bundle, &invalid).status,
                 ExrAdapterStatus::Ok);
         }
+    }
+
+    TEST(MetadataProjection,
+         CustomScalarDuplicatesAreComparedWithinTheirNamespace)
+    {
+        constexpr std::string_view microsoft
+            = "http://ns.microsoft.com/photo/1.0/";
+        constexpr std::string_view vendor = "urn:example:vendor-one";
+        const MetaStore equivalent        = xmp_scalar_store({
+            { microsoft, "CreatorAppId", "editor-app" },
+            { microsoft, "CreatorAppId", "editor-app" },
+            { microsoft, "CreatorOpenWithUIOptions", "open-with" },
+            { microsoft, "CreatorOpenWithUIOptions", "open-with" },
+            { vendor, "CreatorAppId", "other-app" },
+        });
+        ASSERT_EQ(equivalent.entries().size(), 5U);
+
+        const auto count_value = [](std::string_view xml,
+                                    std::string_view value) {
+            size_t count  = 0U;
+            size_t offset = 0U;
+            while ((offset = xml.find(value, offset))
+                   != std::string_view::npos) {
+                ++count;
+                offset += value.size();
+            }
+            return count;
+        };
+
+        PrepareTransferRequest request;
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        request.xmp_preferred_prefixes.push_back(
+            { std::string(microsoft), "msphoto" });
+        request.loss_policy = TransferLossPolicy::Report;
+        PreparedTransferBundle bundle;
+        auto result = prepare_metadata_for_target(equivalent, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(result.property_report.omitted, 0U);
+        ASSERT_FALSE(bundle.generated_xmp_sidecar.empty());
+        const auto equivalent_xml = std::string_view(
+            reinterpret_cast<const char*>(bundle.generated_xmp_sidecar.data()),
+            bundle.generated_xmp_sidecar.size());
+        EXPECT_EQ(count_value(equivalent_xml,
+                              "<msphoto:CreatorAppId>editor-app<"),
+                  1U);
+        EXPECT_EQ(count_value(equivalent_xml, "open-with"), 1U);
+        EXPECT_EQ(count_value(equivalent_xml, "other-app"), 1U);
+
+        request.loss_policy = TransferLossPolicy::Strict;
+        result = prepare_metadata_for_target(equivalent, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(result.property_report.omitted, 0U);
+        EXPECT_FALSE(bundle.generated_xmp_sidecar.empty());
+
+        request.loss_policy = TransferLossPolicy::Report;
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::KnownPortableOnly;
+        result = prepare_metadata_for_target(equivalent, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(result.property_report.omitted, 5U);
+        EXPECT_EQ(result.property_report.filtered, 5U);
+        ASSERT_EQ(result.property_report.details.size(), 5U);
+        for (const auto& detail : result.property_report.details)
+            EXPECT_EQ(detail.reason, TransferOmissionReason::Filtered);
+        EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+
+        const MetaStore conflicting = xmp_scalar_store({
+            { microsoft, "CreatorAppId", "editor-app-one" },
+            { microsoft, "CreatorAppId", "editor-app-two" },
+        });
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        result = prepare_metadata_for_target(conflicting, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(result.property_report.omitted, 1U);
+        ASSERT_EQ(result.property_report.details.size(), 1U);
+        EXPECT_EQ(result.property_report.details[0].source_entry, 1U);
+        EXPECT_EQ(result.property_report.details[0].reason,
+                  TransferOmissionReason::Conflict);
+        ASSERT_FALSE(bundle.generated_xmp_sidecar.empty());
+        const auto conflicting_xml = std::string_view(
+            reinterpret_cast<const char*>(bundle.generated_xmp_sidecar.data()),
+            bundle.generated_xmp_sidecar.size());
+        EXPECT_EQ(count_value(conflicting_xml, "editor-app-one"), 1U);
+        EXPECT_EQ(count_value(conflicting_xml, "editor-app-two"), 0U);
+
+        request.loss_policy = TransferLossPolicy::Strict;
+        result = prepare_metadata_for_target(conflicting, request, &bundle);
+        EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+        EXPECT_EQ(result.property_report.omitted, 1U);
+        EXPECT_TRUE(bundle.blocks.empty());
+        EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
     }
 
     TEST(MetadataProjection, ReportsKodakDirectoryWithoutCopyingItsOldOffset)

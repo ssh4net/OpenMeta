@@ -3804,6 +3804,76 @@ TEST(XmpDump, PortableCanPreserveCustomExistingNamespaces)
               std::string_view::npos);
 }
 
+TEST(XmpDump, PreservedRdfSubjectBelongsToTheDescription)
+{
+    constexpr std::string_view rdf
+        = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    constexpr std::string_view subject = "urn:studio:raw?q=\"1\"&v=<&>";
+    MetaStore store;
+    const auto add = [&](MetaStore& dest, std::string_view ns,
+                         std::string_view text,
+                         EntryFlags flags = EntryFlags::None) {
+        Entry e;
+        e.key          = make_xmp_property_key(dest.arena(), ns, "About");
+        e.value        = make_text(dest.arena(), text, TextEncoding::Utf8);
+        e.origin.block = dest.add_block({});
+        e.flags        = flags;
+        const auto id  = dest.add_entry(e);
+        EXPECT_NE(id, kInvalidEntryId);
+        return id;
+    };
+    (void)add(store, rdf, "old", EntryFlags::Deleted);
+    const auto first  = add(store, rdf, subject);
+    const auto other  = add(store, "urn:studio:info", "independent");
+    const auto second = add(store, rdf, subject);
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.include_existing_xmp = true;
+    request.portable_existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    using Outcome = detail::ProjectionOutcome;
+    std::vector<Outcome> outcomes(store.entries().size());
+    std::vector<std::byte> output;
+    const auto done = detail::dump_xmp_sidecar_tracked(store, &output, request,
+                                                       outcomes);
+    ASSERT_EQ(done.status, XmpDumpStatus::Ok);
+    EXPECT_EQ(done.entries, 2U);
+    EXPECT_EQ(outcomes[first], Outcome::Emitted);
+    EXPECT_EQ(outcomes[second], Outcome::Equivalent);
+    EXPECT_EQ(outcomes[other], Outcome::Emitted);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_EQ(count_substring(xml, "rdf:about=\""), 1U);
+    EXPECT_NE(xml.find("<rdf:Description rdf:about=\"urn:studio:raw?q="
+                       "&quot;1&quot;&amp;v=&lt;&amp;&gt;\">"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<omns1:About>independent</omns1:About>"),
+              std::string_view::npos);
+    EXPECT_EQ(count_substring(xml, rdf), 1U);
+
+    MetaStore conflicting;
+    (void)add(conflicting, rdf, subject);
+    (void)add(conflicting, rdf, "urn:second");
+    conflicting.finalize();
+    XmpPortableOptions options;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    const auto before  = output;
+    const auto invalid = dump_xmp_portable(conflicting, output, options);
+    EXPECT_EQ(invalid.status, XmpDumpStatus::InvalidMetadata);
+    EXPECT_EQ(invalid.written, 0U);
+    EXPECT_EQ(output, before);
+    // The known-only policy does not select source subject metadata.
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::KnownPortableOnly;
+    const auto omitted = dump_xmp_portable(conflicting, output, options);
+    EXPECT_EQ(omitted.status, XmpDumpStatus::Ok);
+    EXPECT_EQ(omitted.entries, 0U);
+}
+
 TEST(XmpDump, PortableFlatCustomFieldsDeclareTheirOwnAndEveryNestedNamespace)
 {
     struct Case final {

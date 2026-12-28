@@ -102,16 +102,27 @@ Regions, panoramas and auxiliary images
 ---------------------------------------
 
 The example uses the default transfer policy. This excludes recognized
-region lists, panorama geometry, depth data, gain maps and auxiliary
-image references. A matching width and height alone cannot establish
-that the pixels, orientation or companion data are the same.
+region lists, panorama geometry, depth data, gain maps, auxiliary
+image references and the source subject identifier (``rdf:about``).
+The same rule applies to XMP merged from a destination or sidecar.
+A matching width and height alone cannot establish that the pixels,
+orientation or companion data are the same.
 
 When the host knows the JPEG image, geometry, orientation and referenced
 data are unchanged, set ``PrepareTransferRequest::xmp_image_data_unchanged``
 or ``TransferProjectionOptions.xmp_image_data_unchanged``. This requires
 compatible JPEG transfer with existing portable XMP and ``PreserveCustom``.
 Read custom trees in structured mode. Personal filtering still removes
-regions. Standard output image facts still follow :doc:`transfer_projection`.
+regions and the subject identifier. Standard output image facts still
+follow :doc:`transfer_projection`.
+
+A portable dump with existing XMP and ``PreserveCustom`` writes a
+nonempty RDF subject as an attribute on ``rdf:Description``. Equal
+subjects share one attribute per packet. A JPEG with Extended XMP
+carries the same identifier in both packets. If the selected entries
+identify different subjects, serialization fails before publication.
+Provider precedence applies to properties and cannot resolve a
+conflict about which resource the packet describes.
 
 OpenMeta checks the available MWG applied dimensions and panorama crop
 dimensions against the target JPEG frame or an explicit image size.

@@ -376,6 +376,43 @@ def check_custom_extended_transfer(directory):
     assert output.read_bytes() == JPEG and not output.with_suffix(".xmp").exists()
 
 
+def check_subject_providers(directory):
+    def packet(subject):
+        return custom_structure_packet().replace(
+            b"<rdf:Description>", b'<rdf:Description rdf:about="' + subject + b'">'
+        )
+
+    donor = directory / "subjects.jpg"
+    output = directory / "subjects-out.jpg"
+    donor.write_bytes(JPEG)
+    source = om.read_bytes(packet(b"urn:first"), **DECODE).xmp_only()
+    snapshot = source.build_transfer_source_snapshot()
+    cfg = settings(0)
+    cfg.xmp_image_data_unchanged = True
+    options = dict(
+        edit_target_path=str(donor), output_path=str(output), overwrite_output=True,
+        projection=cfg, xmp_existing_sidecar_base_path=str(donor),
+        xmp_existing_sidecar_mode=om.XmpExistingSidecarMode.MergeIfPresent,
+        **OPTIONS, **DECODE,
+    )
+    # Property precedence cannot reconcile two different resource identities.
+    donor.with_suffix(".xmp").write_bytes(packet(b"urn:second"))
+    output.write_bytes(b"original")
+    for precedence in (om.XmpExistingSidecarPrecedence.SidecarWins,
+                       om.XmpExistingSidecarPrecedence.SourceWins):
+        result = om.transfer_snapshot_file(
+            snapshot, xmp_existing_sidecar_precedence=precedence, **options
+        )
+        assert result["xmp_existing_sidecar_loaded"]
+        assert result["prepare_code"] == om.PrepareTransferCode.XmpPackFailed
+        assert output.read_bytes() == b"original"
+    donor.with_suffix(".xmp").write_bytes(packet(b"urn:first"))
+    result = om.transfer_snapshot_file(snapshot, **options)
+    assert result["overall_status"] == om.TransferStatus.Ok
+    assert result["xmp_existing_sidecar_loaded"]
+    assert output.read_bytes().count(b'rdf:about="urn:first"') == 1
+
+
 def depth_fixture(kind):
     helpers = runpy.run_path(str(Path(__file__).with_name("cli_jpeg_extended_xmp_test.py")))
     gray_frame = helpers["gray_frame"]
@@ -391,7 +428,7 @@ def depth_fixture(kind):
         "p": dd + "profile/",
     }
     declarations = " ".join(f'xmlns:{key}="{value}"' for key, value in ns.items())
-    packet = f"""<rdf:RDF {declarations}><rdf:Description>
+    packet = f"""<rdf:RDF {declarations}><rdf:Description rdf:about="urn:studio:raw?a=1&amp;b=2">
  <rs:Regions rdf:parseType="Resource">
   <rs:AppliedToDimensions dim:w="3" dim:h="2" dim:unit="pixel"/>
   <rs:RegionList><rdf:{kind}>
@@ -451,6 +488,11 @@ def check_structured_depth(directory):
         extension = b"".join(chunk[75:] for chunk in chunks)
         roots = [ET.fromstring(main), ET.fromstring(extension)]
         sidecar = ET.fromstring(result["xmp_sidecar_output"])
+        subject = "urn:studio:raw?a=1&b=2"
+        for root in [*roots, sidecar]:
+            description = root.find("rdf:RDF/rdf:Description", ns)
+            assert description is not None and description.get("{" + ns["rdf"] + "}about") == subject
+            assert root.find(".//rdf:About", ns) is None
         for packets in (roots, [sidecar]):
             def texts(path):
                 return [e.text for xml in packets for e in xml.findall(".//" + path, ns)]
@@ -466,10 +508,39 @@ def check_structured_depth(directory):
         restored = om.read_bytes(output, **DECODE)
         assert restored.xmp_read_complete
         assert values(restored, "Detail") == [detail.encode()]
+        subjects = {e.value(max_bytes=128) for e in restored
+                    if e.xmp_schema_ns == ns["rdf"] and e.xmp_path == "About"}
+        assert subjects == {subject.encode()}
+        # A second dump of the linked packets must coalesce equal subjects.
+        again, _ = restored.xmp_only().dump_xmp_portable(
+            include_existing_xmp=True, existing_namespace_policy=CUSTOM
+        )
+        assert ET.fromstring(again).find("rdf:RDF/rdf:Description", ns).get(
+            "{" + ns["rdf"] + "}about"
+        ) == subject
         assert any(
             e.xmp_schema_ns == ns["rs"] and e.xmp_path == "Regions/RegionList"
             and e.xmp_container_kind.name == kind for e in restored
         )
+
+        if kind == "Bag":
+            for same_image in (False, True):
+                cfg.xmp_image_data_unchanged = same_image
+                cfg.omit_personal = same_image
+                redacted = om.unsafe_transfer_snapshot_probe(
+                    snapshot, target_bytes=data, include_edited_bytes=True, **options
+                )
+                assert redacted["overall_status"] == om.TransferStatus.Ok
+                for medium in ("edited_bytes", "xmp_sidecar_output"):
+                    packet = om.read_bytes(redacted[medium], **DECODE)
+                    assert packet.xmp_read_complete and values(packet, "Detail") == [detail.encode()]
+                    assert not any(e.xmp_schema_ns == ns["rdf"] and e.xmp_path == "About"
+                                   for e in packet)
+                    assert not any(e.xmp_schema_ns == ns["rs"] for e in packet)
+                    assert any(e.xmp_schema_ns == ns["d"] for e in packet) == same_image
+                if not same_image:
+                    assert redacted["prepare_property_report"]["target_image"] > 0
+            cfg.omit_personal = False
 
         # The same operation on a truncated target must publish neither output.
         bad = directory / "short.jpg"
@@ -624,6 +695,7 @@ if __name__ == "__main__":
         if HAS_EXPAT:
             check_xmp_only_edit()
             check_structured_depth(Path(folder))
+            check_subject_providers(Path(folder))
             check_custom_structure_read(Path(folder))
             check_custom_extended_transfer(Path(folder))
     print(

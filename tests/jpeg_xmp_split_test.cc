@@ -157,6 +157,9 @@ namespace {
             uris.push_back(std::move(uri));
             paths.push_back(std::string("Value") + std::to_string(i));
         }
+        entries.push_back(custom_xmp_test::text_entry(
+            "http://www.w3.org/1999/02/22-rdf-syntax-ns#", "About",
+            "urn:large?a=one&b=two"));
         for (size_t i = 0U; i < uris.size(); ++i) {
             entries.push_back(
                 custom_xmp_test::text_entry(uris[i], paths[i], "short"));
@@ -181,6 +184,10 @@ namespace {
                       "  <rdf:RDF xmlns:rdf=\""
                       "http://www.w3.org/1999/02/22-rdf-syntax-ns#\">"),
                   std::string_view::npos);
+        constexpr std::string_view subject
+            = "<rdf:Description rdf:about=\"urn:large?a=one&amp;b=two\">";
+        EXPECT_NE(standard.find(subject), std::string_view::npos);
+        EXPECT_NE(extended.find(subject), std::string_view::npos);
         EXPECT_EQ(standard.find("xmlns:omns"), std::string_view::npos);
         EXPECT_EQ(standard.find("<omns"), std::string_view::npos);
         EXPECT_NE(extended.find("xmlns:omns"), std::string_view::npos);
@@ -226,6 +233,18 @@ namespace {
         const char* error = detail::partition_jpeg_xmp(malformed_bytes,
                                                        &output);
         EXPECT_NE(error, nullptr);
+        EXPECT_EQ(output.standard, old_standard);
+        EXPECT_EQ(output.extended, old_extended);
+        EXPECT_EQ(output.guid, old_guid);
+
+        // Even an otherwise empty compact standard packet must fit the subject.
+        std::string oversized(as_text(portable));
+        const std::string_view key = "rdf:about=\"";
+        const auto about           = oversized.find(key);
+        ASSERT_NE(about, std::string::npos);
+        oversized.insert(about + key.size(), 65502U, 's');
+        const auto bytes = std::as_bytes(std::span(oversized));
+        EXPECT_NE(detail::partition_jpeg_xmp(bytes, &output), nullptr);
         EXPECT_EQ(output.standard, old_standard);
         EXPECT_EQ(output.extended, old_extended);
         EXPECT_EQ(output.guid, old_guid);

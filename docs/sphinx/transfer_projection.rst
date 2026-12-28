@@ -296,8 +296,9 @@ value can be represented once.
 ``target_image`` counts the subset of ``filtered`` omissions that concern
 the output image. These include dimensions, sample layout, orientation
 and EXIF color space. They also include selected custom XMP declarations
-and leaves that describe a specific image, such as regions or depth
-directories. See :doc:`transfer_editing` for the unchanged JPEG option.
+and leaves that describe a specific image, such as the RDF subject,
+regions and depth directories. See :doc:`transfer_editing` for the
+unchanged JPEG option.
 ``target_image`` as a reason means the selected output lacks the supplied
 field. ``target_override``
 means the encoder supplied a different value. A matching generated field

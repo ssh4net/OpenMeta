@@ -4,6 +4,7 @@
 #include "metadata_development_fields_internal.h"
 #include "metadata_gps_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
+#include "metadata_logical_field_internal.h"
 #include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "metadata_translation_iptc_xmp_mapping_internal.h"
@@ -127,6 +128,9 @@ namespace {
     struct PortablePathOverride final {
         size_t entry;
         std::string path;
+        // Empty paths also cover fields already represented in the envelope.
+        detail::ProjectionOutcome empty_outcome
+            = detail::ProjectionOutcome::Filtered;
     };
 
     enum class PortableExplicitStructuredKind : uint8_t {
@@ -528,7 +532,8 @@ namespace {
     }
 
     static void emit_xmp_packet_begin(SpanWriter* w,
-                                      std::span<const XmpNsDecl> decls) noexcept
+                                      std::span<const XmpNsDecl> decls,
+                                      std::string_view subject = {}) noexcept
     {
         if (!w) {
             return;
@@ -555,7 +560,9 @@ namespace {
         }
         w->append(">\n");
         w->append(kIndent2);
-        w->append("<rdf:Description rdf:about=\"\">\n");
+        w->append("<rdf:Description rdf:about=\"");
+        append_xml_attribute_utf8(subject, w);
+        w->append("\">\n");
     }
 
     static void emit_xmp_packet_end(SpanWriter* w) noexcept
@@ -8600,9 +8607,9 @@ namespace {
             if (it != w->path_overrides.end()
                 && it->entry == current_entry_index) {
                 if (it->path.empty()) {
-                    w->record_projection(order,
-                                         detail::ProjectionOutcome::Filtered);
-                    return false;
+                    w->record_projection(order, it->empty_outcome);
+                    return it->empty_outcome
+                           == detail::ProjectionOutcome::Emitted;
                 }
                 name = it->path;
             }
@@ -11126,6 +11133,7 @@ namespace {
     struct PortableNamespaceUse final {
         std::array<bool, kKnownPortableNamespaces.size()> active {};
         std::vector<PortablePathOverride> overrides;
+        std::string_view subject;
 
         bool mark(std::string_view prefix) noexcept
         {
@@ -11186,6 +11194,7 @@ namespace {
                               == XmpExistingNamespacePolicy::PreserveCustom;
         std::vector<std::string> uris;
         uris.reserve(structure_tree.namespaces.size() + 64U);
+        bool have_subject = false;
         for (size_t i = 0; i < entries.size(); ++i) {
             const Entry& e = entries[i];
             if (e.key.kind != MetaKeyKind::XmpProperty
@@ -11200,9 +11209,32 @@ namespace {
                                          e.key.data.xmp_property.schema_ns);
             const auto path
                 = arena_string(arena, e.key.data.xmp_property.property_path);
+            // The decoder records a nonempty rdf:about as an About key.
+            // One generated Description cannot identify two resources.
+            if (preserve && ns == kXmpNsRdf && path == "About") {
+                const MetaValue& v = e.value;
+                if (v.kind != MetaValueKind::Text
+                    || v.elem_type != MetaElementType::U8
+                    || (v.text_encoding != TextEncoding::Utf8
+                        && v.text_encoding != TextEncoding::Ascii)
+                    || v.count != v.data.span.size)
+                    return false;
+                const auto value = arena_string(arena, v.data.span);
+                if (value.size() != v.count
+                    || !detail::metadata_logical_text_is_valid(value)
+                    || (have_subject && value != use->subject))
+                    return false;
+                use->subject = value;
+                use->overrides.push_back(
+                    { i,
+                      {},
+                      have_subject ? detail::ProjectionOutcome::Equivalent
+                                   : detail::ProjectionOutcome::Emitted });
+                have_subject = true;
+                continue;
+            }
             // XML and XMLNS cannot be rebound to generated prefixes. The
             // toolkit marker is already supplied by the packet envelope.
-            // Keep other top-level metadata, including decoded rdf:About.
             if (ns == "http://www.w3.org/XML/1998/namespace"
                 || ns == "http://www.w3.org/2000/xmlns/"
                 || (ns == kXmpNsX && path == "XMPToolkit")) {
@@ -15684,7 +15716,8 @@ namespace {
                         = arena_string(arena,
                                        e.key.data.xmp_property.property_path);
                     if (is_simple_xmp_property_name(raw_name)
-                        && xmp_ns_to_portable_prefix(schema, &schema_prefix)) {
+                        && portable_ns_to_prefix(schema, custom_decls,
+                                                 &schema_prefix)) {
                         if (options.profile == XmpPortableProfile::Standard
                             && schema_prefix == "exif"
                             && (raw_name == "ISO"
@@ -16371,8 +16404,7 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
         }
     }
     w.patch_namespaces = decls;
-    emit_xmp_packet_begin(&w, std::span<const XmpNsDecl>(decls.data(),
-                                                         decls.size()));
+    emit_xmp_packet_begin(&w, decls, namespace_use.subject);
 
     std::vector<PortableIndexedProperty> indexed;
     indexed.reserve(128);

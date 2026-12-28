@@ -26,8 +26,9 @@ namespace {
         = "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n";
     static constexpr std::string_view kRdfIndent   = "  ";
     static constexpr std::string_view kRdfTagStart = "<rdf:RDF";
-    static constexpr std::string_view kDescriptionStart
-        = "    <rdf:Description rdf:about=\"\">\n";
+    static constexpr std::string_view kDescriptionPrefix
+        = "    <rdf:Description rdf:about=\"";
+    static constexpr std::string_view kDescriptionSuffix = "\">\n";
     static constexpr std::string_view kDescriptionEnd = "</rdf:Description>";
     static constexpr std::string_view kPacketTreeEnd
         = "    </rdf:Description>\n  </rdf:RDF>\n</x:xmpmeta>\n";
@@ -59,6 +60,7 @@ namespace {
     struct PacketLayout final {
         size_t rdf_begin = 0U;
         size_t rdf_size  = 0U;
+        std::string_view description;
         std::vector<PropertyRange> properties;
     };
 
@@ -209,9 +211,19 @@ namespace {
         layout->rdf_size  = rdf_end - rdf_begin;
         position          = rdf_end + 1U;
 
-        if (!starts_at(input, position, kDescriptionStart))
+        // Preserve the generated, already escaped subject in both packets.
+        // Accept only the writer's single-attribute Description opening.
+        if (!starts_at(input, position, kDescriptionPrefix))
             return false;
-        position += kDescriptionStart.size();
+        const size_t end
+            = input.find_first_of("\"<", position + kDescriptionPrefix.size());
+        if (end == std::string_view::npos
+            || !starts_at(input, end, kDescriptionSuffix))
+            return false;
+        layout->description = input.substr(position,
+                                           end + kDescriptionSuffix.size()
+                                               - position);
+        position += layout->description.size();
         layout->properties.clear();
         for (;;) {
             while (position < input.size() && xml_space(input[position]))
@@ -275,7 +287,7 @@ namespace {
     }
 
     static bool tree_base_size(std::string_view start, size_t rdf_size,
-                               uint64_t* size) noexcept
+                               size_t description_size, uint64_t* size) noexcept
     {
         if (!size)
             return false;
@@ -283,7 +295,7 @@ namespace {
         if (!add_size(&total, static_cast<uint64_t>(kRdfIndent.size()))
             || !add_size(&total, static_cast<uint64_t>(rdf_size))
             || !add_size(&total, 1U)
-            || !add_size(&total, static_cast<uint64_t>(kDescriptionStart.size()))
+            || !add_size(&total, static_cast<uint64_t>(description_size))
             || !add_size(&total, static_cast<uint64_t>(kPacketTreeEnd.size()))) {
             return false;
         }
@@ -306,13 +318,14 @@ namespace {
     static bool append_tree_start(std::vector<std::byte>* output,
                                   std::string_view start,
                                   std::string_view rdf_tag,
+                                  std::string_view description,
                                   uint64_t expected_size) noexcept
     {
         return append(output, start, expected_size)
                && append(output, kRdfIndent, expected_size)
                && append(output, rdf_tag, expected_size)
                && append(output, "\n", expected_size)
-               && append(output, kDescriptionStart, expected_size);
+               && append(output, description, expected_size);
     }
 
     static bool append_properties(std::vector<std::byte>* output,
@@ -349,7 +362,7 @@ namespace {
         output->clear();
         output->reserve(static_cast<size_t>(expected_size));
         return append_tree_start(output, kExtendedMetaStart, rdf_tag,
-                                 expected_size)
+                                 layout.description, expected_size)
                && append_properties(output, input, layout, moved, true,
                                     expected_size)
                && append(output, kPacketTreeEnd, expected_size)
@@ -378,7 +391,7 @@ namespace {
         output->reserve(static_cast<size_t>(expected_size));
         return append(output, kPacketBegin, expected_size)
                && append_tree_start(output, kXmpMetaStart, rdf_tag,
-                                    expected_size)
+                                    layout.description, expected_size)
                && append_properties(output, input, layout, moved, false,
                                     expected_size)
                && append_link(output, guid, expected_size)
@@ -410,7 +423,8 @@ partition_jpeg_xmp(std::span<const std::byte> portable,
 
     std::vector<uint8_t> moved(layout.properties.size(), 0U);
     uint64_t full_standard_size = 0U;
-    if (!tree_base_size(kXmpMetaStart, layout.rdf_size, &full_standard_size)
+    if (!tree_base_size(kXmpMetaStart, layout.rdf_size,
+                        layout.description.size(), &full_standard_size)
         || !add_size(&full_standard_size,
                      static_cast<uint64_t>(kPacketBegin.size()))
         || !add_size(&full_standard_size,
@@ -450,7 +464,7 @@ partition_jpeg_xmp(std::span<const std::byte> portable,
             std::fill(moved.begin(), moved.end(), 1U);
             standard_rdf_tag = kCompactRdfTag;
             if (!tree_base_size(kXmpMetaStart, standard_rdf_tag.size(),
-                                &standard_size)
+                                layout.description.size(), &standard_size)
                 || !add_size(&standard_size,
                              static_cast<uint64_t>(kPacketBegin.size()))
                 || !add_size(&standard_size,
@@ -463,7 +477,8 @@ partition_jpeg_xmp(std::span<const std::byte> portable,
     }
 
     uint64_t extended_size = 0U;
-    if (!tree_base_size(kExtendedMetaStart, layout.rdf_size, &extended_size))
+    if (!tree_base_size(kExtendedMetaStart, layout.rdf_size,
+                        layout.description.size(), &extended_size))
         return "extended XMP packet size overflow";
     for (size_t i = 0U; i < layout.properties.size(); ++i) {
         if (moved[i] != 0U
