@@ -12,6 +12,9 @@ TEST(ExifTagNames, MapsCommonTags)
     using openmeta::exif_tag_name;
 
     EXPECT_EQ(exif_tag_name("ifd0", 0x010F), std::string_view("Make"));
+    EXPECT_EQ(exif_tag_name("subifd0", 0x0303), "RenderingIntent");
+    EXPECT_TRUE(exif_tag_name("mkifd0", 0x0303).empty());
+    EXPECT_TRUE(exif_tag_name("mk_subifd0", 0x010F).empty());
     EXPECT_EQ(exif_tag_name("ifd1", 0x0201),
               std::string_view("JPEGInterchangeFormat"));
     EXPECT_EQ(exif_tag_name("subifd0", 0x0100), std::string_view("ImageWidth"));

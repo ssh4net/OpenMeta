@@ -235,6 +235,18 @@ namespace {
         icc_tag.origin.order_in_block = order_base + 16U;
         (void)store.add_entry(icc_tag);
 
+        // Unknown MakerNote directories reuse public tag numbers.
+        Entry child;
+        child.origin.block          = block;
+        child.origin.order_in_block = order_base + 17U;
+        child.key   = make_exif_tag_key(store.arena(), "mkifd0", 0x0110U);
+        child.value = make_text(store.arena(), "Private", TextEncoding::Ascii);
+        (void)store.add_entry(child);
+        child.origin.order_in_block = order_base + 18U;
+        child.key   = make_exif_tag_key(store.arena(), "mk_subifd0", 0x0303U);
+        child.value = make_u16(1U);
+        (void)store.add_entry(child);
+
         store.finalize();
         return store;
     }
@@ -258,6 +270,8 @@ TEST(InteropExport, CanonicalStyleIncludesExpectedKeys)
     EXPECT_TRUE(contains_name(names, "exif:ifd0:0x010F"));
     EXPECT_TRUE(contains_name(names, "exif:exififd:0x829A"));
     EXPECT_TRUE(contains_name(names, "exif:mk_canon:0x0001"));
+    EXPECT_TRUE(contains_name(names, "exif:mkifd0:0x0110"));
+    EXPECT_TRUE(contains_name(names, "exif:mk_subifd0:0x0303"));
     EXPECT_TRUE(
         contains_name(names, "xmp:http://ns.adobe.com/exif/1.0/:FNumber"));
     EXPECT_TRUE(contains_name(names, "exr:part:0:owner"));
@@ -294,6 +308,8 @@ TEST(InteropExport, PortableStyleSkipsPointersAndMakerNotes)
     EXPECT_FALSE(contains_name(names, "tiff:ExifIFDPointer"));
     EXPECT_FALSE(contains_name(names, "tiff:XMLPacket"));
     EXPECT_FALSE(contains_prefix(names, "MakerNote:"));
+    EXPECT_FALSE(contains_name(names, "tiff:Model"));
+    EXPECT_FALSE(contains_name(names, "tiff:RenderingIntent"));
 }
 
 
@@ -338,6 +354,11 @@ TEST(InteropExport, FlatHostStyleRespectsMakerNoteSwitch)
     EXPECT_FALSE(contains_name(names_without_mk, "XMLPacket"));
     EXPECT_FALSE(contains_prefix(names_without_mk, "MakerNote:mk_canon:"));
     EXPECT_TRUE(contains_prefix(names_with_mk, "MakerNote:mk_canon:"));
+    EXPECT_FALSE(contains_prefix(names_without_mk, "MakerNote:"));
+    EXPECT_FALSE(contains_name(names_without_mk, "Model"));
+    EXPECT_FALSE(contains_name(names_without_mk, "RenderingIntent"));
+    EXPECT_TRUE(contains_name(names_with_mk, "MakerNote:mkifd0:0x0110"));
+    EXPECT_TRUE(contains_name(names_with_mk, "MakerNote:mk_subifd0:0x0303"));
 }
 
 
@@ -477,6 +498,8 @@ TEST(InteropExport, SpecPolicyPreservesNativeTagNames)
     }
 
     EXPECT_TRUE(contains_name(portable_names, "tiff:DateTime"));
+    EXPECT_FALSE(contains_name(portable_names, "tiff:Model"));
+    EXPECT_FALSE(contains_name(portable_names, "tiff:RenderingIntent"));
     EXPECT_TRUE(contains_name(portable_names, "dng:ColorMatrix1"));
     EXPECT_TRUE(contains_name(portable_names, "exif:ISOSpeedRatings"));
     EXPECT_TRUE(contains_name(portable_names, "exif:ExposureBiasValue"));

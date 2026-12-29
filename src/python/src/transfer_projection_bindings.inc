@@ -199,7 +199,8 @@ bind_projection_options(nb::module_& m)
         .value("Ignore", TransferLossPolicy::Ignore)
         .value("Report", TransferLossPolicy::Report)
         .value("Strict", TransferLossPolicy::Strict)
-        .value("Exact", TransferLossPolicy::Exact);
+        .value("Exact", TransferLossPolicy::Exact)
+        .value("Preserve", TransferLossPolicy::Preserve);
     nb::enum_<XmpPortableProfile>(m, "XmpPortableProfile")
         .value("Compatibility", XmpPortableProfile::Compatibility)
         .value("Standard", XmpPortableProfile::Standard);

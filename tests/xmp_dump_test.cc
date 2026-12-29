@@ -280,6 +280,47 @@ TEST(XmpDump, SidecarApiPortableUsesFormatSwitch)
 }
 
 
+TEST(XmpDump, PortableKeepsMakerNoteChildrenOutOfPublicTiffAliases)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    Entry intent;
+    intent.key          = make_exif_tag_key(store.arena(), "subifd0", 0x0303U);
+    intent.value        = make_u16(1U);
+    intent.origin.block = block;
+    ASSERT_NE(store.add_entry(intent), kInvalidEntryId);
+    ASSERT_NE(add_exif_text_entry(store, block, "mkifd0", 0x0110U,
+                                  "Private model", TextEncoding::Ascii),
+              kInvalidEntryId);
+    ASSERT_NE(add_exif_text_entry(store, block, "mk_subifd0", 0x0132U,
+                                  "2026:02:11 10:00:00", TextEncoding::Ascii),
+              kInvalidEntryId);
+    store.finalize();
+
+    XmpSidecarOptions options;
+    options.format                = XmpSidecarFormat::Portable;
+    options.portable.include_exif = true;
+    std::vector<std::byte> packet;
+    ASSERT_EQ(dump_xmp_sidecar(store, &packet, options).status,
+              XmpDumpStatus::Ok);
+    const std::string_view portable(reinterpret_cast<const char*>(packet.data()),
+                                    packet.size());
+    EXPECT_NE(portable.find("<tiff:RenderingIntent>"), std::string_view::npos);
+    EXPECT_EQ(portable.find("Model"), std::string_view::npos);
+    EXPECT_EQ(portable.find("ModifyDate"), std::string_view::npos);
+    EXPECT_EQ(portable.find("10:00:00"), std::string_view::npos);
+
+    options.format = XmpSidecarFormat::Lossless;
+    ASSERT_EQ(dump_xmp_sidecar(store, &packet, options).status,
+              XmpDumpStatus::Ok);
+    const std::string_view lossless(reinterpret_cast<const char*>(packet.data()),
+                                    packet.size());
+    EXPECT_NE(lossless.find("exif:mkifd0:0x0110"), std::string_view::npos);
+    EXPECT_NE(lossless.find("exif:mk_subifd0:0x0132"), std::string_view::npos);
+}
+
+
 TEST(XmpDump, SidecarRequestApiPortableIsDeterministic)
 {
     MetaStore store;

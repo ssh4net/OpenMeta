@@ -68,7 +68,8 @@ namespace {
             "  --xmp-prefix <prefix=URI>  preferred custom namespace (repeatable)\n"
             "  --jpeg-extended-xmp-max-bytes N  allow Extended XMP and cap portable JPEG XML (1..67108864)\n"
             "  --emit-empty-xmp          generate a packet even with no source fields\n"
-            "  --loss-policy <ignore|report|strict|exact>\n"
+            "  --loss-policy <ignore|report|preserve|strict|exact>\n"
+            "                         Preserve requires one selected route per value. Strict requires every route.\n"
             "  --max-omission-details N  Limit the list of omitted keys (0..4096)\n"
             "  --preserve-custom-xmp-structures\n"
             "                         Retain custom RDF containers while reading. For portable output\n"
@@ -465,6 +466,8 @@ namespace {
                 request->loss_policy = TransferLossPolicy::Ignore;
             else if (v == "report")
                 request->loss_policy = TransferLossPolicy::Report;
+            else if (v == "preserve")
+                request->loss_policy = TransferLossPolicy::Preserve;
             else if (v == "strict")
                 request->loss_policy = TransferLossPolicy::Strict;
             else if (v == "exact")
@@ -4008,9 +4011,15 @@ main(int argc, char** argv)
               && options.prepare.target_format == TransferTargetFormat::Dng
               && dng_target_mode != DngTargetMode::MinimalFreshScaffold
               && options.prepare.include_xmp_app1;
+        const bool inspect_privacy_orientation
+            = (need_png_edit || need_webp_edit)
+              && options.prepare.include_exif_app1
+              && (options.prepare.omit_gps || options.prepare.omit_personal)
+              && !image_spec.has_orientation;
         const bool prepare_against_target
             = sync_prepare_against_target || dng_prepare_against_target
-              || options.prepare.xmp_image_data_unchanged;
+              || options.prepare.xmp_image_data_unchanged
+              || inspect_privacy_orientation;
         MappedFile mapped_edit_file;
         if (preflight_edit_target || inspect_jpeg_target
             || prepare_against_target) {

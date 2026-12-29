@@ -1,5 +1,23 @@
 # OpenMeta Changes
 
+## 0.8.47 - 2026-12-29
+
+- Add `TransferLossPolicy::Preserve` in C++ and Python, also available as
+  `--loss-policy preserve`. Require one selected output per value and
+  keep `Strict` for callers that require every selected route. The default
+  remains `Report` and the development ABI remains 4.
+- Exclude rebuilt directory links and MPF index records from loss counts.
+  Compare existing XMP camera dates with the timestamp written to the packet.
+- Keep destination orientation when a privacy edit removes the last camera
+  field in JPEG, PNG or WebP. Use mapped EXR capture attributes to build
+  native EXIF even when the encoder supplies output dimensions.
+- Filter personal data in linked TIFF page EXIF directories. Honor explicit
+  TIFF removal of LightSource, MakerNote and BodySerialNumber.
+- Keep unknown MakerNote children out of public TIFF names and portable
+  XMP. Explain how to omit a note when JPEG cannot retain its layout.
+- Validate the shape of selected custom XMP trees after excluding roots
+  bound to a different image.
+
 ## 0.8.46 - 2026-12-29
 
 - Read Canon CR3 CMT2 and CMT4 as EXIF and GPS directories. This keeps

@@ -41,6 +41,7 @@
 #include "openmeta/exif_tiff_serialize.h"
 #include "openmeta/icc_decode.h"
 #include "openmeta/icc_serialize.h"
+#include "openmeta/image_quick_info.h"
 #include "openmeta/interop_export.h"
 #include "openmeta/iptc_iim_decode.h"
 #include "openmeta/jumbf_decode.h"
@@ -7635,18 +7636,6 @@ namespace {
                || tag == 0xA005U;
     }
 
-    static bool is_regenerated_pointer_tag(ExifIfdSlot slot,
-                                           uint16_t tag) noexcept
-    {
-        if (slot == ExifIfdSlot::Ifd0) {
-            return tag == 0x8769U || tag == 0x8825U || tag == 0x014AU;
-        }
-        if (slot == ExifIfdSlot::ExifIfd) {
-            return tag == 0xA005U;
-        }
-        return false;
-    }
-
     static bool is_unmaterialized_ifd_pointer_tag(ExifIfdSlot slot,
                                                   uint16_t tag) noexcept
     {
@@ -8775,8 +8764,7 @@ namespace {
                 }
                 saw_dng_version = true;
             }
-            if (!ifd_ref.is_page && !ifd_ref.is_subifd
-                && is_regenerated_pointer_tag(ifd_ref.slot, tag)) {
+            if (detail::is_regenerated_ifd_pointer(ifd_name, tag)) {
                 continue;
             }
             // A directory offset belongs to the source TIFF. Only the
@@ -15156,19 +15144,26 @@ namespace {
     static constexpr uint32_t kMaxBmffPrimaryIccPlanChunks = 4096U;
     static constexpr uint32_t kMaxBmffPrimaryIccBrands     = 64U;
 
-    static constexpr std::array<uint16_t, 85U> kTiffExifRemovalTags = {
+    static constexpr std::array<uint16_t, 88U> kTiffExifRemovalTags = {
         0x829AU, 0x829DU, 0x8822U, 0x8827U, 0x8828U, 0x8830U, 0x8831U, 0x8832U,
         0x8833U, 0x8834U, 0x8835U, 0x9000U, 0x9003U, 0x9004U, 0x9010U, 0x9011U,
         0x9012U, 0x9201U, 0x9202U, 0x9203U, 0x9204U, 0x9205U, 0x9206U, 0x9207U,
-        0x9209U, 0x920AU, 0x9214U, 0x9286U, 0x9287U, 0x9290U, 0x9291U, 0x9292U,
-        0x9400U, 0x9401U, 0x9402U, 0x9403U, 0x9404U, 0x9405U, 0xA000U, 0xA004U,
-        0xA20BU, 0xA20CU, 0xA20EU, 0xA20FU, 0xA210U, 0xA214U, 0xA215U, 0xA217U,
-        0xA300U, 0xA301U, 0xA302U, 0xA401U, 0xA402U, 0xA403U, 0xA404U, 0xA405U,
-        0xA406U, 0xA407U, 0xA408U, 0xA409U, 0xA40AU, 0xA40BU, 0xA40CU, 0xA40DU,
-        0xA40EU, 0xA40FU, 0xA410U, 0xA411U, 0xA412U, 0xA420U, 0xA430U, 0xA432U,
-        0xA433U, 0xA434U, 0xA435U, 0xA436U, 0xA437U, 0xA438U, 0xA439U, 0xA43AU,
-        0xA43BU, 0xA43CU, 0xA460U, 0xA461U, 0xA462U,
+        0x9208U, 0x9209U, 0x920AU, 0x9214U, 0x927CU, 0x9286U, 0x9287U, 0x9290U,
+        0x9291U, 0x9292U, 0x9400U, 0x9401U, 0x9402U, 0x9403U, 0x9404U, 0x9405U,
+        0xA000U, 0xA004U, 0xA20BU, 0xA20CU, 0xA20EU, 0xA20FU, 0xA210U, 0xA214U,
+        0xA215U, 0xA217U, 0xA300U, 0xA301U, 0xA302U, 0xA401U, 0xA402U, 0xA403U,
+        0xA404U, 0xA405U, 0xA406U, 0xA407U, 0xA408U, 0xA409U, 0xA40AU, 0xA40BU,
+        0xA40CU, 0xA40DU, 0xA40EU, 0xA40FU, 0xA410U, 0xA411U, 0xA412U, 0xA420U,
+        0xA430U, 0xA431U, 0xA432U, 0xA433U, 0xA434U, 0xA435U, 0xA436U, 0xA437U,
+        0xA438U, 0xA439U, 0xA43AU, 0xA43BU, 0xA43CU, 0xA460U, 0xA461U, 0xA462U,
     };
+
+    // The prepared removal list is serialized in this order.
+    static_assert(std::is_sorted(kTiffExifRemovalTags.begin(),
+                                 kTiffExifRemovalTags.end()));
+    static_assert(std::adjacent_find(kTiffExifRemovalTags.begin(),
+                                     kTiffExifRemovalTags.end())
+                  == kTiffExifRemovalTags.end());
 
     static uint32_t tiff_ifd0_profile_removal_slot(uint16_t tag) noexcept
     {
@@ -16292,6 +16287,172 @@ namespace {
                || is_dng_camera_identity_tag(entry.tag);
     }
 
+    // Plain TIFF discards the donor image graph. These two spans refer only
+    // to destination pages and immediate SubIFDs, after their vectors have
+    // reached their final size. Follow one ExifIFD edge per owner and keep
+    // indices into the rewrite list, which can grow during collection.
+    struct TiffChildExifPlan final {
+        struct Directory final {
+            uint64_t source = 0U;
+            uint64_t output = 0U;
+            ParsedTiffIfd ifd;
+            bool changed = false;
+        };
+        struct Link final {
+            size_t group;
+            size_t owner;
+            size_t directory;
+        };
+        static constexpr size_t kPrimary = SIZE_MAX;
+        const std::array<std::span<ParsedTiffIfd>, 2> owners;
+        std::vector<Directory> directories {};
+        std::vector<Link> links {};
+        bool changed = false;
+
+        static bool read_link(const ParsedTiffIfd& owner, TiffEndian endian,
+                              const TiffLayout& layout,
+                              std::vector<uint64_t>& offsets, uint64_t& child,
+                              std::string* err) noexcept
+        {
+            const ParsedTiffIfdEntry* pointer = nullptr;
+            const ParsedTiffIfdEntry* subifds = nullptr;
+            bool duplicate_subifds            = false;
+            for (const auto& entry : owner.entries) {
+                if (entry.tag == 0x8769U) {
+                    if (pointer) {
+                        if (err)
+                            *err
+                                = "target TIFF directory has duplicate ExifIFD pointers";
+                        return false;
+                    }
+                    pointer = &entry;
+                } else if (entry.tag == 0x014AU) {
+                    duplicate_subifds = subifds != nullptr;
+                    subifds           = &entry;
+                }
+            }
+            child = 0U;
+            if (!pointer)
+                return true;
+            if (!payload_to_tiff_offset(*pointer, endian, layout, &child)) {
+                if (err)
+                    *err = "target TIFF directory ExifIFD pointer is malformed";
+                return false;
+            }
+            if (!child || !subifds)
+                return true;
+            // value() already points at the offset array, including inline
+            // LONG pairs in BigTIFF. Check aliases without following them.
+            if (duplicate_subifds
+                || !parse_tiff_offset_array_entry(subifds->value(),
+                                                  subifds->type, subifds->count,
+                                                  0U, 0U, endian, layout, false,
+                                                  &offsets, err)
+                || std::find(offsets.begin(), offsets.end(), child)
+                       != offsets.end()) {
+                if (err)
+                    *err = "target TIFF directory SubIFDs array is ambiguous";
+                return false;
+            }
+            return true;
+        }
+
+        template<class Filter>
+        bool collect(std::span<const std::byte> input, TiffEndian endian,
+                     const TiffLayout& layout, TiffReadBudget& budget,
+                     std::span<const uint64_t> pages,
+                     std::span<const uint64_t> subifds, uint64_t root,
+                     uint64_t primary, uint64_t gps, uint64_t interop,
+                     const Filter& filter, std::string* err) noexcept
+        {
+            std::vector<uint64_t> offsets;
+            for (size_t group = 0; group < owners.size(); ++group) {
+                for (size_t i = 0; i < owners[group].size(); ++i) {
+                    uint64_t child = 0U;
+                    if (!read_link(owners[group][i], endian, layout, offsets,
+                                   child, err))
+                        return false;
+                    if (child == 0U)
+                        continue;
+
+                    if (child == root || child == gps || child == interop
+                        || std::find(pages.begin(), pages.end(), child)
+                               != pages.end()
+                        || std::find(subifds.begin(), subifds.end(), child)
+                               != subifds.end()) {
+                        if (err)
+                            *err
+                                = "target TIFF page ExifIFD aliases another directory";
+                        return false;
+                    }
+                    if (child == primary) {
+                        links.push_back({ group, i, kPrimary });
+                        continue;
+                    }
+
+                    // The page chain and SubIFD array each have at most 64
+                    // entries. Charge a shared directory to the budget once.
+                    size_t slot = 0U;
+                    while (slot < directories.size()
+                           && directories[slot].source != child)
+                        ++slot;
+                    if (slot == directories.size()) {
+                        Directory& item = directories.emplace_back();
+                        item.source     = child;
+                        if (!parse_target_tiff_ifd(input, child, endian, layout,
+                                                   &item.ifd, err, budget))
+                            return false;
+                        if (item.ifd.next_ifd_off
+                            || has_ifd_entry_tag(item.ifd, 0x8769U)) {
+                            if (err)
+                                *err
+                                    = "nested TIFF page ExifIFD graph is unsupported";
+                            return false;
+                        }
+                        item.changed = filter(item.ifd);
+                        if (item.changed) {
+                            std::stable_sort(item.ifd.entries.begin(),
+                                             item.ifd.entries.end(),
+                                             ParsedTiffIfdEntryLess {});
+                            changed = true;
+                        }
+                    }
+                    if (directories[slot].changed)
+                        links.push_back({ group, i, slot });
+                }
+            }
+            return true;
+        }
+
+        bool append(std::vector<std::byte>& tail, uint64_t base, uint64_t limit,
+                    TiffEndian endian, const TiffLayout& layout,
+                    uint64_t primary, std::string* err) noexcept
+        {
+            // An emptied directory keeps output zero. Remove every reference
+            // to it instead of leaving a stale link or writing an empty IFD.
+            for (Directory& item : directories) {
+                if (item.changed && !item.ifd.entries.empty()
+                    && !append_serialized_ifd(&tail, base, limit, item.ifd,
+                                              endian, layout, &item.output,
+                                              err))
+                    return false;
+            }
+            for (const Link& link : links) {
+                ParsedTiffIfd& owner  = owners[link.group][link.owner];
+                const uint64_t offset = link.directory == kPrimary
+                                            ? primary
+                                            : directories[link.directory].output;
+                if (offset == 0U) {
+                    (void)remove_ifd_entry_tag(&owner, 0x8769U);
+                } else if (!upsert_ifd_pointer(&owner, 0x8769U, offset, layout,
+                                               endian, err)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
     // Compare the final merge against the current reachable directories. The
     // table shapes are already known. Borrow the old values, never follow a
     // file-supplied graph recursively and never compare media bytes.
@@ -16757,6 +16918,8 @@ namespace {
             }
             std::sort(replaced_packets.begin(), replaced_packets.end());
         }
+        const bool inspect_child_exif = target == TransferTargetFormat::Tiff
+                                        && privacy.active();
         const bool inspect_children = strip_existing_xmp || privacy.active()
                                       || !replaced_packets.empty();
         const auto filter_child = [&](ParsedTiffIfd& child) noexcept {
@@ -16793,6 +16956,7 @@ namespace {
                                               || inspect_children;
         uint64_t existing_exif_ifd_off = 0U;
         uint64_t existing_gps_ifd_off  = 0U;
+        uint64_t existing_interop_ifd_off = 0U;
         std::vector<uint64_t> existing_subifd_offsets;
         bool saw_existing_subifds          = false;
         bool saw_existing_exif_ifd_pointer = false;
@@ -16918,7 +17082,6 @@ namespace {
                 bool have_existing_interop_ifd = false;
                 ParsedTiffIfdEntry interop_ptr;
                 if (find_ifd_entry(existing_exif_ifd, 0xA005U, &interop_ptr)) {
-                    uint64_t existing_interop_ifd_off = 0U;
                     if (payload_to_tiff_offset(interop_ptr, endian, layout,
                                                &existing_interop_ifd_off)
                         && existing_interop_ifd_off != 0U) {
@@ -17246,7 +17409,7 @@ namespace {
         } else if (inspect_children && !existing_page_offsets.empty()) {
             std::vector<ParsedTiffIfd> stripped_existing_page_ifds;
             stripped_existing_page_ifds.reserve(existing_page_offsets.size());
-            bool filtered_existing_page = false;
+            bool retain_pages = false;
             for (size_t i = 0; i < existing_page_offsets.size(); ++i) {
                 ParsedTiffIfd page_ifd;
                 if (!parse_target_tiff_ifd(input, existing_page_offsets[i],
@@ -17254,12 +17417,13 @@ namespace {
                                            budget)) {
                     return false;
                 }
-                if (filter_child(page_ifd)) {
-                    filtered_existing_page = true;
-                }
+                if (filter_child(page_ifd)
+                    || (inspect_child_exif
+                        && has_ifd_entry_tag(page_ifd, 0x8769U)))
+                    retain_pages = true;
                 stripped_existing_page_ifds.push_back(std::move(page_ifd));
             }
-            if (filtered_existing_page) {
+            if (retain_pages) {
                 preserved_existing_page_ifds = std::move(
                     stripped_existing_page_ifds);
             }
@@ -17331,7 +17495,9 @@ namespace {
                                            err, budget)) {
                     return false;
                 }
-                if (filter_child(subifd)) {
+                if (filter_child(subifd)
+                    || (inspect_child_exif
+                        && has_ifd_entry_tag(subifd, 0x8769U))) {
                     replaced_subifd_offsets.push_back(off);
                     preserved_existing_subifds.push_back(std::move(subifd));
                 }
@@ -17364,6 +17530,15 @@ namespace {
                                        layout, &existing_exif_ifd, err,
                                        budget)) {
                 return false;
+            }
+            if (inspect_child_exif && !existing_interop_ifd_off) {
+                for (const auto& entry : existing_exif_ifd.entries) {
+                    if (entry.tag == 0xA005U) {
+                        (void)payload_to_tiff_offset(entry, endian, layout,
+                                                     &existing_interop_ifd_off);
+                        break;
+                    }
+                }
             }
             if (strip_existing_xmp) {
                 (void)remove_ifd_entry_tag(&existing_exif_ifd, 700U);
@@ -17421,6 +17596,17 @@ namespace {
             need_exif_ptr                = false;
         }
 
+        TiffChildExifPlan child_exif { { preserved_existing_page_ifds,
+                                         preserved_existing_subifds } };
+        if (inspect_child_exif
+            && !child_exif.collect(
+                input, endian, layout, budget, existing_page_offsets,
+                existing_subifd_offsets, ifd0_off_u64,
+                parsed_exif.exif_ifd.present ? existing_exif_ifd_off : 0U,
+                existing_gps_ifd_off, existing_interop_ifd_off, filter_child,
+                err))
+            return false;
+
         // A removal-only merge can add an ExifIFD pointer. Establish the
         // same tag order for comparison and emission after all merges.
         std::stable_sort(final_entries.begin(), final_entries.end(),
@@ -17433,14 +17619,16 @@ namespace {
               && !has_tiff_semantic_updates(updates, exif_app1_payload,
                                             exif_removals, gps_removals);
         if (no_updates
-            || (final_entries.size() == count
+            || (final_entries.size() == count && !child_exif.changed
                 && current.root(entries_off, final_entries, parsed_exif,
                                 rewrite_subifds)
                 && current.children(existing_page_offsets, parsed_exif.page_ifds,
                                     preserved_existing_page_ifds, {}, true)
-                && current.children(existing_subifd_offsets, parsed_exif.subifds,
-                                    preserved_existing_subifds,
-                                    existing_subifd_tail_next_offsets, false))) {
+                && current.children(
+                    replaced_subifd_offsets.empty() ? existing_subifd_offsets
+                                                    : replaced_subifd_offsets,
+                    parsed_exif.subifds, preserved_existing_subifds,
+                    existing_subifd_tail_next_offsets, false))) {
             out->endian       = endian;
             out->new_ifd0_off = ifd0_off_u64;
             return true;
@@ -17519,6 +17707,10 @@ namespace {
                                       &gps_ifd_off, err)) {
             return false;
         }
+
+        if (!child_exif.append(tail, base_offset, max_tail, endian, layout,
+                               exif_ifd_off, err))
+            return false;
 
         std::vector<uint64_t> subifd_offsets;
         if (!parsed_exif.subifds.empty()
@@ -17954,11 +18146,33 @@ namespace {
         return nullptr;
     }
 
+    static detail::XmpStructureRootFilter
+    omitted_image_roots(const PrepareTransferRequest& request) noexcept
+    {
+        if (!request.xmp_image_data_unchanged)
+            return detail::image_bound_xmp;
+        // The unchanged-image option still honors personal filtering.
+        return request.omit_personal ? detail::xmp_region_or_subject : nullptr;
+    }
+
+    static bool
+    inspect_privacy_orientation(const PrepareTransferRequest& request) noexcept
+    {
+        return request.include_exif_app1
+               && (request.omit_gps || request.omit_personal)
+               && !request.target_image_spec.has_orientation
+               && ((request.target_format == TransferTargetFormat::Jpeg
+                    && !request.jpeg_inferred_target_facts)
+                   || request.target_format == TransferTargetFormat::Png
+                   || request.target_format == TransferTargetFormat::Webp);
+    }
+
     static bool
     prepare_needs_target_bytes(const PrepareTransferRequest& request) noexcept
     {
         if (project_backing_dng_identity(request)
-            || request.xmp_image_data_unchanged)
+            || request.xmp_image_data_unchanged
+            || inspect_privacy_orientation(request))
             return true;
         if (!request.xmp_sync_descriptive_to_native)
             return false;
@@ -18848,7 +19062,7 @@ prepare_metadata_for_target_impl(
     PreparedTransferBundle bundle;
     detail::TransferProjectionTrace trace;
     const bool tracking = request.loss_policy != TransferLossPolicy::Ignore;
-    if (request.loss_policy > TransferLossPolicy::Exact
+    if (request.loss_policy > TransferLossPolicy::Preserve
         || request.max_omission_details > 4096U
         || request.exr_mode > TransferExrMode::StandardWithText
         || (request.exr_mode != TransferExrMode::FlatText
@@ -18992,7 +19206,8 @@ prepare_metadata_for_target_impl(
     detail::XmpStructureTree custom_structures;
     const detail::XmpStructureBuildResult custom_check
         = detail::prepare_xmp_structure_tree(store, request.xmp_structures,
-                                             &custom_structures);
+                                             &custom_structures,
+                                             omitted_image_roots(request));
     const bool portable_xmp_requested
         = transfer_target_supports_xmp_blocks(request.target_format)
           && request.include_xmp_app1 && request.xmp_portable;
@@ -19040,8 +19255,25 @@ prepare_metadata_for_target_impl(
 
     MetaStore target_safe_store;
     const MetaStore* prepared_store_ptr = &store;
-    bool has_target_image_spec          = transfer_target_image_spec_has_any(
-        request.target_image_spec);
+    TransferTargetImageSpec target_spec = request.target_image_spec;
+    const bool supplied_spec = transfer_target_image_spec_has_any(target_spec);
+    // Only the destination can supply a missing display transform. A donor
+    // might describe an entirely different image.
+    if (!target_bytes.empty() && inspect_privacy_orientation(request)) {
+        QuickInfoOptions options;
+        options.fields                 = QuickInfoFields::Orientation;
+        const RandomAccessSource input = make_memory_random_access_source(
+            target_bytes);
+        const QuickInfoResult read
+            = read_image_quick_info(make_random_access_source_range(input),
+                                    options);
+        if (read.ok() && read.info.orientation > 1U) {
+            target_spec.has_orientation = true;
+            target_spec.orientation     = read.info.orientation;
+        }
+    }
+    bool has_target_image_spec = transfer_target_image_spec_has_any(
+        target_spec);
     bool facts_without_exif = false;
     bool authored_geometry  = false;
     TransferSafetyFilterCounts filter_counts;
@@ -19142,6 +19374,20 @@ prepare_metadata_for_target_impl(
             *out_bundle = std::move(bundle);
             return r;
         }
+        // Mapped EXR camera fields are donor metadata. They must participate
+        // in the EXIF and XMP decisions before the encoder adds image facts.
+        if (project_exr_capture
+            && !append_exr_capture_metadata(store, 0U, &target_safe_store,
+                                            request.omit_gps,
+                                            request.omit_personal)
+                    .append_ok) {
+            r.status    = TransferStatus::LimitExceeded;
+            r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
+            r.errors    = 1U;
+            r.message   = "EXR capture metadata projection failed";
+            *out_bundle = std::move(bundle);
+            return r;
+        }
         trace.target_begin = target_safe_store.entries().size();
         // The dimensions and orientation of the destination are supplements,
         // not an instruction to discard an unrelated camera record. Check
@@ -19150,10 +19396,18 @@ prepare_metadata_for_target_impl(
             && !has_transfer_exif_value(target_safe_store)) {
             // An explicitly translated geometry-only EXIF source can
             // still request the corresponding target facts.
-            const bool inferred = jpeg && request.jpeg_inferred_target_facts;
-            authored_geometry   = !inferred
+            const bool inferred = !supplied_spec
+                                  || (jpeg
+                                      && request.jpeg_inferred_target_facts);
+            authored_geometry = !inferred
                                 && built_filter_counts.exif_image_properties;
-            facts_without_exif = !authored_geometry;
+            // Removing the last private value must not rotate the image.
+            // A metadata-free donor still cannot authorize replacement.
+            const bool keep_orientation = built_filter_counts.omitted_exif
+                                          && request.include_exif_app1
+                                          && target_spec.has_orientation
+                                          && target_spec.orientation > 1U;
+            facts_without_exif = !authored_geometry && !keep_orientation;
             if (facts_without_exif)
                 has_target_image_spec
                     = !inferred && request.include_xmp_app1
@@ -19167,7 +19421,7 @@ prepare_metadata_for_target_impl(
         }
         if ((has_target_image_spec || add_version)
             && !append_transfer_target_image_spec(&target_safe_store,
-                                                  request.target_image_spec,
+                                                  target_spec,
                                                   request.exif_requirements,
                                                   add_version)) {
             r.status    = TransferStatus::LimitExceeded;
@@ -19178,18 +19432,6 @@ prepare_metadata_for_target_impl(
             return r;
         }
         trace.target_end = target_safe_store.entries().size();
-        if (project_exr_capture
-            && !append_exr_capture_metadata(store, 0U, &target_safe_store,
-                                            request.omit_gps,
-                                            request.omit_personal)
-                    .append_ok) {
-            r.status    = TransferStatus::LimitExceeded;
-            r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
-            r.errors    = 1U;
-            r.message   = "EXR capture metadata projection failed";
-            *out_bundle = std::move(bundle);
-            return r;
-        }
         target_safe_store.finalize();
         prepared_store_ptr = &target_safe_store;
         filter_counts      = built_filter_counts;
@@ -19892,7 +20134,9 @@ prepare_metadata_for_target_impl(
                 r.code   = PrepareTransferCode::ExifPackFailed;
                 r.errors = 1U;
                 r.message
-                    = "cannot retain the original JPEG MakerNote position and TIFF byte order";
+                    = "cannot retain the original JPEG MakerNote position and TIFF byte order. "
+                      "To omit the note, select TransferPolicyAction::Drop "
+                      "for profile.makernote or use --makernote-policy drop";
                 *out_bundle = {};
                 return r;
             }
@@ -20145,6 +20389,12 @@ prepare_metadata_for_target_impl(
                        && !carriers.iptc.removed()) {
                 xmp_packet.clear();
             }
+        }
+        if (check_facts && xmp_packet.empty()) {
+            // A packet containing only inferred encoder facts was suppressed.
+            // Its provisional writes cannot establish retention in XMP.
+            for (size_t i = trace.target_begin; i < trace.target_end; ++i)
+                trace.portable[i] = detail::ProjectionOutcome::Filtered;
         }
         if (xr.status == XmpDumpStatus::Ok && !xmp_packet.empty()
             && !bundle.remove_existing_xmp) {
@@ -30101,7 +30351,8 @@ select_first_custom_xmp_roots(MetaStore* store,
                               std::span<const DcCollectionMergeScope> scopes,
                               const XmpStructureLimits& limits,
                               bool merge_custom_lang_alt,
-                              bool exclude_standard_dc_roots)
+                              bool exclude_standard_dc_roots,
+                              detail::XmpStructureRootFilter omit)
 {
     using detail::XmpStructureBuildResult;
     using detail::XmpStructureStatus;
@@ -30127,7 +30378,7 @@ select_first_custom_xmp_roots(MetaStore* store,
         const XmpStructureBuildResult checked
             = detail::prepare_xmp_structure_tree_range(
                 *store, scopes[scope_index].begin, scopes[scope_index].end,
-                limits, &provider_tree);
+                limits, &provider_tree, omit);
         if (!checked.ok())
             return checked;
         for (size_t id = scopes[scope_index].begin;
@@ -30154,7 +30405,11 @@ select_first_custom_xmp_roots(MetaStore* store,
             std::string_view schema_ns;
             std::string_view path;
             detail::XmpStructurePath parsed;
-            if (!xmp_property_key_views(*store, entry, &schema_ns, &path)
+            const bool valid_key = xmp_property_key_views(*store, entry,
+                                                          &schema_ns, &path);
+            if (valid_key && omit && omit(schema_ns, path))
+                continue;
+            if (!valid_key
                 || !detail::xmp_structure_parse_path(
                     path, static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
                     65535U, &parsed)) {
@@ -30438,7 +30693,7 @@ select_first_custom_xmp_roots(MetaStore* store,
         detail::XmpStructureTree selected_tree;
         const XmpStructureBuildResult selected_check
             = detail::prepare_xmp_structure_tree(selected, limits,
-                                                 &selected_tree);
+                                                 &selected_tree, omit);
         if (!selected_check.ok())
             return selected_check;
         *store = std::move(selected);
@@ -30446,7 +30701,8 @@ select_first_custom_xmp_roots(MetaStore* store,
     }
 
     detail::XmpStructureTree selected_tree;
-    return detail::prepare_xmp_structure_tree(*store, limits, &selected_tree);
+    return detail::prepare_xmp_structure_tree(*store, limits, &selected_tree,
+                                              omit);
 }
 
 struct StandardDcRootMergeRef final {
@@ -32514,7 +32770,8 @@ prepare_metadata_for_target_file_impl(
                 options.prepare.xmp_structures,
                 options.prepare.xmp_merge_custom_lang_alt,
                 standard_lang_alt_requested
-                    || options.prepare.xmp_sync_descriptive_to_native);
+                    || options.prepare.xmp_sync_descriptive_to_native,
+                omitted_image_roots(options.prepare));
         if (!selected_custom_roots.ok()) {
             out.prepare.status
                 = selected_custom_roots.status
@@ -51394,7 +51651,8 @@ namespace {
                         options.prepare.xmp_structures,
                         options.prepare.xmp_merge_custom_lang_alt,
                         standard_lang_alt_requested
-                            || options.prepare.xmp_sync_descriptive_to_native);
+                            || options.prepare.xmp_sync_descriptive_to_native,
+                        omitted_image_roots(options.prepare));
                 if (!selected_custom_roots.ok()) {
                     out.prepared.prepare.status
                         = selected_custom_roots.status

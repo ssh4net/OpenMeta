@@ -167,18 +167,24 @@ xmp_structure_language_equal(std::string_view a, std::string_view b) noexcept;
 bool
 xmp_structure_language_is_default(std::string_view language) noexcept;
 
+/// Only complete roots can be excluded. All declaration keys still count
+/// against the input budget. Other roots retain their original EntryIds.
+using XmpStructureRootFilter = bool (*)(std::string_view schema_ns,
+                                        std::string_view path) noexcept;
+
 /// Builds a bounded active tree from retained declarations. `output` changes
 /// only on success; an empty successful result replaces any previous tree.
 XmpStructureBuildResult
 prepare_xmp_structure_tree(const MetaStore& store,
                            const XmpStructureLimits& limits,
-                           XmpStructureTree* output) noexcept;
+                           XmpStructureTree* output,
+                           XmpStructureRootFilter omit = nullptr) noexcept;
 /// Builds the same tree for one provider's entry interval. Node EntryIds stay
 /// global so callers can validate merge inputs without copying stores.
 XmpStructureBuildResult
 prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
-                                 size_t end,
-                                 const XmpStructureLimits& limits,
-                                 XmpStructureTree* output) noexcept;
+                                 size_t end, const XmpStructureLimits& limits,
+                                 XmpStructureTree* output,
+                                 XmpStructureRootFilter omit = nullptr) noexcept;
 
 }  // namespace openmeta::detail

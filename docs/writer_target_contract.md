@@ -18,8 +18,10 @@ If serialization of a requested EXIF, XMP, IPTC or ICC block fails, check
 the preparation status and code. OpenMeta returns an error and clears the
 bundle, even if another block succeeded. An intentional filter, an absent
 source or a field with no supported mapping can still leave a carrier
-empty. Use `TransferLossPolicy::Strict` to reject unplanned property
-omissions.
+empty. Use `TransferLossPolicy::Preserve` when at least one selected
+route must retain each value. Use `TransferLossPolicy::Strict` when
+every selected route must do so. Both allow explicit filters and retain
+per-route diagnostics.
 
 JPEG uses ordinary APP1 XMP by default. For a larger portable packet, opt in
 with `PrepareTransferRequest::jpeg_extended_xmp_max_bytes`, Python
@@ -63,8 +65,10 @@ ExifVersion upgrade or complete-file profile conformance claim.
 LearningOptOutIn numeric words follow target TIFF byte order. Canonical encoding
 validates them before copying; other UNDEFINED fields keep their existing behavior.
 
-The 0.8.12 profile lifecycle adds RelatedSoundFile to the 85-tag ExifIFD
-merge/removal allowlist. ColorSpace is separately eligible for destination
+The ExifIFD removal list has 88 tags, including RelatedSoundFile,
+LightSource, MakerNote and BodySerialNumber. Mark an entry dirty and
+deleted to request removal. A live entry for that tag takes precedence.
+ColorSpace is separately eligible for destination
 ExifIFD preservation, but is excluded from removal permission. Source
 ColorSpace is filtered; an explicit host target ColorSpace specification
 supplies replacement authority. Destination ExifVersion, Interop, ICC and other
@@ -341,6 +345,12 @@ camera record when the donor lacks EXIF. An explicit EXIF version or
 profile can create a record. Explicit geometry translations with source
 EXIF remain available. The C++ CLI marks inferred JPEG facts with
 `jpeg_inferred_target_facts`. These facts alone cannot replace XMP either.
+Mapped EXR part-zero camera attributes can supply the donor record.
+
+When a privacy filter removes the last camera field, a known destination
+orientation from 2 through 8 still needs EXIF. File edits can read it from
+the target. Supply the orientation in `target_image_spec` for standalone
+preparation or to override the destination value.
 
 Each privacy decision applies to one carrier. Removing GPS tags from
 EXIF cannot authorize the loss of XMP. For example, a panorama packet
@@ -475,10 +485,15 @@ With EXIF enabled, `omit_gps` and `omit_personal` also apply to the
 destination, even with an empty donor. The prepared flags
 `redact_tiff_gps` and `redact_tiff_personal` select the GPS directory
 and recognized author, rights, owner and serial fields respectively.
-Either flag removes opaque MakerNotes and DNGPrivateData. This covers
-the primary IFD, its ExifIFD and direct fields of inspected pages and
-immediate SubIFDs. Check other nested directories, retained packets,
-free text and earlier file revisions separately.
+Either flag removes opaque MakerNotes and DNGPrivateData. For plain TIFF
+and BigTIFF, these filters cover the primary IFD, inspected pages and
+immediate SubIFDs, including their linked ExifIFDs. Shared ExifIFDs
+remain shared. A parent loses its link if filtering empties the directory.
+
+A TIFF edit can redirect the active directories and leave the old bytes
+in the file. For physical removal, write a clean file and check it before
+publication. Inspect deeper directories, retained packets and free text
+separately.
 
 Writing or removing primary IPTC also removes old IPTC resource 0x0404
 from the destination Photoshop tag. Unrelated resources keep their bytes.
@@ -567,7 +582,8 @@ for enabled EXIF and XMP. If the donor has no replacement for a destination
 carrier, the writer returns `Unsupported` before writing. This check also
 applies when rebuilding a package for another input. Disabled carriers
 stay in place. If the filter or a dirty deletion removes the last selected
-entry, OpenMeta removes the corresponding carrier. Clean tombstones do
+entry, OpenMeta removes the corresponding carrier unless the destination
+needs a replacement, such as EXIF orientation 6. Clean tombstones do
 not request removal. Filtering the last XMP value also requests removal
 when `xmp_include_existing` is false. Disabling XMP output preserves the
 packet.
@@ -588,7 +604,7 @@ replan. A replacement and removal for the same carrier conflict.
 When `include_xmp_app1` is false, OpenMeta generates no XMP carrier from
 IPTC. If IPTC output and projection are requested on a target without a
 native IPTC carrier, the property report lists the uncopied datasets as
-`unrepresentable`. Strict and exact preparation refuse this loss. To
+`unrepresentable`. Preserve, Strict and Exact refuse this loss. To
 exclude IPTC projection deliberately, set `xmp_project_iptc` to false.
 
 A change removes existing PNG `caBX` or WebP `C2PA` chunks. An empty

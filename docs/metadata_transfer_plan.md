@@ -11,7 +11,12 @@ repeated TIFF and DNG edits, preferred custom XMP prefixes and logical
 lens, subject, source and timestamp fields. The changes use development
 ABI 4 and require a rebuild of C++ callers.
 
-## Projection reporting (0.8.44)
+## Projection reporting (0.8.47)
+
+Choose `Preserve` when a value can survive on any selected output route.
+For example, a JPEG can keep a UserComment in EXIF without an XMP equivalent.
+`Strict` requires a mapping on every selected route. Both policies keep
+the per-route counts and reject unplanned loss even with zero details.
 
 The [projection guide](sphinx/transfer_projection.rst) covers the
 `Exact` policy, primary image overrides, compacted array positions,

@@ -291,7 +291,11 @@ route pairs. ``affected_entries`` counts distinct source entries.
 ``retained_elsewhere`` identifies omissions with a successful contribution
 on another selected route. For example, a private EXIF tag can survive
 in EXIF and have no portable XMP mapping. A duplicate with an equivalent
-value can be represented once.
+value can be represented once. The report compares stored XMP camera dates
+with the timestamp written to the packet, including fractions and offsets.
+It skips the primary links to the EXIF, GPS, SubIFD and interoperability
+directories and the MPF index records (``mpf0`` tags ``0xB000`` to ``0xB004``).
+Private directory links and MPF view attributes can still produce omissions.
 
 ``target_image`` counts the subset of ``filtered`` omissions that concern
 the output image. These include dimensions, sample layout, orientation
@@ -321,6 +325,12 @@ defaults to 64 and accepts 0 through 4096. Totals remain available after
 ``truncated`` becomes true.
 
 * ``Report`` is the default. Inspect warnings and the report before use.
+* ``Preserve`` requires each selected value to survive on at least one
+  selected route. For example, a UserComment retained in EXIF can have
+  no portable XMP representation. The report still lists the XMP omission.
+  If EXIF output is disabled and XMP drops the comment, preparation fails
+  with ``PropertyLoss``. Explicit filters, target image changes and array
+  reindexing remain allowed.
 * ``Strict`` rejects unplanned omissions, including a loss on one selected
   route when another retained the value. The preparation code is
   ``PropertyLoss`` and no partial bundle or edited output is published.
@@ -334,9 +344,10 @@ defaults to 64 and accepts 0 through 4096. Totals remain available after
   bytes or a particular serialization of rational values.
 * ``Ignore`` skips reporting without changing which values can be emitted.
 
-Use ``request.loss_policy = TransferLossPolicy::Exact`` in C++ or
-``options.loss_policy = om.TransferLossPolicy.Exact`` in Python. Both
-transfer CLIs accept ``--loss-policy exact``. Detail limits never relax
+Set ``request.loss_policy = TransferLossPolicy::Preserve`` in C++ or
+``options.loss_policy = om.TransferLossPolicy.Preserve`` in Python.
+Both transfer CLIs accept ``--loss-policy preserve``. The other choices
+are ``report``, ``strict``, ``exact`` and ``ignore``. Detail limits never relax
 a refusal. If no properties are projected, automatic portable output
 leaves an existing destination packet alone. Use ``emit_empty_xmp`` for
 a deliberate empty packet. Explicit removals and privacy edits retain
@@ -345,8 +356,8 @@ their own replacement rules.
 Disabling XMP output with ``include_xmp_app1 = false`` or ``--no-xmp``
 also disables the IPTC fallback packet. If IPTC and its projection are
 requested on a target without a native IPTC carrier, the report lists
-those datasets as ``unrepresentable``. ``Strict`` and ``Exact`` refuse
-the loss. Set ``xmp_project_iptc`` to false to exclude this projection
+those datasets as ``unrepresentable``. ``Preserve``, ``Strict`` and ``Exact``
+refuse the loss. Set ``xmp_project_iptc`` to false to exclude this projection
 deliberately. Native IPTC remains available on targets that support it.
 
 The CLI options ``--loss-policy strict`` and ``--max-omission-details 0``

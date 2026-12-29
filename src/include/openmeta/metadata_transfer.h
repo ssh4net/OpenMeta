@@ -1056,14 +1056,17 @@ enum class TransferExrMode : uint8_t {
     StandardWithText,  ///< Also retain unmapped fields with a safe text mapping.
 };
 
-/// Reporting policy for selected EXIF, portable XMP and EXR projections.
+/// Reporting policy for selected EXIF, IPTC, portable XMP and EXR projections.
 enum class TransferLossPolicy : uint8_t {
     Ignore,  ///< Skip diagnostics. Output selection is unchanged.
     Report,  ///< Report omitted properties while allowing partial output.
-    Strict,  ///< Refuse unplanned omissions before publishing a bundle.
+    Strict,  ///< Refuse an unplanned omission on any selected route.
     /// Also refuse missing or overridden output image facts and reindexed
     /// flat XMP array items. Explicit privacy filters still take precedence.
     Exact,
+    /// Refuse an unplanned omission only when no selected route represents
+    /// the value. Keep the same per-route diagnostics as Report.
+    Preserve,
 };
 
 enum class TransferPropertyRoute : uint8_t { Exif, Xmp, Exr, Iptc };

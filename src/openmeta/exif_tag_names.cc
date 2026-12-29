@@ -549,9 +549,6 @@ namespace {
         if (ifd.starts_with("ifd") || ifd.starts_with("subifd")) {
             return ExifIfdGroup::TiffIfd;
         }
-        if (ifd.starts_with("mkifd") || ifd.starts_with("mk_subifd")) {
-            return ExifIfdGroup::TiffIfd;
-        }
         if (ifd.starts_with("mpf")) {
             return ExifIfdGroup::MpfIfd;
         }

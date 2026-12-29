@@ -56,7 +56,7 @@ namespace {
 
     static bool is_makernote_ifd(std::string_view ifd) noexcept
     {
-        return ifd.starts_with("mk_");
+        return ifd.starts_with("mk_") || ifd.starts_with("mkifd");
     }
 
 
@@ -100,8 +100,7 @@ namespace {
             *out_prefix = "exif";
             return true;
         }
-        if (ifd.starts_with("ifd") || ifd.starts_with("subifd")
-            || ifd.starts_with("mkifd") || ifd.starts_with("mk_subifd")) {
+        if (ifd.starts_with("ifd") || ifd.starts_with("subifd")) {
             *out_prefix = "tiff";
             return true;
         }
@@ -133,8 +132,7 @@ namespace {
             *out_prefix = "GPS";
             return true;
         }
-        if (ifd.starts_with("ifd") || ifd.starts_with("subifd")
-            || ifd.starts_with("mkifd") || ifd.starts_with("mk_subifd")) {
+        if (ifd.starts_with("ifd") || ifd.starts_with("subifd")) {
             *out_prefix = {};
             return true;
         }
@@ -143,8 +141,7 @@ namespace {
 
     static bool is_classic_tiff_ifd_token(std::string_view ifd) noexcept
     {
-        return ifd.starts_with("ifd") || ifd.starts_with("subifd")
-               || ifd.starts_with("mkifd") || ifd.starts_with("mk_subifd");
+        return ifd.starts_with("ifd") || ifd.starts_with("subifd");
     }
 
     struct IfdPolicyHints final {
@@ -633,9 +630,7 @@ namespace {
         }
 
         const bool is_tiff_ifd = ifd.starts_with("ifd")
-                                 || ifd.starts_with("subifd")
-                                 || ifd.starts_with("mkifd")
-                                 || ifd.starts_with("mk_subifd");
+                                 || ifd.starts_with("subifd");
         const bool is_exif_ifd = ifd == "exififd" || ifd.ends_with("_exififd");
         const bool is_interop_ifd = ifd == "interopifd"
                                     || ifd.ends_with("_interopifd");

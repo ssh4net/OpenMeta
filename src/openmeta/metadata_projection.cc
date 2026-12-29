@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "metadata_raster_tags_internal.h"
 #include "transfer_report_internal.h"
 #include "transfer_xmp_internal.h"
 
@@ -71,6 +72,17 @@ namespace {
         if (data.empty())
             return {};
         return { reinterpret_cast<const char*>(data.data()), data.size() };
+    }
+
+    // Directory links and the MPF index are container bookkeeping. The JPEG
+    // editor updates the destination index independently of EXIF and XMP.
+    // Keep private pointers and MPF view attributes subject to loss checks.
+    bool structural_entry(const MetaStore& store, const Entry& entry) noexcept
+    {
+        const auto& key = entry.key.data.exif_tag;
+        const auto ifd  = text(store, key.ifd);
+        return detail::is_regenerated_ifd_pointer(ifd, key.tag)
+               || (key.tag >= 0xB000U && key.tag <= 0xB004U && ifd == "mpf0");
     }
 
     // Never interpolate values, control bytes or unlimited user keys into logs.
@@ -355,6 +367,7 @@ detail::TransferProjectionTrace::finish(
 {
     if (request.loss_policy == TransferLossPolicy::Ignore)
         return true;
+    bool unretained    = false;
     auto& report       = result->property_report;
     const auto entries = store.entries();
     const size_t count = copied ? std::min(source_ids.size(), entries.size())
@@ -365,6 +378,8 @@ detail::TransferProjectionTrace::finish(
             continue;
         const auto kind            = entry.key.kind;
         const bool exif            = kind == MetaKeyKind::ExifTag;
+        if (exif && structural_entry(store, entry))
+            continue;
         const bool iptc            = kind == MetaKeyKind::IptcDataset;
         const bool native_selected = !native.empty()
                                      && ((native_exif && exif)
@@ -375,10 +390,11 @@ detail::TransferProjectionTrace::finish(
                                            || (kind == MetaKeyKind::XmpProperty
                                                && request.xmp_include_existing));
         const bool retained = (native_selected && represented(native[i]))
-                              || (portable_selected
-                                  && represented(portable[i]));
+                              || (portable_selected && represented(portable[i]))
+                              || (!exr.empty() && represented(exr[i]));
         const EntryId id = copied ? source_ids[i] : static_cast<EntryId>(i);
         const uint64_t before = report.omitted;
+        const uint64_t filtered_before = report.filtered;
         if (!exr.empty() && !represented(exr[i]))
             record_change(report, request.max_omission_details, source, id,
                           Route::Exr, omission_reason(exr[i]), false);
@@ -392,8 +408,14 @@ detail::TransferProjectionTrace::finish(
         if (portable_selected && !represented(portable[i]))
             record_change(report, request.max_omission_details, source, id,
                           Route::Xmp, omission_reason(portable[i]), retained);
-        if (report.omitted != before)
+        if (report.omitted != before) {
             ++report.affected_entries;
+            // A filtered omission can itself be retained elsewhere. Compare
+            // counts for this entry before moving to the next source value.
+            if (!retained
+                && report.omitted - before > report.filtered - filtered_before)
+                unretained = true;
+        }
     }
     report_image_facts(*this, source, store, request, report);
     // A flat XMP item is emitted once, and has no native projection. Keep
@@ -434,8 +456,9 @@ detail::TransferProjectionTrace::finish(
         result->message += ']';
     }
     const bool exact = request.loss_policy == TransferLossPolicy::Exact;
-    if (((request.loss_policy == TransferLossPolicy::Strict || exact)
-         && report.omitted > report.filtered)
+    if ((request.loss_policy == TransferLossPolicy::Preserve && unretained)
+        || ((request.loss_policy == TransferLossPolicy::Strict || exact)
+            && report.omitted > report.filtered)
         || (exact && (report.target_image || report.reindexed))) {
         result->status = TransferStatus::Unsupported;
         result->code   = PrepareTransferCode::PropertyLoss;

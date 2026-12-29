@@ -1327,18 +1327,18 @@ xmp_structure_language_is_default(std::string_view language) noexcept
 XmpStructureBuildResult
 prepare_xmp_structure_tree(const MetaStore& store,
                            const XmpStructureLimits& limits,
-                           XmpStructureTree* output) noexcept
+                           XmpStructureTree* output,
+                           XmpStructureRootFilter omit) noexcept
 {
-    return prepare_xmp_structure_tree_range(store, 0U,
-                                            store.entries().size(), limits,
-                                            output);
+    return prepare_xmp_structure_tree_range(store, 0U, store.entries().size(),
+                                            limits, output, omit);
 }
 
 XmpStructureBuildResult
 prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
-                                 size_t end,
-                                 const XmpStructureLimits& limits,
-                                 XmpStructureTree* output) noexcept
+                                 size_t end, const XmpStructureLimits& limits,
+                                 XmpStructureTree* output,
+                                 XmpStructureRootFilter omit) noexcept
 {
     const std::span<const Entry> entries = store.entries();
     if (!output || !xmp_structure_limits_valid(limits) || begin > end
@@ -1393,13 +1393,16 @@ prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
             continue;
         const EntryId id   = static_cast<EntryId>(i);
         const bool deleted = any(entry.flags, EntryFlags::Deleted);
-        if (!deleted && active_value_unusable(entry))
-            return build_error(XmpStructureStatus::InvalidMetadata, id);
-        if (!xmp_container_entry_shape_is_valid(entry))
-            return build_error(XmpStructureStatus::InvalidMetadata, id);
         std::string_view schema_ns;
         std::string_view path;
         if (!xmp_key_views(store, entry, &schema_ns, &path))
+            return build_error(XmpStructureStatus::InvalidMetadata, id);
+        // Leaves are selected only through these declared roots.
+        if (omit && omit(schema_ns, path))
+            continue;
+        if (!deleted && active_value_unusable(entry))
+            return build_error(XmpStructureStatus::InvalidMetadata, id);
+        if (!xmp_container_entry_shape_is_valid(entry))
             return build_error(XmpStructureStatus::InvalidMetadata, id);
         if (schema_ns.size() > limits.max_namespace_bytes
             || path.size() > limits.max_path_bytes) {

@@ -2,8 +2,23 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 
 namespace openmeta::detail {
+
+// Only these directory links are reconstructed by the EXIF writer.
+// Other IFD pointers can refer to data that has no destination.
+inline constexpr bool
+is_regenerated_ifd_pointer(std::string_view ifd, uint16_t tag) noexcept
+{
+    switch (tag) {
+    case 0x8769U:
+    case 0x8825U:
+    case 0x014AU: return ifd == "ifd0";
+    case 0xA005U: return ifd == "exififd";
+    default: return false;
+    }
+}
 
 inline constexpr bool
 is_target_local_tiff_storage_tag(uint16_t tag) noexcept

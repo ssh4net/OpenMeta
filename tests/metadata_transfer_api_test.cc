@@ -12612,6 +12612,241 @@ static void expect_profile_color_space_companions_preserved(
     std::span<const std::byte> bytes, bool big_tiff, bool big_endian,
     uint16_t expected_color_space);
 
+// Fixed, aligned table positions let the tests follow the edited links
+// independently of the TIFF reader. Page and SubIFD share a camera directory.
+struct TiffExifFixture final {
+    enum class Links {
+        PrimaryOnly,
+        Shared,
+        Empty,
+        PrimaryAlias,
+        Duplicate,
+        Cycle
+    };
+    bool big;
+    bool be;
+    size_t width() const { return big ? 8U : 4U; }
+
+    std::vector<std::byte> make(Links links) const
+    {
+        constexpr uint64_t page = 192U, sub = 320U, camera = 448U, child = 576U;
+        const bool single      = links == Links::PrimaryOnly;
+        const bool duplicate   = links == Links::Duplicate;
+        const bool empty       = links == Links::Empty;
+        const uint16_t pointer = big ? 18U : 4U;
+        const uint64_t shared  = links == Links::PrimaryAlias ? camera : child;
+        const auto iso         = make_tiff_test_unsigned(2U, 160U, be);
+        constexpr std::array serial = { std::byte { 'A' }, std::byte { 'B' },
+                                        std::byte { 'C' }, std::byte { 0 } };
+        std::vector<std::byte> data;
+        append_bytes(&data, be ? "MM" : "II");
+        append_tiff_test_unsigned(&data, 2U, big ? 43U : 42U, be);
+        if (big) {
+            append_tiff_test_unsigned(&data, 2U, 8U, be);
+            append_tiff_test_unsigned(&data, 2U, 0U, be);
+        }
+        append_tiff_test_unsigned(&data, width(), 2U * width(), be);
+        append_tiff_test_unsigned(&data, big ? 8U : 2U, single ? 1U : 2U, be);
+        if (!single)
+            append_tiff_test_entry(&data, 0x014AU, pointer, 1U, sub, {}, big,
+                                   be);
+        append_tiff_test_entry(&data, 0x8769U, pointer, 1U, camera, {}, big,
+                               be);
+        append_tiff_test_unsigned(&data, width(), single ? 0U : page, be);
+        if (!single) {
+            for (const auto at : { page, sub }) {
+                data.resize(at);
+                append_tiff_test_unsigned(&data, big ? 8U : 2U,
+                                          duplicate && at == page ? 3U : 2U,
+                                          be);
+                const auto size
+                    = make_tiff_test_unsigned(4U, at == page ? 222U : 333U, be);
+                append_tiff_test_entry(&data, 0x0100U, 4U, 1U, 0U, size, big,
+                                       be);
+                append_tiff_test_entry(&data, 0x8769U, pointer, 1U,
+                                       links == Links::Cycle ? page : shared,
+                                       {}, big, be);
+                if (duplicate && at == page)
+                    append_tiff_test_entry(&data, 0x8769U, pointer, 1U, shared,
+                                           {}, big, be);
+                append_tiff_test_unsigned(&data, width(), 0U, be);
+            }
+        }
+        data.resize(camera);
+        append_tiff_test_unsigned(&data, big ? 8U : 2U, 4U, be);
+        append_tiff_test_entry(&data, 0x8827U, 3U, 1U, 0U, iso, big, be);
+        const auto light = make_tiff_test_unsigned(2U, 25U, be);
+        append_tiff_test_entry(&data, 0x9208U, 3U, 1U, 0U, light, big, be);
+        append_tiff_test_entry(&data, 0x927CU, 7U, 12U, 704U, {}, big, be);
+        append_tiff_test_entry(&data, 0xA431U, 2U, 4U, 0U, serial, big, be);
+        append_tiff_test_unsigned(&data, width(), 0U, be);
+        if (!single) {
+            data.resize(child);
+            append_tiff_test_unsigned(&data, big ? 8U : 2U, empty ? 1U : 2U,
+                                      be);
+            if (!empty)
+                append_tiff_test_entry(&data, 0x8827U, 3U, 1U, 0U,
+                                       make_tiff_test_unsigned(2U, 125U, be),
+                                       big, be);
+            append_tiff_test_entry(&data, 0xA431U, 2U, 4U, 0U, serial, big, be);
+            append_tiff_test_unsigned(&data, width(), 0U, be);
+        }
+        data.resize(704U);
+        append_bytes(&data, "private-note");
+        return data;
+    }
+
+    uint64_t value(std::span<const std::byte> data, uint64_t ifd,
+                   uint16_t tag) const
+    {
+        uint64_t result = 0U;
+        EXPECT_TRUE(find_tiff_test_entry(data, ifd, tag, big, be, nullptr,
+                                         nullptr, &result))
+            << tag;
+        return result;
+    }
+};
+
+TEST(MetadataTransferApi,
+     DirtyExifRemovalTagsApplyAlongsideIsoUpdateAcrossTiffWidths)
+{
+    using namespace openmeta;
+    constexpr std::array<uint16_t, 3> tags = { 0x9208U, 0x927CU, 0xA431U };
+    for (const bool big : { false, true }) {
+        for (const bool be : { false, true }) {
+            SCOPED_TRACE(big);
+            SCOPED_TRACE(be);
+            const TiffExifFixture fixture { big, be };
+            const auto input = fixture.make(
+                TiffExifFixture::Links::PrimaryOnly);
+            auto source = read_transfer_source_snapshot_bytes(input);
+            ASSERT_EQ(source.status, TransferStatus::Ok);
+            auto& store = source.snapshot.store;
+            MetaEdit edit;
+            for (EntryId id = 0U; id < store.entries().size(); ++id) {
+                const auto& key = store.entry(id).key;
+                if (key.kind != MetaKeyKind::ExifTag)
+                    continue;
+                const auto tag = key.data.exif_tag.tag;
+                if (tag == 0x8827U)
+                    edit.set_value(id, make_u16(800U));
+                if (std::find(tags.begin(), tags.end(), tag) != tags.end())
+                    edit.tombstone(id);
+            }
+            ASSERT_EQ(edit.ops().size(), 4U);
+            store = commit(store, std::span<const MetaEdit>(&edit, 1U));
+            ExecutePreparedTransferSnapshotOptions options;
+            options.prepare.target_format    = TransferTargetFormat::Tiff;
+            options.prepare.include_xmp_app1 = false;
+            options.execute.edit_requested   = true;
+            options.execute.edit_apply       = true;
+            const auto result
+                = execute_prepared_transfer_snapshot(source.snapshot, input,
+                                                     options);
+            ASSERT_EQ(result.prepared.prepare.status, TransferStatus::Ok)
+                << result.prepared.prepare.message;
+            EXPECT_EQ(result.prepared.bundle.tiff_exif_removals,
+                      std::vector<uint16_t>(tags.begin(), tags.end()));
+            ASSERT_EQ(result.execute.edit_apply.status, TransferStatus::Ok)
+                << result.execute.edit_apply.message;
+            const auto& out = result.execute.edited_output;
+            uint64_t camera = 0U;
+            ASSERT_GE(out.size(), 2U * fixture.width());
+            ASSERT_TRUE(find_tiff_test_exif_ifd(out, big, be, &camera));
+            EXPECT_EQ(fixture.value(out, camera, 0x8827U), 800U);
+            expect_tiff_exif_tags_absent(out, camera, big, be, 2U * big + be,
+                                         tags);
+        }
+    }
+}
+
+TEST(MetadataTransferApi,
+     OmitPersonalRedactsSecondaryPageExifAndPreservesPageGraphs)
+{
+    using namespace openmeta;
+    using Links = TiffExifFixture::Links;
+    MetaStore source;
+    Entry iso;
+    iso.key   = make_exif_tag_key(source.arena(), "exififd", 0x8827U);
+    iso.value = make_u16(800U);
+    iso.flags = EntryFlags::Dirty;
+    ASSERT_NE(source.add_entry(iso), kInvalidEntryId);
+    source.finalize();
+    PrepareTransferRequest request;
+    request.target_format    = TransferTargetFormat::Tiff;
+    request.include_xmp_app1 = false;
+    request.omit_personal    = true;
+    PreparedTransferBundle bundle;
+    ASSERT_EQ(prepare_metadata_for_target(source, request, &bundle).status,
+              TransferStatus::Ok);
+
+    for (const bool big : { false, true }) {
+        for (const bool be : { false, true }) {
+            const TiffExifFixture fixture { big, be };
+            SCOPED_TRACE(big);
+            SCOPED_TRACE(be);
+            for (const auto links :
+                 { Links::Shared, Links::Empty, Links::PrimaryAlias,
+                   Links::Duplicate, Links::Cycle }) {
+                SCOPED_TRACE(static_cast<int>(links));
+                const auto input = fixture.make(links);
+                const auto plan = plan_prepared_bundle_tiff_edit(input, bundle);
+                const std::vector<std::byte> sentinel { std::byte { 0xA5U } };
+                auto out = sentinel;
+                if (links == Links::Duplicate || links == Links::Cycle) {
+                    EXPECT_NE(plan.status, TransferStatus::Ok);
+                    EXPECT_NE(apply_prepared_bundle_tiff_edit(input, bundle,
+                                                              plan, &out)
+                                  .status,
+                              TransferStatus::Ok);
+                    EXPECT_EQ(out, sentinel);
+                    continue;
+                }
+                ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+                ASSERT_EQ(apply_prepared_bundle_tiff_edit(input, bundle, plan,
+                                                          &out)
+                              .status,
+                          TransferStatus::Ok);
+                const auto width = fixture.width();
+                ASSERT_GE(out.size(), 2U * width);
+                const auto root   = read_tiff_test_unsigned(out, width, width,
+                                                            be);
+                const auto camera = fixture.value(out, root, 0x8769U);
+                EXPECT_EQ(fixture.value(out, camera, 0x8827U), 800U);
+                EXPECT_FALSE(find_tiff_test_entry(out, camera, 0xA431U, big, be,
+                                                  nullptr, nullptr, nullptr));
+                const auto sub     = fixture.value(out, root, 0x014AU);
+                const size_t count = big ? 8U : 2U;
+                ASSERT_LE(root, out.size());
+                ASSERT_LE(count, out.size() - root);
+                const size_t entries = read_tiff_test_unsigned(out, root, count,
+                                                               be);
+                const size_t stride  = big ? 20U : 12U;
+                ASSERT_LE(entries, (out.size() - root - count) / stride);
+                const size_t next = root + count + entries * stride;
+                ASSERT_LE(width, out.size() - next);
+                const auto page = read_tiff_test_unsigned(out, next, width, be);
+                EXPECT_EQ(fixture.value(out, page, 0x0100U), 222U);
+                EXPECT_EQ(fixture.value(out, sub, 0x0100U), 333U);
+                if (links == Links::Empty) {
+                    for (const auto at : { page, sub })
+                        EXPECT_FALSE(find_tiff_test_entry(out, at, 0x8769U, big,
+                                                          be, nullptr, nullptr,
+                                                          nullptr));
+                    continue;
+                }
+                const auto child = fixture.value(out, page, 0x8769U);
+                EXPECT_EQ(child, fixture.value(out, sub, 0x8769U));
+                EXPECT_EQ(child == camera, links == Links::PrimaryAlias);
+                EXPECT_FALSE(find_tiff_test_entry(out, child, 0xA431U, big, be,
+                                                  nullptr, nullptr, nullptr));
+                EXPECT_EQ(fixture.value(out, child, 0x8827U),
+                          links == Links::PrimaryAlias ? 800U : 125U);
+            }
+        }
+    }
+}
+
 TEST(MetadataTransferApi,
      TargetColorSpacePreservesExifCompanionsAndRelatedSoundFileRemoval)
 {
@@ -64126,10 +64361,9 @@ TEST(MetadataTransferApi, CameraTextSnapshotsPreserveSixAsciiFieldsAndRemoval)
                                                  exif_key_view("ifd0", 0x010fU),
                                                  "Retained camera"));
             for (size_t i = 0U; i < tags.size(); ++i) {
-                if (mode >= 2U && container != 0U
-                    && (i == 0U || i == 2U)) {
-                    // SpectralSensitivity and BodySerialNumber remain outside
-                    // the bounded native removal contract.
+                if (mode >= 2U && container != 0U && i == 0U) {
+                    // SpectralSensitivity remains outside the bounded native
+                    // removal contract.
                     EXPECT_TRUE(store_has_any_text_entry(
                         decoded, exif_key_view("exififd", tags[i]), "old"));
                 } else if (mode >= 2U)

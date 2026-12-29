@@ -282,6 +282,7 @@ def test_projection_cli(directory):
     command.extend(["-m", "openmeta.python.metatransfer"])
     help_text = subprocess.check_output([*command, "--help"], text=True)
     assert "--xmp-profile" in help_text and "--loss-policy" in help_text
+    assert "preserve" in help_text
     assert "--preserve-custom-xmp-structures" in help_text
     assert "--xmp-existing-namespace-policy" in help_text
     assert "preserve_custom" in help_text
@@ -400,6 +401,21 @@ def test_loss(directory):
     )
     assert failed["prepare_code"] == om.PrepareTransferCode.PropertyLoss, failed
     assert failed["prepare_property_report"]["omitted"] == 3
+
+    # An unmapped private tag can survive in native EXIF. The decision
+    # cannot depend on retaining any individual omission details.
+    private = om.create_metadata_store([
+        entry(exif("exififd", 0xDEAD), scalar(element.U16, 42)),
+    ]).build_transfer_source_snapshot()
+    options.loss_policy = om.TransferLossPolicy.Preserve
+    kept = om.transfer_snapshot_probe(private, projection=options)
+    assert kept["prepare_status"] == om.TransferStatus.Ok, kept
+    report = kept["prepare_property_report"]
+    assert report["omitted"] == report["retained_elsewhere"] == 1, report
+    assert report["truncated"] and not report["details"]
+    lost = om.transfer_snapshot_probe(private, projection=options, include_exif_app1=False)
+    assert lost["prepare_code"] == om.PrepareTransferCode.PropertyLoss, lost
+    options.loss_policy = om.TransferLossPolicy.Strict
 
     # The second custom property loses the scalar claim. Strict preparation
     # must not publish the prepared EXIF block, sidecar or edited JPEG.

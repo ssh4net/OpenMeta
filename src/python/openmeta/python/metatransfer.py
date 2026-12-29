@@ -514,8 +514,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--xmp-include-existing-destination-embedded", action="store_true", help="include existing embedded XMP from the edit target in generated transfer XMP")
     ap.add_argument("--xmp-existing-destination-embedded-precedence", choices=["destination_wins", "source_wins"], default="destination_wins", help="conflict precedence between existing destination embedded XMP and source-embedded existing XMP")
     ap.add_argument("--xmp-existing-destination-carrier-precedence", choices=["sidecar_wins", "embedded_wins"], default="sidecar_wins", help="conflict precedence between an existing destination sidecar and existing destination embedded XMP")
-    ap.add_argument("--loss-policy", choices=("ignore", "report", "strict", "exact"),
-                    help="report or refuse projection losses, including image and array changes in exact mode")
+    ap.add_argument("--loss-policy", choices=("ignore", "report", "preserve", "strict", "exact"),
+                    help="preserve requires one selected route per value, strict requires every route, exact also checks image facts and array positions")
     ap.add_argument("--max-omission-details", type=int, metavar="N",
                     help="keep up to N property details (0 to 4096)")
     ap.add_argument("--xmp-no-exif-projection", action="store_true", help="do not mirror EXIF-derived properties into generated XMP")

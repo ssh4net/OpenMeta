@@ -29,7 +29,15 @@ For JPEG, PNG and WebP, a target specification can supplement donor
 metadata. Dimensions and orientation alone cannot replace a camera
 record when the donor has no EXIF. Use an explicit EXIF version or
 profile to create one. An explicit translation of existing EXIF
-geometry still works.
+geometry still works. Mapped camera attributes from EXR part zero can
+supply the EXIF record on their own. The encoder supplies the image facts.
+
+When privacy filtering removes the last camera field on a JPEG, PNG or
+WebP edit, OpenMeta keeps a known destination EXIF orientation of 2 through 8.
+An explicit ``target_image_spec`` orientation takes precedence. File edits
+can read the destination orientation. When preparing a bundle from a
+standalone store without destination bytes, supply the orientation yourself.
+An unrelated donor cannot establish the display orientation of the output.
 
 Privacy edits with a separate donor
 ------------------------------------
@@ -164,6 +172,9 @@ The example uses the default transfer policy. This excludes recognized
 region lists, panorama geometry, depth data, gain maps, auxiliary
 image references and the source subject identifier (``rdf:about``).
 The same rule applies to XMP merged from a destination or sidecar.
+A missing structure declaration below an excluded root does not block
+transfer of independent properties. Selected roots still require valid
+structure, including regions retained for an unchanged image.
 A matching width and height alone cannot establish that the pixels,
 orientation or companion data are the same.
 
@@ -227,7 +238,14 @@ OpenMeta retains an unchanged note at its recorded TIFF offset and in
 its original byte order when it has those locations. It can also place
 supported external values, including Kodak and Ricoh data, and verified
 Olympus and OM System child directories. If the retained positions
-conflict, preparation fails.
+conflict, preparation fails. If the note can be omitted, retry with
+``request.profile.makernote = TransferPolicyAction::Drop`` or the CLI
+option ``--makernote-policy drop``.
+
+The private directories ``mkifd*`` and ``mk_subifd*`` use tag numbers
+that can overlap TIFF fields. Portable XMP skips those private entries.
+Flat host export with MakerNotes enabled labels them with the private
+directory and numeric tag. Canonical keys and lossless XMP remain available.
 
 A private entry can still be unreadable. For example, the camera can
 supply a null address for a Canon table or a Panasonic serial number.

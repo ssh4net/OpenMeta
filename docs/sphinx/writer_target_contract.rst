@@ -24,11 +24,15 @@ If serialization of a requested EXIF, XMP, IPTC or ICC block fails, check
 the preparation status and code. OpenMeta returns an error and clears the
 bundle, even if another block succeeded. An intentional filter, an absent
 source or a field with no supported mapping can still leave a carrier
-empty. Use ``TransferLossPolicy::Strict`` to reject unplanned property
-omissions.
+empty. Use ``TransferLossPolicy::Preserve`` when at least one selected
+route must retain each value. Use ``TransferLossPolicy::Strict`` when
+every selected route must do so. Both allow explicit filters and retain
+per-route diagnostics.
 
-The 0.8.12 profile lifecycle adds RelatedSoundFile to the 85-tag ExifIFD
-merge/removal allowlist. ColorSpace is separately eligible for destination
+The ExifIFD removal list has 88 tags, including RelatedSoundFile,
+LightSource, MakerNote and BodySerialNumber. Mark an entry dirty and
+deleted to request removal. A live entry for that tag takes precedence.
+ColorSpace is separately eligible for destination
 ExifIFD preservation, but is excluded from removal permission. Source
 ColorSpace is filtered; an explicit host target ColorSpace specification
 supplies replacement authority. Destination ExifVersion, Interop, ICC and other
@@ -467,6 +471,11 @@ Deleting the last native EXIF, XMP, IPTC or ICC entry requests removal of the
 enabled carrier. Without a privacy filter, an absent source alone leaves
 destination metadata in place.
 
+On JPEG, PNG and WebP, a privacy edit retains a known destination EXIF
+orientation from 2 through 8 even when the filter removes the last camera
+field. File edits can read the destination orientation. Set it explicitly
+in ``target_image_spec`` for a standalone bundle or to override the target.
+
 If the donor never contained a carrier, a JPEG privacy edit requires a
 replacement or an explicit removal for that enabled destination carrier.
 Both ``omit_gps`` and ``omit_personal`` apply to EXIF and XMP. Personal
@@ -495,7 +504,8 @@ PNG and WebP
 
 With ``omit_gps`` or ``omit_personal``, each enabled EXIF or XMP
 carrier on the destination requires a replacement or a removal. Deleting
-or filtering the last selected field requests removal. If the donor
+or filtering the last selected field requests removal unless a replacement
+is needed to preserve the destination orientation. If the donor
 never contained a matching carrier, the writer returns ``Unsupported``
 before writing. This also applies to package replay. A disabled carrier
 stays in place.
@@ -578,10 +588,15 @@ With EXIF enabled, ``omit_gps`` and ``omit_personal`` also apply to the
 destination, even with an empty donor. The prepared flags
 ``redact_tiff_gps`` and ``redact_tiff_personal`` select the GPS directory
 and recognized author, rights, owner and serial fields respectively.
-Either flag removes opaque MakerNotes and DNGPrivateData. This covers
-the primary IFD, its ExifIFD and direct fields of inspected pages and
-immediate SubIFDs. Check other nested directories, retained packets,
-free text and earlier file revisions separately.
+Either flag removes opaque MakerNotes and DNGPrivateData. For plain TIFF
+and BigTIFF, these filters cover the primary IFD, inspected pages and
+immediate SubIFDs, including their linked ExifIFDs. Shared ExifIFDs
+remain shared. A parent loses its link if filtering empties the directory.
+
+A TIFF edit can redirect the active directories and leave the old bytes
+in the file. For physical removal, write a clean file and check it before
+publication. Inspect deeper directories, retained packets and free text
+separately.
 
 Writing or removing primary IPTC also removes old IPTC resource 0x0404
 from the destination Photoshop tag. Unrelated resources keep their bytes.

@@ -260,6 +260,30 @@ namespace {
         detail::XmpIndexChanges* index_changes = nullptr;
         XmpPortableProfile profile = XmpPortableProfile::Compatibility;
 
+        // Views into this writer's fixed packet buffer, valid for this pass.
+        // The date actually emitted may contain precision from another entry.
+        std::string_view created;
+        std::string_view modified;
+        std::string_view original;
+        std::string_view digitized;
+
+        std::string_view* projected_date(std::string_view prefix,
+                                         std::string_view name) noexcept
+        {
+            if (prefix == "xmp") {
+                if (name == "CreateDate")
+                    return &created;
+                if (name == "ModifyDate")
+                    return &modified;
+            } else if (prefix == "exif") {
+                if (name == "DateTimeOriginal")
+                    return &original;
+                if (name == "DateTimeDigitized")
+                    return &digitized;
+            }
+            return nullptr;
+        }
+
         void record_projection(size_t entry,
                                detail::ProjectionOutcome outcome) noexcept
         {
@@ -273,6 +297,13 @@ namespace {
         void record_scalar(std::string_view prefix, std::string_view name,
                            uint64_t begin) noexcept
         {
+            if (!projection_outcomes.empty() && written == needed
+                && begin < written && !limit_hit) {
+                if (auto* date = projected_date(prefix, name))
+                    *date = std::string_view(
+                        reinterpret_cast<const char*>(out.data() + begin),
+                        static_cast<size_t>(written - begin));
+            }
             if (patch_slots.empty())
                 return;
             std::string_view uri;
@@ -1687,7 +1718,7 @@ namespace {
 
     static bool is_makernote_ifd(std::string_view ifd) noexcept
     {
-        return ifd.starts_with("mk_");
+        return ifd.starts_with("mk_") || ifd.starts_with("mkifd");
     }
 
 
@@ -1723,8 +1754,7 @@ namespace {
             *out_prefix = "exif";
             return true;
         }
-        if (ifd.starts_with("ifd") || ifd.starts_with("subifd")
-            || ifd.starts_with("mkifd") || ifd.starts_with("mk_subifd")) {
+        if (ifd.starts_with("ifd") || ifd.starts_with("subifd")) {
             if (ifd != "ifd0" && detail::is_tiff_image_layout_tag(tag)) {
                 return false;
             }
@@ -1903,9 +1933,7 @@ namespace {
                                          XmpPortableProfile profile) noexcept
     {
         const bool is_tiff_ifd = ifd.starts_with("ifd")
-                                 || ifd.starts_with("subifd")
-                                 || ifd.starts_with("mkifd")
-                                 || ifd.starts_with("mk_subifd");
+                                 || ifd.starts_with("subifd");
         const bool is_exif_ifd = ifd == "exififd" || ifd.ends_with("_exififd");
 
         if (is_tiff_ifd && tag == 0x0132U) {
@@ -7912,6 +7940,16 @@ namespace {
         const Entry& source = entries[it->second.source_entry];
         const Entry& other  = entries[entry_index];
         bool same = portable_values_same_meaning(arena, source, other);
+        if (!same && source.key.kind == MetaKeyKind::ExifTag
+            && other.key.kind == MetaKeyKind::XmpProperty) {
+            const auto* date = w->projected_date(prefix, name);
+            if (date && !date->empty()) {
+                std::string normalized;
+                same = normalize_portable_exif_date(arena, other.value,
+                                                    &normalized)
+                       && normalized == *date;
+            }
+        }
         if (!same && w->profile == XmpPortableProfile::Standard
             && portable_standard_integer_range(prefix, name).last) {
             uint64_t a = 0U;
