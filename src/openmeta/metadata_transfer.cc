@@ -702,6 +702,7 @@ namespace {
         uint32_t preceding_makernote_values           = 0U;
         uint32_t unresolved_makernote_directories     = 0U;
         uint32_t unreadable_makernote_values          = 0U;
+        bool exposes_unreadable_makernote_value       = false;
         std::vector<std::byte> tiff_payload;
         std::vector<TimePatchSlot> time_patch_map;
         struct PatchSourceSlot final {
@@ -4691,6 +4692,15 @@ namespace {
                || starts_with(ifd, "makernote");
     }
 
+    static constexpr std::string_view kKodakDcsIfd = "mk_kodak_ifd_0";
+
+    // The DCS directory and its derived processing view are linked from
+    // IFD0, independently of the presence of a raw MakerNote.
+    static bool is_kodak_dcs_field(std::string_view ifd) noexcept
+    {
+        return ifd == kKodakDcsIfd || ifd == "mk_kodak_processing_0";
+    }
+
     static uint32_t
     count_decoded_only_makernote_entries(const MetaStore& store) noexcept
     {
@@ -4709,6 +4719,7 @@ namespace {
                                                 ifd_bytes.data()),
                                             ifd_bytes.size());
             if (is_decoded_makernote_ifd_name(ifd_name)
+                && !is_kodak_dcs_field(ifd_name)
                 && !detail::nikon_preview_alias(store, e)) {
                 count += 1U;
             }
@@ -7837,7 +7848,8 @@ namespace {
             return;
         }
         out->skipped_count += 1U;
-        if (is_decoded_makernote_ifd_name(ifd_name)) {
+        if (is_decoded_makernote_ifd_name(ifd_name)
+            && !is_kodak_dcs_field(ifd_name)) {
             out->decoded_only_makernote_skipped_count += 1U;
         }
     }
@@ -8273,8 +8285,11 @@ namespace {
         uint32_t size         = 8U;
         uint32_t minimum_size = 8U;
         uint32_t preceding_values = 0U;
+        std::span<const std::byte> epson_suffix;
+        uint32_t epson_position         = 0U;
         uint32_t unresolved_directories = 0U;
         uint32_t unreadable_values      = 0U;
+        uint64_t first_unreadable_end   = UINT64_MAX;
         std::map<uint32_t, std::string_view> olympus_children;
         TiffEndian olympus_order = TiffEndian::Little;
         uint32_t olympus_next    = 0U;
@@ -8411,32 +8426,35 @@ namespace {
             return true;
         }
 
-        // Older Olympus and Epson directories can point past the end
-        // of APP1. An unreadable entry has no usable location hint. Match
-        // its original row before warning that repacking may expose other
-        // bytes through the same pointer.
-        bool unreadable_outer_reference(const Entry& e) const noexcept
+        // An invalid outer reference must not become readable through
+        // unrelated metadata added during repacking. No value location is
+        // recorded for unreadable entries, so verify the raw row first.
+        void observe_unreadable(const Entry& e) noexcept
         {
             if (!any(e.flags, EntryFlags::Unreadable)
                 || any(e.flags, EntryFlags::Derived | EntryFlags::Dirty)
                 || e.origin.wire_type.family != WireFamily::Tiff
                 || note.size() < 10U
                 || !exif_internal::olympus_has_outer_offsets(note))
-                return false;
+                return;
             const uint32_t i = e.origin.order_in_block;
             if (i >= read_u16_tiff(note, 8U, endian)
                 || i >= (note.size() - 10U) / 12U)
-                return false;
+                return;
             const auto row        = note.subspan(10U + 12U * i, 12U);
             const uint16_t type   = e.origin.wire_type.code;
             const uint64_t length = uint64_t(tiff_type_size(type))
                                     * e.origin.wire_count;
             const uint32_t offset = read_u32_tiff(row, 8U, endian);
-            return length > 4U && offset >= note_offset
-                   && offset + length > note_offset + note.size()
-                   && read_u16_tiff(row, 0U, endian) == e.key.data.exif_tag.tag
-                   && read_u16_tiff(row, 2U, endian) == type
-                   && read_u32_tiff(row, 4U, endian) == e.origin.wire_count;
+            if (length > 4U && offset >= note_offset
+                && offset + length > note_offset + note.size()
+                && read_u16_tiff(row, 0U, endian) == e.key.data.exif_tag.tag
+                && read_u16_tiff(row, 2U, endian) == type
+                && read_u32_tiff(row, 4U, endian) == e.origin.wire_count) {
+                ++unreadable_values;
+                first_unreadable_end = std::min(first_unreadable_end,
+                                                offset + length);
+            }
         }
 
         bool matches_value_offset(const MetaStore& store, const Entry& entry,
@@ -8497,6 +8515,101 @@ namespace {
                                              TiffEndian::Little, value_order))
                 return false;
             return true;
+        }
+
+        // For the two fixed-size OLYMP camera identifiers the readers
+        // withdraw the row hint if any outer directory, value or preview
+        // owns the bytes. Match the original record before using that hint.
+        bool reserve_olympus_identifier(const MetaStore& store,
+                                        const Entry& entry, uint32_t directory,
+                                        TiffEndian order) noexcept
+        {
+            const uint16_t tag   = entry.key.data.exif_tag.tag;
+            const uint16_t type  = entry.origin.wire_type.code;
+            const uint32_t bytes = entry.origin.wire_count;
+            const uint32_t pos   = entry.origin.maker_note_offset;
+            if (directory != note_offset + 8U || order != endian
+                || note.size() < 14U || !has_prefix(note, "OLYMP\0", 6U)
+                || read_u16_tiff(note, 8U, order) > (note.size() - 14U) / 12U
+                || !((tag == 0x0207U && type == 2U && bytes == 6U)
+                     || (tag == 0x0209U && type == 7U && bytes == 32U))
+                || pos < 8U || pos >= note_offset || bytes > note_offset - pos
+                || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                       != "mk_olympus0"
+                || store.find_all(make_exif_tag_key_view("mk_olympus0", tag))
+                           .size()
+                       != 1U)
+                return false;
+            SerializedIfdEntry encoded;
+            if (!encode_private_value(store, entry, order, bytes, &encoded)
+                || !external.try_emplace(pos, std::move(encoded.value)).second)
+                return false;
+            intervals.push_back({ pos, pos + bytes });
+            return true;
+        }
+
+        // An EPSON 0x020A crossing the end of the note may share its
+        // entire suffix with UserComment. The reader then withholds the
+        // standalone row hint. Only an unchanged, emitted comment may own
+        // that range. A second copy could make broken offsets readable.
+        void inspect_epson_comment(const MetaStore& store, const Entry& e,
+                                   uint32_t offset) noexcept
+        {
+            const uint32_t index = e.origin.order_in_block;
+            if (e.key.data.exif_tag.tag != 0x020AU || offset < note_offset
+                || offset - note_offset >= note.size() || note.size() < 22U
+                || !has_prefix(note, "EPSON\0", 6U)
+                || index >= read_u16_tiff(note, 8U, endian)
+                || index >= (note.size() - 10U) / 12U
+                || e.value.kind != MetaValueKind::Bytes
+                || any(e.flags, EntryFlags::Dirty | EntryFlags::Derived
+                                    | EntryFlags::Truncated
+                                    | EntryFlags::Unreadable)
+                || arena_string(store.arena(), e.key.data.exif_tag.ifd)
+                       != "mk_olympus0")
+                return;
+            const auto row  = note.subspan(10U + index * 12U, 12U);
+            const auto raw  = store.arena().span(e.value.data.span);
+            const auto head = note.subspan(offset - note_offset);
+            if (read_u16_tiff(row, 0U, endian) != 0x020AU
+                || read_u16_tiff(row, 2U, endian) != 7U
+                || read_u32_tiff(row, 4U, endian) != 512U
+                || read_u32_tiff(row, 8U, endian) != offset
+                || raw.size() != 512U || head.size() >= raw.size()
+                || std::memcmp(head.data(), raw.data(), head.size()) != 0)
+                return;
+            epson_suffix   = raw.subspan(head.size());
+            epson_position = note_offset + static_cast<uint32_t>(note.size());
+        }
+
+        void place_epson_comment(const MetaStore& store,
+                                 SerializedIfd& exif) noexcept
+        {
+            if (epson_suffix.empty()
+                || epson_suffix.size() > kMaxJpegExifTiffBytes - epson_position
+                || store.find_all(make_exif_tag_key_view("exififd", 0x9286U))
+                           .size()
+                       != 1U)
+                return;
+            for (auto& e : exif.entries) {
+                if (e.tag == 0x9286U && e.source_entry != kInvalidEntryId
+                    && e.type == 7U && e.value.size() > 4U
+                    && e.value.size() == epson_suffix.size()
+                    && !any(store.entry(e.source_entry).flags,
+                            EntryFlags::Dirty | EntryFlags::Derived
+                                | EntryFlags::Truncated
+                                | EntryFlags::Unreadable)
+                    && std::memcmp(e.value.data(), epson_suffix.data(),
+                                   e.value.size())
+                           == 0) {
+                    e.value_offset = epson_position;
+                    intervals.push_back(
+                        { epson_position,
+                          epson_position
+                              + static_cast<uint32_t>(e.value.size()) });
+                    return;
+                }
+            }
         }
 
         // The compact child layout has consecutive rows, a next-IFD slot
@@ -8594,6 +8707,13 @@ namespace {
             const uint32_t record = entry.maker_note_record;
             const uint32_t offset = entry.origin.maker_note_offset;
             const uint32_t index  = entry.origin.order_in_block;
+            if (!record)
+                inspect_epson_comment(store, entry, offset);
+            if (!record && offset < note_offset
+                && (entry.key.data.exif_tag.tag == 0x0207U
+                    || entry.key.data.exif_tag.tag == 0x0209U)
+                && has_prefix(note, "OLYMP\0", 6U))
+                ++preceding_values;
             if (note.empty() || record < note_offset + 2U
                 || offset > kMaxJpegExifTiffBytes
                 || index > (record - note_offset - 2U) / 12U
@@ -8660,7 +8780,9 @@ namespace {
                 // An earlier value can alias a deleted outer TIFF field or
                 // a directory. The decoded row proves the reference, not
                 // exclusive ownership of its original storage.
-                if (bytes > 4U && prefix.size() >= 12U)
+                if (bytes > 4U && prefix.size() >= 12U
+                    && !reserve_olympus_identifier(store, entry,
+                                                   directory_offset, order))
                     ++preceding_values;
                 return true;
             }
@@ -8721,6 +8843,112 @@ namespace {
         }
     };
 
+    // A DCS camera IFD is separate from the opaque MakerNote. Both TIFF
+    // readers append the child block immediately after IFD0's LONG link.
+    // Limit reconstruction to the known four-row layout. An unknown LONG
+    // could itself be a pointer that would need a new destination.
+    static SerializedIfd build_kodak_dcs_ifd(const MetaStore& store,
+                                             EntryId link) noexcept
+    {
+        struct Field final {
+            uint16_t tag;
+            uint16_t type;
+            uint32_t count;
+        };
+        // A variable-length ASCII row between a byte quartet and two LONGs.
+        constexpr std::array<Field, 4> fields { {
+            { 0x0000U, 1U, 4U },
+            { 0x03F1U, 2U, 0U },
+            { 0x0CE6U, 4U, 1U },
+            { 0x0CE7U, 4U, 2U },
+        } };
+        constexpr size_t table_bytes  = 2U + 12U * fields.size() + 4U;
+        constexpr EntryFlags rejected = EntryFlags::Deleted | EntryFlags::Dirty
+                                        | EntryFlags::Derived
+                                        | EntryFlags::Truncated
+                                        | EntryFlags::Unreadable;
+        const auto pointers = store.find_all(
+            make_exif_tag_key_view("ifd0", 0x8290U));
+        const auto entries = store.entries();
+        if (pointers.size() != 1U || pointers.front() != link
+            || entries.size() - link <= fields.size())
+            return {};
+        const Entry& pointer = entries[link];
+        if (any(pointer.flags, rejected)
+            || pointer.origin.block >= store.block_count()
+            || pointer.origin.wire_type.family != WireFamily::Tiff
+            || pointer.origin.wire_type.code != 4U
+            || pointer.origin.wire_count != 1U
+            || pointer.value.kind != MetaValueKind::Scalar
+            || pointer.value.elem_type != MetaElementType::U32
+            || pointer.value.count != 1U || pointer.value.data.u64 < 8U
+            || pointer.value.data.u64 > kMaxJpegExifTiffBytes - table_bytes)
+            return {};
+        const uint32_t directory = static_cast<uint32_t>(
+            pointer.value.data.u64);
+        const Entry& first  = entries[link + 1U];
+        const BlockId block = first.origin.block;
+        const auto rows     = store.entries_in_block(block);
+        if (block == pointer.origin.block || rows.size() != fields.size())
+            return {};
+
+        SerializedIfd child;
+        child.entries.reserve(fields.size());
+        uint32_t text_offset = 0U;
+        uint32_t text_end    = 0U;
+        for (uint32_t i = 0U; i < rows.size(); ++i) {
+            const Field field     = fields[i];
+            const Entry& entry    = entries[rows[i]];
+            const uint32_t record = directory + 2U + 12U * i;
+            const uint32_t count  = entry.origin.wire_count;
+            std::string_view name;
+            if (rows[i] != link + 1U + i || entry.origin.block != block
+                || entry.origin.order_in_block != i
+                || entry.maker_note_record != record
+                || any(entry.flags, rejected)
+                || any(entry.flags, EntryFlags::ValueBigEndian)
+                       != any(first.flags, EntryFlags::ValueBigEndian)
+                || !ifd_name_for_entry(store, entry, &name)
+                || name != kKodakDcsIfd
+                || entry.key.data.exif_tag.tag != field.tag
+                || entry.origin.wire_type.family != WireFamily::Tiff
+                || entry.origin.wire_type.code != field.type
+                || (field.count ? count != field.count : count <= 4U))
+                return {};
+
+            const uint32_t offset = entry.origin.maker_note_offset;
+            const uint32_t bytes  = field.type == 4U ? count * 4U : count;
+            if (bytes <= 4U) {
+                if (offset != record + 8U)
+                    return {};
+            } else {
+                if (offset < directory + table_bytes
+                    || offset > kMaxJpegExifTiffBytes
+                    || bytes > kMaxJpegExifTiffBytes - offset)
+                    return {};
+                if (field.type == 2U) {
+                    text_offset = offset;
+                    text_end    = offset + bytes;
+                } else if (offset < text_end && text_offset < offset + bytes)
+                    return {};
+            }
+
+            // Stage in the same little-endian form as ordinary IFDs.
+            // The shared layout pass converts to the final byte order once.
+            SerializedIfdEntry encoded;
+            if (!ExifLayout::encode_private_value(store, entry,
+                                                  TiffEndian::Little, bytes,
+                                                  &encoded))
+                return {};
+            encoded.type         = field.type;
+            encoded.tag          = field.tag;
+            encoded.source_order = i;
+            child.entries.push_back(std::move(encoded));
+        }
+        child.present = true;
+        return child;
+    }
+
     static ExifPackBuild build_exif_tiff_payload(
         const MetaStore& store, TransferPolicyAction makernote_policy,
         bool include_subifds, bool inject_minimal_dng_version,
@@ -8733,7 +8961,8 @@ namespace {
         const TransferTargetFormat* rendered_target   = nullptr,
         bool suppress_ifd0_icc_tag                    = false,
         std::span<detail::ProjectionOutcome> outcomes = {},
-        bool preserve_jpeg_maker_note_layout          = false) noexcept
+        bool preserve_jpeg_maker_note_layout          = false,
+        bool filter_kodak_dcs                         = false) noexcept
     {
         ExifPackBuild out;
         ExifLayout layout;
@@ -8742,6 +8971,7 @@ namespace {
         SerializedIfd exififd {};
         SerializedIfd gpsifd {};
         SerializedIfd interopifd {};
+        SerializedIfd kodak_ifd {};
         // Numeric suffixes determine order. Allocate only for directories
         // with encodable entries, independently of the largest suffix.
         std::map<uint32_t, SerializedIfd> page_ifds;
@@ -8749,6 +8979,7 @@ namespace {
         bool saw_dng_version = false;
 
         const std::span<const Entry> source_entries = store.entries();
+        EntryId kodak_link                          = kInvalidEntryId;
         for (EntryId source_entry = 0U;
              source_entry < static_cast<EntryId>(source_entries.size());
              ++source_entry) {
@@ -8776,15 +9007,44 @@ namespace {
             }
 
             const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd_name);
+            if (ifd_ref.slot == ExifIfdSlot::Ifd0
+                && e.key.data.exif_tag.tag == 0x8290U) {
+                layout.finish_note();
+                if (filter_kodak_dcs)
+                    continue;
+                if (preserve_jpeg_maker_note_layout
+                    && makernote_policy == TransferPolicyAction::Keep) {
+                    kodak_ifd = build_kodak_dcs_ifd(store, source_entry);
+                    if (kodak_ifd.present) {
+                        kodak_link = source_entry;
+                        mark(Outcome::Emitted);
+                        ++out.serialized_count;
+                        continue;
+                    }
+                }
+                // Fall through to the normal unmapped pointer report.
+            }
+            if (is_kodak_dcs_field(ifd_name)) {
+                if (filter_kodak_dcs)
+                    continue;
+                if (kodak_ifd.present && source_entry > kodak_link
+                    && source_entry - kodak_link <= kodak_ifd.entries.size()) {
+                    mark(Outcome::Emitted);
+                    ++out.serialized_count;
+                } else {
+                    mark(Outcome::Unmapped);
+                    note_exif_pack_skip(ifd_name, &out);
+                }
+                continue;
+            }
             if (ifd_ref.slot == ExifIfdSlot::Unsupported && !ifd_ref.is_page
                 && !ifd_ref.is_subifd) {
                 if (detail::nikon_preview_alias(store, e)) {
                     out.source_count -= 1U;
                     continue;
                 }
-                if (ifd_name == "mk_olympus0"
-                    && layout.unreadable_outer_reference(e))
-                    ++layout.unreadable_values;
+                if (ifd_name == "mk_olympus0")
+                    layout.observe_unreadable(e);
                 if (!layout.note.empty() && e.origin.maker_note_offset != 0U
                     && is_decoded_makernote_ifd_name(ifd_name)
                     && !layout.reserve_private_value(store, e))
@@ -8968,9 +9228,12 @@ namespace {
         }
         const bool have_page   = !page_ifds.empty();
         const bool have_subifd = !subifds.empty();
-        if (have_page || exififd.present || gpsifd.present || have_subifd) {
+        if (have_page || exififd.present || gpsifd.present || have_subifd
+            || kodak_ifd.present) {
             ifd0.present = true;
         }
+        if (kodak_ifd.present)
+            add_u32_pointer_entry(&ifd0, 0x8290U);
 
         if (!ifd0.present) {
             return out;
@@ -8994,8 +9257,8 @@ namespace {
             ifd0.entries.push_back(std::move(e));
         }
 
-        std::array<SerializedIfd*, 4> primary { &ifd0, &exififd, &gpsifd,
-                                                &interopifd };
+        std::array<SerializedIfd*, 5> primary { &ifd0, &exififd, &gpsifd,
+                                                &interopifd, &kodak_ifd };
         std::span<SerializedIfd*> order = primary;
         std::vector<SerializedIfd*> expanded;
         if (have_page || have_subifd) {
@@ -9012,6 +9275,7 @@ namespace {
         out.unresolved_makernote_directories = layout.unresolved_directories;
         out.preceding_makernote_values = layout.preceding_values;
         out.unreadable_makernote_values      = layout.unreadable_values;
+        layout.place_epson_comment(store, exififd);
         if (!layout.start_layout())
             return out;
         for (SerializedIfd* ifd : order) {
@@ -9043,6 +9307,9 @@ namespace {
             (void)set_u32_pointer_value(&exififd, 0xA005U,
                                         interopifd.dir_offset);
         }
+        if (kodak_ifd.present
+            && !set_u32_pointer_value(&ifd0, 0x8290U, kodak_ifd.dir_offset))
+            return out;
         if (have_subifd) {
             for (SerializedIfdEntry& e : ifd0.entries) {
                 if (e.tag != 0x014AU) {
@@ -9094,6 +9361,11 @@ namespace {
         layout.size = std::max(layout.size, layout.minimum_size);
         if (layout.size > max_output_bytes) {
             out.limit_exceeded = true;
+            return out;
+        }
+
+        if (layout.size >= layout.first_unreadable_end) {
+            out.exposes_unreadable_makernote_value = true;
             return out;
         }
 
@@ -20225,7 +20497,9 @@ prepare_metadata_for_target_impl(
                  ? &request.target_format
                  : nullptr,
             psd || request.target_format == TransferTargetFormat::Jp2,
-            trace.native, jpeg);
+            trace.native, jpeg,
+            request.omit_gps || request.omit_personal || filter_raw_processing
+                || requested_profile.makernote != TransferPolicyAction::Keep);
         if (exif_build.anchored_makernote_count != 0U) {
             if (!exif_build.produced) {
                 r.status = exif_build.limit_exceeded
@@ -20234,9 +20508,12 @@ prepare_metadata_for_target_impl(
                 r.code   = PrepareTransferCode::ExifPackFailed;
                 r.errors = 1U;
                 r.message
-                    = "cannot retain the original JPEG MakerNote position and TIFF byte order. "
-                      "To omit the note, select TransferPolicyAction::Drop "
-                      "for profile.makernote or use --makernote-policy drop";
+                    = exif_build.exposes_unreadable_makernote_value
+                          ? "repacking would make an unreadable JPEG MakerNote value refer to unrelated bytes. "
+                          : "cannot retain the original JPEG MakerNote position and TIFF byte order. ";
+                r.message
+                    += "To omit the note, select TransferPolicyAction::Drop "
+                       "for profile.makernote or use --makernote-policy drop";
                 *out_bundle = {};
                 return r;
             }
@@ -20259,7 +20536,7 @@ prepare_metadata_for_target_impl(
                 "earlier TIFF values referenced by a JPEG MakerNote were not copied");
             warn_makernote_layout(
                 r, decision, exif_build.unreadable_makernote_values,
-                "unreadable external JPEG MakerNote values may resolve differently after repacking");
+                "unreadable external JPEG MakerNote values remain unreadable");
         }
         if ((request.exif_requirements.version || exif_build.limit_exceeded
              || exif_build.serialized_count != 0U || exif_build.value_rejected)

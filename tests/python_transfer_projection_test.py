@@ -204,6 +204,59 @@ def jpeg_header():
     )
 
 
+def test_private_jpeg_snapshot(directory):
+    def ifd(*rows):
+        return (struct.pack("<H", len(rows))
+                + b"".join(struct.pack("<HHII", *row) for row in rows)
+                + bytes(4))
+
+    def read_entry(tag, payload, count, base=64):
+        tiff = b"II*\0\x08\0\0\0" + ifd((0x10F, 2, 8, 38), (0x8769, 4, 1, 46))
+        tiff += b"OLYMPUS\0" + ifd((tag, 7, count, base))
+        assert len(tiff) == 64
+        app1 = b"Exif\0\0" + tiff + payload
+        jpeg = jpeg_header()
+        return om.read_bytes(
+            jpeg[:2] + b"\xff\xe1" + struct.pack(">H", len(app1) + 2) + app1 + jpeg[2:],
+            decode_makernote=True,
+        )
+
+    # An in-memory snapshot retains the ownership checks from the reader.
+    note = b"OLYMP\0\1\0" + ifd((0x207, 2, 6, 96), (0x209, 7, 32, 102))
+    identifiers = b"TYPE1\0" + bytes(range(32))
+    doc = read_entry(0x927C, bytes(32) + identifiers + bytes(26) + note, len(note), 160)
+    snap = doc.build_transfer_source_snapshot()
+    dest = directory / "olympus.jpg"
+    result = om.transfer_snapshot_file(
+        snap, target_bytes=jpeg_header(), edit_target_path="memory.jpg",
+        output_path=str(dest), include_xmp_app1=False,
+    )
+    assert result["overall_status"] == om.TransferStatus.Ok, result
+    data = dest.read_bytes()
+    base = data.index(b"Exif\0\0") + 6
+    assert data[base + 96:base + 134] == identifiers
+    assert data[base + 160:base + 160 + len(note)] == note
+    after = om.read_bytes(data, decode_makernote=True)
+    for tag in (0x207, 0x209):
+        original, = doc.find_exif("mk_olympus0", tag)
+        copy, = after.find_exif("mk_olympus0", tag)
+        assert original.value() == copy.value()
+
+    # The declared 2 x 2 pattern has only two samples.
+    malformed = read_entry(0xA302, b"\2\0\2\0\1\2", 6)
+    options = om.TransferProjectionOptions()
+    options.loss_policy = om.TransferLossPolicy.Preserve
+    for budget in (0, 4):
+        options.max_omission_details = budget
+        failed = om.transfer_snapshot_probe(
+            malformed.build_transfer_source_snapshot(), projection=options,
+            include_xmp_app1=False,
+        )
+        assert failed["prepare_code"] == om.PrepareTransferCode.PropertyLoss, failed
+        assert failed["prepare_property_report"]["omitted"] == 1
+        assert ("[structured exif 0xa302" in failed["prepare_message"]) == bool(budget)
+
+
 def test_profile_and_files(directory):
     spec = om.TransferTargetImageSpec()
     spec.has_dimensions, spec.width, spec.height = True, 3, 2
@@ -482,6 +535,7 @@ if __name__ == "__main__":
     test_camera()
     test_compatibility_packet()
     with tempfile.TemporaryDirectory() as temp:
+        test_private_jpeg_snapshot(Path(temp))
         test_profile_and_files(Path(temp))
         test_loss(Path(temp))
         test_preserve_copied_iptc(Path(temp))

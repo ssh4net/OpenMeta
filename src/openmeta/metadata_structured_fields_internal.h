@@ -20,6 +20,24 @@ struct StructuredCaptureView final {
     uint32_t values_count = 0U;
 };
 
+enum class StructuredCaptureFailure : uint8_t {
+    None,
+    NotStructuredTag,
+    ValueType,
+    WrongWireType,
+    ShortHeader,
+    ZeroDimensions,
+    MissingOrWrongBom,
+    InvalidUtf16,
+    TooManySettings,
+    MissingSettings,
+    InvalidName,
+    TableSize,
+    ZeroDenominator,
+    CfaLength,
+    CfaValue,
+};
+
 inline bool
 capture_xml_character(uint32_t c) noexcept
 {
@@ -90,50 +108,63 @@ capture_utf16_next(std::span<const std::byte> raw, size_t* offset, bool little,
 }
 
 // Each setting has its own BOM; its byte order is independent of the TIFF header.
-inline bool
-capture_setting(std::span<const std::byte> raw, size_t* offset,
-                std::span<const std::byte>* text, bool* little) noexcept
+inline StructuredCaptureFailure
+capture_setting_failure(std::span<const std::byte> raw, size_t* offset,
+                        std::span<const std::byte>* text, bool* little) noexcept
 {
-    if (*offset > raw.size() || raw.size() - *offset < 4U)
-        return false;
+    if (*offset > raw.size() || raw.size() - *offset < 2U)
+        return StructuredCaptureFailure::MissingOrWrongBom;
     const uint32_t bom = composite_uint(raw, *offset, 2U, true);
     if (bom != 0xfeffU && bom != 0xfffeU)
-        return false;
+        return StructuredCaptureFailure::MissingOrWrongBom;
     *little = bom == 0xfeffU;
     *offset += 2U;
     const size_t begin = *offset;
     uint32_t code      = 0U;
     do {
         if (!capture_utf16_next(raw, offset, *little, &code))
-            return false;
+            return StructuredCaptureFailure::InvalidUtf16;
     } while (code != 0U);
     *text = raw.subspan(begin, *offset - begin - 2U);
-    return true;
+    return StructuredCaptureFailure::None;
 }
 
 inline bool
-structured_capture_view(std::span<const std::byte> raw, uint16_t tag,
-                        bool little, StructuredCaptureView* out) noexcept
+capture_setting(std::span<const std::byte> raw, size_t* offset,
+                std::span<const std::byte>* text, bool* little) noexcept
 {
-    if (!structured_capture_tag(tag) || raw.size() < 4U)
-        return false;
+    return capture_setting_failure(raw, offset, text, little)
+           == StructuredCaptureFailure::None;
+}
+
+inline StructuredCaptureFailure
+structured_capture_parse(std::span<const std::byte> raw, uint16_t tag,
+                         bool little, StructuredCaptureView* out) noexcept
+{
+    if (!structured_capture_tag(tag))
+        return StructuredCaptureFailure::NotStructuredTag;
+    if (raw.size() < 4U)
+        return StructuredCaptureFailure::ShortHeader;
     StructuredCaptureView view;
     view.columns = static_cast<uint16_t>(composite_uint(raw, 0U, 2U, little));
     view.rows    = static_cast<uint16_t>(composite_uint(raw, 2U, 2U, little));
     if (view.columns == 0U || view.rows == 0U)
-        return false;
+        return StructuredCaptureFailure::ZeroDimensions;
     if (tag == 0xa40bU) {
         size_t offset = 4U;
         while (offset < raw.size()) {
             std::span<const std::byte> text;
             bool text_little = true;
-            if (!capture_setting(raw, &offset, &text, &text_little)
-                || view.values_count == UINT32_MAX)
-                return false;
+            const StructuredCaptureFailure setting_failure
+                = capture_setting_failure(raw, &offset, &text, &text_little);
+            if (setting_failure != StructuredCaptureFailure::None)
+                return setting_failure;
+            if (view.values_count == UINT32_MAX)
+                return StructuredCaptureFailure::TooManySettings;
             ++view.values_count;
         }
         if (view.values_count == 0U)
-            return false;
+            return StructuredCaptureFailure::MissingSettings;
     } else {
         view.values_count = static_cast<uint32_t>(view.columns) * view.rows;
         if (tag == 0x8828U || tag == 0xa20cU) {
@@ -142,30 +173,55 @@ structured_capture_view(std::span<const std::byte> raw, uint16_t tag,
                 while (offset < raw.size() && raw[offset] != std::byte { 0 }) {
                     const uint32_t c = std::to_integer<uint8_t>(raw[offset++]);
                     if (c >= 128U || !capture_xml_character(c))
-                        return false;
+                        return StructuredCaptureFailure::InvalidName;
                 }
                 if (offset == raw.size())
-                    return false;
+                    return StructuredCaptureFailure::InvalidName;
                 ++offset;
             }
             view.values_offset = offset;
             if (raw.size() - offset
                 != static_cast<uint64_t>(view.values_count) * 8U)
-                return false;
+                return StructuredCaptureFailure::TableSize;
             for (; offset < raw.size(); offset += 8U)
-                if (composite_uint(raw, offset + 4U, 4U, little) == 0U)
-                    return false;
+                if (composite_uint(raw, offset + 4U, 4U, little) == 0U) {
+                    return StructuredCaptureFailure::ZeroDenominator;
+                }
         } else {
             if (raw.size() - 4U != view.values_count)
-                return false;
+                return StructuredCaptureFailure::CfaLength;
             for (size_t offset = 4U; offset < raw.size(); ++offset)
                 if (std::to_integer<uint8_t>(raw[offset]) > 6U)
-                    return false;
+                    return StructuredCaptureFailure::CfaValue;
         }
     }
     if (out)
         *out = view;
-    return true;
+    return StructuredCaptureFailure::None;
+}
+
+inline bool
+structured_capture_view(std::span<const std::byte> raw, uint16_t tag,
+                        bool little, StructuredCaptureView* out) noexcept
+{
+    return structured_capture_parse(raw, tag, little, out)
+           == StructuredCaptureFailure::None;
+}
+
+inline StructuredCaptureFailure
+structured_capture_value_failure(const ByteArena& arena, uint16_t tag,
+                                 const MetaValue& value,
+                                 EntryFlags flags) noexcept
+{
+    if (value.kind != MetaValueKind::Bytes
+        || value.count != value.data.span.size)
+        return StructuredCaptureFailure::ValueType;
+    const std::span<const std::byte> raw = arena.span(value.data.span);
+    if (raw.size() != value.count)
+        return StructuredCaptureFailure::ValueType;
+    return structured_capture_parse(raw, tag,
+                                    !any(flags, EntryFlags::ValueBigEndian),
+                                    nullptr);
 }
 
 inline bool
@@ -173,14 +229,8 @@ structured_capture_value_valid(const ByteArena& arena, uint16_t tag,
                                const MetaValue& value,
                                EntryFlags flags) noexcept
 {
-    if (value.kind != MetaValueKind::Bytes
-        || value.count != value.data.span.size)
-        return false;
-    const std::span<const std::byte> raw = arena.span(value.data.span);
-    return raw.size() == value.count
-           && structured_capture_view(raw, tag,
-                                      !any(flags, EntryFlags::ValueBigEndian),
-                                      nullptr);
+    return structured_capture_value_failure(arena, tag, value, flags)
+           == StructuredCaptureFailure::None;
 }
 
 inline bool

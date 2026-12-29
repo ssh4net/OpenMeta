@@ -2,6 +2,7 @@
 
 #include "openmeta/exif_tag_names.h"
 #include "openmeta/exif_tiff_decode.h"
+#include "openmeta/meta_edit.h"
 #include "openmeta/metadata_transfer.h"
 #include "openmeta/simple_meta.h"
 
@@ -16374,6 +16375,252 @@ TEST(MakerNoteDecode, RandomAccessDecodesOlympusRelativeSubIfd)
         exif_key("mk_olympus_main_0", 0x0201));
     ASSERT_EQ(ids.size(), 1U);
     EXPECT_EQ(store.entry(ids[0]).value.data.u64, 2U);
+}
+
+TEST(MakerNoteDecode, JpegReservesOnlyIndependentOlympusIdentifiers)
+{
+    constexpr uint32_t note_at = 192U;
+    constexpr uint32_t name_at = 100U;
+    constexpr uint32_t id_at   = 106U;
+    // The second EXIF row and a later thumbnail may claim the same bytes.
+    enum class Owner { None, Serial, Directory, Thumbnail, ManyRanges };
+    for (const Owner owner : { Owner::None, Owner::Serial, Owner::Directory,
+                               Owner::Thumbnail, Owner::ManyRanges }) {
+        SCOPED_TRACE(static_cast<int>(owner));
+        std::vector<std::byte> note;
+        append_bytes(&note, "OLYMP");
+        note.resize(8U);
+        append_u16le(&note, 2U);
+        append_classic_ifd_entry_le(&note, 0x0207U, 2U, 6U, name_at);
+        append_classic_ifd_entry_le(&note, 0x0209U, 7U, 32U,
+                                    owner == Owner::Directory ? 46U : id_at);
+        append_u32le(&note, 0U);
+        auto tiff = make_test_tiff_with_makernote("OLYMPUS", note, true);
+        const auto old_start = tiff.size() - note.size();
+        tiff.resize(old_start);
+        write_u32le_at(&tiff, old_start - 20U, note_at);
+        write_u16le_at(&tiff, old_start - 16U, 0xA431U);
+        write_u16le_at(&tiff, old_start - 14U, 2U);
+        write_u32le_at(&tiff, old_start - 12U, 32U);
+        write_u32le_at(&tiff, old_start - 8U,
+                       owner == Owner::Serial ? id_at : 144U);
+        tiff.resize(note_at);
+        std::memcpy(tiff.data() + name_at, "TYPE1", 6U);
+        std::memset(tiff.data() + id_at, 0x5a, 31U);
+        std::memset(tiff.data() + 144U, 0x53, 31U);
+        tiff[180U] = std::byte { 0xBA };
+        tiff.insert(tiff.end(), note.begin(), note.end());
+        if (owner == Owner::Thumbnail) {
+            write_u32le_at(&tiff, 34U, static_cast<uint32_t>(tiff.size()));
+            append_u16le(&tiff, 2U);
+            append_classic_ifd_entry_le(&tiff, 0x0201U, 4U, 1U, id_at + 8U);
+            append_classic_ifd_entry_le(&tiff, 0x0202U, 4U, 1U, 16U);
+            append_u32le(&tiff, 0U);
+        } else if (owner == Owner::ManyRanges) {
+            // Exhaust the fixed ownership table without limiting the read.
+            write_u32le_at(&tiff, 34U, static_cast<uint32_t>(tiff.size()));
+            append_u16le(&tiff, 128U);
+            for (uint16_t i = 0U; i < 128U; ++i)
+                append_classic_ifd_entry_le(&tiff, 0xC730U, 7U, 8U, 144U);
+            append_u32le(&tiff, 0U);
+        }
+        for (const bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            ExifDecodeOptions opts;
+            opts.decode_makernote = true;
+            MetaStore source;
+            const auto read
+                = callback
+                      ? decode_makernote_callback_with_poisoned_scratch(tiff,
+                                                                        source)
+                            .decode
+                      : decode_exif_tiff(tiff, source, {}, opts);
+            ASSERT_EQ(read.status, ExifDecodeStatus::Ok);
+            source.finalize();
+            const auto* field = find_entry(source, "mk_olympus0", 0x0209U);
+            ASSERT_NE(field, nullptr);
+            EXPECT_EQ(field->maker_note_record != 0U, owner == Owner::None);
+            // The ordinary value may already be gone before preparation.
+            const auto serial = source.find_all(exif_key("exififd", 0xA431U));
+            ASSERT_EQ(serial.size(), 1U);
+            MetaEdit remove;
+            remove.tombstone(serial.front());
+            const auto edited = compact(commit(source, std::span(&remove, 1U)));
+            PrepareTransferRequest req;
+            req.include_xmp_app1 = false;
+            PreparedTransferBundle bundle;
+            const auto prep = prepare_metadata_for_target(edited, req, &bundle);
+            ASSERT_EQ(prep.status, TransferStatus::Ok) << prep.message;
+            EXPECT_EQ(prep.message.find("earlier TIFF values")
+                          == std::string::npos,
+                      owner == Owner::None);
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            const auto packed = std::span(bundle.blocks[0].payload).subspan(6U);
+            ASSERT_GE(packed.size(), note_at + note.size());
+            EXPECT_EQ(std::memcmp(packed.data() + note_at, note.data(),
+                                  note.size()),
+                      0);
+            EXPECT_EQ(std::memcmp(packed.data() + name_at,
+                                  tiff.data() + name_at, 6U)
+                          == 0,
+                      owner != Owner::ManyRanges);
+            EXPECT_EQ(std::memcmp(packed.data() + id_at, tiff.data() + id_at,
+                                  32U)
+                          == 0,
+                      owner == Owner::None);
+            if (owner != Owner::ManyRanges) {
+                EXPECT_EQ(packed[180U], std::byte {});
+            }
+            if (owner != Owner::None)
+                continue;
+            // Private edits are not permission to write a new identifier.
+            const auto id = edited.find_all(exif_key("mk_olympus0", 0x0209U));
+            ASSERT_EQ(id.size(), 1U);
+            MetaEdit change;
+            std::array<std::byte, 32> replacement;
+            replacement.fill(std::byte { 0x4a });
+            change.set_value(id.front(),
+                             make_bytes(change.arena(), replacement));
+            const auto modified = commit(edited, std::span(&change, 1U));
+            const auto dirty    = prepare_metadata_for_target(modified, req,
+                                                              &bundle);
+            ASSERT_EQ(dirty.status, TransferStatus::Ok);
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            const auto& bytes = bundle.blocks[0].payload;
+            EXPECT_EQ(std::search(bytes.begin(), bytes.end(),
+                                  replacement.begin(), replacement.end()),
+                      bytes.end());
+            EXPECT_EQ(std::search(bytes.begin(), bytes.end(),
+                                  tiff.begin() + id_at,
+                                  tiff.begin() + id_at + 32U),
+                      bytes.end());
+            for (const bool privacy : { false, true }) {
+                req.omit_personal     = privacy;
+                req.profile.makernote = privacy ? TransferPolicyAction::Keep
+                                                : TransferPolicyAction::Drop;
+                const auto drop       = prepare_metadata_for_target(edited, req,
+                                                                    &bundle);
+                ASSERT_EQ(drop.status, TransferStatus::Ok);
+                ASSERT_EQ(bundle.blocks.size(), 1U);
+                const auto& payload = bundle.blocks[0].payload;
+                EXPECT_EQ(std::search(payload.begin(), payload.end(),
+                                      tiff.begin() + id_at,
+                                      tiff.begin() + id_at + 32U),
+                          payload.end());
+            }
+        }
+    }
+}
+
+TEST(MakerNoteDecode, JpegSharesEpsonCommentAndKeepsMissingValuesUnreadable)
+{
+    constexpr uint32_t tail = 49U;
+    constexpr uint32_t size = 512U;
+    std::vector<std::byte> note;
+    append_bytes(&note, "EPSON");
+    note.resize(8U);
+    append_u16le(&note, 3U);
+    append_classic_ifd_entry_le(&note, 0x020AU, 7U, size, 0U);
+    append_classic_ifd_entry_le(&note, 0x020DU, 2U, 6U, 0U);
+    append_classic_ifd_entry_le(&note, 0x0300U, 5U, 1U, 0U);
+    append_u32le(&note, 0U);
+    const auto header = static_cast<uint32_t>(note.size());
+    note.resize(header + size - tail, std::byte { 0x19 });
+    auto tiff        = make_test_tiff_with_makernote("EPSON", note, true);
+    const auto end   = static_cast<uint32_t>(tiff.size());
+    const auto start = end - static_cast<uint32_t>(note.size());
+    write_u32le_at(&tiff, start + 18U, start + header);
+    write_u32le_at(&tiff, start + 30U, end + tail);
+    write_u32le_at(&tiff, start + 42U, end + tail + 14U);
+    write_u16le_at(&tiff, start - 16U, 0x9286U);
+    write_u32le_at(&tiff, start - 12U, tail);
+    write_u32le_at(&tiff, start - 8U, end);
+    tiff.resize(end + 8U);
+    tiff.resize(end + tail, std::byte { 0x35 });
+    for (const bool callback : { false, true }) {
+        SCOPED_TRACE(callback);
+        ExifDecodeOptions opts;
+        opts.decode_makernote = true;
+        MetaStore store;
+        const auto read
+            = callback
+                  ? decode_makernote_callback_with_poisoned_scratch(tiff, store)
+                        .decode
+                  : decode_exif_tiff(tiff, store, {}, opts);
+        ASSERT_EQ(read.status, ExifDecodeStatus::Malformed);
+        store.finalize();
+        const auto ids = store.find_all(exif_key("exififd", 0x9286U));
+        ASSERT_EQ(ids.size(), 1U);
+        PrepareTransferRequest req;
+        req.include_xmp_app1 = false;
+        PreparedTransferBundle bundle;
+        const auto prep = prepare_metadata_for_target(store, req, &bundle);
+        ASSERT_EQ(prep.status, TransferStatus::Ok) << prep.message;
+        EXPECT_NE(prep.message.find("unreadable external JPEG MakerNote values"),
+                  std::string::npos);
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        const auto packed = std::span(bundle.blocks[0].payload).subspan(6U);
+        ASSERT_EQ(packed.size(), tiff.size());
+        EXPECT_EQ(std::memcmp(packed.data() + start, tiff.data() + start,
+                              tiff.size() - start),
+                  0);
+        MetaStore reread;
+        EXPECT_EQ(decode_exif_tiff(packed, reread, {}, opts).status,
+                  ExifDecodeStatus::Malformed);
+        reread.finalize();
+        for (const uint16_t tag : { uint16_t(0x020DU), uint16_t(0x0300U) }) {
+            const auto* field = find_entry(reread, "mk_olympus0", tag);
+            ASSERT_NE(field, nullptr);
+            EXPECT_TRUE(any(field->flags, EntryFlags::Unreadable));
+        }
+        for (const bool erase : { false, true }) {
+            MetaEdit edit;
+            if (erase) {
+                edit.tombstone(ids.front());
+            } else {
+                std::array<std::byte, tail> fresh {};
+                fresh[8U] = std::byte { 0x52 };
+                edit.set_value(ids.front(), make_bytes(edit.arena(), fresh));
+            }
+            const auto edited = compact(commit(store, std::span(&edit, 1U)));
+            const auto result = prepare_metadata_for_target(edited, req,
+                                                            &bundle);
+            ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            const auto& payload = bundle.blocks[0].payload;
+            EXPECT_EQ(std::search(payload.begin(), payload.end(),
+                                  tiff.begin() + end, tiff.end()),
+                      payload.end());
+        }
+        // Extending the comment would make the missing software and
+        // rational fields read data from the replacement comment.
+        std::array<std::byte, tail + 24U> longer {};
+        MetaEdit extend;
+        extend.set_value(ids.front(), make_bytes(extend.arena(), longer));
+        const auto larger  = commit(store, std::span(&extend, 1U));
+        const auto refused = prepare_metadata_for_target(larger, req, &bundle);
+        EXPECT_EQ(refused.status, TransferStatus::Unsupported)
+            << refused.message;
+        EXPECT_EQ(refused.code, PrepareTransferCode::ExifPackFailed);
+        EXPECT_NE(refused.message.find("unreadable JPEG MakerNote"),
+                  std::string::npos);
+        EXPECT_TRUE(bundle.blocks.empty());
+        req.profile.makernote = TransferPolicyAction::Drop;
+        const auto dropped = prepare_metadata_for_target(larger, req, &bundle);
+        ASSERT_EQ(dropped.status, TransferStatus::Ok) << dropped.message;
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        MetaStore redacted;
+        ASSERT_EQ(
+            decode_exif_tiff(std::span(bundle.blocks[0].payload).subspan(6U),
+                             redacted, {}, opts)
+                .status,
+            ExifDecodeStatus::Ok);
+        redacted.finalize();
+        EXPECT_EQ(find_entry(redacted, "exififd", 0x927CU), nullptr);
+        const auto* kept = find_entry(redacted, "exififd", 0x9286U);
+        ASSERT_NE(kept, nullptr);
+        EXPECT_EQ(kept->value.count, longer.size());
+    }
 }
 
 TEST(MakerNoteDecode, JpegReportsUnreadableEpsonOuterValues)

@@ -2,10 +2,12 @@
 
 #include "openmeta/exif_tiff_decode.h"
 #include "openmeta/exr_adapter.h"
+#include "openmeta/meta_edit.h"
 #include "openmeta/metadata_authoring.h"
 #include "openmeta/metadata_editing.h"
 #include "openmeta/metadata_transfer.h"
 #include "openmeta/prepared_transfer_handoff.h"
+#include "openmeta/random_access_source.h"
 
 #include <gtest/gtest.h>
 
@@ -122,6 +124,17 @@ namespace {
         return request;
     }
 
+    static PrepareTransferRequest
+    structured_exif_request(TransferLossPolicy policy)
+    {
+        PrepareTransferRequest request;
+        request.target_format     = TransferTargetFormat::Tiff;
+        request.include_exif_app1 = true;
+        request.include_xmp_app1  = false;
+        request.loss_policy       = policy;
+        return request;
+    }
+
     static void read_exif(const PreparedTransferBundle& bundle, MetaStore* out)
     {
         const auto block = std::find_if(bundle.blocks.begin(),
@@ -160,6 +173,19 @@ namespace {
         return store->add_entry(entry);
     }
 
+    static EntryId add_ifd0_description(MetaStore* store)
+    {
+        if (!store || store->is_finalized())
+            return kInvalidEntryId;
+        Entry entry;
+        entry.key   = make_exif_tag_key(store->arena(), "ifd0", 0x010EU);
+        entry.value = make_text(store->arena(), "ok", TextEncoding::Ascii);
+        entry.origin.block      = store->add_block(BlockInfo {});
+        entry.origin.wire_type  = { WireFamily::Tiff, 2U };
+        entry.origin.wire_count = 3U;
+        return store->add_entry(entry);
+    }
+
     static bool report_has_exif_omission(const TransferPropertyReport& report,
                                          EntryId source_entry)
     {
@@ -174,6 +200,90 @@ namespace {
     static std::span<const std::byte> wire_bytes(std::string_view text)
     {
         return std::as_bytes(std::span(text));
+    }
+
+    // Classic TIFF with a four-row DCS directory at 80. The string has
+    // no terminator. An optional opaque note pins the output byte order.
+    struct KodakDcsFixture final {
+        std::array<std::byte, 200U> data {};
+        bool little;
+
+        void put(size_t offset, uint32_t value, size_t width)
+        {
+            ASSERT_LE(offset + width, data.size());
+            for (size_t i = 0; i < width; ++i) {
+                const size_t index   = little ? i : width - 1U - i;
+                data[offset + index] = static_cast<std::byte>(value & 0xFFU);
+                value >>= 8U;
+            }
+        }
+
+        void row(size_t pos, uint16_t tag, uint16_t type, uint32_t count,
+                 uint32_t value)
+        {
+            put(pos, tag, 2U);
+            put(pos + 2U, type, 2U);
+            put(pos + 4U, count, 4U);
+            put(pos + 8U, value, 4U);
+        }
+
+        explicit KodakDcsFixture(bool le, bool anchor = false)
+            : little(le)
+        {
+            data[0] = data[1] = le ? std::byte { 'I' } : std::byte { 'M' };
+            put(2U, 42U, 2U);
+            put(4U, 8U, 4U);
+            put(8U, anchor ? 4U : 3U, 2U);
+            row(10U, 0x0112U, 3U, 1U, 0U);
+            put(18U, 1U, 2U);
+            row(22U, 0x0131U, 2U, 4U, 0U);
+            const auto software = wire_bytes("DCS");
+            std::copy(software.begin(), software.end(), data.begin() + 30);
+            row(34U, 0x8290U, 4U, 1U, 80U);
+
+            put(80U, 4U, 2U);
+            row(82U, 0U, 1U, 4U, 0x01020304U);
+            row(94U, 0x03F1U, 2U, 5U, 134U);
+            row(106U, 0x0CE6U, 4U, 1U, 0x12345678U);
+            row(118U, 0x0CE7U, 4U, 2U, 140U);
+            const auto ascii = wire_bytes("KODAK");
+            std::copy(ascii.begin(), ascii.end(), data.begin() + 134);
+            put(140U, 0x11223344U, 4U);
+            put(144U, 0x55667788U, 4U);
+            if (anchor) {
+                row(46U, 0x8769U, 4U, 1U, 148U);
+                put(148U, 1U, 2U);
+                row(150U, 0x927CU, 7U, 8U, 192U);
+                const auto note = wire_bytes("NOTE1234");
+                std::copy(note.begin(), note.end(), data.begin() + 192);
+            }
+        }
+
+        MetaStore decode(bool finalize = true) const
+        {
+            MetaStore store;
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            EXPECT_EQ(decode_exif_tiff(data, store, {}, options).status,
+                      ExifDecodeStatus::Ok);
+            if (finalize)
+                store.finalize();
+            return store;
+        }
+    };
+
+    static void expect_no_kodak_link(const MetaStore& source,
+                                     PrepareTransferRequest request = {})
+    {
+        request.include_xmp_app1 = false;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        MetaStore output;
+        read_exif(bundle, &output);
+        EXPECT_TRUE(
+            output.find_all(make_exif_tag_key_view("ifd0", 0x8290U)).empty());
     }
 
     static void expect_exact_undefined_value(
@@ -260,6 +370,44 @@ namespace {
         EXPECT_FALSE(report_has_exif_omission(result.property_report, source_id))
             << "tag=" << tag;
         expect_exact_undefined_value(bundle, tag, payload, true);
+    }
+
+    static void expect_structured_exif_failure_cause(
+        uint16_t tag, std::span<const std::byte> payload, EntryFlags flags,
+        std::string_view cause)
+    {
+        MetaStore source;
+        ASSERT_NE(add_ifd0_description(&source), kInvalidEntryId);
+        const EntryId source_id = add_undefined_exif_entry(&source, tag,
+                                                           payload, flags);
+        ASSERT_NE(source_id, kInvalidEntryId);
+        source.finalize();
+
+        auto request = structured_exif_request(TransferLossPolicy::Strict);
+        request.max_omission_details = 1U;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Unsupported) << result.message;
+        ASSERT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+        ASSERT_EQ(result.property_report.details.size(), 1U);
+        EXPECT_EQ(result.property_report.details.front().source_entry,
+                  source_id);
+        if (cause.empty()) {
+            EXPECT_EQ(result.message.find("[structured exif"),
+                      std::string::npos);
+            EXPECT_TRUE(bundle.blocks.empty());
+            return;
+        }
+        const std::string expected = "[structured exif 0x"
+                                     + std::string(tag == 0xA40BU   ? "a40b"
+                                                   : tag == 0xA302U ? "a302"
+                                                   : tag == 0xA20CU ? "a20c"
+                                                   : tag == 0x8828U ? "8828"
+                                                                    : "unknown")
+                                     + " " + std::string(cause) + "]";
+        EXPECT_NE(result.message.find(expected), std::string::npos);
+        EXPECT_TRUE(bundle.blocks.empty());
     }
 
     static bool has_exif_tag(const MetaStore& store, uint16_t tag)
@@ -415,6 +563,204 @@ namespace {
             expect_structured_exif_transfer_policy(0xA40BU, no_bom, policy,
                                                    false);
         }
+    }
+
+    TEST(MetadataProjection,
+         StructuredExifRefusalIncludesOneBoundedFailureCause)
+    {
+        using namespace std::string_view_literals;
+        const auto no_bom = wire_bytes("\1\0\1\0A\0\0\0"sv);
+        MetaStore source;
+        ASSERT_NE(add_ifd0_description(&source), kInvalidEntryId);
+        const EntryId source_id = add_undefined_exif_entry(&source, 0xA40BU,
+                                                           no_bom);
+        ASSERT_NE(source_id, kInvalidEntryId);
+        source.finalize();
+
+        for (const TransferLossPolicy policy :
+             { TransferLossPolicy::Preserve, TransferLossPolicy::Strict,
+               TransferLossPolicy::Exact }) {
+            auto request                 = structured_exif_request(policy);
+            request.max_omission_details = 1U;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(source, request,
+                                                            &bundle);
+            EXPECT_EQ(result.status, TransferStatus::Unsupported)
+                << result.message;
+            EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+            EXPECT_EQ(result.property_report.omitted, 1U);
+            ASSERT_EQ(result.property_report.details.size(), 1U);
+            const TransferPropertyOmission& omission
+                = result.property_report.details.front();
+            EXPECT_EQ(omission.source_entry, source_id);
+            EXPECT_EQ(omission.reason, TransferOmissionReason::Unrepresentable);
+            EXPECT_NE(omission.key.find("/0xa40b"), std::string::npos);
+            EXPECT_NE(result.message.find(
+                          "[structured exif 0xa40b bom-missing-or-invalid]"),
+                      std::string::npos);
+            EXPECT_TRUE(bundle.blocks.empty());
+        }
+
+        const auto short_header     = wire_bytes("\1\0\1"sv);
+        const auto zero_dimensions  = wire_bytes("\0\0\1\0"sv);
+        const auto invalid_utf16    = wire_bytes("\1\0\1\0\xFF\xFE\0\xD8"sv);
+        const auto invalid_name     = wire_bytes("\1\0\1\0\xFF\0"sv);
+        const auto wrong_order_cfa  = wire_bytes("\2\0\1\0\0\1"sv);
+        const auto invalid_cfa      = wire_bytes("\1\0\1\0\x07"sv);
+        const auto short_oecf       = wire_bytes("\1\0\1\0N\0\1\0\0\0"sv);
+        const auto zero_denominator = wire_bytes(
+            "\1\0\1\0N\0\1\0\0\0\0\0\0\0"sv);
+        expect_structured_exif_failure_cause(0xA40BU, short_header,
+                                             EntryFlags::None, "short-header");
+        expect_structured_exif_failure_cause(0xA40BU, zero_dimensions,
+                                             EntryFlags::None,
+                                             "zero-dimensions");
+        expect_structured_exif_failure_cause(0xA40BU, invalid_utf16,
+                                             EntryFlags::None, "utf16-invalid");
+        expect_structured_exif_failure_cause(0x8828U, invalid_name,
+                                             EntryFlags::None, "invalid-name");
+        expect_structured_exif_failure_cause(0xA302U, wrong_order_cfa,
+                                             EntryFlags::ValueBigEndian,
+                                             "cfa-length");
+        expect_structured_exif_failure_cause(0xA302U, invalid_cfa,
+                                             EntryFlags::None, "cfa-value");
+        expect_structured_exif_failure_cause(0x8828U, short_oecf,
+                                             EntryFlags::None, "table-size");
+        expect_structured_exif_failure_cause(0xA20CU, zero_denominator,
+                                             EntryFlags::None,
+                                             "zero-denominator");
+
+        // The diagnostic may recheck one value up to and including 64 KiB.
+        // Both sizes must still fail the original shape check.
+        std::vector<std::byte> large(64U * 1024U);
+        expect_structured_exif_failure_cause(0xA40BU, large, EntryFlags::None,
+                                             "zero-dimensions");
+        large.push_back(std::byte { 0 });
+        expect_structured_exif_failure_cause(0xA40BU, large, EntryFlags::None,
+                                             {});
+
+        MetaStore wrong_type_source;
+        ASSERT_NE(add_ifd0_description(&wrong_type_source), kInvalidEntryId);
+        Entry wrong_type;
+        wrong_type.key = make_exif_tag_key(wrong_type_source.arena(), "exififd",
+                                           0xA40BU);
+        wrong_type.value             = make_u32(1U);
+        wrong_type.origin.wire_type  = { WireFamily::Tiff, 3U };
+        wrong_type.origin.wire_count = 1U;
+        const EntryId wrong_type_id  = wrong_type_source.add_entry(wrong_type);
+        ASSERT_NE(wrong_type_id, kInvalidEntryId);
+        wrong_type_source.finalize();
+        auto wrong_type_request = structured_exif_request(
+            TransferLossPolicy::Strict);
+        wrong_type_request.max_omission_details = 1U;
+        PreparedTransferBundle wrong_type_bundle;
+        const auto wrong_type_result
+            = prepare_metadata_for_target(wrong_type_source, wrong_type_request,
+                                          &wrong_type_bundle);
+        ASSERT_EQ(wrong_type_result.status, TransferStatus::Unsupported)
+            << wrong_type_result.message;
+        EXPECT_NE(wrong_type_result.message.find(
+                      "[structured exif 0xa40b wire-type]"),
+                  std::string::npos);
+
+        auto report_request = structured_exif_request(
+            TransferLossPolicy::Report);
+        report_request.max_omission_details = 1U;
+        PreparedTransferBundle report_bundle;
+        const auto report_result = prepare_metadata_for_target(source,
+                                                               report_request,
+                                                               &report_bundle);
+        EXPECT_EQ(report_result.status, TransferStatus::Ok)
+            << report_result.message;
+        EXPECT_EQ(report_result.property_report.omitted, 1U);
+        EXPECT_EQ(report_result.message.find("[structured exif"),
+                  std::string::npos);
+
+        auto request = structured_exif_request(TransferLossPolicy::Preserve);
+        request.max_omission_details = 0U;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        EXPECT_EQ(result.status, TransferStatus::Unsupported) << result.message;
+        EXPECT_EQ(result.property_report.omitted, 1U);
+        EXPECT_TRUE(result.property_report.details.empty());
+        EXPECT_EQ(result.message.find("[structured exif"), std::string::npos);
+    }
+
+    TEST(MetadataProjection,
+         StructuredExifDiagnosticUsesFirstUnretainedDetailedCause)
+    {
+        using namespace std::string_view_literals;
+        const auto no_bom           = wire_bytes("\1\0\1\0A\0\0\0"sv);
+        const auto zero_denominator = wire_bytes(
+            "\1\0\1\0N\0\1\0\0\0\0\0\0\0"sv);
+        MetaStore source;
+        ASSERT_NE(add_ifd0_description(&source), kInvalidEntryId);
+        const EntryId first  = add_undefined_exif_entry(&source, 0xA40BU,
+                                                        no_bom);
+        const EntryId second = add_undefined_exif_entry(&source, 0x8828U,
+                                                        zero_denominator);
+        ASSERT_NE(first, kInvalidEntryId);
+        ASSERT_NE(second, kInvalidEntryId);
+        source.finalize();
+
+        auto request = structured_exif_request(TransferLossPolicy::Strict);
+        request.include_xmp_app1     = true;
+        request.xmp_project_exif     = true;
+        request.xmp_include_existing = false;
+        request.max_omission_details = 8U;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Unsupported) << result.message;
+        uint32_t first_routes = 0U;
+        for (const TransferPropertyOmission& item :
+             result.property_report.details) {
+            if (item.source_entry == first)
+                ++first_routes;
+        }
+        EXPECT_GE(first_routes, 2U);
+        const size_t diagnostic = result.message.find("[structured exif");
+        ASSERT_NE(diagnostic, std::string::npos) << result.message;
+        EXPECT_EQ(result.message.find("[structured exif", diagnostic + 1U),
+                  std::string::npos);
+        EXPECT_NE(result.message.find("0xa40b bom-missing-or-invalid"),
+                  std::string::npos);
+        EXPECT_EQ(result.message.find("0x8828 zero-denominator"),
+                  std::string::npos);
+    }
+
+    TEST(MetadataProjection,
+         StructuredExifDiagnosticDoesNotReadBeyondTruncatedDetails)
+    {
+        using namespace std::string_view_literals;
+        const auto no_bom = wire_bytes("\1\0\1\0A\0\0\0"sv);
+        MetaStore source;
+        ASSERT_NE(add_ifd0_description(&source), kInvalidEntryId);
+        const BlockId block = source.add_block(BlockInfo {});
+        Entry unknown_ifd;
+        unknown_ifd.key   = make_exif_tag_key(source.arena(), "unmapped", 1U);
+        unknown_ifd.value = make_text(source.arena(), "x", TextEncoding::Utf8);
+        unknown_ifd.origin.block      = block;
+        unknown_ifd.origin.wire_type  = { WireFamily::Other, 0U };
+        unknown_ifd.origin.wire_count = 1U;
+        const EntryId first           = source.add_entry(unknown_ifd);
+        const EntryId second = add_undefined_exif_entry(&source, 0xA40BU,
+                                                        no_bom);
+        ASSERT_NE(first, kInvalidEntryId);
+        ASSERT_NE(second, kInvalidEntryId);
+        source.finalize();
+
+        auto request = structured_exif_request(TransferLossPolicy::Preserve);
+        request.max_omission_details = 1U;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Unsupported) << result.message;
+        ASSERT_TRUE(result.property_report.truncated);
+        ASSERT_EQ(result.property_report.details.size(), 1U);
+        EXPECT_EQ(result.property_report.details.front().source_entry, first);
+        EXPECT_EQ(result.message.find("[structured exif"), std::string::npos);
     }
 
     TEST(MetadataProjection, RequiredExifProfilesSurviveActualWireRoundTrip)
@@ -1337,6 +1683,189 @@ namespace {
                                                           &bundle);
         EXPECT_EQ(strict.code, PrepareTransferCode::PropertyLoss);
         EXPECT_TRUE(bundle.blocks.empty());
+    }
+
+    TEST(MetadataProjection, RebuildsProvenKodakDcsIfdAndRejectsUnprovenLinks)
+    {
+        constexpr std::array<uint16_t, 4U> tags { 0U, 0x03F1U, 0x0CE6U,
+                                                  0x0CE7U };
+        constexpr std::array<uint16_t, 4U> types { 1U, 2U, 4U, 4U };
+        constexpr std::array<uint32_t, 4U> counts { 4U, 5U, 1U, 2U };
+        ExifDecodeOptions options;
+        options.decode_makernote = true;
+        for (const bool little : { true, false }) {
+            for (const bool anchor : { false, true }) {
+                const KodakDcsFixture input(little, anchor);
+                for (const bool callback : { false, true }) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << "little=" << little << " anchor=" << anchor
+                                 << " callback=" << callback);
+                    MetaStore source;
+                    if (callback) {
+                        const auto memory = make_memory_random_access_source(
+                            input.data);
+                        std::array<std::byte, 256U> window;
+                        std::array<std::byte, 512U> values;
+                        window.fill(std::byte { 0xA5 });
+                        values.fill(std::byte { 0x5A });
+                        std::array<ExifIfdRef, 8U> ifds {};
+                        const ExifRandomAccessScratch scratch { window,
+                                                                values,
+                                                                {} };
+                        const auto read = decode_exif_tiff_random_access(
+                            make_random_access_source_range(memory), source,
+                            ifds, scratch, options);
+                        ASSERT_EQ(read.decode.status, ExifDecodeStatus::Ok);
+                        EXPECT_TRUE(read.complete());
+                        source.finalize();
+                    } else {
+                        source = input.decode();
+                    }
+
+                    PrepareTransferRequest request;
+                    request.include_xmp_app1 = false;
+                    request.loss_policy      = TransferLossPolicy::Preserve;
+                    PreparedTransferBundle bundle;
+                    const auto result
+                        = prepare_metadata_for_target(source, request, &bundle);
+                    ASSERT_EQ(result.status, TransferStatus::Ok)
+                        << result.message;
+                    ASSERT_EQ(bundle.blocks.size(), 1U);
+                    const auto& payload = bundle.blocks.front().payload;
+                    ASSERT_GT(payload.size(), 14U);
+                    const auto bytes = std::span(payload).subspan(6U);
+                    if (anchor) {
+                        EXPECT_EQ(bytes[0], input.data[0]);
+                        EXPECT_EQ(bytes[1], input.data[1]);
+                    }
+
+                    MetaStore output;
+                    ASSERT_EQ(
+                        decode_exif_tiff(bytes, output, {}, options).status,
+                        ExifDecodeStatus::Ok);
+                    output.finalize();
+                    const auto roots = output.find_all(
+                        make_exif_tag_key_view("ifd0", 0x8290U));
+                    ASSERT_EQ(roots.size(), 1U);
+                    const auto child
+                        = output.entry(roots.front()).value.data.u64;
+                    EXPECT_NE(child, 80U);
+                    ASSERT_LT(child, bytes.size());
+                    ASSERT_GE(bytes.size() - child, 54U);
+                    for (size_t i = 50U; i < 54U; ++i)
+                        EXPECT_EQ(bytes[child + i], std::byte { 0 });
+                    for (uint32_t i = 0U; i < tags.size(); ++i) {
+                        const auto key
+                            = make_exif_tag_key_view("mk_kodak_ifd_0", tags[i]);
+                        const auto old_ids = source.find_all(key);
+                        const auto new_ids = output.find_all(key);
+                        ASSERT_EQ(old_ids.size(), 1U);
+                        ASSERT_EQ(new_ids.size(), 1U);
+                        const auto& old = source.entry(old_ids.front());
+                        const auto& row = output.entry(new_ids.front());
+                        EXPECT_EQ(row.maker_note_record, child + 2U + 12U * i);
+                        EXPECT_EQ(row.origin.wire_type.code, types[i]);
+                        EXPECT_EQ(row.origin.wire_count, counts[i]);
+                        ASSERT_EQ(row.value.kind, old.value.kind);
+                        if (tags[i] == 0x0CE6U) {
+                            ASSERT_EQ(row.value.kind, MetaValueKind::Scalar);
+                            EXPECT_EQ(row.value.data.u64, 0x12345678U);
+                            continue;
+                        }
+                        const auto a = source.arena().span(old.value.data.span);
+                        const auto b = output.arena().span(row.value.data.span);
+                        EXPECT_EQ(a.size(), i == 3U ? 8U : counts[i]);
+                        EXPECT_TRUE(
+                            std::equal(a.begin(), a.end(), b.begin(), b.end()));
+                        EXPECT_NE(row.origin.maker_note_offset,
+                                  old.origin.maker_note_offset);
+                    }
+                }
+            }
+        }
+
+        const KodakDcsFixture input(false);
+        const auto valid = input.decode();
+        const auto roots = valid.find_all(
+            make_exif_tag_key_view("ifd0", 0x8290U));
+        const auto scalars = valid.find_all(
+            make_exif_tag_key_view("mk_kodak_ifd_0", 0x0CE6U));
+        ASSERT_EQ(roots.size(), 1U);
+        ASSERT_EQ(scalars.size(), 1U);
+        for (EntryId id : { roots.front(), scalars.front() }) {
+            MetaEdit edit;
+            edit.set_value(id, make_u32(56U));
+            expect_no_kodak_link(commit(valid, std::span(&edit, 1U)));
+        }
+        MetaEdit remove;
+        remove.tombstone(scalars.front());
+        expect_no_kodak_link(compact(commit(valid, std::span(&remove, 1U))));
+
+        KodakDcsFixture missing(true);
+        missing.put(42U, 0U, 4U);
+        expect_no_kodak_link(missing.decode());
+        KodakDcsFixture other(true);
+        other.put(106U, 0x0201U, 2U);
+        expect_no_kodak_link(other.decode());
+
+        MetaStore duplicate = input.decode(false);
+        const Entry extra   = duplicate.entry(roots.front());
+        ASSERT_NE(duplicate.add_entry(extra), kInvalidEntryId);
+        duplicate.finalize();
+        expect_no_kodak_link(duplicate);
+
+        for (const TransferPolicyAction action :
+             { TransferPolicyAction::Drop, TransferPolicyAction::Rewrite,
+               TransferPolicyAction::Invalidate }) {
+            PrepareTransferRequest request;
+            request.profile.makernote = action;
+            expect_no_kodak_link(valid, request);
+        }
+        for (const bool gps : { false, true }) {
+            PrepareTransferRequest request;
+            request.omit_gps      = gps;
+            request.omit_personal = !gps;
+            expect_no_kodak_link(valid, request);
+        }
+        PrepareTransferRequest rendered;
+        rendered.profile.safety = TransferSafetyMode::RenderedImage;
+        expect_no_kodak_link(valid, rendered);
+        PrepareTransferRequest descriptor;
+        descriptor.has_source_raw_data_descriptor = true;
+        descriptor.source_raw_data_descriptor.encoding
+            = MetadataRawDataEncoding::Rendered;
+        expect_no_kodak_link(valid, descriptor);
+        PrepareTransferRequest tiff;
+        tiff.target_format = TransferTargetFormat::Tiff;
+        expect_no_kodak_link(valid, tiff);
+
+        // A fallback policy for another vendor is not an explicit decision
+        // to discard the link. An unresolved link must remain in the report.
+        MetaStore fallback = input.decode(false);
+        Entry unrelated;
+        unrelated.key   = make_exif_tag_key(fallback.arena(), "mk_other_0", 1U);
+        unrelated.value = make_u16(7U);
+        ASSERT_NE(fallback.add_entry(unrelated), kInvalidEntryId);
+        fallback.finalize();
+        PrepareTransferRequest request;
+        request.include_xmp_app1 = false;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(fallback, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        bool unmapped = false;
+        for (const auto& item : result.property_report.details) {
+            if (item.source_entry == roots.front()
+                && item.route == TransferPropertyRoute::Exif) {
+                EXPECT_EQ(item.reason, TransferOmissionReason::Unmapped);
+                unmapped = true;
+            }
+        }
+        EXPECT_TRUE(unmapped);
+        MetaStore output;
+        read_exif(bundle, &output);
+        EXPECT_TRUE(
+            output.find_all(make_exif_tag_key_view("ifd0", 0x8290U)).empty());
     }
 
     TEST(MetadataProjection,

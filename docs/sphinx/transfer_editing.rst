@@ -254,13 +254,42 @@ the TIFF header as its value. When using the callback reader, check
 ``ExifRandomAccessDecodeResult::complete()`` as well as ``decode.status``.
 A skipped vendor table can leave the outer EXIF readable.
 
+For JPEG transfers with OpenMeta 0.8.49 or later, use ``--makernotes``
+to decode private directories in the transfer CLI. With the C++ file
+API, set ``PrepareTransferFileOptions::decode_makernote``. A read without
+this option can keep an opaque note while missing its external values.
+
+* **Olympus.** Older ``OLYMP`` notes can refer to CameraType (``0x0207``)
+  and CameraID (``0x0209``) before the note. Both TIFF readers check
+  the original directories, external values and JPEG thumbnail range.
+  The writer reserves only the unchanged six-byte type or 32-byte ID
+  whose original record and position agree. An incomplete ownership
+  check leaves the earlier value out, even if the host subsequently
+  deletes the other field.
+* **Epson.** The end of private value ``0x020A`` can share storage with
+  EXIF UserComment. An unchanged comment occupies the original range
+  once. Removing or editing the comment leaves no separate copy of its
+  old contents in that range. If a larger output would make a recognized
+  unreadable reference readable, preparation fails with
+  ``PrepareTransferCode::ExifPackFailed``. Drop the note if the application
+  can discard the private fields. The original file can still fail the
+  file reader's EXIF checks.
+* **Kodak.** IFD0 ``0x8290`` can point to a separate DCS camera directory.
+  JPEG ``Keep`` supports one unchanged four-row layout. It consists of
+  four bytes (``0x0000``), an ASCII string (``0x03F1``), one LONG
+  (``0x0CE6``) and two LONGs (``0x0CE7``). The writer verifies those rows
+  against the decoded directory, places the values and writes a new
+  pointer. An old address by itself cannot identify the rows. Other
+  layouts remain in the omission report. Rendered output, either privacy
+  filter and an explicit instruction to drop MakerNotes exclude the
+  directory.
+
 Inspect ``PrepareTransferResult::message`` and the MakerNote policy decision.
-OpenMeta warns about recognized references to earlier TIFF data, missing
-external directories and unreadable external values in older Olympus and
-Epson directories. Copying the original TIFF prefix could restore a field
-that the user removed. The writer leaves that prefix out. A standalone
-Kodak ``0x8290`` directory link is separate from ``0x927C``. OpenMeta
-reports the omitted link instead of copying its old address.
+OpenMeta warns when it cannot preserve an earlier value, an external
+directory or a recognized unreadable value. For example, some Pentax
+``0x0E00`` offsets point inside the parent EXIF directory. Those bytes
+can change when EXIF is repacked. The writer leaves the original
+directory bytes out to avoid restoring deleted data.
 
 ``TransferLossPolicy::Exact`` checks the selected property projections.
 It provides no guarantee for private offsets, vendor checksums or derived

@@ -1,5 +1,19 @@
 # OpenMeta Changes
 
+## 0.8.49 - 2026-12-30
+
+- Keep the original CameraType and CameraID bytes in older Olympus JPEGs
+  when the TIFF reader can establish that no other field, directory or
+  thumbnail uses those locations.
+- Keep one copy of a UserComment shared with an Epson MakerNote. Refuse
+  a JPEG edit that would make a known unreadable private value point into
+  newly written metadata.
+- Rebuild the four-row Kodak DCS camera directory in JPEG EXIF and write
+  a new IFD0 link. Omit and report unresolved pointers.
+- Explain the first eligible malformed structured EXIF field in a transfer
+  refusal when the detail budget permits. Keep the declared byte order
+  and existing loss policy checks. Development ABI 4 is unchanged.
+
 ## 0.8.48 - 2026-12-29
 
 - Derive Nikon preview fields only from the TIFF currently being read.

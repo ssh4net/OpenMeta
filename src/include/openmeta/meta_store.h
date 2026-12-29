@@ -114,7 +114,8 @@ struct Entry final {
     Origin origin;
     EntryFlags flags = EntryFlags::None;
     /// Original TIFF-relative position of a decoded private directory record.
-    /// Zero unless the entry represents a bounded MakerNote value.
+    /// Zero if absent or unusable as a packing hint. A reference into
+    /// another TIFF field or directory may still have a decoded value.
     uint16_t maker_note_record = 0;
 };
 
@@ -199,6 +200,7 @@ public:
 
 private:
     friend struct MetaStoreResourceAccess;
+    friend struct ExifOuterLayout;
     friend MetaStore commit(const MetaStore& base,
                             std::span<const MetaEdit> edits);
     friend MetaStore compact(const MetaStore& base);

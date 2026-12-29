@@ -11,6 +11,20 @@ repeated TIFF and DNG edits, preferred custom XMP prefixes and logical
 lens, subject, source and timestamp fields. The changes use development
 ABI 4 and require a rebuild of C++ callers.
 
+## Private JPEG directories and structured EXIF (0.8.49)
+
+Enable MakerNote decoding when the destination needs private directory
+entries. Keep the raw note and the decoded entries from the same source.
+A JPEG transfer can preserve two earlier Olympus values, share an Epson
+comment with its private record and regenerate an independently stored
+Kodak directory link. See the [JPEG editing guide](sphinx/transfer_editing.rst)
+for the ownership checks and the cases that still need a caller decision.
+
+For structured EXIF, keep rejecting malformed fields. Include a bounded
+reason with the transfer refusal when the report has a matching detail.
+An apparent match after swapping the dimensions of a CFA pattern does
+not establish the byte order.
+
 ## Retained values across metadata routes (0.8.48)
 
 Count a Nikon preview alias once with its original TIFF field when its
@@ -939,10 +953,12 @@ The callback reader checks for an embedded TIFF header before it guesses
 the position of a generic directory. Inspect `complete()` and the decode
 status independently when using that reader.
 
-Preparation reports missing directories and recognized unreadable external
-references in older Olympus and Epson notes. Earlier TIFF data remains
-excluded. A separate Kodak `0x8290` link still needs a directory writer.
-Do not copy its old offset into the new header.
+Preparation warns about missing directories and recognized unreadable
+external references in older Olympus and Epson notes. The writer reserves
+only proven external values. It leaves out earlier TIFF directory bytes
+even if a private record points to them. JPEG transfer reconstructs the
+four-row Kodak DCS directory only when the reader linked all four values
+to the original `0x8290` record. Other DCS layouts still require review.
 
 The Nikon type 3 audit follows PreviewIFD (`0x0011`) from the embedded
 TIFF header. It checks the directory and the `0x0201` and `0x0202` range

@@ -317,9 +317,16 @@ field. ``target_override``
 means the encoder supplied a different value. A matching generated field
 on that route counts as represented. Set ``target_image_spec`` from the
 output encoder and check it against the actual target.
-The native CLI reads JPEG dimensions from the target frame. Supply
-``--target-width`` and ``--target-height`` explicitly to compare it with
-``python -m openmeta.python.metatransfer`` on the same output facts.
+The native CLI reads JPEG dimensions from the target frame. It also
+checks the target EXIF orientation and color space. Supply
+``--target-width`` and ``--target-height`` explicitly when comparing the
+two CLIs and make sure their orientation and color space agree.
+
+With ``transfer_snapshot_file`` in Python, pass the same facts through
+``target_image_spec``. When these facts come from inspecting the JPEG,
+set ``TransferProjectionOptions.jpeg_inferred_target_facts`` to true.
+This lets them supplement donor EXIF. Leave it false for explicit
+values from the output encoder.
 
 ``reindexed`` counts explicit flat XMP array items whose positions changed.
 They count toward ``affected_entries`` and stay out of ``omitted``.
@@ -412,6 +419,21 @@ their original bytes.
 For structured EXIF, OpenMeta checks field types, dimensions and payload
 sizes in the declared byte order. For example, it does not reverse CFA
 pattern dimensions just because that would make the element count fit.
+
+If ``Preserve``, ``Strict`` or ``Exact`` returns ``PropertyLoss``, inspect
+``PrepareTransferResult::message``. From 0.8.49, a sampled omission can
+identify a malformed CFA pattern, OECF table, spatial frequency response
+or device setting. The extra diagnostic includes one tag and a reason.
+It excludes field contents. It uses the existing detail budget and checks
+at most 64 KiB of one value. Set ``max_omission_details`` to zero to omit
+the extra diagnostic. The policy decision and counts are independent of
+this limit. For programmatic decisions use the status, code and property
+report. Replace the malformed value from a trusted source or explicitly
+remove it if it is optional.
+
+When all entries of a required EXIF block fail serialization, preparation
+can return ``ExifPackFailed`` before it builds a property report. Check
+the preparation code before interpreting a zero omission count.
 
 The report cannot establish that an arbitrary raw carrier kept each
 property, that a privacy edit removed all private data or that a host

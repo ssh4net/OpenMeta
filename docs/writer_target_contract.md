@@ -286,6 +286,15 @@ earlier TIFF value that the writer cannot place. The earlier bytes may
 also belong to a field the host removed. This diagnostic covers only
 references with decoded location hints.
 
+With MakerNote decoding enabled, JPEG `Keep` can reserve independently
+owned CameraType and CameraID values before an older Olympus note. It
+can also preserve an Epson UserComment shared with the end of a private
+value. If repacking would turn a recognized unreadable external reference
+into a readable one, preparation refuses the layout. An IFD0 `0x8290` link
+requires the supported four-row Kodak DCS directory. The writer verifies
+its decoded entries and computes a new address. See the
+[editing guide](sphinx/transfer_editing.rst) for examples and limits.
+
 Position hints belong to the in-memory decode. A newly constructed store
 or a store restored from a version 1 snapshot can lack them. In that case
 `Keep` preserves the opaque value without guaranteeing its position.

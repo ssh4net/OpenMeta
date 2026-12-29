@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "metadata_raster_tags_internal.h"
+#include "metadata_structured_fields_internal.h"
 #include "transfer_report_internal.h"
 #include "transfer_xmp_internal.h"
 
@@ -66,6 +67,30 @@ namespace {
         return Reason::Unmapped;
     }
 
+    std::string_view
+    structured_failure_name(detail::StructuredCaptureFailure failure) noexcept
+    {
+        using Failure = detail::StructuredCaptureFailure;
+        switch (failure) {
+        case Failure::ValueType: return "value-type";
+        case Failure::WrongWireType: return "wire-type";
+        case Failure::ShortHeader: return "short-header";
+        case Failure::ZeroDimensions: return "zero-dimensions";
+        case Failure::MissingOrWrongBom: return "bom-missing-or-invalid";
+        case Failure::InvalidUtf16: return "utf16-invalid";
+        case Failure::TooManySettings: return "too-many-settings";
+        case Failure::MissingSettings: return "missing-settings";
+        case Failure::InvalidName: return "invalid-name";
+        case Failure::TableSize: return "table-size";
+        case Failure::ZeroDenominator: return "zero-denominator";
+        case Failure::CfaLength: return "cfa-length";
+        case Failure::CfaValue: return "cfa-value";
+        case Failure::NotStructuredTag:
+        case Failure::None: break;
+        }
+        return {};
+    }
+
     std::string_view text(const MetaStore& store, ByteSpan span) noexcept
     {
         const auto data = store.arena().span(span);
@@ -105,6 +130,54 @@ namespace {
         const auto result = std::to_chars(digits, digits + sizeof(digits), n,
                                           base);
         dst->append(digits, result.ptr);
+    }
+
+    void append_structured_failure_diagnostic(
+        const MetaStore& source, const PrepareTransferRequest& request,
+        const TransferPropertyReport& report, std::string* message) noexcept
+    {
+        if (request.max_omission_details == 0U)
+            return;
+        constexpr size_t kDiagnosticScanLimit = 64U * 1024U;
+        const auto entries                    = source.entries();
+        for (const TransferPropertyOmission& item : report.details) {
+            if (item.retained_elsewhere
+                || (item.reason != Reason::Invalid
+                    && item.reason != Reason::Unrepresentable)
+                || (item.route != Route::Exif && item.route != Route::Xmp)
+                || item.source_entry >= entries.size())
+                continue;
+            const Entry& entry = entries[item.source_entry];
+            if (entry.key.kind != MetaKeyKind::ExifTag)
+                continue;
+            const auto& key = entry.key.data.exif_tag;
+            if (text(source, key.ifd) != "exififd"
+                || !detail::structured_capture_tag(key.tag))
+                continue;
+            if (entry.value.kind == MetaValueKind::Bytes
+                && (entry.value.count > kDiagnosticScanLimit
+                    || entry.value.data.span.size > kDiagnosticScanLimit))
+                return;
+            detail::StructuredCaptureFailure failure
+                = detail::structured_capture_value_failure(source.arena(),
+                                                           key.tag, entry.value,
+                                                           entry.flags);
+            if (failure == detail::StructuredCaptureFailure::None)
+                return;
+            if (failure == detail::StructuredCaptureFailure::ValueType
+                && entry.origin.wire_type.family == WireFamily::Tiff
+                && entry.origin.wire_type.code != 7U)
+                failure = detail::StructuredCaptureFailure::WrongWireType;
+            const std::string_view cause = structured_failure_name(failure);
+            if (cause.empty())
+                return;
+            message->append(" [structured exif 0x");
+            append_number(message, key.tag, 16);
+            message->push_back(' ');
+            message->append(cause.data(), cause.size());
+            message->push_back(']');
+            return;
+        }
     }
 
     std::string display_key(const MetaStore& store, const Entry& entry,
@@ -536,6 +609,8 @@ detail::TransferProjectionTrace::finish(
         || ((request.loss_policy == TransferLossPolicy::Strict || exact)
             && report.omitted > report.filtered)
         || (exact && (report.target_image || report.reindexed))) {
+        append_structured_failure_diagnostic(source, request, report,
+                                             &result->message);
         result->status = TransferStatus::Unsupported;
         result->code   = PrepareTransferCode::PropertyLoss;
         ++result->errors;

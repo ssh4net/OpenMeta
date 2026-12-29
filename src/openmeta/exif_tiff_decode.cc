@@ -5207,6 +5207,141 @@ source_decode_sony_root_private(exif_internal::SourceTiffReader* source,
     exif_internal::decode_minolta_a100_subtree_from_source(
         source, cfg, minolta_ifd_offset, store, options, result);
 }
+
+// A few old Olympus notes point backwards to camera identifiers. A private
+// row alone cannot prove that its bytes were independent of a field later
+// removed by an edit. Keep the outer ranges while walking the TIFF, including
+// rows the caller chose not to import. No second pass over the source or
+// scratch pointers survive the walk. A full table disables this optimization.
+struct ExifOuterLayout final {
+    struct Range final {
+        uint16_t begin;
+        uint16_t end;
+    };
+    std::array<Range, 128> ranges;
+    size_t used = 0U;
+    bool complete;
+    bool outer_note          = false;
+    uint32_t thumbnail       = 0U;
+    uint32_t thumbnail_bytes = 0U;
+    uint32_t notes           = 0U;
+    uint32_t comment         = 0U;
+    uint32_t comment_bytes   = 0U;
+
+    explicit ExifOuterLayout(bool enabled) noexcept
+        : complete(enabled)
+    {
+    }
+
+    void occupy(uint64_t begin, uint64_t bytes) noexcept
+    {
+        constexpr uint32_t limit = UINT16_MAX - 8U;
+        if (!complete || begin >= limit || !bytes)
+            return;
+        if (used == ranges.size()) {
+            complete = false;
+            return;
+        }
+        const uint64_t end = bytes < limit - begin ? begin + bytes : limit;
+        ranges[used++]     = { static_cast<uint16_t>(begin),
+                               static_cast<uint16_t>(end) };
+    }
+
+    void observe(ExifIfdKind kind, uint16_t tag, uint16_t type, uint64_t count,
+                 uint64_t bytes, uint64_t value) noexcept
+    {
+        if (kind == ExifIfdKind::ExifIfd && tag == 0x9286U && type == 7U
+            && bytes > 4U && value <= UINT16_MAX
+            && bytes <= UINT16_MAX - value) {
+            // Do not authorize a separate copy of a shared tail if a
+            // second comment makes its original owner ambiguous.
+            comment       = comment ? UINT32_MAX : static_cast<uint32_t>(value);
+            comment_bytes = static_cast<uint32_t>(bytes);
+        }
+        if (!complete)
+            return;
+        if (bytes > 4U)
+            occupy(value, bytes);
+        if (tag == 0x927CU)
+            ++notes;
+        if (tag == 0x0201U || tag == 0x0202U) {
+            uint32_t& slot = tag == 0x0201U ? thumbnail : thumbnail_bytes;
+            if (slot || type != 4U || count != 1U || !value) {
+                complete = false;
+                return;
+            }
+            slot = static_cast<uint32_t>(value);
+        }
+        // Exclude untracked image data and private directory links.
+        if (tag == 0x0111U || tag == 0x0144U || tag == 0x014AU || tag == 0x8290U
+            || type == 13U)
+            complete = false;
+    }
+
+    bool independent(uint32_t offset, uint32_t bytes) const noexcept
+    {
+        if (!complete || notes != 1U || offset < 8U)
+            return false;
+        for (size_t i = 0U; i < used; ++i) {
+            if (offset < ranges[i].end && ranges[i].begin < offset + bytes)
+                return false;
+        }
+        return true;
+    }
+
+    void finish(MetaStore& store, size_t first,
+                ExifDecodeStatus status) noexcept
+    {
+        if (!outer_note)
+            return;
+        if ((thumbnail == 0U) != (thumbnail_bytes == 0U)
+            || (status != ExifDecodeStatus::Ok
+                && status != ExifDecodeStatus::OutputTruncated))
+            complete = false;
+        occupy(thumbnail, thumbnail_bytes);
+        // Do not drop the decoded value or its original offset. Withdraw
+        // just the record hint that the JPEG writer uses to reserve storage.
+        uint32_t note_offset = 0U;
+        uint32_t note_end    = 0U;
+        bool epson           = false;
+        for (size_t i = first; i < store.entries_.size(); ++i) {
+            Entry& e = store.entries_[i];
+            if (e.key.kind != MetaKeyKind::ExifTag)
+                continue;
+            if (e.key.data.exif_tag.tag == 0x927CU
+                && e.value.kind == MetaValueKind::Bytes) {
+                const auto ifd = arena_string(store.arena(),
+                                              e.key.data.exif_tag.ifd);
+                if (ifd != "ifd0" && ifd != "exififd")
+                    continue;
+                const auto raw = store.arena().span(e.value.data.span);
+                note_offset    = e.origin.maker_note_offset;
+                note_end = note_offset + static_cast<uint32_t>(raw.size());
+                epson    = match_bytes(raw, 0U, "EPSON\0", 6U);
+            }
+            if (!e.maker_note_record)
+                continue;
+            const uint16_t tag    = e.key.data.exif_tag.tag;
+            const uint16_t offset = e.origin.maker_note_offset;
+            if (epson && tag == 0x020AU && offset >= note_offset
+                && offset < note_end && offset + 512U > note_end
+                && e.origin.wire_type.code == 7U && e.origin.wire_count == 512U
+                && (comment == UINT32_MAX
+                    || (note_end == comment
+                        && offset + 512U == comment + comment_bytes))
+                && arena_string(store.arena(), e.key.data.exif_tag.ifd)
+                       == "mk_olympus0")
+                e.maker_note_record = 0U;
+            if (!epson && (tag == 0x0207U || tag == 0x0209U)
+                && offset < note_offset
+                && arena_string(store.arena(), e.key.data.exif_tag.ifd)
+                       == "mk_olympus0"
+                && !independent(offset, tag == 0x0207U ? 6U : 32U))
+                e.maker_note_record = 0U;
+        }
+    }
+};
+
 static ExifDecodeResult
 decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                             MetaStore& store, std::span<ExifIfdRef> out_ifds,
@@ -5290,6 +5425,9 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
         return sink.result;
     }
 
+    ExifOuterLayout layout(options.decode_makernote && !cfg.bigtiff
+                           && !maker_tiff_base
+                           && tiff_bytes.size() <= UINT16_MAX);
     std::array<IfdTask, 256> stack_buf {};
     std::array<uint64_t, 256> visited_offs {};
     std::array<uint8_t, 256> visited_masks {};
@@ -5471,6 +5609,7 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
             continue;
         }
 
+        layout.occupy(task.offset, next_ifd_off_pos - task.offset + 4U);
         BlockId block = store.add_block(BlockInfo {});
         ExifIfdRef ref;
         ref.kind   = task.kind;
@@ -5547,6 +5686,7 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
 
             const uint64_t unit = tiff_type_size(type);
             if (unit == 0) {
+                layout.complete = false;
                 continue;
             }
             if (count > (UINT64_MAX / unit)) {
@@ -5559,6 +5699,8 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                 continue;
             }
 
+            layout.observe(task.kind, tag, type, count, value_bytes,
+                           value_or_off);
             uint64_t value_off        = 0;
             const uint64_t inline_cap = cfg.bigtiff ? 8U : 4U;
             if (value_bytes <= inline_cap) {
@@ -5735,6 +5877,9 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                 const std::span<const std::byte> mn
                     = tiff_bytes.subspan(static_cast<size_t>(value_off),
                                          static_cast<size_t>(value_bytes));
+                if (match_bytes(mn, 0U, "OLYMP\0", 6U)
+                    || match_bytes(mn, 0U, "EPSON\0", 6U))
+                    layout.outer_note = true;
                 const MakerNoteVendor vendor = detect_makernote_vendor(mn,
                                                                        store);
 
@@ -6143,6 +6288,7 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                             0, 0);
     }
 
+    layout.finish(store, decode_entry_start, sink.result.status);
     return sink.result;
 }
 
@@ -7666,6 +7812,8 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
         return result;
     }
 
+    ExifOuterLayout layout(options.decode_makernote && !cfg.bigtiff
+                           && !maker_tiff_base && tiff.size <= UINT16_MAX);
     std::array<IfdTask, 256> tasks {};
     std::array<uint64_t, 256> visited_offsets {};
     std::array<uint8_t, 256> visited_masks {};
@@ -7766,6 +7914,7 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
             continue;
         }
 
+        layout.occupy(task.offset, next_offset - task.offset + 4U);
         const BlockId block = store.add_block(BlockInfo {});
         ExifIfdRef ifd_ref;
         ifd_ref.kind   = task.kind;
@@ -7846,6 +7995,7 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
             const uint64_t unit  = tiff_type_size(type);
             uint64_t value_bytes = 0U;
             if (unit == 0U) {
+                layout.complete = false;
                 continue;
             }
             if (!checked_mul_u64(count, unit, &value_bytes)) {
@@ -7853,6 +8003,8 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                 continue;
             }
 
+            layout.observe(task.kind, tag, type, count, value_bytes,
+                           value_or_offset);
             const uint64_t inline_capacity = cfg.bigtiff ? 8U : 4U;
             const bool inline_value        = value_bytes <= inline_capacity;
             uint64_t value_offset          = value_or_offset;
@@ -8035,6 +8187,9 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                 const size_t reserved = inline_value ? 0U : value_raw.size();
                 source.value_scratch = original_scratch.subspan(reserved);
                 source.value_scratch_reserved += reserved;
+                if (match_bytes(value_raw, 0U, "OLYMP\0", 6U)
+                    || match_bytes(value_raw, 0U, "EPSON\0", 6U))
+                    layout.outer_note = true;
                 decode_source_makernote(&source, cfg, value_offset, value_bytes,
                                         value_raw, store, options, &result);
                 source.value_scratch = original_scratch;
@@ -8113,6 +8268,9 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                                 : ExifLimitReason::MaxTotalEntries,
                             0U, 0U);
     }
+    if (!result.input.ok())
+        layout.complete = false;
+    layout.finish(store, decode_entry_start, result.decode.status);
     return result;
 }
 

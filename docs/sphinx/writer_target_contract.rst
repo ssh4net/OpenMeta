@@ -464,6 +464,11 @@ Conflicting reservations or an oversized APP1 stop preparation. The
 writer can preserve supported private values outside the note. It warns
 when a decoded private record points to an earlier TIFF value it cannot
 place. Copying the earlier bytes could restore a field the host removed.
+From 0.8.49, the writer can also reserve independently owned Olympus
+camera identifiers, retain a shared Epson comment once and rebuild a
+four-row Kodak ``0x8290`` directory. It refuses layouts that would expose
+new data at a recognized unreadable reference in an older Olympus or
+Epson note. See :doc:`transfer_editing` for the required read options.
 New stores and version 1 snapshots can lack position information. Check
 the vendor fields your application needs after rewriting.
 
