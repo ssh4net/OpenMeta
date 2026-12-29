@@ -11,6 +11,24 @@ repeated TIFF and DNG edits, preferred custom XMP prefixes and logical
 lens, subject, source and timestamp fields. The changes use development
 ABI 4 and require a rebuild of C++ callers.
 
+## Retained values across metadata routes (0.8.48)
+
+Count a Nikon preview alias once with its original TIFF field when its
+source record, type and value agree. Leave the actual owner subject to
+the target image and privacy policies. Treat independent MakerNote records
+and unverified compatibility values as separate inputs.
+
+A copied Photoshop resource can account for decoded IPTC-IIM fields only
+when the complete ordered sequence matches. Check the character set,
+binary records and duplicate values as well as text. For portable XMP,
+compare the winning caption, creators and keywords at their emitted
+language and positions. Keep conflicts visible when both sources differ.
+
+When the camera second agrees, the default policy can retain fractions
+and offsets from the corresponding XMP camera field. Check the resulting
+packet when a policy requires particular precision. A Flash code must agree
+with all five structured fields before the group counts as equivalent.
+
 ## Projection reporting (0.8.47)
 
 Choose `Preserve` when a value can survive on any selected output route.
@@ -926,10 +944,13 @@ references in older Olympus and Epson notes. Earlier TIFF data remains
 excluded. A separate Kodak `0x8290` link still needs a directory writer.
 Do not copy its old offset into the new header.
 
-Synthetic JPEG/TIFF transfer tests now prove byte-identical type 3 payload
-preservation and selected Nikon field readability after repacking. Remaining
-work is the broader vendor/version-specific offset-base and integrity inventory,
-followed by rewrite lanes only where relocation rules are fully understood.
+The Nikon type 3 audit follows PreviewIFD (`0x0011`) from the embedded
+TIFF header. It checks the directory and the `0x0201` and `0x0202` range
+inside the declared note. An incomplete range leaves the layout unverified.
+The check does not decode preview pixels or validate vendor checksums.
+JPEG and TIFF tests compare the original note bytes and read back the
+nested preview after repacking. Other private offsets still need review
+before a writer can safely relocate them.
 
 ### 4. EXR scope
 

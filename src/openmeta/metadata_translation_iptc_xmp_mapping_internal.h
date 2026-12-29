@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace openmeta::detail {
 
@@ -125,5 +126,17 @@ inline constexpr std::span<const IptcXmpMappingDescriptor, 3U>
     kIptcXmpEditorialMappings { kIptcXmpMappings.data() + 12U, 3U };
 inline constexpr std::span<const IptcXmpMappingDescriptor, 5U>
     kIptcXmpWorkflowMappings { kIptcXmpMappings.data() + 15U, 5U };
+
+// Sparse, ordered views for the portable writer. Only the metadata value
+// descriptor is copied. The text bytes still belong to the source arena.
+struct IptcUtf8View final {
+    size_t entry = 0U;
+    MetaValue value;
+
+    bool operator<(size_t other) const noexcept { return entry < other; }
+};
+
+std::vector<IptcUtf8View>
+portable_iptc_utf8_views(const MetaStore& store) noexcept;
 
 }  // namespace openmeta::detail

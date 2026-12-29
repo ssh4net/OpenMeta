@@ -2404,20 +2404,22 @@ namespace {
     }
 
 
-    static void emit_bin_dir_entries(std::string_view ifd_name,
-                                     MetaStore& store,
-                                     std::span<const uint16_t> tags,
-                                     std::span<const MetaValue> values,
-                                     const ExifDecodeLimits& limits,
-                                     ExifDecodeResult* status_out) noexcept
+    static void emit_bin_dir_entries(
+        std::string_view ifd_name, MetaStore& store,
+        std::span<const uint16_t> tags, std::span<const MetaValue> values,
+        const ExifDecodeLimits& limits, ExifDecodeResult* status_out,
+        std::span<const Origin> owners = {}) noexcept
     {
-        if (ifd_name.empty() || tags.size() != values.size()) {
+        if (ifd_name.empty() || tags.size() != values.size()
+            || owners.size() > tags.size()) {
             return;
         }
 
-        const BlockId block = store.add_block(BlockInfo {});
-        if (block == kInvalidBlockId) {
-            return;
+        BlockId block = kInvalidBlockId;
+        if (owners.size() < tags.size()) {
+            block = store.add_block(BlockInfo {});
+            if (block == kInvalidBlockId)
+                return;
         }
         exif_internal::ExifContext name_context(store);
 
@@ -2431,11 +2433,21 @@ namespace {
 
             Entry entry;
             entry.key = make_exif_tag_key(store.arena(), ifd_name, tags[i]);
-            entry.origin.block          = block;
-            entry.origin.order_in_block = i;
-            entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
-            entry.origin.wire_count     = values[i].count;
-            entry.value                 = values[i];
+            // A decoded alias has the source row's wire identity, never a
+            // private MakerNote record or a pointer into the entry vector.
+            if (i < owners.size()) {
+                const Origin& owner         = owners[i];
+                entry.origin.block          = owner.block;
+                entry.origin.order_in_block = owner.order_in_block;
+                entry.origin.wire_type      = owner.wire_type;
+                entry.origin.wire_count     = owner.wire_count;
+            } else {
+                entry.origin.block          = block;
+                entry.origin.order_in_block = i;
+                entry.origin.wire_type      = WireType { WireFamily::Other, 0 };
+                entry.origin.wire_count     = values[i].count;
+            }
+            entry.value = values[i];
             entry.flags |= EntryFlags::Derived;
             maybe_mark_contextual_name(ifd_name, tags[i], store, &entry,
                                        &name_context);
@@ -4694,10 +4706,11 @@ namespace exif_internal {
                               std::span<const uint16_t> tags,
                               std::span<const MetaValue> values,
                               const ExifDecodeLimits& limits,
-                              ExifDecodeResult* status_out) noexcept
+                              ExifDecodeResult* status_out,
+                              std::span<const Origin> owners) noexcept
     {
         ::openmeta::emit_bin_dir_entries(ifd_name, store, tags, values, limits,
-                                         status_out);
+                                         status_out, owners);
     }
 
     uint64_t tiff_type_size(uint16_t type) noexcept
@@ -6119,7 +6132,8 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                                     &sink.result);
     update_status(&sink.result, probe_result.decode.status);
     maybe_decode_nikon_nefinfo_blocks(store, options, &sink.result);
-    exif_internal::decode_nikon_preview_aliases(store, options, &sink.result);
+    exif_internal::decode_nikon_preview_aliases(store, decode_entry_start,
+                                                options, &sink.result);
 
     if (store.resource_limit_exceeded()) {
         mark_limit_exceeded(&sink.result,
@@ -8090,7 +8104,8 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                                         &result.decode);
     }
     maybe_decode_nikon_nefinfo_blocks(store, options, &result.decode);
-    exif_internal::decode_nikon_preview_aliases(store, options, &result.decode);
+    exif_internal::decode_nikon_preview_aliases(store, decode_entry_start,
+                                                options, &result.decode);
     if (store.resource_limit_exceeded()) {
         mark_limit_exceeded(&result.decode,
                             store.arena().limit_exceeded()

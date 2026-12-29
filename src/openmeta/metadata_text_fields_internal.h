@@ -154,6 +154,15 @@ user_comment_next(const UserCommentView& view, size_t* offset,
 }
 
 inline bool
+user_comment_has_utf16_bom(std::span<const std::byte> text) noexcept
+{
+    return text.size() >= 2U
+           && ((text[0] == std::byte { 0xff } && text[1] == std::byte { 0xfe })
+               || (text[0] == std::byte { 0xfe }
+                   && text[1] == std::byte { 0xff }));
+}
+
+inline bool
 user_comment_view(std::span<const std::byte> raw, uint32_t version, bool little,
                   UserCommentView* out) noexcept
 {
@@ -167,11 +176,7 @@ user_comment_view(std::span<const std::byte> raw, uint32_t version, bool little,
         // Read compatibility only. Writers use the standard UNICODE marker.
         view.encoding = TextEncoding::Utf8;
     } else if (std::memcmp(raw.data(), "UNICODE\0", 8U) == 0) {
-        if (view.text.size() >= 2U
-            && ((view.text[0] == std::byte { 0xff }
-                 && view.text[1] == std::byte { 0xfe })
-                || (view.text[0] == std::byte { 0xfe }
-                    && view.text[1] == std::byte { 0xff }))) {
+        if (user_comment_has_utf16_bom(view.text)) {
             little        = view.text[0] == std::byte { 0xff };
             view.text     = view.text.subspan(2U);
             view.encoding = little ? TextEncoding::Utf16LE

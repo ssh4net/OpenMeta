@@ -297,6 +297,15 @@ It skips the primary links to the EXIF, GPS, SubIFD and interoperability
 directories and the MPF index records (``mpf0`` tags ``0xB000`` to ``0xB004``).
 Private directory links and MPF view attributes can still produce omissions.
 
+The Nikon reader can expose a primary or thumbnail TIFF field a second
+time under ``mk_nikon_preview_0``. The report counts the original field
+once if both entries are unique, unchanged and match in source block,
+row, wire type, count and value. The original field still follows its
+normal transfer policy. A private preview record, an edited alias or a
+value without a matching owner can still produce an omission. A positive
+Nikon type 3 layout audit checks the bounds of a declared preview. It
+cannot establish that the image decodes or that all private links work.
+
 ``target_image`` counts the subset of ``filtered`` omissions that concern
 the output image. These include dimensions, sample layout, orientation
 and EXIF color space. They also include selected custom XMP declarations
@@ -364,13 +373,50 @@ The CLI options ``--loss-policy strict`` and ``--max-omission-details 0``
 reject unplanned omissions and keep only the totals. Omit the second
 option to see which fields failed.
 
-The report covers selected regenerated EXIF, IPTC-IIM, portable XMP and
-EXR output. It describes preparation after privacy filtering and
-includes the primary image facts withheld by the output policy.
-It excludes fields generated solely by the host, disabled routes,
-file offsets and raw carrier copies. It does not measure every property in the original file,
-guarantee removal of arbitrary private data or verify a host writer.
-Check the preparation, edit plan and final apply status separately.
+How OpenMeta checks retained values
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The report covers selected EXIF, IPTC-IIM, portable XMP and EXR output
+after privacy filtering. It includes the primary image facts withheld
+by the output policy. It excludes fields generated solely by the host,
+disabled routes and file offsets.
+
+A copied Photoshop IPTC resource counts as a retained route for decoded
+datasets only when the complete sequence matches. This includes record
+and dataset numbers, order, repeated values, character set declarations
+and binary data. The comparison allows trailing zero padding. A partial
+match earns no credit. A copied resource can satisfy ``Preserve`` even
+when ``Strict`` rejects a missing XMP mapping for a binary dataset.
+
+For portable XMP, a matching caption in ``x-default`` can represent an
+IPTC caption. A translation in another language cannot replace it.
+OpenMeta compares repeated creators and keywords in output order and
+counts each emitted item at most once. Raw non-ASCII IPTC text requires
+a valid UTF-8 declaration in its own IIM block and a valid field value.
+
+OpenMeta compares camera fields with their serialized XMP values. For
+example, a complete set of five EXIF Flash children can match the bits
+of the written Flash code. With the default conflict policy, an existing
+``exif:DateTimeOriginal`` or ``exif:DateTimeDigitized`` can supply an offset
+or a fraction when the local second agrees with EXIF. A different second,
+a conflicting companion field or disagreeing XMP values prevent this
+merge. ``GeneratedWins`` selects the generated value instead.
+
+When writing little-endian EXIF from a big-endian source, a Unicode
+UserComment with a byte order mark carries its own byte order. Without
+that mark, the EXIF version selects the text encoding. Missing version
+information selects the legacy interpretation. Duplicate or invalid
+version data prevents this conversion. ASCII and opaque comments keep
+their original bytes.
+
+For structured EXIF, OpenMeta checks field types, dimensions and payload
+sizes in the declared byte order. For example, it does not reverse CFA
+pattern dimensions just because that would make the element count fit.
+
+The report cannot establish that an arbitrary raw carrier kept each
+property, that a privacy edit removed all private data or that a host
+wrote the prepared output correctly. Check the preparation, edit plan
+and final apply status separately.
 
 References
 ----------

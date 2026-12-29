@@ -7,6 +7,7 @@
 #include "bmp_edit_internal.h"
 #include "container_edit_scan_internal.h"
 #include "crt_file_compat.h"
+#include "exif_tiff_decode_internal.h"
 #include "exr_capture_transfer_internal.h"
 #include "gps_edit_internal.h"
 #include "jumbf_description_internal.h"
@@ -25,6 +26,7 @@
 
 #include "openmeta/meta_edit.h"
 
+#include "iptc_iim_decode_internal.h"
 #include "iptc_iim_serialize_internal.h"
 #include "jp2_metadata_internal.h"
 #include "jpeg_flir_privacy_internal.h"
@@ -4584,6 +4586,82 @@ namespace {
         return AuditedMakerNoteLayout::Unknown;
     }
 
+    // The generic TIFF walker treats Nikon's PreviewIFD (0x0011) as a
+    // scalar. Audit that optional directory and the referenced JPEG range
+    // separately, using only the bytes declared by the MakerNote.
+    static bool
+    nikon_preview_is_contained(std::span<const std::byte> tiff,
+                               const ExifDecodeLimits& limits) noexcept
+    {
+        using exif_internal::ClassicIfdEntry;
+        using exif_internal::read_classic_ifd_entry;
+        using exif_internal::read_tiff_u16;
+        using exif_internal::read_tiff_u32;
+
+        const TiffConfig cfg { tiff.front() == std::byte { 'I' }, false };
+        uint32_t root  = 0U;
+        uint16_t count = 0U;
+        if (!read_tiff_u32(cfg, tiff, 4U, &root) || root < 8U
+            || !read_tiff_u16(cfg, tiff, root, &count)
+            || count > limits.max_entries_per_ifd)
+            return false;
+        const uint64_t root_end = uint64_t(root) + 6U + 12U * count;
+        if (root_end > tiff.size())
+            return false;
+        uint32_t preview = 0U;
+        for (uint32_t i = 0U; i < count; ++i) {
+            ClassicIfdEntry row;
+            if (!read_classic_ifd_entry(cfg, tiff,
+                                        uint64_t(root) + 2U + 12U * i, &row))
+                return false;
+            if (row.tag != 0x0011U)
+                continue;
+            if (preview != 0U || (row.type != 4U && row.type != 13U)
+                || row.count32 != 1U || row.value_or_off32 < 8U)
+                return false;
+            preview = row.value_or_off32;
+        }
+        if (preview == 0U)
+            return true;
+
+        if (!read_tiff_u16(cfg, tiff, preview, &count)
+            || count > limits.max_entries_per_ifd)
+            return false;
+        const uint64_t end = uint64_t(preview) + 6U + 12U * count;
+        uint32_t next      = 0U;
+        if ((preview < root_end && root < end)
+            || !read_tiff_u32(cfg, tiff, end - 4U, &next) || next != 0U)
+            return false;
+
+        uint32_t offset = 0U;
+        uint32_t length = 0U;
+        for (uint32_t i = 0U; i < count; ++i) {
+            ClassicIfdEntry row;
+            uint64_t bytes = 0U;
+            if (!read_classic_ifd_entry(cfg, tiff,
+                                        uint64_t(preview) + 2U + 12U * i, &row)
+                || !exif_internal::classic_ifd_entry_value_bytes(row, &bytes))
+                return false;
+            const uint64_t at = row.value_or_off32;
+            if (bytes > 4U
+                && (at < 8U || at > tiff.size() || bytes > tiff.size() - at
+                    || (at < root_end && root < at + bytes)
+                    || (at < end && preview < at + bytes)))
+                return false;
+            if (row.tag != 0x0201U && row.tag != 0x0202U)
+                continue;
+            uint32_t& target = row.tag == 0x0201U ? offset : length;
+            if (target != 0U || row.type != 4U || row.count32 != 1U
+                || !row.value_or_off32)
+                return false;
+            target = row.value_or_off32;
+        }
+        const uint64_t image_end = uint64_t(offset) + length;
+        return offset >= 8U && length != 0U && image_end <= tiff.size()
+               && (offset >= root_end || image_end <= root)
+               && (offset >= end || image_end <= preview);
+    }
+
     static bool validate_nikon_type3_embedded_tiff(
         std::span<const std::byte> payload) noexcept
     {
@@ -4600,9 +4678,10 @@ namespace {
         options.limits.max_total_entries   = 32768U;
         options.limits.max_value_bytes     = 16ULL * 1024ULL * 1024ULL;
         options.limits.max_arena_bytes     = 32ULL * 1024ULL * 1024ULL;
-        const ExifDecodeResult result = measure_exif_tiff(payload.subspan(10U),
-                                                          options);
-        return result.status == ExifDecodeStatus::Ok && result.ifds_needed > 0U;
+        const auto tiff                    = payload.subspan(10U);
+        const ExifDecodeResult result      = measure_exif_tiff(tiff, options);
+        return result.status == ExifDecodeStatus::Ok && result.ifds_needed > 0U
+               && nikon_preview_is_contained(tiff, options.limits);
     }
 
     static bool is_decoded_makernote_ifd_name(std::string_view ifd) noexcept
@@ -4629,7 +4708,8 @@ namespace {
             const std::string_view ifd_name(reinterpret_cast<const char*>(
                                                 ifd_bytes.data()),
                                             ifd_bytes.size());
-            if (is_decoded_makernote_ifd_name(ifd_name)) {
+            if (is_decoded_makernote_ifd_name(ifd_name)
+                && !detail::nikon_preview_alias(store, e)) {
                 count += 1U;
             }
         }
@@ -7898,19 +7978,22 @@ namespace {
             return true;
         }
         if (detail::primary_exif_entry(store.arena(), e, 0x9286U)) {
-            // Unknown character sets remain raw when no endian conversion is needed.
-            const auto raw = store.arena().span(v.data.span);
-            if (v.kind != MetaValueKind::Bytes || raw.size() != v.count)
+            // Only BOM-less Unicode uses ExifVersion to infer text byte order.
+            if (v.kind != MetaValueKind::Bytes || v.count != v.data.span.size)
+                return false;
+            const std::span<const std::byte> raw = store.arena().span(
+                v.data.span);
+            if (raw.size() != v.count)
                 return false;
             out->value.assign(raw.begin(), raw.end());
-            if (any(e.flags, EntryFlags::ValueBigEndian)) {
+            if (any(e.flags, EntryFlags::ValueBigEndian) && raw.size() >= 8U
+                && std::memcmp(raw.data(), "UNICODE\0", 8U) == 0) {
                 uint32_t version = 0U;
-                if (!detail::exif_store_version(store.arena(), store.entries(),
-                                                &version))
+                if (!detail::user_comment_has_utf16_bom(raw.subspan(8U))
+                    && !detail::exif_store_version(store.arena(),
+                                                   store.entries(), &version))
                     return false;
-                if (raw.size() >= 8U
-                    && std::memcmp(raw.data(), "UNICODE\0", 8U) == 0
-                    && !detail::user_comment_swap(out->value, version, false))
+                if (!detail::user_comment_swap(out->value, version, false))
                     return false;
             }
             out->type  = 7U;
@@ -8695,6 +8778,10 @@ namespace {
             const TransferExifIfdRef ifd_ref = classify_exif_ifd_ref(ifd_name);
             if (ifd_ref.slot == ExifIfdSlot::Unsupported && !ifd_ref.is_page
                 && !ifd_ref.is_subifd) {
+                if (detail::nikon_preview_alias(store, e)) {
+                    out.source_count -= 1U;
+                    continue;
+                }
                 if (ifd_name == "mk_olympus0"
                     && layout.unreadable_outer_reference(e))
                     ++layout.unreadable_values;
@@ -9805,9 +9892,9 @@ namespace {
         return false;
     }
 
-    static bool
-    first_photoshop_iptc_payload(const MetaStore& store,
-                                 std::vector<std::byte>* out) noexcept
+    static bool first_photoshop_iptc_payload(
+        const MetaStore& store, std::vector<std::byte>* out,
+        detail::TransferProjectionTrace* trace) noexcept
     {
         if (!out) {
             return false;
@@ -9823,6 +9910,13 @@ namespace {
                 continue;
             }
             if (!out->empty()) {
+                if (trace && e.value.kind == MetaValueKind::Bytes
+                    && e.value.count == out->size()
+                    && !any(e.flags, EntryFlags::Dirty | EntryFlags::Truncated
+                                         | EntryFlags::Unreadable)) {
+                    trace->matching_iptc_copy
+                        = detail::matches_decoded_iptc_iim(store, *out);
+                }
                 return true;
             }
         }
@@ -9859,7 +9953,7 @@ namespace {
 
         std::vector<std::byte> iptc_iim;
         if (has_dirty_iptc_dataset(store)
-            || !first_photoshop_iptc_payload(store, &iptc_iim)) {
+            || !first_photoshop_iptc_payload(store, &iptc_iim, trace)) {
             if (trace) {
                 trace->native_iptc = true;
                 trace->native.resize(store.entries().size());
@@ -14030,6 +14124,12 @@ namespace {
                 }
                 continue;
             }
+            // Evaluate the alias against the original owner before applying
+            // target image policy. Lossless XMP still exports decoded views.
+            if ((request.xmp_portable || !request.include_xmp_app1)
+                && any(entry.flags, EntryFlags::Derived)
+                && detail::nikon_preview_alias(src, entry))
+                continue;
             // Keep explicit provider deletions in the scratch store. Otherwise
             // EXR projection, editorial fallback or a saved IIM block can
             // restore values the caller explicitly removed.
@@ -20723,7 +20823,8 @@ prepare_metadata_for_target_impl(
             std::vector<std::byte> iptc_iim;
             uint32_t skipped_iptc = 0U;
             if (has_dirty_iptc_dataset(prepared_store)
-                || !first_photoshop_iptc_payload(prepared_store, &iptc_iim)) {
+                || !first_photoshop_iptc_payload(prepared_store, &iptc_iim,
+                                                 tracking ? &trace : nullptr)) {
                 if (tracking) {
                     trace.native_iptc = true;
                     trace.native.resize(prepared_store.entries().size());

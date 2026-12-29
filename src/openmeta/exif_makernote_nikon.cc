@@ -5269,57 +5269,65 @@ decode_nikon_binary_subdirs(std::string_view mk_ifd0, MetaStore& store, bool le,
 }
 
 void
-decode_nikon_preview_aliases(MetaStore& store, const ExifDecodeOptions& options,
+decode_nikon_preview_aliases(MetaStore& store, size_t first_entry,
+                             const ExifDecodeOptions& options,
                              ExifDecodeResult* status_out) noexcept
 {
-    const std::span<const Entry> entries = store.entries();
-    if (entries.empty()) {
+    // A JPEG can append an MPF index or a second TIFF to the same store.
+    // Only the current block may supply the camera and its preview fields.
+    if (first_entry >= store.entries().size())
         return;
-    }
+    const auto entries = store.entries().subspan(first_entry);
 
     const ByteArena& arena = store.arena();
 
     // Emit preview aliases when Nikon MakerNote data exists, or when this
     // looks like a Nikon file with an EXIF MakerNote blob (for legacy models
     // where sub-table decode may be sparse).
-    bool have_nikon_mk       = false;
-    bool have_nikon_make     = false;
-    bool have_makernote_blob = false;
-
-    ExifContext ctx(store);
-    std::string_view make;
-    have_nikon_make = ctx.find_first_text("ifd0", 0x010F, &make)
-                      && make.starts_with("NIKON");
-
-    MetaValue maker_note;
-    have_makernote_blob = ctx.find_first_value("exififd", 0x927C, &maker_note);
-
-    for (size_t i = 0; i < entries.size(); ++i) {
-        const Entry& e = entries[i];
-        if (e.key.kind != MetaKeyKind::ExifTag) {
+    bool have_nikon_mk           = false;
+    const MetaValue* make_value  = nullptr;
+    const MetaValue* model_value = nullptr;
+    const MetaValue* note_value  = nullptr;
+    for (const Entry& e : entries) {
+        if (e.key.kind != MetaKeyKind::ExifTag)
             continue;
-        }
-        const std::string_view ifd = arena_string(arena,
-                                                  e.key.data.exif_tag.ifd);
-        if (ifd.starts_with("mk_nikon")) {
+        const auto& key = e.key.data.exif_tag;
+        const auto ifd  = arena_string(arena, key.ifd);
+        if (ifd.starts_with("mk_nikon"))
             have_nikon_mk = true;
-            break;
-        }
+        else if (ifd == "ifd0" && key.tag == 0x010FU && !make_value)
+            make_value = &e.value;
+        else if (ifd == "ifd0" && key.tag == 0x0110U && !model_value)
+            model_value = &e.value;
+        else if (ifd == "exififd" && key.tag == 0x927CU && !note_value)
+            note_value = &e.value;
     }
-    if (!have_nikon_mk && !(have_nikon_make && have_makernote_blob)) {
+    const bool have_nikon_make
+        = make_value && make_value->kind == MetaValueKind::Text
+          && arena_string(arena, make_value->data.span).starts_with("NIKON");
+    if (!have_nikon_mk && !(have_nikon_make && note_value))
         return;
+    const MetaValue maker_note = note_value ? *note_value : MetaValue {};
+    std::string_view model;
+    if (model_value && model_value->kind == MetaValueKind::Text)
+        model = arena_string(arena, model_value->data.span);
+    else if (model_value && model_value->kind == MetaValueKind::Bytes) {
+        model = arena_string(arena, model_value->data.span).substr(0U, 63U);
+        model = model.substr(0U, model.find('\0'));
     }
 
     // Exiv2 reports NikonPreview.* entries as Nikon vendor tags. Mirror the
     // common ifd1 preview tags into mk_nikon_preview_0.
     uint16_t tags_out[64];
     MetaValue vals_out[64];
+    Origin owners[7] {};
     bool seen[7]       = {};
     uint32_t out_count = 0;
 
     for (size_t i = 0; i < entries.size(); ++i) {
         const Entry& e = entries[i];
-        if (e.key.kind != MetaKeyKind::ExifTag) {
+        if (e.key.kind != MetaKeyKind::ExifTag
+            || any(e.flags, EntryFlags::Deleted)) {
             continue;
         }
         const std::string_view ifd = arena_string(arena,
@@ -5348,36 +5356,14 @@ decode_nikon_preview_aliases(MetaStore& store, const ExifDecodeOptions& options,
         seen[slot]          = true;
         tags_out[out_count] = e.key.data.exif_tag.tag;
         vals_out[out_count] = e.value;
+        owners[out_count]   = e.origin;
         out_count += 1;
-        if (out_count >= (sizeof(tags_out) / sizeof(tags_out[0]))) {
-            break;
-        }
     }
-
-    char model_buf[64] {};
-    std::string_view model;
-    if (!ctx.find_first_text("ifd0", 0x0110, &model) || model.empty()) {
-        MetaValue model_v;
-        if (ctx.find_first_value("ifd0", 0x0110, &model_v)
-            && model_v.kind == MetaValueKind::Bytes) {
-            const std::span<const std::byte> raw_model = store.arena().span(
-                model_v.data.span);
-            uint32_t n = 0;
-            while (n + 1U < sizeof(model_buf) && n < raw_model.size()) {
-                const uint8_t c = u8(raw_model[static_cast<size_t>(n)]);
-                if (c == 0) {
-                    break;
-                }
-                model_buf[n] = static_cast<char>(c);
-                n += 1;
-            }
-            model = std::string_view(model_buf, n);
-        }
-    }
+    const uint32_t owner_count = out_count;
 
     // Best-effort Exiv2 parity for long-tail Nikon-only IDs that come from
     // malformed legacy preview branches on a few models.
-    if (have_makernote_blob && maker_note.kind == MetaValueKind::Bytes) {
+    if (maker_note.kind == MetaValueKind::Bytes) {
         const std::span<const std::byte> mn = store.arena().span(
             maker_note.data.span);
 
@@ -5467,10 +5453,11 @@ decode_nikon_preview_aliases(MetaStore& store, const ExifDecodeOptions& options,
         return;
     }
 
-    decode_nikon_bin_dir_entries(ifd_name, store,
-                                 std::span<const uint16_t>(tags_out, out_count),
-                                 std::span<const MetaValue>(vals_out, out_count),
-                                 options.limits, status_out);
+    emit_bin_dir_entries(ifd_name, store,
+                         std::span<const uint16_t>(tags_out, out_count),
+                         std::span<const MetaValue>(vals_out, out_count),
+                         options.limits, status_out,
+                         std::span<const Origin>(owners, owner_count));
 }
 
 }  // namespace openmeta::exif_internal

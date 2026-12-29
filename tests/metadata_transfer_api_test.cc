@@ -36643,17 +36643,23 @@ make_nikon_type3_transfer_makernote()
     append_bytes(&note, "II");
     append_u16le(&note, 42U);
     append_u32le(&note, 8U);
-    append_u16le(&note, 2U);
+    append_u16le(&note, 3U);
 
     append_u16le(&note, 0x0001U);
     append_u16le(&note, 4U);
     append_u32le(&note, 1U);
     append_u32le(&note, 0x01020304U);
 
+    // Offsets in this note are relative to the embedded TIFF at byte 10.
+    append_u16le(&note, 0x0011U);
+    append_u16le(&note, 4U);
+    append_u32le(&note, 1U);
+    append_u32le(&note, 58U);
+
     append_u16le(&note, 0x001FU);
     append_u16le(&note, 7U);
     append_u32le(&note, 8U);
-    append_u32le(&note, 38U);
+    append_u32le(&note, 50U);
     append_u32le(&note, 0U);
 
     append_bytes(&note, "0101");
@@ -36661,6 +36667,24 @@ make_nikon_type3_transfer_makernote()
     note.push_back(std::byte { 0 });
     note.push_back(std::byte { 2 });
     note.push_back(std::byte { 0 });
+
+    // Nested preview IFD at offset 58, followed by its opaque payload.
+    append_u16le(&note, 3U);
+    append_u16le(&note, 0x0103U);
+    append_u16le(&note, 3U);
+    append_u32le(&note, 1U);
+    append_u16le(&note, 6U);
+    append_u16le(&note, 0U);
+    append_u16le(&note, 0x0201U);
+    append_u16le(&note, 4U);
+    append_u32le(&note, 1U);
+    append_u32le(&note, 100U);
+    append_u16le(&note, 0x0202U);
+    append_u16le(&note, 4U);
+    append_u32le(&note, 1U);
+    append_u32le(&note, 8U);
+    append_u32le(&note, 0U);
+    append_bytes(&note, "THUMB001");
     return note;
 }
 
@@ -37121,10 +37145,20 @@ TEST(MetadataTransferApi,
             decision->reason,
             openmeta::TransferPolicyReason::OpaquePayloadPreservedUnverified);
 
-        const std::vector<std::byte> input
-            = test_case.format == openmeta::TransferTargetFormat::Jpeg
-                  ? make_jpeg_with_segments({})
-                  : make_minimal_tiff_little_endian();
+        // Include a stuffed FF byte in the scan, and compare the entire
+        // SOS-to-EOI suffix after the metadata rewrite.
+        constexpr std::string_view scan("\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+                                        "\x31\x72\xff\x00\x33\xff\xd9",
+                                        17U);
+        const bool jpeg = test_case.format
+                          == openmeta::TransferTargetFormat::Jpeg;
+        auto input = jpeg ? make_test_jpeg_with_primary_frame(1U, 1U, 1U, 8U)
+                          : make_minimal_tiff_little_endian();
+        if (jpeg) {
+            ASSERT_GE(input.size(), 2U);
+            input.resize(input.size() - 2U);
+            append_bytes(&input, scan);
+        }
         openmeta::ExecutePreparedTransferOptions options;
         options.edit_requested = true;
         options.edit_apply     = true;
@@ -37149,6 +37183,23 @@ TEST(MetadataTransferApi,
             decoded, exif_key_view("mk_nikon0", 0x0001U), 0x01020304U));
         EXPECT_TRUE(store_has_u8_scalar_entry(
             decoded, exif_key_view("mk_nikon_vrinfo_0", 0x0006U), 2U));
+        EXPECT_TRUE(store_has_u32_scalar_entry(
+            decoded, exif_key_view("mk_nikon_preview_0", 0x0201U), 100U));
+        EXPECT_TRUE(store_has_u32_scalar_entry(
+            decoded, exif_key_view("mk_nikon_preview_0", 0x0202U), 8U));
+        const auto ids = decoded.find_all(exif_key_view("exififd", 0x927CU));
+        ASSERT_EQ(ids.size(), 1U);
+        const auto written = decoded.arena().span(
+            decoded.entry(ids[0]).value.data.span);
+        ASSERT_GE(written.size(), 118U);
+        EXPECT_EQ(std::memcmp(written.data() + 10U + 100U, "THUMB001", 8U), 0);
+        if (jpeg) {
+            const auto& bytes = applied.edited_output;
+            ASSERT_GE(bytes.size(), scan.size());
+            EXPECT_EQ(std::memcmp(bytes.data() + (bytes.size() - scan.size()),
+                                  scan.data(), scan.size()),
+                      0);
+        }
     }
 }
 

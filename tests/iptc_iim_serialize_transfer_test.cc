@@ -10,7 +10,9 @@
 
 #include <array>
 #include <cstring>
+#include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace openmeta {
@@ -164,6 +166,148 @@ TEST(IptcIimSerializeTransfer, ExtendedLengthAndRawArrayRetainExactPayload)
     EXPECT_EQ(bytes[7U], std::byte { 0x80 });
     EXPECT_EQ(std::memcmp(bytes.data() + 9U, words.data(), 32768U), 0);
     expect_carriers(store, bytes);
+}
+
+TEST(IptcIimSerializeTransfer, CopiedIimRequiresTheEntireDecodedSequence)
+{
+    // Charset, binary record version, and two occurrences of one unmapped
+    // dataset. Use an extended length for the first occurrence.
+    constexpr uint8_t bytes[] = { 0x1c, 1,    90, 0,   3,    0x1b, '%',
+                                  'G',  0x1c, 2,  0,   0,    2,    0,
+                                  4,    0x1c, 2,  221, 0x80, 1,    1,
+                                  'a',  0x1c, 2,  221, 0,    1,    'b' };
+    const auto original       = std::as_bytes(std::span(bytes));
+    enum class Copy {
+        Exact,
+        Padded,
+        Charset,
+        Reordered,
+        Short,
+        Extra,
+        Damaged,
+        BadLength,
+        Disabled
+    };
+    for (const auto variant :
+         { Copy::Exact, Copy::Padded, Copy::Charset, Copy::Reordered,
+           Copy::Short, Copy::Extra, Copy::Damaged, Copy::BadLength,
+           Copy::Disabled }) {
+        SCOPED_TRACE(static_cast<int>(variant));
+        MetaStore store;
+        auto decoded = decode_iptc_iim(original, store);
+        ASSERT_EQ(decoded.status, IptcIimDecodeStatus::Ok);
+        ASSERT_EQ(decoded.entries_decoded, 4U);
+        std::vector<std::byte> resource(original.begin(), original.end());
+        Entry irb;
+        switch (variant) {
+        case Copy::Padded: resource.resize(resource.size() + 3U); break;
+        case Copy::Charset: resource[7] = std::byte { 'X' }; break;
+        case Copy::Reordered: std::swap(resource[21], resource.back()); break;
+        case Copy::Short: resource.resize(22U); break;
+        case Copy::Extra: resource.push_back(std::byte { 0x1C }); break;
+        case Copy::Damaged: irb.flags = EntryFlags::Truncated; break;
+        case Copy::BadLength: resource[19] = std::byte { 5 }; break;
+        case Copy::Exact:
+        case Copy::Disabled: break;
+        }
+        irb.key   = make_photoshop_irb_key(0x0404U);
+        irb.value = make_bytes(store.arena(), resource);
+        ASSERT_NE(store.add_entry(irb), kInvalidEntryId);
+        store.finalize();
+        const bool matched = variant == Copy::Exact || variant == Copy::Padded;
+        for (const auto target :
+             { TransferTargetFormat::Jpeg, TransferTargetFormat::Tiff,
+               TransferTargetFormat::Dng, TransferTargetFormat::Psd }) {
+            SCOPED_TRACE(static_cast<int>(target));
+            auto request               = iptc_request(target);
+            request.include_xmp_app1   = true;
+            request.include_iptc_app13 = variant != Copy::Disabled;
+            request.loss_policy        = TransferLossPolicy::Preserve;
+            PreparedTransferBundle bundle;
+            auto result = prepare_metadata_for_target(store, request, &bundle);
+            EXPECT_EQ(result.property_report.omitted, 4U);
+            EXPECT_EQ(result.property_report.retained_elsewhere,
+                      matched ? 4U : 0U);
+            if (matched) {
+                ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+                ASSERT_EQ(bundle.blocks.size(), 1U);
+                const auto& block = bundle.blocks.front();
+                ASSERT_EQ(block.kind, TransferBlockKind::IptcIim);
+                const size_t offset = target == TransferTargetFormat::Jpeg ? 26U
+                                                                           : 0U;
+                ASSERT_GE(block.payload.size(), offset + resource.size());
+                EXPECT_EQ(std::memcmp(block.payload.data() + offset,
+                                      resource.data(), resource.size()),
+                          0);
+                request.loss_policy          = TransferLossPolicy::Strict;
+                request.max_omission_details = 0U;
+                result = prepare_metadata_for_target(store, request, &bundle);
+                EXPECT_EQ(result.property_report.retained_elsewhere, 4U);
+                EXPECT_TRUE(result.property_report.details.empty());
+            }
+            EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss)
+                << result.message;
+            EXPECT_TRUE(bundle.blocks.empty());
+            EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+        }
+    }
+}
+
+TEST(IptcIimSerializeTransfer, PortableTextUsesOnlyItsOwnDeclaredCharset)
+{
+    using namespace std::string_view_literals;
+    constexpr std::string_view marker      = "\x1c\x01\x5a\x00\x03\x1b%G"sv;
+    constexpr std::string_view keyword     = "\x1c\x02\x19\x00\x03\xc3\xa9!"sv;
+    constexpr std::string_view bad_keyword = "\x1c\x02\x19\x00\x02\xc3!"sv;
+    enum class Charset { Utf8, Missing, Foreign, Repeated, InvalidText };
+    for (const auto variant :
+         { Charset::Utf8, Charset::Missing, Charset::Foreign, Charset::Repeated,
+           Charset::InvalidText }) {
+        SCOPED_TRACE(static_cast<int>(variant));
+        MetaStore store;
+        if (variant == Charset::Foreign) {
+            ASSERT_EQ(
+                decode_iptc_iim(std::as_bytes(std::span(marker)), store).status,
+                IptcIimDecodeStatus::Ok);
+        }
+        std::string wire;
+        if (variant != Charset::Foreign && variant != Charset::Missing)
+            wire += marker;
+        if (variant == Charset::Repeated)
+            wire += marker;
+        wire += variant == Charset::InvalidText ? bad_keyword : keyword;
+        ASSERT_EQ(decode_iptc_iim(std::as_bytes(std::span(wire)), store).status,
+                  IptcIimDecodeStatus::Ok);
+        store.finalize();
+        auto request             = iptc_request(TransferTargetFormat::Jpeg);
+        request.include_xmp_app1 = true;
+        request.loss_policy      = TransferLossPolicy::Preserve;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(store, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        const auto& report = result.property_report;
+        EXPECT_EQ(report.retained_elsewhere, report.omitted);
+        const auto& packet = bundle.generated_xmp_sidecar;
+        if (variant == Charset::Utf8) {
+            ASSERT_FALSE(packet.empty());
+            const std::string_view xml(reinterpret_cast<const char*>(
+                                           packet.data()),
+                                       packet.size());
+            EXPECT_NE(xml.find("<rdf:li>\xc3\xa9!</rdf:li>"),
+                      std::string_view::npos);
+            ASSERT_EQ(report.details.size(), 1U);
+            EXPECT_EQ(report.details.front().key, "iptc/1/90");
+            EXPECT_EQ(report.details.front().reason,
+                      TransferOmissionReason::Unmapped);
+        } else {
+            EXPECT_TRUE(packet.empty());
+            ASSERT_FALSE(report.details.empty());
+            EXPECT_EQ(report.details.back().key, "iptc/2/25");
+            EXPECT_EQ(report.details.back().reason,
+                      TransferOmissionReason::Invalid);
+        }
+    }
 }
 
 TEST(IptcIimSerializeTransfer, EmptyPhotoshopSlotDoesNotRequestAReplacement)

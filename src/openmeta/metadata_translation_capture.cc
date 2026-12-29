@@ -4617,9 +4617,7 @@ translate_xmp_flash_metadata(const MetaStore& source,
                > kMetadataFlashTranslationMaxTotalTextBytes)
         return flash_error(Status::InvalidOptions);
 
-    constexpr std::array<std::string_view, 5> names { "Fired", "Function",
-                                                      "Mode", "RedEyeMode",
-                                                      "Return" };
+    constexpr auto& components = detail::kFlashComponents;
     std::array<CaptureSource, 6> sources {};
     Status shape_status  = Status::Ok;
     EntryId bad_shape    = kInvalidEntryId;
@@ -4650,13 +4648,10 @@ translate_xmp_flash_metadata(const MetaStore& source,
         size_t slot = sources.size();
         if (path == "Flash")
             slot = 5U;
-        else if (path.starts_with("Flash/")) {
-            std::string_view child = path.substr(6U);
-            if (child.starts_with("exif:"))
-                child.remove_prefix(5U);
-            for (size_t i = 0U; i < names.size(); ++i)
-                if (child == names[i])
-                    slot = i;
+        else {
+            const size_t child = detail::flash_component_index(path);
+            if (child < components.size())
+                slot = child;
         }
         if (slot == sources.size()) {
             if (shape_status == Status::Ok) {
@@ -4682,7 +4677,7 @@ translate_xmp_flash_metadata(const MetaStore& source,
         return flash_error(shape_status, bad_shape);
     uint32_t children         = 0U;
     uint32_t deleted_children = 0U;
-    for (size_t i = 0U; i < names.size(); ++i) {
+    for (size_t i = 0U; i < components.size(); ++i) {
         children += sources[i].found ? 1U : 0U;
         deleted_children += sources[i].found && sources[i].deleted ? 1U : 0U;
     }
@@ -4724,22 +4719,23 @@ translate_xmp_flash_metadata(const MetaStore& source,
                                        sources[i].entry_id);
                 text_bytes += text.size();
             }
-            const bool boolean_field = i == 0U || i == 1U || i == 3U;
+            const bool boolean_field = !scalar && components[i].mask == 1U;
             const Status parsed = parse_flash_integer(source.arena(), value,
                                                       scalar, boolean_field,
                                                       &values[i]);
             if (parsed != Status::Ok)
                 return flash_error(parsed, sources[i].entry_id);
-            if ((boolean_field && values[i] > 1U) || (i == 2U && values[i] > 3U)
-                || (i == 4U && (values[i] > 3U || values[i] == 1U)))
+            if (!scalar
+                && (values[i] > components[i].mask
+                    || (components[i].name == "Return" && values[i] == 1U)))
                 return flash_error(Status::ValueOutOfRange,
                                    sources[i].entry_id);
         }
-        const uint64_t code = scalar ? values[5U]
-                                     : values[0U] | (values[4U] << 1U)
-                                           | (values[2U] << 3U)
-                                           | (values[1U] << 5U)
-                                           | (values[3U] << 6U);
+        uint64_t code = values[5U];
+        if (!scalar) {
+            for (size_t i = 0U; i < components.size(); ++i)
+                code |= values[i] << components[i].shift;
+        }
         if (!detail::capture_enum_code_valid(0x9209U, code))
             return flash_error(Status::ValueOutOfRange, group.source_entry);
         group.value = make_u16(static_cast<uint16_t>(code));

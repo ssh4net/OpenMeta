@@ -359,6 +359,78 @@ namespace {
     }
 }  // namespace
 
+// The Nikon reader exposes some *outer* TIFF rows under a second key.
+// Match the row identity and its complete scalar encoding. A real private
+// record or a compatibility value has no such owner.
+bool
+detail::nikon_preview_alias(const MetaStore& store, const Entry& alias) noexcept
+{
+    constexpr auto unusable = EntryFlags::Deleted | EntryFlags::Dirty
+                              | EntryFlags::Truncated | EntryFlags::Unreadable;
+    if (alias.key.kind != MetaKeyKind::ExifTag
+        || !any(alias.flags, EntryFlags::Derived) || any(alias.flags, unusable)
+        || alias.origin.wire_type.family != WireFamily::Tiff
+        || alias.origin.wire_count != 1U
+        || alias.origin.block >= store.block_count()
+        || alias.origin.maker_note_offset != 0U || alias.maker_note_record != 0U
+        || alias.value.kind != MetaValueKind::Scalar
+        || alias.value.count != 1U) {
+        return false;
+    }
+    const auto& key = alias.key.data.exif_tag;
+    const auto ifd  = text(store, key.ifd);
+    if (ifd != "mk_nikon_preview_0"
+        || store.find_all(make_exif_tag_key_view(ifd, key.tag)).size() != 1U)
+        return false;
+
+    // YCbCrPositioning can occur in both directories. The reader mirrors
+    // the primary row first, falling back to the thumbnail if it is absent.
+    auto ids = key.tag == 0x0213U
+                   ? store.find_all(make_exif_tag_key_view("ifd0", key.tag))
+                   : std::span<const EntryId> {};
+    if (ids.empty())
+        ids = store.find_all(make_exif_tag_key_view("ifd1", key.tag));
+    if (ids.size() != 1U)
+        return false;
+
+    const Entry& owner = store.entry(ids.front());
+    if (any(owner.flags, unusable | EntryFlags::Derived)
+        || owner.origin.block != alias.origin.block
+        || owner.origin.order_in_block != alias.origin.order_in_block
+        || owner.origin.wire_type.family != WireFamily::Tiff
+        || owner.origin.wire_type.code != alias.origin.wire_type.code
+        || owner.origin.wire_count != 1U || owner.origin.maker_note_offset != 0U
+        || owner.maker_note_record != 0U
+        || owner.value.kind != MetaValueKind::Scalar || owner.value.count != 1U
+        || owner.value.elem_type != alias.value.elem_type) {
+        return false;
+    }
+    const auto& value = alias.value;
+    const auto wire   = alias.origin.wire_type.code;
+    switch (key.tag) {
+    case 0x0103U:  // Compression
+    case 0x0128U:  // ResolutionUnit
+    case 0x0213U:  // YCbCrPositioning
+        return wire == 3U && value.elem_type == MetaElementType::U16
+               && value.data.u64 > 0U && value.data.u64 <= UINT16_MAX
+               && (key.tag != 0x0213U || value.data.u64 <= 2U)
+               && (key.tag != 0x0128U || value.data.u64 <= 3U)
+               && value.data.u64 == owner.value.data.u64;
+    case 0x011AU:  // XResolution
+    case 0x011BU:  // YResolution
+        return wire == 5U && value.elem_type == MetaElementType::URational
+               && value.data.ur.numer != 0U && value.data.ur.denom != 0U
+               && value.data.ur.numer == owner.value.data.ur.numer
+               && value.data.ur.denom == owner.value.data.ur.denom;
+    case 0x0201U:  // JPEGInterchangeFormat
+    case 0x0202U:  // JPEGInterchangeFormatLength
+        return wire == 4U && value.elem_type == MetaElementType::U32
+               && value.data.u64 > 0U && value.data.u64 <= UINT32_MAX
+               && value.data.u64 == owner.value.data.u64;
+    default: return false;
+    }
+}
+
 bool
 detail::TransferProjectionTrace::finish(
     const MetaStore& source, const MetaStore& store,
@@ -378,7 +450,11 @@ detail::TransferProjectionTrace::finish(
             continue;
         const auto kind            = entry.key.kind;
         const bool exif            = kind == MetaKeyKind::ExifTag;
-        if (exif && structural_entry(store, entry))
+        const EntryId id = copied ? source_ids[i] : static_cast<EntryId>(i);
+        if (exif
+            && (structural_entry(store, entry)
+                || (any(entry.flags, EntryFlags::Derived)
+                    && nikon_preview_alias(source, source.entry(id)))))
             continue;
         const bool iptc            = kind == MetaKeyKind::IptcDataset;
         const bool native_selected = !native.empty()
@@ -389,10 +465,10 @@ detail::TransferProjectionTrace::finish(
                                            || (iptc && request.xmp_project_iptc)
                                            || (kind == MetaKeyKind::XmpProperty
                                                && request.xmp_include_existing));
-        const bool retained = (native_selected && represented(native[i]))
+        const bool retained = (iptc && matching_iptc_copy)
+                              || (native_selected && represented(native[i]))
                               || (portable_selected && represented(portable[i]))
                               || (!exr.empty() && represented(exr[i]));
-        const EntryId id = copied ? source_ids[i] : static_cast<EntryId>(i);
         const uint64_t before = report.omitted;
         const uint64_t filtered_before = report.filtered;
         if (!exr.empty() && !represented(exr[i]))

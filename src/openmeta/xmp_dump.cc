@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -242,6 +243,8 @@ namespace {
         return true;
     }
 
+    struct PortablePropertyClaimMap;
+
     struct SpanWriter final {
         std::span<std::byte> out;
         uint64_t max_output      = 0;
@@ -260,29 +263,11 @@ namespace {
         detail::XmpIndexChanges* index_changes = nullptr;
         XmpPortableProfile profile = XmpPortableProfile::Compatibility;
 
-        // Views into this writer's fixed packet buffer, valid for this pass.
-        // The date actually emitted may contain precision from another entry.
-        std::string_view created;
-        std::string_view modified;
-        std::string_view original;
-        std::string_view digitized;
-
-        std::string_view* projected_date(std::string_view prefix,
-                                         std::string_view name) noexcept
-        {
-            if (prefix == "xmp") {
-                if (name == "CreateDate")
-                    return &created;
-                if (name == "ModifyDate")
-                    return &modified;
-            } else if (prefix == "exif") {
-                if (name == "DateTimeOriginal")
-                    return &original;
-                if (name == "DateTimeDigitized")
-                    return &digitized;
-            }
-            return nullptr;
-        }
+        // Only the writing pass can provide evidence of the scalar that won
+        // a claim. The measuring pass has no output to compare.
+        PortablePropertyClaimMap* tracked_claims = nullptr;
+        void record_claim_scalar(std::string_view prefix, std::string_view name,
+                                 uint64_t begin) noexcept;
 
         void record_projection(size_t entry,
                                detail::ProjectionOutcome outcome) noexcept
@@ -297,13 +282,9 @@ namespace {
         void record_scalar(std::string_view prefix, std::string_view name,
                            uint64_t begin) noexcept
         {
-            if (!projection_outcomes.empty() && written == needed
-                && begin < written && !limit_hit) {
-                if (auto* date = projected_date(prefix, name))
-                    *date = std::string_view(
-                        reinterpret_cast<const char*>(out.data() + begin),
-                        static_cast<size_t>(written - begin));
-            }
+            if (tracked_claims && written == needed && begin < written
+                && !limit_hit && !invalid_scalar_utf8)
+                record_claim_scalar(prefix, name, begin);
             if (patch_slots.empty())
                 return;
             std::string_view uri;
@@ -4410,22 +4391,50 @@ namespace {
 
     static bool matching_precise_existing_xmp_date(
         const ByteArena& arena, std::span<const Entry> entries,
-        const PortableDateField& field, std::string_view generated_date,
+        const PortableDateField& field, std::string_view prefix,
+        BlockId scope_block, std::string_view generated_date,
         const PortableDateSuffix& generated_suffix, std::string* out) noexcept
     {
-        if (!out || field.alias.empty() || generated_date.size() < 19U)
+        const bool alias    = prefix == "xmp";
+        const auto schema   = alias ? kXmpNsXmp : field.schema;
+        const auto property = alias ? field.alias : field.property;
+        if (!out || property.empty() || generated_date.size() < 19U)
             return false;
+        PortableDateSuffix companions;
         bool found = false;
         std::string merged_fraction(generated_suffix.fraction);
         std::string merged_zone(generated_suffix.zone);
         for (const Entry& entry : entries) {
-            if (entry.key.kind != MetaKeyKind::XmpProperty
-                || any(entry.flags, EntryFlags::Deleted))
+            if (any(entry.flags, EntryFlags::Deleted))
+                continue;
+            // Compatibility emits the EXIF companions separately. A stored
+            // timestamp may add precision, but cannot contradict those fields.
+            if (!alias && entry.key.kind == MetaKeyKind::ExifTag
+                && entry.origin.block == scope_block) {
+                const auto& tag = entry.key.data.exif_tag;
+                if ((tag.tag == field.offset_tag
+                     || tag.tag == field.fraction_tag)
+                    && arena_string(arena, tag.ifd) == "exififd") {
+                    std::string_view text;
+                    auto& seen = tag.tag == field.offset_tag
+                                     ? companions.zone
+                                     : companions.fraction;
+                    if (any(entry.flags,
+                            EntryFlags::Truncated | EntryFlags::Unreadable)
+                        || !portable_companion_text(arena, entry, &text)
+                        || (!seen.empty() && seen != text))
+                        return false;
+                    seen = text;
+                }
+            }
+            if (entry.key.kind != MetaKeyKind::XmpProperty)
                 continue;
             const auto& key = entry.key.data.xmp_property;
-            if (arena_string(arena, key.schema_ns) != kXmpNsXmp
-                || arena_string(arena, key.property_path) != field.alias)
+            if (arena_string(arena, key.schema_ns) != schema
+                || arena_string(arena, key.property_path) != property)
                 continue;
+            if (any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
+                return false;
             std::string normalized;
             PortableDateSuffix candidate_suffix;
             if (!normalize_portable_exif_date(arena, entry.value, &normalized,
@@ -4452,6 +4461,8 @@ namespace {
         if (!found)
             return false;
         const PortableDateSuffix merged_suffix { merged_fraction, merged_zone };
+        if (!portable_date_suffixes_compatible(merged_suffix, companions))
+            return false;
         compose_portable_date(generated_date, merged_suffix, out);
         if (out->size() == generated_date.size())
             return false;
@@ -4556,9 +4567,11 @@ namespace {
         }
         bind_portable_date_suffix(date, fraction_length, zone_length,
                                   &date_suffix);
-        if (!from_xmp && prefix == "xmp" && preserve_xmp_date_precision) {
+        if (!from_xmp && (prefix == "xmp" || prefix == "exif")
+            && preserve_xmp_date_precision) {
             std::string precise_xmp_date;
-            if (matching_precise_existing_xmp_date(arena, entries, field, date,
+            if (matching_precise_existing_xmp_date(arena, entries, field,
+                                                   prefix, scope_block, date,
                                                    date_suffix,
                                                    &precise_xmp_date))
                 date = std::move(precise_xmp_date);
@@ -7113,6 +7126,19 @@ namespace {
         PortablePropertyOwner owner = PortablePropertyOwner::Exif;
         PortablePropertyShape shape = PortablePropertyShape::Scalar;
         EntryId source_entry        = kInvalidEntryId;
+        // Offsets into the current writer's fixed output. An empty span is
+        // never evidence that the serializer represented a value.
+        uint32_t offset = 0U;
+        uint32_t size   = 0U;
+
+        std::string_view scalar(const SpanWriter& writer) const noexcept
+        {
+            if (size == 0U || offset > writer.written
+                || size > writer.written - offset)
+                return {};
+            return { reinterpret_cast<const char*>(writer.out.data() + offset),
+                     size };
+        }
     };
 
     struct PortableLangAltClaimKey final {
@@ -7167,7 +7193,36 @@ namespace {
                              PortablePropertyKeyHash, PortablePropertyKeyEq> {
         EntryId current_source                           = kInvalidEntryId;
         PortableExistingXmpPathIndex* existing_xmp_paths = nullptr;
+        std::vector<detail::IptcUtf8View> iptc_views;
+        bool check_iptc_groups = false;
+
+        const MetaValue& iptc_value(size_t index,
+                                    const Entry& entry) const noexcept
+        {
+            if (iptc_views.empty())
+                return entry.value;
+            const auto it = std::lower_bound(iptc_views.begin(),
+                                             iptc_views.end(), index);
+            return it != iptc_views.end() && it->entry == index ? it->value
+                                                                : entry.value;
+        }
     };
+    void SpanWriter::record_claim_scalar(std::string_view prefix,
+                                         std::string_view name,
+                                         uint64_t begin) noexcept
+    {
+        if (tracked_claims->current_source == kInvalidEntryId
+            || begin > UINT32_MAX || written - begin > UINT32_MAX)
+            return;
+        const auto it = tracked_claims->find({ prefix, name });
+        if (it == tracked_claims->end()
+            || it->second.source_entry != tracked_claims->current_source
+            || it->second.shape != PortablePropertyShape::Scalar)
+            return;
+        it->second.offset = static_cast<uint32_t>(begin);
+        it->second.size   = static_cast<uint32_t>(written - begin);
+    }
+
     using PortableLangAltClaimOwnerMap
         = std::unordered_map<PortableLangAltClaimKey, PortablePropertyOwner,
                              PortableLangAltClaimKeyHash,
@@ -7920,6 +7975,64 @@ namespace {
         return false;
     }
 
+    static bool matches_emitted_scalar(const ByteArena& arena,
+                                       const Entry& entry,
+                                       std::string_view emitted) noexcept
+    {
+        // Compare plain text only. Encoded XML entity spellings must not
+        // compare equal to the literal characters in a second property.
+        if (emitted.empty()
+            || any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
+            return false;
+        const MetaValue& value = entry.value;
+        if ((value.kind != MetaValueKind::Text
+             && value.kind != MetaValueKind::Bytes)
+            || (value.kind == MetaValueKind::Text
+                && (value.text_encoding == TextEncoding::Utf16LE
+                    || value.text_encoding == TextEncoding::Utf16BE))
+            || value.count != emitted.size()
+            || value.data.span.size != emitted.size())
+            return false;
+        return emitted.find('&') == std::string_view::npos
+               && arena_string(arena, value.data.span) == emitted;
+    }
+
+    static std::string_view
+    portable_iptc_mirror_text(const ByteArena& arena,
+                              const MetaValue& value) noexcept
+    {
+        if (value.kind != MetaValueKind::Text
+            && value.kind != MetaValueKind::Bytes)
+            return {};
+        if (value.count == 0U || value.count != value.data.span.size)
+            return {};
+        const auto text = arena_string(arena, value.data.span);
+        if (text.size() != value.count)
+            return {};
+        if (value.kind == MetaValueKind::Bytes
+            || value.text_encoding == TextEncoding::Ascii) {
+            if (!bytes_are_ascii_text(arena.span(value.data.span)))
+                return {};
+        } else if (value.text_encoding != TextEncoding::Utf8) {
+            return {};
+        }
+        return detail::metadata_logical_text_is_valid(text)
+                   ? text
+                   : std::string_view {};
+    }
+
+    static bool iptc_mirrors_xmp(const ByteArena& arena,
+                                 const MetaValue& iptc_value, const Entry& iptc,
+                                 const Entry& xmp) noexcept
+    {
+        if (any(iptc.flags | xmp.flags,
+                EntryFlags::Truncated | EntryFlags::Unreadable))
+            return false;
+        const auto text = portable_iptc_mirror_text(arena, iptc_value);
+        return !text.empty()
+               && text == portable_iptc_mirror_text(arena, xmp.value);
+    }
+
     static void record_portable_claim_outcome(
         SpanWriter* w, size_t entry_index, const ByteArena& arena,
         std::span<const Entry> entries, const PortablePropertyClaimMap& claims,
@@ -7939,15 +8052,34 @@ namespace {
         }
         const Entry& source = entries[it->second.source_entry];
         const Entry& other  = entries[entry_index];
-        bool same = portable_values_same_meaning(arena, source, other);
+        bool same           = false;
+        if (other.key.kind == MetaKeyKind::IptcDataset
+            && source.key.kind == MetaKeyKind::XmpProperty)
+            same = iptc_mirrors_xmp(arena,
+                                    claims.iptc_value(entry_index, other),
+                                    other, source);
+        else if (source.key.kind == MetaKeyKind::IptcDataset
+                 && other.key.kind == MetaKeyKind::XmpProperty)
+            same = iptc_mirrors_xmp(arena,
+                                    claims.iptc_value(it->second.source_entry,
+                                                      source),
+                                    source, other);
+        else
+            same = portable_values_same_meaning(arena, source, other);
         if (!same && source.key.kind == MetaKeyKind::ExifTag
             && other.key.kind == MetaKeyKind::XmpProperty) {
-            const auto* date = w->projected_date(prefix, name);
-            if (date && !date->empty()) {
+            const auto emitted = it->second.scalar(*w);
+            same               = matches_emitted_scalar(arena, other, emitted);
+            if (!same && !emitted.empty()
+                && ((prefix == "xmp"
+                     && (name == "ModifyDate" || name == "CreateDate"))
+                    || (prefix == "exif"
+                        && (name == "DateTimeOriginal"
+                            || name == "DateTimeDigitized")))) {
                 std::string normalized;
                 same = normalize_portable_exif_date(arena, other.value,
                                                     &normalized)
-                       && normalized == *date;
+                       && normalized == emitted;
             }
         }
         if (!same && w->profile == XmpPortableProfile::Standard
@@ -7961,6 +8093,80 @@ namespace {
         w->record_projection(entry_index,
                              same ? detail::ProjectionOutcome::Equivalent
                                   : detail::ProjectionOutcome::Conflict);
+    }
+
+    // An EXIF Flash scalar can replace the five XMP children as a group.
+    // Account for them only when an actual winning scalar encodes each bit
+    // and the group is complete, unambiguous and in the EXIF namespace.
+    static void record_flash_claim(const ByteArena& arena,
+                                   std::span<const Entry> entries,
+                                   const PortablePropertyClaimMap& claims,
+                                   SpanWriter* writer) noexcept
+    {
+        const auto it = claims.find({ "exif", "Flash" });
+        if (it == claims.end()
+            || it->second.owner != PortablePropertyOwner::Exif
+            || it->second.source_entry >= entries.size())
+            return;
+        const auto scalar  = it->second.scalar(*writer);
+        const auto& winner = entries[it->second.source_entry];
+        if (scalar.empty()
+            || !detail::primary_exif_entry(arena, winner, 0x9209U)
+            || any(winner.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
+            return;
+        uint32_t code     = 0U;
+        const auto parsed = std::from_chars(scalar.data(),
+                                            scalar.data() + scalar.size(),
+                                            code);
+        if (parsed.ec != std::errc {}
+            || parsed.ptr != scalar.data() + scalar.size()
+            || !detail::capture_enum_code_valid(0x9209U, code))
+            return;
+
+        constexpr auto& components = detail::kFlashComponents;
+        std::array<EntryId, components.size()> children;
+        children.fill(kInvalidEntryId);
+        for (size_t i = 0U; i < entries.size(); ++i) {
+            const Entry& entry = entries[i];
+            if (entry.key.kind != MetaKeyKind::XmpProperty
+                || any(entry.flags, EntryFlags::Deleted))
+                continue;
+            const auto& key = entry.key.data.xmp_property;
+            if (arena_string(arena, key.schema_ns) != kXmpNsExif)
+                continue;
+            const auto path = arena_string(arena, key.property_path);
+            if (path == "Flash" || path.starts_with("Flash["))
+                return;
+            if (!path.starts_with("Flash/"))
+                continue;
+            const size_t part = detail::flash_component_index(path);
+            if (part == components.size() || children[part] != kInvalidEntryId
+                || any(entry.flags,
+                       EntryFlags::Truncated | EntryFlags::Unreadable))
+                return;
+            children[part] = static_cast<EntryId>(i);
+        }
+        if (std::find(children.begin(), children.end(), kInvalidEntryId)
+            != children.end())
+            return;
+        for (size_t i = 0U; i < children.size(); ++i) {
+            const auto& part       = components[i];
+            const auto expected    = (code >> part.shift) & part.mask;
+            const MetaValue& value = entries[children[i]].value;
+            uint64_t number        = 0U;
+            std::string_view text;
+            bool same = false;
+            if (value.count == 1U && scalar_u64_value(value, &number))
+                same = number == expected;
+            else if (detail::native_ascii_view(arena, value, &text))
+                same = (text.size() == 1U
+                        && text[0] == static_cast<char>('0' + expected))
+                       || (part.mask == 1U
+                           && text == (expected ? "True" : "False"));
+            writer->record_projection(
+                children[i], same ? detail::ProjectionOutcome::Equivalent
+                                  : detail::ProjectionOutcome::Conflict);
+        }
     }
 
     static bool claim_portable_lang_alt_property_key(
@@ -11569,15 +11775,20 @@ namespace {
                                              preserve_xmp_date_precision);
         }
         if (w->profile == XmpPortableProfile::Compatibility
-            && prefix == "xmp") {
-            const PortableDateField* alias_field = nullptr;
+            && (prefix == "xmp"
+                || (prefix == "exif" && ifd == "exififd"
+                    && (tag == 0x9003U || tag == 0x9004U)
+                    && preserve_xmp_date_precision))) {
+            const PortableDateField* date_field = nullptr;
             for (const PortableDateField& field : kPortableDateFields) {
-                if (!field.alias.empty() && field.alias == emitted_name) {
-                    alias_field = &field;
+                if (field.tag == tag
+                    && (prefix == "xmp" ? field.alias : field.property)
+                           == emitted_name) {
+                    date_field = &field;
                     break;
                 }
             }
-            if (alias_field) {
+            if (date_field) {
                 std::string date;
                 PortableDateSuffix date_suffix;
                 if (normalize_portable_exif_date(arena, v, &date,
@@ -11592,7 +11803,8 @@ namespace {
                     if (preserve_xmp_date_precision) {
                         std::string precise_xmp_date;
                         if (matching_precise_existing_xmp_date(
-                                arena, entries, *alias_field, date, date_suffix,
+                                arena, entries, *date_field, prefix,
+                                scope_block, date, date_suffix,
                                 &precise_xmp_date)) {
                             date = std::move(precise_xmp_date);
                         }
@@ -11957,19 +12169,13 @@ namespace {
     }
 
     static bool portable_iptc_datetime_matches_claim(
-        const ByteArena& arena, std::span<const Entry> entries,
-        const PortablePropertyClaimMap& claims, std::string_view prefix,
-        std::string_view name, std::string_view value) noexcept
+        const SpanWriter& writer, const PortablePropertyClaimMap& claims,
+        std::string_view prefix, std::string_view name,
+        std::string_view value) noexcept
     {
         const auto it = claims.find(PortablePropertyKey { prefix, name });
-        if (it == claims.end() || it->second.source_entry == kInvalidEntryId
-            || it->second.source_entry >= entries.size())
-            return false;
-        std::string_view existing;
-        return iptc_portable_text_value(arena,
-                                        entries[it->second.source_entry].value,
-                                        &existing)
-               && existing == value;
+        return it != claims.end() && !value.empty()
+               && it->second.scalar(writer) == value;
     }
 
     static bool emit_portable_iptc_datetime_property(
@@ -12003,8 +12209,9 @@ namespace {
                                          &new_claim)
             || !new_claim) {
             if (tracking) {
-                const bool equivalent = portable_iptc_datetime_matches_claim(
-                    arena, entries, *claims, prefix, name, value);
+                const bool equivalent
+                    = portable_iptc_datetime_matches_claim(*w, *claims, prefix,
+                                                           name, value);
                 for (const PortableIptcDateObservation& observation :
                      observations) {
                     if (observation.outcome
@@ -12136,6 +12343,7 @@ namespace {
             return false;
         }
 
+        const MetaValue& value = claims->iptc_value(order, e);
         std::string_view structured_prefix;
         std::string_view structured_base;
         std::string_view structured_child_prefix;
@@ -12144,7 +12352,7 @@ namespace {
                 e.key.data.iptc_dataset.record, e.key.data.iptc_dataset.dataset,
                 &structured_prefix, &structured_base, &structured_child_prefix,
                 &structured_child)
-            && portable_scalar_like_value_supported(arena, e.value)) {
+            && portable_scalar_like_value_supported(arena, value)) {
             bool new_claim = false;
             if (!claim_portable_property_key(claims, structured_prefix,
                                              structured_base,
@@ -12166,7 +12374,7 @@ namespace {
             structured_item.child_prefix = structured_child_prefix;
             structured_item.child        = structured_child;
             structured_item.order        = order;
-            structured_item.value        = &e.value;
+            structured_item.value        = &value;
             structured->push_back(structured_item);
         }
 
@@ -12195,7 +12403,7 @@ namespace {
             item.base      = name;
             item.index     = order + 1U;
             item.order     = order;
-            item.value     = &e.value;
+            item.value     = &value;
             item.container = container;
             indexed->push_back(item);
             return false;
@@ -12213,7 +12421,7 @@ namespace {
             item.base   = name;
             item.lang   = "x-default";
             item.order  = order;
-            item.value  = &e.value;
+            item.value  = &value;
             lang_alt->push_back(item);
             return false;
         }
@@ -12227,7 +12435,7 @@ namespace {
             return false;
         }
 
-        return emit_portable_property(w, prefix, name, arena, e.value);
+        return emit_portable_property(w, prefix, name, arena, value);
     }
 
     static bool portable_property_would_emit(std::string_view prefix,
@@ -12278,6 +12486,7 @@ namespace {
     static void collect_generated_portable_property_keys(
         const ByteArena& arena, std::span<const Entry> entries,
         const XmpPortableOptions& options,
+        const PortablePropertyClaimMap& claims,
         PortablePropertyGeneratedShapeSet* out,
         PortableGeneratedLangAltKeySet* out_lang_alt) noexcept
     {
@@ -12405,6 +12614,7 @@ namespace {
                 continue;
             }
 
+            const MetaValue& value = claims.iptc_value(i, e);
             std::string_view prefix;
             std::string_view name;
             bool indexed_property = false;
@@ -12418,7 +12628,7 @@ namespace {
             }
 
             if (indexed_property) {
-                if (portable_scalar_like_value_supported(arena, e.value)) {
+                if (portable_scalar_like_value_supported(arena, value)) {
                     (void)out->insert(PortablePropertyGeneratedShape {
                         PortablePropertyKey { prefix, name },
                         PortablePropertyShape::Indexed });
@@ -12437,21 +12647,21 @@ namespace {
                     &structured_child)
                 && portable_property_would_emit(structured_child_prefix,
                                                 structured_child, arena,
-                                                e.value)) {
+                                                value)) {
                 (void)out->insert(PortablePropertyGeneratedShape {
                     PortablePropertyKey { structured_prefix, structured_base },
                     PortablePropertyShape::Structured });
             }
 
             if (portable_property_prefers_lang_alt(prefix, name)) {
-                if (portable_scalar_like_value_supported(arena, e.value)) {
+                if (portable_scalar_like_value_supported(arena, value)) {
                     (void)out_lang_alt->insert(PortableGeneratedLangAltKey {
                         PortablePropertyKey { prefix, name }, "x-default" });
                 }
                 continue;
             }
 
-            if (portable_property_would_emit(prefix, name, arena, e.value)) {
+            if (portable_property_would_emit(prefix, name, arena, value)) {
                 (void)out->insert(PortablePropertyGeneratedShape {
                     PortablePropertyKey { prefix, name },
                     PortablePropertyShape::Scalar });
@@ -15827,23 +16037,150 @@ namespace {
                 bool indexed_property = false;
                 PortableIndexedProperty::Container container
                     = PortableIndexedProperty::Container::Seq;
-                if (map_iptc_dataset_to_portable(e.key.data.iptc_dataset.record,
-                                                 e.key.data.iptc_dataset.dataset,
-                                                 &prefix, &name,
-                                                 &indexed_property, &container)
-                    && !indexed_property
+                const bool mapped = map_iptc_dataset_to_portable(
+                    e.key.data.iptc_dataset.record,
+                    e.key.data.iptc_dataset.dataset, &prefix, &name,
+                    &indexed_property, &container);
+                if (mapped && !indexed_property
                     && !portable_property_prefers_lang_alt(prefix, name)) {
                     record_portable_claim_outcome(w, i, arena, entries, *claims,
                                                   prefix, name);
+                } else if (mapped) {
+                    claims->check_iptc_groups = true;
                 }
-            }
-            if (tracking && w->projection_outcomes.size() > i
-                && w->projection_outcomes[i]
-                       == detail::ProjectionOutcome::Unmapped
-                && !portable_scalar_like_value_supported(arena, e.value)) {
-                w->record_projection(i, detail::ProjectionOutcome::Invalid);
+                // A record version or character set declaration is binary
+                // control data. Only test text validity for a mapped field.
+                if (mapped && i < w->projection_outcomes.size()
+                    && w->projection_outcomes[i]
+                           == detail::ProjectionOutcome::Unmapped
+                    && !portable_scalar_like_value_supported(
+                        arena, claims->iptc_value(i, e)))
+                    w->record_projection(i, detail::ProjectionOutcome::Invalid);
             }
             claims->current_source = kInvalidEntryId;
+        }
+    }
+
+    // GeneratedWins can leave a stored XMP item with exactly the value
+    // emitted from IIM. Look up the final position, never a source ordinal.
+    static EntryId
+    stored_iptc_counterpart(const PortableExistingXmpPathIndex& paths,
+                            const detail::IptcXmpMappingDescriptor& mapping,
+                            uint32_t position) noexcept
+    {
+        std::string_view path = mapping.property_path;
+        std::array<char, 32> buffer;
+        if (mapping.repeated) {
+            const auto root = mapping.property_root;
+            if (root.size() + 2U >= buffer.size())
+                return kInvalidEntryId;
+            char* next = std::copy(root.begin(), root.end(), buffer.data());
+            *next++    = '[';
+            const auto result
+                = std::to_chars(next, buffer.data() + buffer.size() - 1U,
+                                position);
+            if (result.ec != std::errc {})
+                return kInvalidEntryId;
+            *result.ptr = ']';
+            path        = { buffer.data(),
+                            static_cast<size_t>(result.ptr + 1U - buffer.data()) };
+        }
+        const auto it = paths.find({ mapping.schema_ns, path });
+        if (it == paths.end() || !it->second.repeated.empty())
+            return kInvalidEntryId;
+        return it->second.first;
+    }
+
+    // Match one item at a time after array sorting, skipping values the
+    // writer did not emit. The cursor consumes each source occurrence once.
+    static void
+    record_iptc_item(SpanWriter* writer, const ByteArena& arena,
+                     std::span<const Entry> entries,
+                     const PortablePropertyClaimMap& claims,
+                     const detail::IptcXmpMappingDescriptor& mapping,
+                     EntryId winner, uint32_t position, size_t* cursor) noexcept
+    {
+        using Outcome = detail::ProjectionOutcome;
+        if (winner >= entries.size())
+            return;
+        EntryId other       = kInvalidEntryId;
+        const bool from_iim = entries[winner].key.kind
+                              == MetaKeyKind::IptcDataset;
+        if (from_iim) {
+            other = stored_iptc_counterpart(*claims.existing_xmp_paths, mapping,
+                                            position);
+        } else if (entries[winner].key.kind == MetaKeyKind::XmpProperty) {
+            while (*cursor < entries.size()) {
+                const size_t i    = (*cursor)++;
+                const auto& entry = entries[i];
+                if (entry.key.kind == MetaKeyKind::IptcDataset
+                    && entry.key.data.iptc_dataset.record == 2U
+                    && entry.key.data.iptc_dataset.dataset
+                           == mapping.iptc_dataset
+                    && !any(entry.flags, EntryFlags::Deleted)) {
+                    other = static_cast<EntryId>(i);
+                    break;
+                }
+            }
+        }
+        if (other >= entries.size()
+            || other >= writer->projection_outcomes.size()
+            || writer->projection_outcomes[other] != Outcome::Unmapped)
+            return;
+        const EntryId iim = from_iim ? winner : other;
+        const auto& xmp   = entries[from_iim ? other : winner];
+        const bool same   = iptc_mirrors_xmp(arena,
+                                             claims.iptc_value(iim, entries[iim]),
+                                             entries[iim], xmp);
+        writer->record_projection(other, same ? Outcome::Equivalent
+                                              : Outcome::Conflict);
+    }
+
+    static void record_iptc_groups(
+        SpanWriter* writer, const ByteArena& arena,
+        std::span<const Entry> entries, const PortablePropertyClaimMap& claims,
+        std::span<const PortableIndexedProperty> indexed,
+        std::span<const PortableLangAltProperty> lang_alt) noexcept
+    {
+        using Shape     = detail::IptcXmpPropertyShape;
+        using Container = PortableIndexedProperty::Container;
+        using Outcome   = detail::ProjectionOutcome;
+        if (!claims.existing_xmp_paths || claims.existing_xmp_paths->empty())
+            return;
+        for (const auto& mapping : detail::kIptcXmpMappings) {
+            if (mapping.shape == Shape::Scalar)
+                continue;
+            size_t cursor = 0U;
+            if (mapping.repeated) {
+                const auto container = mapping.shape == Shape::Bag
+                                           ? Container::Bag
+                                           : Container::Seq;
+                uint32_t position    = 0U;
+                for (const auto& item : indexed) {
+                    if (item.prefix == mapping.prefix
+                        && item.base == mapping.property_root
+                        && item.container == container
+                        && item.order < writer->projection_outcomes.size()
+                        && writer->projection_outcomes[item.order]
+                               == Outcome::Emitted)
+                        record_iptc_item(writer, arena, entries, claims,
+                                         mapping, item.order, ++position,
+                                         &cursor);
+                }
+            } else {
+                for (const auto& item : lang_alt) {
+                    if (item.prefix == mapping.prefix
+                        && item.base == mapping.property_root
+                        && item.lang == "x-default"
+                        && item.order < writer->projection_outcomes.size()
+                        && writer->projection_outcomes[item.order]
+                               == Outcome::Emitted) {
+                        record_iptc_item(writer, arena, entries, claims,
+                                         mapping, item.order, 1U, &cursor);
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -16487,9 +16824,13 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     indexed_structured_indexed.reserve(64);
     PortablePropertyClaimMap claims;
     claims.reserve(256);
+    if (options.include_iptc)
+        claims.iptc_views = detail::portable_iptc_utf8_views(store);
     PortableExistingXmpPathIndex existing_xmp_paths;
-    if (!w.projection_outcomes.empty())
+    if (!w.projection_outcomes.empty()) {
         claims.existing_xmp_paths = &existing_xmp_paths;
+        w.tracked_claims          = &claims;
+    }
     PortableLangAltClaimOwnerMap lang_alt_claims;
     lang_alt_claims.reserve(128);
     PortableStructuredChildClaimMap structured_child_claims;
@@ -16532,7 +16873,7 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
                == XmpExistingStandardNamespacePolicy::CanonicalizeManaged) {
         generated_keys.reserve(256);
         generated_lang_alt.reserve(64);
-        collect_generated_portable_property_keys(arena, es, options,
+        collect_generated_portable_property_keys(arena, es, options, claims,
                                                  &generated_keys,
                                                  &generated_lang_alt);
     }
@@ -16871,6 +17212,11 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     }
 
     if (!w.projection_outcomes.empty()) {
+        if (claims.check_iptc_groups)
+            record_iptc_groups(&w, arena, es, claims, indexed, lang_alt);
+        if (existing_xmp_paths.contains({ kXmpNsExif, "Flash/Fired" })
+            || existing_xmp_paths.contains({ kXmpNsExif, "Flash/exif:Fired" }))
+            record_flash_claim(arena, es, claims, &w);
         for (const auto& path : existing_xmp_paths) {
             const auto& group      = path.second.repeated;
             EntryId representative = kInvalidEntryId;

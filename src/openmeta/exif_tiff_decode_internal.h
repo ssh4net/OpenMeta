@@ -408,7 +408,8 @@ namespace exif_internal {
                               std::span<const uint16_t> tags,
                               std::span<const MetaValue> values,
                               const ExifDecodeLimits& limits,
-                              ExifDecodeResult* status_out) noexcept;
+                              ExifDecodeResult* status_out,
+                              std::span<const Origin> owners = {}) noexcept;
 
     uint64_t tiff_type_size(uint16_t type) noexcept;
 
@@ -685,7 +686,7 @@ namespace exif_internal {
                                      bool le, const ExifDecodeOptions& options,
                                      ExifDecodeResult* status_out) noexcept;
 
-    void decode_nikon_preview_aliases(MetaStore& store,
+    void decode_nikon_preview_aliases(MetaStore& store, size_t first_entry,
                                       const ExifDecodeOptions& options,
                                       ExifDecodeResult* status_out) noexcept;
 

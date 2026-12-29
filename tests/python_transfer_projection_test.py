@@ -376,6 +376,39 @@ def test_exact_projection(directory):
     assert ok["prepare_status"] == om.TransferStatus.Ok and ok["prepare_property_report"]["reindexed"] == 1
 
 
+def test_preserve_copied_iptc(directory):
+    # A binary version and charset have no XMP mapping. The two UTF-8
+    # keywords must survive in both the copied IIM and the generated XMP.
+    iim = bytes.fromhex("1c015a00031b2547 1c020000020004") + b"".join(
+        b"\x1c\x02\x19" + struct.pack(">H", len(word)) + word
+        for word in ("café".encode(), "水".encode())
+    )
+    irb = b"Photoshop 3.0\0" + b"8BIM\x04\x04\0\0" + struct.pack(">I", len(iim))
+    payload = irb + iim + b"\0" * (len(iim) % 2)
+    app13 = b"\xff\xed" + struct.pack(">H", 2 + len(payload)) + payload
+    jpeg = jpeg_header()
+    source = om.read_bytes(jpeg[:2] + app13 + jpeg[2:])
+    snapshot = source.build_transfer_source_snapshot()
+    options = om.TransferProjectionOptions()
+    options.loss_policy = om.TransferLossPolicy.Preserve
+    options.max_omission_details = 0
+    dest = directory / "preserved-iptc.jpg"
+    result = om.transfer_snapshot_file(
+        snapshot, target_bytes=jpeg, edit_target_path="memory.jpg",
+        output_path=str(dest), projection=options,
+    )
+    assert result["overall_status"] == om.TransferStatus.Ok, result
+    report = result["prepare_property_report"]
+    assert report["omitted"] == report["retained_elsewhere"] == 2, report
+    assert report["truncated"] and not report["details"]
+    written = dest.read_bytes()
+    assert app13 in written and written.endswith(jpeg[-7:])
+    assert "<rdf:li>café</rdf:li>".encode() in written
+    assert "<rdf:li>水</rdf:li>".encode() in written
+    failed = om.transfer_snapshot_probe(snapshot, projection=options, include_iptc_app13=False)
+    assert failed["prepare_code"] == om.PrepareTransferCode.PropertyLoss, failed
+
+
 def test_loss(directory):
     entries = [
         entry(
@@ -451,5 +484,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as temp:
         test_profile_and_files(Path(temp))
         test_loss(Path(temp))
+        test_preserve_copied_iptc(Path(temp))
         test_exact_projection(Path(temp))
         test_projection_cli(Path(temp))

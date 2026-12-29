@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -267,6 +268,271 @@ namespace {
         return key;
     }
 
+
+    static void append_tiff_field(std::vector<std::byte>* tiff, uint16_t tag,
+                                  uint16_t type, uint32_t count, uint32_t data)
+    {
+        append_u16le(tiff, tag);
+        append_u16le(tiff, type);
+        append_u32le(tiff, count);
+        append_u32le(tiff, data);
+    }
+
+    TEST(ExifTiffDecodeTest, NikonLayoutAuditBoundsTheNestedPreview)
+    {
+        enum class Layout {
+            Complete,
+            NoPreview,
+            ShortPayload,
+            BadPointer,
+            BadType,
+            DuplicateOffset,
+            MissingLength,
+            Overlap,
+            Chained,
+            Oversized
+        };
+        using enum Layout;
+        for (const bool little : { false, true }) {
+            const auto u16 = little ? append_u16le : append_u16be;
+            const auto u32 = little ? append_u32le : append_u32be;
+            for (const auto layout :
+                 { Complete, NoPreview, ShortPayload, BadPointer, BadType,
+                   DuplicateOffset, MissingLength, Overlap, Chained,
+                   Oversized }) {
+                SCOPED_TRACE(little);
+                SCOPED_TRACE(static_cast<int>(layout));
+                std::vector<std::byte> note;
+                append_bytes(&note, std::string_view("Nikon\0\2\0\0\0", 10U));
+                append_bytes(&note, little ? "II" : "MM");
+                u16(&note, 42U);
+                u32(&note, 8U);
+                u16(&note, 1U);
+                u16(&note, layout == NoPreview ? 1U : 0x0011U);
+                u16(&note, 4U);
+                u32(&note, 1U);
+                u32(&note, layout == BadPointer ? UINT32_MAX : 26U);
+                u32(&note, 0U);
+                if (layout != NoPreview) {
+                    u16(&note, 2U);
+                    u16(&note, 0x0201U);
+                    u16(&note, layout == BadType ? 3U : 4U);
+                    u32(&note, 1U);
+                    u32(&note, layout == Overlap ? 26U : 56U);
+                    u16(&note, layout == DuplicateOffset ? 0x0201U
+                               : layout == MissingLength ? 0x0100U
+                                                         : 0x0202U);
+                    u16(&note, 4U);
+                    u32(&note, 1U);
+                    u32(&note, layout == Oversized ? UINT32_MAX : 4U);
+                    u32(&note, layout == Chained ? 26U : 0U);
+                    append_bytes(&note,
+                                 layout == ShortPayload ? "ABC" : "ABCD");
+                }
+                MetaStore store;
+                Entry entry;
+                entry.key   = make_exif_tag_key(store.arena(), "exififd",
+                                                0x927CU);
+                entry.value = make_bytes(store.arena(), note);
+                ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+                store.finalize();
+                const auto audit = makernote_layout_transfer_audit_from_store(
+                    store);
+                const bool contained = layout == Complete
+                                       || layout == NoPreview;
+                EXPECT_TRUE(audit.embedded_tiff_validation_available);
+                EXPECT_EQ(audit.embedded_tiff_validation_passed, contained);
+                EXPECT_EQ(audit.embedded_tiff_offsets_self_contained,
+                          contained);
+                EXPECT_FALSE(audit.vendor_private_offsets_verified);
+                EXPECT_FALSE(audit.semantic_roundtrip_validation_available);
+            }
+        }
+    }
+
+    TEST(ExifTiffDecodeTest, NikonPreviewAliasesFollowTheirOuterOwners)
+    {
+        // A type 1 MakerNote with no private rows. All three preview aliases
+        // must refer to the thumbnail IFD, not to the opaque MakerNote.
+        std::vector<std::byte> tiff;
+        append_bytes(&tiff, "II");
+        append_u16le(&tiff, 42U);
+        append_u32le(&tiff, 8U);
+        append_u16le(&tiff, 2U);
+        append_tiff_field(&tiff, 0x010FU, 2U, 6U, 122U);
+        append_tiff_field(&tiff, 0x8769U, 4U, 1U, 38U);
+        append_u32le(&tiff, 70U);
+        append_u16le(&tiff, 1U);
+        append_tiff_field(&tiff, 0x927CU, 7U, 14U, 56U);
+        append_u32le(&tiff, 0U);
+        append_bytes(&tiff, std::string_view("Nikon\0\1\0", 8U));
+        append_u16le(&tiff, 0U);
+        append_u32le(&tiff, 0U);
+        append_u16le(&tiff, 3U);
+        append_tiff_field(&tiff, 0x0103U, 3U, 1U, 6U);
+        append_tiff_field(&tiff, 0x0201U, 4U, 1U, 112U);
+        append_tiff_field(&tiff, 0x0202U, 4U, 1U, 10U);
+        append_u32le(&tiff, 0U);
+        append_bytes(&tiff, "THUMB-IFD!");
+        append_bytes(&tiff, std::string_view("NIKON\0", 6U));
+
+        MetaStore store;
+        ExifDecodeOptions options;
+        options.decode_makernote = true;
+        std::array<ExifIfdRef, 8U> ifds {};
+        const auto decoded = decode_exif_tiff(tiff, store, ifds, options);
+        ASSERT_EQ(decoded.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(decoded.entries_decoded, 9U);
+        store.finalize();
+        constexpr uint16_t tags[] = { 0x0103U, 0x0201U, 0x0202U };
+        for (const uint16_t tag : tags) {
+            const auto originals = store.find_all(exif_key("ifd1", tag));
+            const auto aliases   = store.find_all(
+                exif_key("mk_nikon_preview_0", tag));
+            ASSERT_EQ(originals.size(), 1U);
+            ASSERT_EQ(aliases.size(), 1U);
+            const Entry& owner = store.entry(originals.front());
+            const Entry& alias = store.entry(aliases.front());
+            EXPECT_TRUE(any(alias.flags, EntryFlags::Derived));
+            EXPECT_EQ(alias.origin.block, owner.origin.block);
+            EXPECT_EQ(alias.origin.order_in_block, owner.origin.order_in_block);
+            EXPECT_EQ(alias.origin.maker_note_offset, 0U);
+            EXPECT_EQ(alias.maker_note_record, 0U);
+        }
+        EXPECT_EQ(
+            makernote_transfer_audit_from_store(store).decoded_only_entry_count,
+            0U);
+
+        PrepareTransferRequest request;
+        request.target_format        = TransferTargetFormat::Jpeg;
+        request.include_icc_app2     = false;
+        request.include_iptc_app13   = false;
+        request.profile.safety       = TransferSafetyMode::CompatibleFile;
+        request.profile.makernote    = TransferPolicyAction::Keep;
+        request.loss_policy          = TransferLossPolicy::Preserve;
+        request.max_omission_details = 8U;
+        PreparedTransferBundle bundle;
+        const auto kept = prepare_metadata_for_target(store, request, &bundle);
+        ASSERT_EQ(kept.status, TransferStatus::Ok) << kept.message;
+        // XMP cannot express either the note or IFD1 Compression. EXIF
+        // retained both. The two layout offsets have no portable meaning.
+        EXPECT_EQ(kept.property_report.omitted, 2U);
+        EXPECT_EQ(kept.property_report.retained_elsewhere, 2U);
+        for (const auto& item : kept.property_report.details) {
+            EXPECT_EQ(item.route, TransferPropertyRoute::Xmp);
+            EXPECT_EQ(item.key.find("mk_nikon"), std::string::npos);
+        }
+
+        request.max_omission_details = 0U;
+        request.loss_policy          = TransferLossPolicy::Strict;
+        EXPECT_EQ(prepare_metadata_for_target(store, request, &bundle).code,
+                  PrepareTransferCode::PropertyLoss);
+        request.loss_policy    = TransferLossPolicy::Preserve;
+        request.profile.safety = TransferSafetyMode::RenderedImage;
+        const auto rendered    = prepare_metadata_for_target(store, request,
+                                                             &bundle);
+        EXPECT_EQ(rendered.code, PrepareTransferCode::PropertyLoss);
+        EXPECT_EQ(rendered.property_report.omitted, 2U);
+        EXPECT_EQ(rendered.property_report.filtered, 1U);
+        EXPECT_TRUE(rendered.property_report.details.empty());
+        EXPECT_TRUE(bundle.blocks.empty());
+
+        // With XMP deselected, an explicit EXIF drop is the sole omission.
+        request.include_xmp_app1  = false;
+        request.profile.safety    = TransferSafetyMode::CompatibleFile;
+        request.profile.makernote = TransferPolicyAction::Drop;
+        const auto dropped        = prepare_metadata_for_target(store, request,
+                                                                &bundle);
+        ASSERT_EQ(dropped.status, TransferStatus::Ok) << dropped.message;
+        EXPECT_EQ(dropped.property_report.omitted, 1U);
+        EXPECT_EQ(dropped.property_report.filtered, 1U);
+        bool explicit_drop = false;
+        for (const auto& policy : bundle.policy_decisions) {
+            if (policy.subject == TransferPolicySubject::MakerNote)
+                explicit_drop = policy.reason
+                                == TransferPolicyReason::ExplicitDrop;
+        }
+        EXPECT_TRUE(explicit_drop);
+        request.profile.makernote = TransferPolicyAction::Keep;
+        request.omit_personal     = true;
+        const auto privacy        = prepare_metadata_for_target(store, request,
+                                                                &bundle);
+        ASSERT_EQ(privacy.status, TransferStatus::Ok) << privacy.message;
+        EXPECT_EQ(privacy.property_report.omitted, 0U);
+
+        // The same limit applies whether an alias has an owner or a
+        // synthetic block. Stop before the final mirror can be appended.
+        MetaStore limited;
+        options.limits.max_total_entries = 8U;
+        const auto capped = decode_exif_tiff(tiff, limited, ifds, options);
+        EXPECT_EQ(capped.status, ExifDecodeStatus::LimitExceeded);
+        EXPECT_EQ(capped.entries_decoded, 8U);
+        EXPECT_EQ(limited.entries().size(), 8U);
+    }
+
+    TEST(ExifTiffDecodeTest, LaterDirectoriesDoNotRepeatNikonPreviewAliases)
+    {
+        for (const bool callback : { false, true }) {
+            for (const bool mpf : { false, true }) {
+                SCOPED_TRACE(callback);
+                SCOPED_TRACE(mpf);
+                // A single store can receive both an APP1 TIFF and a later
+                // APP2 MPF index. A fresh TIFF can also use the same tokens.
+                MetaStore store;
+                Entry previous;
+                previous.key   = make_exif_tag_key(store.arena(), "mk_nikon_0",
+                                                   1U);
+                previous.value = make_u16(1U);
+                ASSERT_NE(store.add_entry(previous), kInvalidEntryId);
+                previous.key   = make_exif_tag_key(store.arena(), "ifd1",
+                                                   0x0103U);
+                previous.value = make_u16(6U);
+                ASSERT_NE(store.add_entry(previous), kInvalidEntryId);
+
+                std::vector<std::byte> tiff;
+                append_bytes(&tiff, "II");
+                append_u16le(&tiff, 42U);
+                append_u32le(&tiff, 8U);
+                append_u16le(&tiff, 1U);
+                append_u16le(&tiff, mpf ? 0xB001U : 0x0213U);
+                append_u16le(&tiff, mpf ? 4U : 3U);
+                append_u32le(&tiff, 1U);
+                append_u32le(&tiff, 1U);
+                append_u32le(&tiff, 0U);
+
+                ExifDecodeOptions options;
+                if (mpf)
+                    options.tokens.ifd_prefix = "mpf";
+                ExifDecodeResult result;
+                if (callback) {
+                    TiffCallbackState state { tiff };
+                    const auto source = make_callback_random_access_source(
+                        tiff.size(), &state, tiff_read_at);
+                    std::array<std::byte, 32> window {};
+                    std::array<std::byte, 64> value {};
+                    ExifRandomAccessScratch scratch;
+                    scratch.read_window = window;
+                    scratch.value       = value;
+                    const auto decoded  = decode_exif_tiff_random_access(
+                        make_random_access_source_range(source), store, {},
+                        scratch, options);
+                    ASSERT_TRUE(decoded.input.ok());
+                    result = decoded.decode;
+                } else {
+                    result = decode_exif_tiff(tiff, store, {}, options);
+                }
+                ASSERT_EQ(result.status, ExifDecodeStatus::Ok);
+                EXPECT_EQ(result.entries_decoded, 1U);
+                EXPECT_EQ(store.entries().size(), 3U);
+                store.finalize();
+                EXPECT_EQ(store
+                              .find_all(exif_key(mpf ? "mpf0" : "ifd0",
+                                                 mpf ? 0xB001U : 0x0213U))
+                              .size(),
+                          1U);
+            }
+        }
+    }
 
     TEST(ExifTiffDecodeTest, SharedArenaBudgetStopsAliasedValueAmplification)
     {

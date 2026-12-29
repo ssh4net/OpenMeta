@@ -6,6 +6,10 @@
 
 namespace openmeta::detail {
 
+// Only the decoded owner contributes a source property to the transfer.
+bool
+nikon_preview_alias(const MetaStore& store, const Entry& alias) noexcept;
+
 // Scratch only. One byte per entry for each enabled projection. Generated
 // fields appended after source_ids are never counted as lost input.
 struct TransferProjectionTrace final {
@@ -21,6 +25,7 @@ struct TransferProjectionTrace final {
     bool native_exif = false;
     bool native_iptc = false;
     bool iptc_unavailable = false;
+    bool matching_iptc_copy = false;
 
     bool finish(const MetaStore& source, const MetaStore& store,
                 const PrepareTransferRequest& request,

@@ -144,6 +144,124 @@ namespace {
         out->finalize();
     }
 
+    static EntryId add_undefined_exif_entry(MetaStore* store, uint16_t tag,
+                                            std::span<const std::byte> payload,
+                                            EntryFlags flags = EntryFlags::None,
+                                            uint16_t wire_type = 7U)
+    {
+        if (!store || store->is_finalized())
+            return kInvalidEntryId;
+        Entry entry;
+        entry.key   = make_exif_tag_key(store->arena(), "exififd", tag);
+        entry.value = make_bytes(store->arena(), payload);
+        entry.flags = flags;
+        entry.origin.wire_type  = WireType { WireFamily::Tiff, wire_type };
+        entry.origin.wire_count = static_cast<uint32_t>(payload.size());
+        return store->add_entry(entry);
+    }
+
+    static bool report_has_exif_omission(const TransferPropertyReport& report,
+                                         EntryId source_entry)
+    {
+        for (const TransferPropertyOmission& item : report.details) {
+            if (item.source_entry == source_entry
+                && item.route == TransferPropertyRoute::Exif)
+                return true;
+        }
+        return false;
+    }
+
+    static std::span<const std::byte> wire_bytes(std::string_view text)
+    {
+        return std::as_bytes(std::span(text));
+    }
+
+    static void expect_exact_undefined_value(
+        const PreparedTransferBundle& bundle, uint16_t tag,
+        std::span<const std::byte> payload, bool retained)
+    {
+        MetaStore decoded;
+        read_exif(bundle, &decoded);
+        const auto ids = decoded.find_all(
+            make_exif_tag_key_view("exififd", tag));
+        ASSERT_EQ(ids.size(), retained ? 1U : 0U);
+        if (!retained)
+            return;
+        const Entry& actual = decoded.entry(ids.front());
+        ASSERT_EQ(actual.value.kind, MetaValueKind::Bytes);
+        const auto value = decoded.arena().span(actual.value.data.span);
+        EXPECT_TRUE(std::equal(value.begin(), value.end(), payload.begin(),
+                               payload.end()));
+    }
+
+    static void expect_big_endian_comment_with_ambiguous_version(
+        std::span<const std::byte> payload, bool expected_retained)
+    {
+        const auto valid_version = wire_bytes("0300");
+        MetaStore source;
+        const EntryId comment_id
+            = add_undefined_exif_entry(&source, 0x9286U, payload,
+                                       EntryFlags::ValueBigEndian);
+        ASSERT_NE(comment_id, kInvalidEntryId);
+        ASSERT_NE(add_undefined_exif_entry(&source, 0x9000U, valid_version),
+                  kInvalidEntryId);
+        ASSERT_NE(add_undefined_exif_entry(&source, 0x9000U, valid_version),
+                  kInvalidEntryId);
+        source.finalize();
+
+        PrepareTransferRequest request;
+        request.target_format     = TransferTargetFormat::Tiff;
+        request.include_exif_app1 = true;
+        request.include_xmp_app1  = false;
+        request.loss_policy       = TransferLossPolicy::Report;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(report_has_exif_omission(result.property_report, comment_id),
+                  !expected_retained);
+        expect_exact_undefined_value(bundle, 0x9286U, payload,
+                                     expected_retained);
+    }
+
+    static void expect_structured_exif_transfer_policy(
+        uint16_t tag, std::span<const std::byte> payload,
+        TransferLossPolicy policy, bool expected_retained,
+        uint16_t wire_type = 7U)
+    {
+        MetaStore source;
+        const EntryId source_id
+            = add_undefined_exif_entry(&source, tag, payload, EntryFlags::None,
+                                       wire_type);
+        ASSERT_NE(source_id, kInvalidEntryId) << "tag=" << tag;
+        source.finalize();
+
+        PrepareTransferRequest request = fresh(
+            MetadataTargetProfile::ExifTiffRgbChunky);
+        request.loss_policy = policy;
+        PreparedTransferBundle bundle;
+        const auto result = prepare_metadata_for_target(source, request,
+                                                        &bundle);
+        if (!expected_retained) {
+            EXPECT_EQ(result.status, TransferStatus::InvalidArgument)
+                << "tag=" << tag << " policy=" << static_cast<int>(policy)
+                << " message=" << result.message;
+            EXPECT_EQ(result.code,
+                      PrepareTransferCode::RequestedMetadataNotSerializable)
+                << "tag=" << tag;
+            EXPECT_TRUE(bundle.blocks.empty());
+            EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+            return;
+        }
+
+        ASSERT_EQ(result.status, TransferStatus::Ok)
+            << "tag=" << tag << " policy=" << static_cast<int>(policy)
+            << " message=" << result.message;
+        EXPECT_FALSE(report_has_exif_omission(result.property_report, source_id))
+            << "tag=" << tag;
+        expect_exact_undefined_value(bundle, tag, payload, true);
+    }
+
     static bool has_exif_tag(const MetaStore& store, uint16_t tag)
     {
         for (const Entry& entry : store.entries()) {
@@ -153,6 +271,150 @@ namespace {
             }
         }
         return false;
+    }
+
+    TEST(MetadataProjection,
+         BigEndianUserCommentNeedsUnambiguousVersionOnlyForBOMlessUnicode)
+    {
+        using namespace std::string_view_literals;
+        for (const auto payload :
+             { "ASCII\0\0\0AB"sv, "JIS\0\0\0\0\0AB"sv, "UNICODE\0\xFE\xFF\0A"sv,
+               "UNICODE\0\xFF\xFE"
+               "A\0"sv })
+            expect_big_endian_comment_with_ambiguous_version(wire_bytes(payload),
+                                                             true);
+        // No BOM, or an incomplete code unit following a BOM.
+        for (const auto payload : { "UNICODE\0\0A"sv, "UNICODE\0\xFE\xFF\0"sv })
+            expect_big_endian_comment_with_ambiguous_version(wire_bytes(payload),
+                                                             false);
+    }
+
+    TEST(MetadataProjection, NikonAliasesRequireAnUnchangedUniqueSourceRow)
+    {
+        enum class Change {
+            Intact,
+            Detached,
+            WrongOrder,
+            WrongType,
+            WrongCount,
+            WrongValue,
+            DirtyOwner,
+            DirtyAlias,
+            MissingOwner,
+            DuplicateOwner,
+            DuplicateAlias,
+            PrivateRecord,
+            PrivateOffset,
+            Authored,
+            Truncated
+        };
+        using enum Change;
+        for (const auto change :
+             { Intact, Detached, WrongOrder, WrongType, WrongCount, WrongValue,
+               DirtyOwner, DirtyAlias, MissingOwner, DuplicateOwner,
+               DuplicateAlias, PrivateRecord, PrivateOffset, Authored,
+               Truncated }) {
+            SCOPED_TRACE(static_cast<int>(change));
+            MetaStore store;
+            Entry owner;
+            owner.key   = make_exif_tag_key(store.arena(), "ifd1", 0x0202U);
+            owner.value = make_u32(9U);
+            owner.origin.block      = store.add_block(BlockInfo {});
+            owner.origin.wire_type  = { WireFamily::Tiff, 4U };
+            owner.origin.wire_count = 1U;
+            if (change == DirtyOwner)
+                owner.flags |= EntryFlags::Dirty;
+            if (change != MissingOwner) {
+                ASSERT_NE(store.add_entry(owner), kInvalidEntryId);
+            }
+            if (change == DuplicateOwner) {
+                ASSERT_NE(store.add_entry(owner), kInvalidEntryId);
+            }
+
+            Entry alias = owner;
+            alias.key   = make_exif_tag_key(store.arena(), "mk_nikon_preview_0",
+                                            0x0202U);
+            alias.flags = EntryFlags::Derived;
+            switch (change) {
+            case Detached:
+                alias.origin.block = store.add_block(BlockInfo {});
+                break;
+            case WrongOrder: ++alias.origin.order_in_block; break;
+            case WrongType: alias.origin.wire_type.code = 3U; break;
+            case WrongCount: alias.origin.wire_count = 2U; break;
+            case WrongValue: alias.value = make_u32(10U); break;
+            case DirtyAlias: alias.flags |= EntryFlags::Dirty; break;
+            case PrivateRecord: alias.maker_note_record = 14U; break;
+            case PrivateOffset: alias.origin.maker_note_offset = 20U; break;
+            case Authored: alias.flags = EntryFlags::None; break;
+            case Truncated: alias.flags |= EntryFlags::Truncated; break;
+            default: break;
+            }
+            const EntryId first = store.add_entry(alias);
+            ASSERT_NE(first, kInvalidEntryId);
+            if (change == DuplicateAlias) {
+                ASSERT_NE(store.add_entry(alias), kInvalidEntryId);
+            }
+            store.finalize();
+            const uint32_t unmatched = change == Intact           ? 0U
+                                       : change == DuplicateAlias ? 2U
+                                                                  : 1U;
+            EXPECT_EQ(makernote_transfer_audit_from_store(store)
+                          .decoded_only_entry_count,
+                      unmatched);
+
+            PrepareTransferRequest request;
+            request.target_format        = TransferTargetFormat::Jpeg;
+            request.profile.safety       = TransferSafetyMode::CompatibleFile;
+            request.include_xmp_app1     = false;
+            request.loss_policy          = TransferLossPolicy::Preserve;
+            request.max_omission_details = 1U;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(store, request,
+                                                            &bundle);
+            EXPECT_EQ(result.property_report.omitted, unmatched);
+            if (change == Intact) {
+                EXPECT_EQ(result.status, TransferStatus::Ok) << result.message;
+                continue;
+            }
+            EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss)
+                << result.message;
+            ASSERT_EQ(result.property_report.details.size(), 1U);
+            EXPECT_EQ(result.property_report.details[0].source_entry, first);
+            EXPECT_FALSE(result.property_report.details[0].retained_elsewhere);
+            EXPECT_TRUE(bundle.blocks.empty());
+        }
+    }
+
+    TEST(MetadataProjection,
+         StructuredExifShapeControlsStrictAndPreserveTransfer)
+    {
+        using namespace std::string_view_literals;
+        // One OECF sample labelled N with a signed rational value of 1/1.
+        const auto oecf        = wire_bytes("\1\0\1\0N\0\1\0\0\0\1\0\0\0"sv);
+        const auto zero_denom  = wire_bytes("\1\0\1\0N\0\1\0\0\0\0\0\0\0"sv);
+        const auto cfa         = wire_bytes("\2\0\1\0\0\1"sv);
+        const auto reverse_cfa = wire_bytes("\0\2\0\1\0\1"sv);
+        const auto settings    = wire_bytes("\1\0\1\0\xFF\xFE"
+                                               "A\0\0\0"sv);
+        const auto no_bom      = wire_bytes("\1\0\1\0A\0\0\0"sv);
+        for (const auto policy :
+             { TransferLossPolicy::Strict, TransferLossPolicy::Preserve }) {
+            expect_structured_exif_transfer_policy(0x8828U, oecf, policy, true);
+            expect_structured_exif_transfer_policy(0x8828U, zero_denom, policy,
+                                                   false);
+            expect_structured_exif_transfer_policy(0xA302U, cfa, policy, true);
+            expect_structured_exif_transfer_policy(0xA302U, reverse_cfa, policy,
+                                                   false);
+            expect_structured_exif_transfer_policy(0xA302U, cfa.first(5U),
+                                                   policy, false);
+            expect_structured_exif_transfer_policy(0xA302U, cfa, policy, false,
+                                                   2U);
+            expect_structured_exif_transfer_policy(0xA40BU, settings, policy,
+                                                   true);
+            expect_structured_exif_transfer_policy(0xA40BU, no_bom, policy,
+                                                   false);
+        }
     }
 
     TEST(MetadataProjection, RequiredExifProfilesSurviveActualWireRoundTrip)
@@ -765,6 +1027,163 @@ namespace {
         EXPECT_EQ(result.property_report.omitted, 1U);
         EXPECT_TRUE(bundle.blocks.empty());
         EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+    }
+
+    TEST(MetadataProjection, CompareAgainstTheSerializedExifScalar)
+    {
+        constexpr std::string_view ns = "http://ns.adobe.com/exif/1.0/";
+        constexpr std::array file_source { std::byte { 3 } };
+        constexpr std::array scene_type { std::byte { 1 } };
+        const std::array fields {
+            exif(0xA300U, make_value_view_bytes(file_source)),
+            exif(0xA301U, make_value_view_bytes(scene_type)),
+            exif(0x9208U, make_value_view_u16(2U)),
+            xmp_in(ns, "FileSource", "3"),
+            xmp_in(ns, "SceneType", "1"),
+            xmp_in(ns, "LightSource", "Fluorescent")
+        };
+        MetaStore store;
+        ASSERT_TRUE(create_metadata_store(fields, &store).ok());
+        PrepareTransferRequest request;
+        request.include_exif_app1 = false;
+        request.loss_policy       = TransferLossPolicy::Strict;
+        PreparedTransferBundle bundle;
+        auto result = prepare_metadata_for_target(store, request, &bundle);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(result.property_report.omitted, 0U);
+        const auto& bytes = bundle.generated_xmp_sidecar;
+        ASSERT_FALSE(bytes.empty());
+        const std::string_view xml(reinterpret_cast<const char*>(bytes.data()),
+                                   bytes.size());
+        EXPECT_NE(xml.find("<exif:FileSource>3<"), std::string_view::npos);
+        EXPECT_NE(xml.find("<exif:SceneType>1<"), std::string_view::npos);
+        EXPECT_NE(xml.find("<exif:LightSource>Fluorescent<"),
+                  std::string_view::npos);
+
+        // XML entity spellings in a literal value are different from the
+        // characters represented by those entities in a packet.
+        const std::array conflict { fields[0], xmp_in(ns, "FileSource", "2"),
+                                    exif_in("ifd0", 0x010FU, "A&B"),
+                                    xmp_in("http://ns.adobe.com/tiff/1.0/",
+                                           "Make", "A&amp;B") };
+        MetaStore different;
+        ASSERT_TRUE(create_metadata_store(conflict, &different).ok());
+        request.loss_policy = TransferLossPolicy::Preserve;
+        result = prepare_metadata_for_target(different, request, &bundle);
+        EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+        EXPECT_EQ(result.property_report.omitted, 2U);
+        EXPECT_TRUE(bundle.blocks.empty());
+    }
+
+    TEST(MetadataProjection, FlashChildrenMustMatchTheWinningFlashCode)
+    {
+        constexpr std::string_view ns = "http://ns.adobe.com/exif/1.0/";
+        enum class Input { Same, Different, Duplicate, Partial, OtherChild };
+        for (const auto variant :
+             { Input::Same, Input::Different, Input::Duplicate, Input::Partial,
+               Input::OtherChild }) {
+            SCOPED_TRACE(static_cast<int>(variant));
+            std::vector fields { exif(0x9209U, make_value_view_u16(95U)),
+                                 xmp_in(ns, "Flash/Fired", "True"),
+                                 xmp_in(ns, "Flash/Function", "False"),
+                                 xmp_in(ns, "Flash/exif:Mode", "3"),
+                                 xmp_in(ns, "Flash/Return", "3"),
+                                 xmp_in(ns, "Flash/RedEyeMode", "1") };
+            if (variant == Input::Different)
+                fields[2] = xmp_in(ns, "Flash/Function", "True");
+            if (variant == Input::Partial)
+                fields.pop_back();
+            if (variant == Input::Duplicate)
+                fields.push_back(xmp_in(ns, "Flash/Mode", "3"));
+            if (variant == Input::OtherChild)
+                fields.push_back(xmp_in(ns, "Flash/Unknown", "1"));
+            MetaStore source;
+            ASSERT_TRUE(create_metadata_store(fields, &source).ok());
+            PrepareTransferRequest request;
+            request.include_exif_app1 = false;
+            request.loss_policy       = TransferLossPolicy::Preserve;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(source, request,
+                                                            &bundle);
+            if (variant != Input::Same) {
+                EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+                EXPECT_TRUE(bundle.blocks.empty());
+                if (variant == Input::Different) {
+                    ASSERT_EQ(result.property_report.details.size(), 1U);
+                    const auto& item = result.property_report.details.front();
+                    EXPECT_EQ(item.source_entry, 2U);
+                    EXPECT_EQ(item.reason, TransferOmissionReason::Conflict);
+                }
+                continue;
+            }
+            ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+            EXPECT_EQ(result.property_report.omitted, 0U);
+            const auto& bytes = bundle.generated_xmp_sidecar;
+            ASSERT_FALSE(bytes.empty());
+            const std::string_view xml(reinterpret_cast<const char*>(
+                                           bytes.data()),
+                                       bytes.size());
+            EXPECT_NE(xml.find("<exif:Flash>95<"), std::string_view::npos);
+        }
+    }
+
+    TEST(MetadataProjection, PreserveMatchingCameraDatePrecisionInBothProfiles)
+    {
+        constexpr std::string_view ns        = "http://ns.adobe.com/exif/1.0/";
+        constexpr std::string_view time      = "2026:07:08 09:10:11";
+        constexpr std::string_view original  = "2026-07-08T09:10:11.045+09:00";
+        constexpr std::string_view digitized = "2026-07-08T09:10:11-05:00";
+        const std::array fields { exif_in("exififd", 0x9003U, time),
+                                  exif_in("exififd", 0x9004U, time),
+                                  xmp_in(ns, "DateTimeOriginal", original),
+                                  xmp_in(ns, "DateTimeDigitized", digitized) };
+        MetaStore source;
+        ASSERT_TRUE(create_metadata_store(fields, &source).ok());
+        for (const auto profile : { XmpPortableProfile::Compatibility,
+                                    XmpPortableProfile::Standard }) {
+            PrepareTransferRequest request;
+            request.xmp_portable_profile = profile;
+            request.loss_policy          = TransferLossPolicy::Strict;
+            PreparedTransferBundle bundle;
+            auto result = prepare_metadata_for_target(source, request, &bundle);
+            ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+            const auto& bytes = bundle.generated_xmp_sidecar;
+            ASSERT_FALSE(bytes.empty());
+            const std::string_view xml(reinterpret_cast<const char*>(
+                                           bytes.data()),
+                                       bytes.size());
+            EXPECT_NE(
+                xml.find(
+                    "<exif:DateTimeOriginal>2026-07-08T09:10:11.045+09:00<"),
+                std::string_view::npos);
+            EXPECT_NE(xml.find(
+                          "<exif:DateTimeDigitized>2026-07-08T09:10:11-05:00<"),
+                      std::string_view::npos);
+
+            request.loss_policy          = TransferLossPolicy::Preserve;
+            request.max_omission_details = 0U;
+            request.xmp_conflict_policy  = XmpConflictPolicy::GeneratedWins;
+            result = prepare_metadata_for_target(source, request, &bundle);
+            EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+            EXPECT_TRUE(result.property_report.truncated);
+            EXPECT_TRUE(bundle.blocks.empty());
+            request.xmp_conflict_policy = XmpConflictPolicy::CurrentBehavior;
+            for (const auto& competing :
+                 { exif_in("exififd", 0x9011U, "+08:00"),
+                   exif_in("exififd", 0x9291U, "046"),
+                   xmp_in(ns, "DateTimeOriginal",
+                          "2026-07-08T09:10:11.045+08:00"),
+                   xmp_in(ns, "DateTimeOriginal",
+                          "2026-07-08T09:10:12.045+09:00") }) {
+                const std::array conflict { fields[0], fields[2], competing };
+                MetaStore other;
+                ASSERT_TRUE(create_metadata_store(conflict, &other).ok());
+                result = prepare_metadata_for_target(other, request, &bundle);
+                EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss)
+                    << result.message;
+                EXPECT_TRUE(bundle.generated_xmp_sidecar.empty());
+            }
+        }
     }
 
     TEST(MetadataProjection, CompareExistingDatesWithTheEmittedTimestamp)
@@ -1762,14 +2181,135 @@ namespace {
     }
 
 
+    static MetadataAuthoringEntry iim(uint16_t dataset, std::string_view value)
+    {
+        return { make_iptc_dataset_key_view(2U, dataset),
+                 make_value_view_text(value, TextEncoding::Ascii) };
+    }
+
+    TEST(MetadataProjection, MatchIptcAgainstEmittedXmpItemsOnceInOrder)
+    {
+        constexpr std::string_view dc = "http://purl.org/dc/elements/1.1/";
+        enum class Input { Same, Different, Swapped, Surplus, OtherLanguage };
+        for (const auto variant :
+             { Input::Same, Input::Different, Input::Swapped, Input::Surplus,
+               Input::OtherLanguage }) {
+            SCOPED_TRACE(static_cast<int>(variant));
+            std::vector fields { iim(120U, "Caption"),
+                                 iim(80U, "Anne"),
+                                 iim(80U, "Bob"),
+                                 iim(25U, "red"),
+                                 iim(25U, "blue"),
+                                 xmp_in(dc, "description[@xml:lang=x-default]",
+                                        "Caption"),
+                                 xmp_in(dc, "creator[2]", "Bob"),
+                                 xmp_in(dc, "creator[1]", "Anne"),
+                                 xmp_in(dc, "subject[1]", "red"),
+                                 xmp_in(dc, "subject[2]", "blue") };
+            if (variant == Input::Different)
+                fields[4] = iim(25U, "green");
+            if (variant == Input::Swapped)
+                std::swap(fields[1], fields[2]);
+            if (variant == Input::Surplus)
+                fields.push_back(iim(25U, "blue"));
+            if (variant == Input::OtherLanguage) {
+                fields[5] = xmp_in(dc, "description[@xml:lang=x-default]",
+                                   "Other");
+                fields.push_back(
+                    xmp_in(dc, "description[@xml:lang=en]", "Caption"));
+            }
+            MetaStore source;
+            ASSERT_TRUE(create_metadata_store(fields, &source).ok());
+            PrepareTransferRequest request;
+            request.include_iptc_app13 = false;
+            request.loss_policy        = TransferLossPolicy::Strict;
+            PreparedTransferBundle bundle;
+            auto result = prepare_metadata_for_target(source, request, &bundle);
+            if (variant == Input::Same) {
+                ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+                EXPECT_EQ(result.property_report.omitted, 0U);
+                const auto& bytes = bundle.generated_xmp_sidecar;
+                ASSERT_FALSE(bytes.empty());
+                const std::string_view xml(reinterpret_cast<const char*>(
+                                               bytes.data()),
+                                           bytes.size());
+                EXPECT_LT(xml.find(">Anne<"), xml.find(">Bob<"));
+                EXPECT_NE(xml.find(">Bob<"), std::string_view::npos);
+                EXPECT_LT(xml.find(">red<"), xml.find(">blue<"));
+                EXPECT_NE(xml.find(">blue<"), std::string_view::npos);
+                EXPECT_NE(xml.find(">Caption<"), std::string_view::npos);
+                for (const auto policy : { XmpConflictPolicy::ExistingWins,
+                                           XmpConflictPolicy::GeneratedWins }) {
+                    request.xmp_conflict_policy = policy;
+                    result = prepare_metadata_for_target(source, request,
+                                                         &bundle);
+                    EXPECT_EQ(result.status, TransferStatus::Ok)
+                        << result.message;
+                    EXPECT_EQ(result.property_report.omitted, 0U);
+                }
+                continue;
+            }
+            EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+            EXPECT_EQ(result.property_report.omitted,
+                      variant == Input::Swapped ? 2U : 1U);
+            EXPECT_TRUE(bundle.blocks.empty());
+            request.max_omission_details = 0U;
+            request.loss_policy          = TransferLossPolicy::Preserve;
+            result = prepare_metadata_for_target(source, request, &bundle);
+            EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+            EXPECT_TRUE(result.property_report.truncated);
+            EXPECT_TRUE(bundle.blocks.empty());
+            if (variant != Input::Surplus) {
+                request.xmp_conflict_policy = XmpConflictPolicy::GeneratedWins;
+                result = prepare_metadata_for_target(source, request, &bundle);
+                EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+                EXPECT_TRUE(result.property_report.truncated);
+                EXPECT_TRUE(bundle.blocks.empty());
+            }
+        }
+    }
+
+    TEST(MetadataProjection, MatchIptcDateAndTimeAgainstTheEmittedOffset)
+    {
+        constexpr std::string_view xap = "http://ns.adobe.com/xap/1.0/";
+        for (const bool same : { true, false }) {
+            const std::array fields {
+                exif_in("exififd", 0x9004U, "2026:07:08 09:10:11"),
+                xmp_in(xap, "CreateDate", "2026-07-08T09:10:11+9:00"),
+                iim(62U, "20260708"),
+                iim(63U, same ? "091011+0900" : "091011+0800")
+            };
+            MetaStore source;
+            ASSERT_TRUE(create_metadata_store(fields, &source).ok());
+            PrepareTransferRequest request;
+            request.include_iptc_app13   = false;
+            request.loss_policy          = TransferLossPolicy::Preserve;
+            request.xmp_portable_profile = XmpPortableProfile::Compatibility;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(source, request,
+                                                            &bundle);
+            if (same) {
+                ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+                EXPECT_EQ(result.property_report.omitted, 0U);
+                const auto& bytes = bundle.generated_xmp_sidecar;
+                ASSERT_FALSE(bytes.empty());
+                const std::string_view xml(reinterpret_cast<const char*>(
+                                               bytes.data()),
+                                           bytes.size());
+                EXPECT_NE(xml.find("<xmp:CreateDate>2026-07-08T09:10:11+09:00<"),
+                          std::string_view::npos);
+            } else {
+                EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss);
+                EXPECT_TRUE(bundle.blocks.empty());
+                ASSERT_EQ(result.property_report.details.size(), 2U);
+                for (const auto& item : result.property_report.details)
+                    EXPECT_EQ(item.reason, TransferOmissionReason::Conflict);
+            }
+        }
+    }
+
     TEST(MetadataProjection, StrictIptcIncludesRealContributionsAndRefusesLoss)
     {
-        const auto iim = [](uint16_t dataset, std::string_view value) {
-            return MetadataAuthoringEntry {
-                make_iptc_dataset_key_view(2U, dataset),
-                make_value_view_text(value, TextEncoding::Ascii)
-            };
-        };
         const std::array fields = { iim(55U, "20261225"),
                                     iim(60U, "110002+0900"),
                                     iim(120U, "Caption"), iim(200U, "custom") };

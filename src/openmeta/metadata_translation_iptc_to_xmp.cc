@@ -19,6 +19,7 @@
 #include <span>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -640,6 +641,55 @@ namespace {
     }
 
 }  // namespace
+
+std::vector<detail::IptcUtf8View>
+detail::portable_iptc_utf8_views(const MetaStore& store) noexcept
+{
+    // Reuse translation's per-block charset and field validation. A marker
+    // from a different IIM stream never authorizes interpreting raw bytes.
+    if (store.is_finalized()
+        && store.find_all(make_iptc_dataset_key_view(1U, 90U)).empty())
+        return {};
+    std::unordered_map<BlockId, CharsetRecord> markers;
+    const auto entries = store.entries();
+    for (const auto& entry : entries) {
+        const BlockId block = entry.origin.block;
+        if (is_charset_marker(entry) && !is_deleted(entry)
+            && block < store.block_count())
+            inspect_charset_entry(store, entry, block, &markers[block]);
+    }
+    if (markers.empty())
+        return {};
+
+    std::vector<IptcUtf8View> views;
+    for (size_t i = 0U; i < entries.size(); ++i) {
+        const Entry& entry = entries[i];
+        if (entry.key.kind != MetaKeyKind::IptcDataset || is_deleted(entry)
+            || entry.value.kind != MetaValueKind::Bytes
+            || entry.key.data.iptc_dataset.record != 2U)
+            continue;
+        const auto marker = markers.find(entry.origin.block);
+        if (marker == markers.end() || !marker->second.valid)
+            continue;
+        for (const auto& mapping : kIptcXmpMappings) {
+            if (!source_entry_matches(entry, mapping))
+                continue;
+            std::string_view text;
+            if (inspect_source_structure(store, entry, mapping, &text)
+                    == Status::Ok
+                && text_has_non_ascii(text)
+                && metadata_logical_text_is_valid(text)
+                && source_field_value_valid(mapping, text)) {
+                auto value          = entry.value;
+                value.kind          = MetaValueKind::Text;
+                value.text_encoding = TextEncoding::Utf8;
+                views.push_back({ i, value });
+            }
+            break;
+        }
+    }
+    return views;
+}
 
 MetadataIptcToXmpResult
 translate_iptc_to_xmp(const MetaStore& source,

@@ -6,6 +6,7 @@
 #include "metadata_development_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -33,6 +34,35 @@ exif_fnumber_valid(const ByteArena& arena, const MetaValue& value) noexcept
     return parts[0] != 0 && parts[1] != 0;
 }
 
+
+// The XMP Function flag represents absence of a flash function, like bit 5.
+struct FlashComponent final {
+    std::string_view name;
+    unsigned shift;
+    unsigned mask;
+};
+
+inline constexpr std::array<FlashComponent, 5> kFlashComponents {
+    { { "Fired", 0U, 1U },
+      { "Function", 5U, 1U },
+      { "Mode", 3U, 3U },
+      { "RedEyeMode", 6U, 1U },
+      { "Return", 1U, 3U } }
+};
+
+inline constexpr size_t
+flash_component_index(std::string_view path) noexcept
+{
+    if (path.starts_with("Flash/")) {
+        path.remove_prefix(6U);
+        if (path.starts_with("exif:"))
+            path.remove_prefix(5U);
+        for (size_t i = 0; i < kFlashComponents.size(); ++i)
+            if (path == kFlashComponents[i].name)
+                return i;
+    }
+    return kFlashComponents.size();
+}
 
 inline constexpr bool
 capture_enum_tag(uint16_t tag) noexcept

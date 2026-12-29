@@ -1,5 +1,25 @@
 # OpenMeta Changes
 
+## 0.8.48 - 2026-12-29
+
+- Derive Nikon preview fields only from the TIFF currently being read.
+  A separate MPF index no longer duplicates the earlier EXIF preview.
+  Count an unchanged alias once with its original TIFF field. Check the
+  nested Nikon type 3 preview directory and payload range before reporting
+  that the embedded TIFF offsets are self-contained.
+- Count a copied Photoshop IPTC resource toward `Preserve` when every
+  decoded dataset matches in order. Project valid UTF-8 text using the
+  character set declared in the same IPTC block.
+- Match repeated IPTC and XMP values by output position. Distinguish
+  binary control datasets from invalid text. Keep conflicting captions,
+  creators, keywords and date offsets visible in the loss report.
+- Keep matching fractional seconds and offsets from XMP camera timestamps
+  under the default conflict policy. Compare serialized EXIF values and
+  complete XMP Flash groups when reporting losses.
+- Preserve big-endian UserComment bytes when duplicate or malformed
+  ExifVersion fields do not affect the encoding. Reject ambiguous
+  Unicode conversion when no byte order mark resolves it.
+
 ## 0.8.47 - 2026-12-29
 
 - Add `TransferLossPolicy::Preserve` in C++ and Python, also available as
