@@ -812,7 +812,7 @@ struct PreparedTransferBundle final {
     /// remaining operations preserves a validated destination. This does
     /// not authorize ignoring a block, a removal or a signing request.
     bool empty_source = false;
-    /// Remove the EXIF or XMP carrier during a JPEG, PNG or WebP edit.
+    /// Remove the EXIF or XMP carrier in a JPEG, PNG, WebP or BMFF edit.
     /// Preparation requests removal when filtering empties a selected carrier
     /// or its last native entry is deleted. Absence alone is insufficient.
     /// Each flag conflicts with a replacement of the same kind and requires
@@ -828,8 +828,8 @@ struct PreparedTransferBundle final {
     /// Fresh output has no destination records to redact.
     bool redact_tiff_gps      = false;
     bool redact_tiff_personal = false;
-    /// On PNG and WebP, refuse to retain a destination-only EXIF or XMP
-    /// chunk under a selected privacy filter. Check the actual edit input.
+    /// On PNG, WebP, HEIF, AVIF and CR3, refuse to retain destination-only
+    /// EXIF or XMP under a selected privacy filter. Check the actual input.
     bool require_chunk_exif_action = false;
     bool require_chunk_xmp_action  = false;
     /// Remove recognized private PNG text and opaque profile copies.
@@ -1151,6 +1151,8 @@ struct PrepareTransferRequest final {
     bool include_icc_app2     = true;
     bool include_iptc_app13   = true;
     bool xmp_portable         = true;
+    /// Disabled for CR3 when include_exif_app1 is false, so an XMP-only
+    /// edit does not add a second camera identity from the donor's EXIF.
     bool xmp_project_exif     = true;
     bool xmp_project_iptc     = true;
     bool xmp_include_existing = true;
@@ -1183,15 +1185,15 @@ struct PrepareTransferRequest final {
     /// Omit known GPS fields from regenerated metadata, including EXR
     /// projection and EXIF/XMP aliases. With JPEG EXIF enabled, also
     /// remove recognized GPS records from retained FLIR APP1 data. JPEG,
-    /// PNG and WebP edits require replacement or removal of enabled EXIF
-    /// and XMP. PNG also removes known GPS text and raw profile copies.
+    /// PNG, WebP, HEIF, AVIF and CR3 require replacement or removal of
+    /// enabled EXIF and XMP. PNG also removes known GPS text and raw profiles.
     /// TIFF and DNG EXIF edits remove the primary GPS directory and opaque notes.
     bool omit_gps = false;
     /// Omit recognized creator, copyright, owner, contact, person and serial
     /// fields from regenerated metadata. With JPEG EXIF enabled, also clear
-    /// FLIR camera, lens and filter serials in the destination. JPEG, PNG
-    /// and WebP edits require replacement or removal of enabled EXIF and
-    /// XMP. JPEG also requires an IPTC decision. PNG removes recognized
+    /// FLIR camera, lens and filter serials in the destination. JPEG, PNG,
+    /// WebP, HEIF, AVIF and CR3 require replacement or removal of enabled
+    /// EXIF and XMP. JPEG also requires an IPTC decision. PNG removes recognized
     /// personal text and opaque profile copies for enabled carriers.
     /// TIFF and DNG EXIF edits clear recognized personal fields and opaque notes.
     /// Review free-form text and other retained target data separately.
@@ -1240,8 +1242,9 @@ struct PrepareTransferRequest final {
     /// auxiliary byte counts require target bytes with sufficient data after
     /// the primary EOI. These checks cannot establish auxiliary image identity.
     bool xmp_image_data_unchanged = false;
-    /// During a JPEG, PNG or WebP privacy edit, explicitly remove the
-    /// selected destination carrier if no replacement is prepared. Requires
+    /// During a JPEG, PNG, WebP, HEIF, AVIF or CR3 privacy edit, remove
+    /// the selected carrier if no replacement is prepared. Native CR3
+    /// camera records cannot be removed this way. Requires
     /// the corresponding enabled output and omit_gps or omit_personal.
     /// Preparation failures still stop the edit.
     bool remove_missing_exif = false;

@@ -1,5 +1,17 @@
 # OpenMeta Changes
 
+## 0.8.46 - 2026-12-29
+
+- Read Canon CR3 CMT2 and CMT4 as EXIF and GPS directories. This keeps
+  latitude out of the main TIFF directory and XMP when omitting GPS.
+- Preserve native CR3 camera EXIF. Accept XMP-only replacements that
+  fit the camera packet and leave all other bytes unchanged.
+- Require replacement or explicit removal of enabled destination EXIF
+  and XMP during HEIF, AVIF and CR3 privacy edits.
+- Rebase AVIF movie offsets and retained HEIF item offsets after edits.
+  Reclaim retired metadata storage, remove stale C2PA manifests, skip
+  group IDs and recognize XMP MIME parameters.
+
 ## 0.8.45 - 2026-12-28
 
 - The transfer request and prepared bundle have new fields. Rebuild

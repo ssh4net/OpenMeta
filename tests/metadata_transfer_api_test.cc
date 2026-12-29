@@ -58357,6 +58357,277 @@ TEST(MetadataTransferApi, BmffPreservesOnlyCompleteLocalMarkedXmpItems)
     }
 }
 
+
+
+static std::vector<std::byte>
+make_test_avif_movie(uint64_t first, uint64_t last, bool fragmented = false,
+                     bool self_contained = true)
+{
+    using openmeta::fourcc;
+    std::vector<std::byte> tracks;
+    for (const size_t width : { 4U, 8U }) {
+        std::vector<std::byte> offsets;
+        append_bmff_fullbox_header(&offsets, 0U);
+        append_u32be(&offsets, 2U);
+        append_test_u_nbe(&offsets, width, first);
+        append_test_u_nbe(&offsets, width, last);
+        std::vector<std::byte> sample_table;
+        append_bmff_box(&sample_table,
+                        width == 4U ? fourcc('s', 't', 'c', 'o')
+                                    : fourcc('c', 'o', '6', '4'),
+                        offsets);
+        auto media_info = make_test_bmff_dinf(self_contained);
+        append_bmff_box(&media_info, fourcc('s', 't', 'b', 'l'), sample_table);
+        std::vector<std::byte> media, track;
+        append_bmff_box(&media, fourcc('m', 'i', 'n', 'f'), media_info);
+        append_bmff_box(&track, fourcc('m', 'd', 'i', 'a'), media);
+        append_bmff_box(&tracks, fourcc('t', 'r', 'a', 'k'), track);
+    }
+    if (fragmented)
+        append_bmff_box(&tracks, fourcc('m', 'v', 'e', 'x'), {});
+    std::vector<std::byte> movie;
+    append_bmff_box(&movie, fourcc('m', 'o', 'o', 'v'), tracks);
+    return movie;
+}
+
+TEST(MetadataTransferApi, BmffMovieOffsetsFollowOnlyMovedMediaAcrossEdits)
+{
+    using namespace openmeta;
+    const auto source
+        = make_bmff_foreign_meta_iloc_method_target(1U, 0U, true, false, false,
+                                                    fourcc('a', 'v', 'i', 'f'));
+    size_t early = 0U, size = 0U;
+    ASSERT_TRUE(find_top_level_bmff_box(source, fourcc('m', 'd', 'a', 't'),
+                                        &early, &size));
+    const std::array<std::byte, 4> samples { std::byte { 1 }, std::byte { 2 },
+                                             std::byte { 3 }, std::byte { 4 } };
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    PreparedTransferBundle edit;
+    edit.target_format = TransferTargetFormat::Avif;
+    PreparedTransferBlock xmp;
+    xmp.route = "bmff:item-xmp";
+    append_bytes(&xmp.payload, "<replacement/>");
+    edit.blocks.push_back(xmp);
+    for (unsigned variant = 0U; variant < 4U; ++variant) {
+        SCOPED_TRACE(variant);
+        auto input = source;
+        auto movie = make_test_avif_movie(0U, 0U, variant == 2U, variant != 3U);
+        const size_t last = input.size() + movie.size() + 9U;
+        movie             = make_test_avif_movie(early + 8U,
+                                     variant == 1U ? last - 2U : last,
+                                                 variant == 2U, variant != 3U);
+        input.insert(input.end(), movie.begin(), movie.end());
+        append_bmff_box(&input, fourcc('m', 'd', 'a', 't'), samples);
+
+        if (variant != 0U) {
+            // An offset into an mdat header, fragments and external tracks
+            // must fail before the writer sees any bytes.
+            BufferByteWriter writer;
+            options.edit_output_writer = &writer;
+            const auto refused         = execute_prepared_transfer(&edit, input,
+                                                                   options);
+            EXPECT_EQ(refused.edit_plan_status,
+                      variant == 1U ? TransferStatus::Malformed
+                                    : TransferStatus::Unsupported)
+                << refused.edit_plan_message;
+            EXPECT_TRUE(refused.edited_output.empty());
+            EXPECT_EQ(writer.writes, 0U);
+            options.edit_output_writer = nullptr;
+            continue;
+        }
+
+        for (size_t pad : { 100U, 0U }) {
+            edit.blocks.front().payload = xmp.payload;
+            edit.blocks.front().payload.resize(xmp.payload.size() + pad,
+                                               std::byte { ' ' });
+            const auto result = execute_prepared_transfer(&edit, input,
+                                                          options);
+            ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+                << result.edit_plan_message;
+            const auto& output = result.edited_output;
+            if (pad) {
+                EXPECT_GT(output.size(), input.size());
+            } else {
+                EXPECT_LT(output.size(), input.size());
+            }
+            size_t at = 0U;
+            ASSERT_TRUE(find_top_level_bmff_box(output,
+                                                fourcc('m', 'o', 'o', 'v'), &at,
+                                                &size));
+            const auto expected = make_test_avif_movie(early + 8U,
+                                                       output.size() - 3U);
+            ASSERT_EQ(size, expected.size());
+            EXPECT_EQ(std::memcmp(output.data() + at, expected.data(), size),
+                      0);
+            EXPECT_EQ(std::memcmp(output.data() + output.size() - samples.size(),
+                                  samples.data(), samples.size()),
+                      0);
+            input = output;
+        }
+    }
+}
+
+TEST(MetadataTransferApi, BmffRepeatedPartialEditsKeepOnlyLiveItemBytes)
+{
+    using namespace openmeta;
+    PreparedTransferBlock exif;
+    exif.route   = "bmff:item-exif";
+    exif.payload = make_test_bmff_exif_item_payload_with_fields();
+    PreparedTransferBlock xmp;
+    xmp.route = "bmff:item-xmp";
+    append_bytes(&xmp.payload, "<replacement/>");
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    for (const bool marked : { false, true }) {
+        SCOPED_TRACE(marked);
+        auto input = marked ? make_minimal_bmff_file()
+                            : make_bmff_foreign_meta_merge_target();
+        PreparedTransferBundle bundle;
+        bundle.target_format = TransferTargetFormat::Heif;
+        size_t both_size     = 0U;
+        for (unsigned pass = 0U; pass < 5U; ++pass) {
+            SCOPED_TRACE(pass);
+            bundle.blocks     = { pass % 2U ? xmp : exif };
+            const auto result = execute_prepared_transfer(&bundle, input,
+                                                          options);
+            ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+                << result.edit_plan_message;
+            input = result.edited_output;
+            if (!pass)
+                continue;
+            if (pass == 1U)
+                both_size = input.size();
+            EXPECT_EQ(input.size(), both_size);
+            size_t at = 0U, size = 0U;
+            ASSERT_TRUE(find_top_level_bmff_meta_child_box(
+                input, fourcc('i', 'd', 'a', 't'), &at, &size));
+            EXPECT_EQ(size, 8U + (marked ? 0U : 1U) + exif.payload.size()
+                                + xmp.payload.size());
+            if (!marked) {
+                EXPECT_EQ(input[at + 8U], std::byte { 0xAA });
+            }
+            std::array<ContainerBlockRef, 8> blocks {};
+            const auto scan = scan_bmff(input, blocks);
+            ASSERT_EQ(scan.status, ScanStatus::Ok);
+            unsigned exif_count = 0U, xmp_count = 0U;
+            for (size_t i = 0U; i < scan.written; ++i) {
+                const auto& block  = blocks[i];
+                const bool is_exif = block.kind == ContainerBlockKind::Exif;
+                if (!is_exif && block.kind != ContainerBlockKind::Xmp)
+                    continue;
+                if (is_exif)
+                    ++exif_count;
+                else
+                    ++xmp_count;
+                const auto& expected = is_exif ? exif.payload : xmp.payload;
+                ASSERT_LE(block.data_size, expected.size());
+                ASSERT_GT(block.data_size, 0U);
+                ASSERT_GE(block.data_offset, at + 8U);
+                ASSERT_LE(block.data_offset + block.data_size, at + size);
+                // The scanner skips both the TIFF offset and the six-byte
+                // Exif preamble carried by this fixture.
+                const size_t prefix = expected.size() - block.data_size;
+                EXPECT_EQ(prefix, is_exif ? 10U : 0U);
+                EXPECT_EQ(std::memcmp(input.data() + block.data_offset,
+                                      expected.data() + prefix,
+                                      block.data_size),
+                          0);
+            }
+            EXPECT_EQ(exif_count, 1U);
+            EXPECT_EQ(xmp_count, 1U);
+        }
+
+        PreparedTransferBundle privacy;
+        privacy.target_format             = bundle.target_format;
+        privacy.empty_source              = true;
+        privacy.require_chunk_exif_action = true;
+        privacy.require_chunk_xmp_action  = true;
+        BufferByteWriter writer;
+        options.edit_output_writer = &writer;
+        for (unsigned carrier = 0U; carrier < 2U; ++carrier) {
+            privacy.remove_existing_exif = carrier != 0U;
+            const auto blocked = execute_prepared_transfer(&privacy, input,
+                                                           options);
+            EXPECT_EQ(blocked.edit_plan_status, TransferStatus::Unsupported);
+            EXPECT_NE(blocked.edit_plan_message.find(carrier ? "XMP" : "EXIF"),
+                      std::string::npos);
+            EXPECT_EQ(writer.writes, 0U);
+        }
+        options.edit_output_writer       = nullptr;
+        privacy.require_chunk_xmp_action = false;
+        const auto partial = execute_prepared_transfer(&privacy, input,
+                                                       options);
+        ASSERT_EQ(partial.edit_apply.status, TransferStatus::Ok)
+            << partial.edit_plan_message;
+        const auto& bytes = partial.edited_output;
+        EXPECT_EQ(std::search(bytes.begin(), bytes.end(), exif.payload.begin(),
+                              exif.payload.end()),
+                  bytes.end());
+        EXPECT_NE(std::search(bytes.begin(), bytes.end(), xmp.payload.begin(),
+                              xmp.payload.end()),
+                  bytes.end());
+        privacy.require_chunk_xmp_action = true;
+        privacy.remove_existing_xmp      = true;
+        const auto erased = execute_prepared_transfer(&privacy, bytes, options);
+        ASSERT_EQ(erased.edit_apply.status, TransferStatus::Ok)
+            << erased.edit_plan_message;
+        const auto& clean = erased.edited_output;
+        EXPECT_EQ(std::search(clean.begin(), clean.end(), xmp.payload.begin(),
+                              xmp.payload.end()),
+                  clean.end());
+        const auto unchanged = execute_prepared_transfer(&privacy, clean,
+                                                         options);
+        EXPECT_EQ(unchanged.edited_output, clean);
+    }
+}
+
+TEST(MetadataTransferApi, BmffDoesNotEraseRetainedImageBytesOrReuseGroupId)
+{
+    using namespace openmeta;
+    auto target = make_bmff_foreign_meta_existing_exif_xmp_target(true);
+    size_t at = 0U, size = 0U;
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(target,
+                                                   fourcc('g', 'r', 'p', 'l'),
+                                                   &at, &size));
+    // The first available item ID is already used by the altr group.
+    ASSERT_TRUE(write_test_u32be(&target, at + 8U + 12U, 4U));
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Heif;
+    auto& replacement    = bundle.blocks.emplace_back();
+    replacement.route    = "bmff:item-exif";
+    replacement.payload  = make_test_bmff_exif_item_payload_with_fields();
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const auto edited = execute_prepared_transfer(&bundle, target, options);
+    ASSERT_EQ(edited.edit_apply.status, TransferStatus::Ok)
+        << edited.edit_plan_message;
+    TestBmffIlocRecordInfo record;
+    EXPECT_FALSE(read_test_bmff_iloc_record(edited.edited_output, 4U, &record));
+    ASSERT_TRUE(read_test_bmff_iloc_record(edited.edited_output, 5U, &record));
+    EXPECT_EQ(record.extent_length, replacement.payload.size());
+    ASSERT_TRUE(read_test_bmff_iloc_record(edited.edited_output, 3U, &record));
+    // Kept method-1 XMP followed the retired EXIF. It now follows the image.
+    EXPECT_EQ(record.construction_method, 1U);
+    EXPECT_EQ(record.base_offset + record.extent_offset, 1U);
+
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(target,
+                                                   fourcc('i', 'l', 'o', 'c'),
+                                                   &at, &size));
+    // Point the primary extent at the first byte of the old Exif item.
+    ASSERT_TRUE(write_test_u32be(&target, at + 16U + 12U, 1U));
+    BufferByteWriter writer;
+    options.edit_output_writer = &writer;
+    const auto rejected = execute_prepared_transfer(&bundle, target, options);
+    EXPECT_EQ(rejected.edit_plan_status, TransferStatus::Unsupported)
+        << rejected.edit_plan_message;
+    EXPECT_EQ(writer.writes, 0U);
+    EXPECT_TRUE(rejected.edited_output.empty());
+}
+
 TEST(MetadataTransferApi, BmffRebasesNarrowFileExtentsAcrossWidthBoundary)
 {
     using namespace openmeta;

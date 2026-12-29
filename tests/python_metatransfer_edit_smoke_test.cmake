@@ -163,6 +163,12 @@ check_jpeg_privacy_decision("${_target_jpg}" "${_src_jpg}"
                             "${CMAKE_COMMAND}" -E env
                             "PYTHONPATH=${OPENMETA_PYTHONPATH}"
                             "${OPENMETA_PYTHON_EXECUTABLE}" -m openmeta.python.metatransfer)
+execute_process(
+  COMMAND "${CMAKE_COMMAND}" -E env "PYTHONPATH=${OPENMETA_PYTHONPATH}"
+          "${OPENMETA_PYTHON_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/bmff_edit_cli.py"
+          "${WORK_DIR}" "${OPENMETA_PYTHON_EXECUTABLE}" -m openmeta.python.metatransfer
+  COMMAND_ERROR_IS_FATAL ANY
+)
 include("${CMAKE_CURRENT_LIST_DIR}/png_webp_privacy_cli.cmake")
 check_png_webp_privacy_cli(
   "${WORK_DIR}" "${OPENMETA_PYTHON_EXECUTABLE}"

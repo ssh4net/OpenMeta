@@ -97,7 +97,7 @@ differ from raw block preservation.
 | DNG | Strong TIFF/EXIF/DNG baseline | DNG tags plus available MakerNote interpretation | Bounded TIFF-backed DNG target; not a RAW pixel writer |
 | CR2, NEF/NRW, ARW, RW2, ORF, PEF, and other TIFF-based RAW | Yes through the shared TIFF/EXIF carrier | Varies by vendor, model, MakerNote version, and private table | No general native vendor-RAW writer |
 | Legacy Sony SR2/SRF | Shared TIFF metadata carrier covered | Older native private structures remain partial | No native writer |
-| CR3 | Yes through the dedicated ISO-BMFF lane | Bounded metadata graph, EXIF/XMP/ICC, and Canon maker metadata | Bounded metadata graph edit; not a CR3 image encoder |
+| CR3 | Yes through the dedicated ISO-BMFF reader | EXIF, GPS, XMP, ICC, and Canon records | Camera EXIF is read-only. Replace XMP within its original UUID reservation. See the [writer contract](writer_target_contract.md#heif--avif--cr3). |
 | CRW/CIFF | Yes through a dedicated native lane | Partial | No native writer |
 | RAF and X3F | Partial dedicated native lanes | Partial | No native writer |
 | Minolta MRW | Bounded TTW TIFF carrier through `scan_mrw` / `scan_auto` | Minolta MakerNotes plus bounded PRD/WBG/RIF fields with make/model conditions | No native writer |
@@ -245,7 +245,10 @@ partially decoded reference element is never emitted.
 
 ### BMFF (`HEIF` / `AVIF` / `CR3`)
 
-OpenMeta now has a bounded semantic model on top of raw item discovery:
+OpenMeta interprets the following metadata in addition to the raw items.
+
+- Canon `CMT1`, `CMT2` and `CMT4` TIFF roots as `ifd0`, `exififd` and
+  `gpsifd` respectively. `CMT3` uses the Canon MakerNote decoder.
 - source-bound CR3 compressor text, CTBO carrier locations, and repeated
   CMP1 record dimensions/offsets from the recognized CRAW sample-entry layout;
   these derived values are not writable or projected into portable XMP

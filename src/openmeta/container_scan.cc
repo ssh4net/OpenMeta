@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/container_scan.h"
+#include "bmff_metadata_internal.h"
 #include "container_edit_scan_internal.h"
 #include "image_quick_info_internal.h"
 #include "jp2_metadata_internal.h"
@@ -47,16 +48,6 @@ namespace {
         std::byte { 0xae }, std::byte { 0x8c }, std::byte { 0xd7 },
         std::byte { 0xd5 }, std::byte { 0xa6 }, std::byte { 0xce },
         std::byte { 0x03 },
-    };
-
-    // Canon CR3 metadata UUID found under `moov` (contains `CMT1..CMT4` TIFF blocks).
-    static constexpr std::array<std::byte, 16> kCr3CanonUuid = {
-        std::byte { 0x85 }, std::byte { 0xc0 }, std::byte { 0xb6 },
-        std::byte { 0x87 }, std::byte { 0x82 }, std::byte { 0x0f },
-        std::byte { 0x11 }, std::byte { 0xe0 }, std::byte { 0x81 },
-        std::byte { 0x11 }, std::byte { 0xf4 }, std::byte { 0xce },
-        std::byte { 0x46 }, std::byte { 0x2b }, std::byte { 0x6a },
-        std::byte { 0x48 },
     };
 
     struct BlockSink final {
@@ -3522,119 +3513,21 @@ namespace {
 
 
     template<class Bytes>
-    static bool ascii_span_equals_icase(const Bytes& bytes, uint64_t start,
-                                        uint64_t len, const char* s,
-                                        uint32_t s_len) noexcept
-    {
-        if (len != s_len || start + len > bytes.size()) {
-            return false;
-        }
-        for (uint32_t i = 0; i < s_len; ++i) {
-            const uint8_t a = ascii_lower_u8(u8(bytes[start + i]));
-            const uint8_t b = ascii_lower_u8(static_cast<uint8_t>(s[i]));
-            if (a != b) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-
-    template<class Bytes>
     static bool bmff_mime_span_is_xmp(const Bytes& bytes, uint64_t start,
                                       uint64_t end) noexcept
     {
-        if (start >= end || end > bytes.size()) {
-            return false;
-        }
-
-        uint64_t token_begin = start;
-        while (token_begin < end) {
-            const uint8_t c = u8(bytes[token_begin]);
-            if (c != static_cast<uint8_t>(' ')
-                && c != static_cast<uint8_t>('\t')) {
-                break;
-            }
-            token_begin += 1;
-        }
-
-        uint64_t token_end = token_begin;
-        while (token_end < end) {
-            const uint8_t c = u8(bytes[token_end]);
-            if (c == static_cast<uint8_t>(';') || c == static_cast<uint8_t>(' ')
-                || c == static_cast<uint8_t>('\t')) {
-                break;
-            }
-            token_end += 1;
-        }
-
-        if (token_end <= token_begin) {
-            return false;
-        }
-        const uint64_t token_len = token_end - token_begin;
-
-        static constexpr char kXmpMimeRdf[] = "application/rdf+xml";
-        static constexpr char kXmpMimeXmp[] = "application/xmp+xml";
-        static constexpr char kXmlText[]    = "text/xml";
-        static constexpr char kXmlApp[]     = "application/xml";
-
-        return ascii_span_equals_icase(bytes, token_begin, token_len,
-                                       kXmpMimeRdf, sizeof(kXmpMimeRdf) - 1)
-               || ascii_span_equals_icase(bytes, token_begin, token_len,
-                                          kXmpMimeXmp, sizeof(kXmpMimeXmp) - 1)
-               || ascii_span_equals_icase(bytes, token_begin, token_len,
-                                          kXmlText, sizeof(kXmlText) - 1)
-               || ascii_span_equals_icase(bytes, token_begin, token_len,
-                                          kXmlApp, sizeof(kXmlApp) - 1);
+        return detail::bmff_mime_type(bytes, start, end)
+               == detail::BmffMime::Xmp;
     }
-
 
     template<class Bytes>
     static bool bmff_mime_span_is_jumbf(const Bytes& bytes, uint64_t start,
                                         uint64_t end) noexcept
     {
-        if (start >= end || end > bytes.size()) {
-            return false;
-        }
-
-        uint64_t token_begin = start;
-        while (token_begin < end) {
-            const uint8_t c = u8(bytes[token_begin]);
-            if (c != static_cast<uint8_t>(' ')
-                && c != static_cast<uint8_t>('\t')) {
-                break;
-            }
-            token_begin += 1;
-        }
-
-        uint64_t token_end = token_begin;
-        while (token_end < end) {
-            const uint8_t c = u8(bytes[token_end]);
-            if (c == static_cast<uint8_t>(';') || c == static_cast<uint8_t>(' ')
-                || c == static_cast<uint8_t>('\t')) {
-                break;
-            }
-            token_end += 1;
-        }
-
-        if (token_end <= token_begin) {
-            return false;
-        }
-        const uint64_t token_len = token_end - token_begin;
-
-        static constexpr char kJumbfMime[]     = "application/jumbf";
-        static constexpr char kC2paMime[]      = "application/c2pa";
-        static constexpr char kC2paJumbfMime[] = "application/c2pa+jumbf";
-
-        return ascii_span_equals_icase(bytes, token_begin, token_len,
-                                       kJumbfMime, sizeof(kJumbfMime) - 1)
-               || ascii_span_equals_icase(bytes, token_begin, token_len,
-                                          kC2paMime, sizeof(kC2paMime) - 1)
-               || ascii_span_equals_icase(bytes, token_begin, token_len,
-                                          kC2paJumbfMime,
-                                          sizeof(kC2paJumbfMime) - 1);
+        const auto type = detail::bmff_mime_type(bytes, start, end);
+        return type == detail::BmffMime::Jumbf
+               || type == detail::BmffMime::C2pa;
     }
-
 
     template<class Bytes>
     static bool bmff_mime_content_is_xmp(const Bytes& bytes, uint64_t start,
@@ -5676,7 +5569,7 @@ namespace {
                     bmff_emit_uuid_payload(format, ContainerBlockKind::Xmp, box,
                                            sink);
                 } else if (format == ContainerFormat::Cr3
-                           && box.uuid == kCr3CanonUuid) {
+                           && box.uuid == detail::kCr3CanonUuid) {
                     bmff_scan_cr3_canon_uuid(bytes, box, sink);
                     if (scan_stopped(*sink)) {
                         return;

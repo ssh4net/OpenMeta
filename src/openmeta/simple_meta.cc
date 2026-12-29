@@ -1750,6 +1750,11 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                 = standalone_tiff
                       ? decode_tiff_with_iptc(block_bytes, store, ifd_slice,
                                               options.exif, blocks_view, direct)
+                  : block.format == ContainerFormat::Cr3
+                      ? exif_internal::decode_cr3_cmt_tiff(block_bytes,
+                                                           block.id, store,
+                                                           ifd_slice,
+                                                           options.exif)
                       : decode_exif_tiff(block_bytes, store, ifd_slice,
                                          options.exif);
             const size_t entry_end = store.entries().size();

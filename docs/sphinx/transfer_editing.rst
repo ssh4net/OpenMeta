@@ -34,26 +34,28 @@ geometry still works.
 Privacy edits with a separate donor
 ------------------------------------
 
-When the donor has no EXIF, an enabled privacy filter stops an edit
-that would retain the destination EXIF. To preserve unrelated values,
-read and edit the destination metadata. To discard all EXIF if there
-is no replacement, use ``--remove-missing exif``. Make the XMP decision
-separately. For example, this command permits removal of both carriers
-when the donor cannot replace them.
+For JPEG, PNG, WebP, HEIF, AVIF and CR3, a privacy filter stops an edit
+if the donor has no EXIF and the editor would keep enabled destination
+EXIF. To preserve unrelated values, read and edit the destination
+metadata. To discard writable EXIF if there is no replacement, use
+``--remove-missing exif``. Make the XMP decision separately. For example,
+this command permits removal of both carriers when the donor cannot
+replace them.
 
 .. code-block:: console
 
    metatransfer --target-png --source-meta donor.jpg --omit-gps --omit-personal \
        --remove-missing exif --remove-missing xmp --output shared.png original.png
 
-The same switches work on JPEG and WebP. The C++ request and Python
+The same switches apply to JPEG, WebP, HEIF, AVIF and writable CR3
+metadata items. The C++ request and Python
 ``TransferProjectionOptions`` expose ``remove_missing_exif`` and
 ``remove_missing_xmp``. See :doc:`writer_target_contract` for the
 recognized PNG text keys and the separate JPEG IPTC option.
 
 If the filter removes the last donor XMP value, the editor removes the
-enabled destination XMP carrier even when ``xmp_include_existing`` is
-off. With ``--no-xmp`` the destination packet stays in place.
+enabled, writable destination XMP carrier even when ``xmp_include_existing``
+is off. With ``--no-xmp`` the destination packet stays in place.
 ``--omit-personal`` filters the IPTC Extension properties
 ``PersonInImage`` and ``PersonInImageWDetails``, including the names and
 identifiers in their records. Review comments and other free text
@@ -64,6 +66,23 @@ copy in XMP. For example, an XMP creator can remain after you delete
 EXIF ``Artist``. For a privacy edit, enable ``omit_personal`` and keep
 both carriers enabled. Supply replacement XMP to keep unrelated fields.
 Use ``remove_missing_xmp`` only if you can discard the whole packet.
+
+Updating camera CR3 files
+-------------------------
+
+The camera's EXIF records are read-only, even with explicit removal.
+OpenMeta can replace a single existing XMP UUID packet if the new
+packet fits. Use an XMP-only edit and include the donor's decoded XMP.
+This leaves any GPS position in the camera EXIF intact. Review the
+donor's XMP for camera and location fields before sharing the result.
+
+.. code-block:: console
+
+   metatransfer --target-cr3 --no-exif --no-icc --xmp-include-existing \
+       --source-meta donor.jpg --output edited.cr3 original.cr3
+
+An oversized, missing or duplicate reservation stops the edit. The
+editor also refuses removal of the reserved packet.
 
 Large JPEG XMP packets
 ----------------------

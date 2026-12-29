@@ -32,6 +32,19 @@ namespace exif_internal {
     inline constexpr uint64_t kDefaultMaxTotalDecodeWorkBytes = 256ULL * 1024ULL
                                                                 * 1024ULL;
 
+    // CR3's CMT2 and CMT4 records are separate native TIFF roots for the
+    // standard Exif and GPS directories. Other CMT records retain the default
+    // root naming policy.
+    ExifDecodeResult
+    decode_cr3_cmt_tiff(std::span<const std::byte> tiff_bytes, uint32_t cmt_id,
+                        MetaStore& store, std::span<ExifIfdRef> out_ifds,
+                        const ExifDecodeOptions& options) noexcept;
+    ExifRandomAccessDecodeResult decode_cr3_cmt_tiff_random_access(
+        const RandomAccessSourceRange& tiff, uint32_t cmt_id, MetaStore& store,
+        std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
+        const ExifDecodeOptions& options,
+        const RandomAccessReadLimits& read_limits) noexcept;
+
     // All public references share a single output array, including CR3
     // blocks and embedded images. Size queries still count every slot needed.
     inline void merge_ifd_counts(ExifDecodeResult& total,

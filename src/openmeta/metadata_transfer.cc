@@ -2,6 +2,7 @@
 
 #include "atomic_file_internal.h"
 #include "bmff_fields_decode_internal.h"
+#include "bmff_metadata_internal.h"
 #include "bmff_raster_codec_internal.h"
 #include "bmp_edit_internal.h"
 #include "container_edit_scan_internal.h"
@@ -2618,6 +2619,10 @@ namespace {
         bool allow_empty_metadata, PreparedTransferPackagePlan* out_plan,
         uint32_t* out_removed_meta_boxes) noexcept;
 
+    static bool build_bmff_metadata_only_meta_box(
+        const PreparedTransferBundle& bundle, uint64_t output_meta_offset,
+        std::vector<std::byte>* out_meta, EmitTransferResult* out) noexcept;
+
     static uint32_t
     remove_prepared_jxl_c2pa_blocks(PreparedTransferBundle* bundle) noexcept;
 
@@ -2947,8 +2952,18 @@ namespace {
                 continue;
             }
             if (chunk.kind == TransferPackageChunkKind::InlineBytes) {
-                append_c2pa_rewrite_bmff_meta_chunk(rewrite, chunk.size);
-                continue;
+                // This binding contract can replay only a standalone meta
+                // box generated entirely from the prepared blocks. A patched
+                // movie, retired extent or merged item table is not one.
+                std::vector<std::byte> rebuilt;
+                EmitTransferResult build;
+                if (build_bmff_metadata_only_meta_box(binding_bundle,
+                                                      chunk.output_offset,
+                                                      &rebuilt, &build)
+                    && rebuilt == chunk.inline_bytes) {
+                    append_c2pa_rewrite_bmff_meta_chunk(rewrite, chunk.size);
+                    continue;
+                }
             }
             if (err) {
                 *err = "bmff rewrite binding contains unsupported package chunk";
@@ -3141,10 +3156,6 @@ namespace {
     static uint32_t
     remove_prepared_blocks_by_route(PreparedTransferBundle* bundle,
                                     std::string_view route) noexcept;
-
-    static bool build_bmff_metadata_only_meta_box(
-        const PreparedTransferBundle& bundle, uint64_t output_meta_offset,
-        std::vector<std::byte>* out_meta, EmitTransferResult* out) noexcept;
 
     static void
     append_package_prepared_block_chunk(PreparedTransferPackagePlan* plan,
@@ -4388,7 +4399,8 @@ namespace {
     {
         return target == TransferTargetFormat::Jpeg
                || target == TransferTargetFormat::Png
-               || target == TransferTargetFormat::Webp;
+               || target == TransferTargetFormat::Webp
+               || transfer_target_is_bmff(target);
     }
 
     static bool transfer_target_has_native_iptc_carrier(
@@ -15207,12 +15219,14 @@ namespace {
                  && (block.kind == TransferBlockKind::Exif
                      || block.route == "jpeg:app1-exif"
                      || block.route == "png:chunk-exif"
-                     || block.route == "webp:chunk-exif"))
+                     || block.route == "webp:chunk-exif"
+                     || block.route == "bmff:item-exif"))
                 || (bundle.remove_existing_xmp
                     && (block.kind == TransferBlockKind::Xmp
                         || block.route == "jpeg:app1-xmp"
                         || block.route == "png:chunk-xmp"
-                        || block.route == "webp:chunk-xmp"))) {
+                        || block.route == "webp:chunk-xmp"
+                        || block.route == "bmff:item-xmp"))) {
                 return false;
             }
             if (block.kind == TransferBlockKind::IptcIim
@@ -18909,6 +18923,12 @@ prepare_metadata_for_target_impl(
         *out_bundle = std::move(bundle);
         return r;
     }
+    // An XMP-only CR3 edit must not synthesize a second camera identity
+    // from the donor's EXIF alongside the camera's own CMT directories.
+    const bool project_exif = request.xmp_project_exif
+                              && (request.target_format
+                                      != TransferTargetFormat::Cr3
+                                  || request.include_exif_app1);
     const bool jpeg = request.target_format == TransferTargetFormat::Jpeg;
     const bool png     = request.target_format == TransferTargetFormat::Png;
     const bool managed = target_supports_exif_xmp_removal(
@@ -18930,7 +18950,7 @@ prepare_metadata_for_target_impl(
         r.code   = PrepareTransferCode::RequestedMetadataNotSerializable;
         r.errors = 1U;
         r.message
-            = "missing carrier removal requires a JPEG, PNG or WebP privacy edit with the matching output enabled";
+            = "missing carrier removal requires a JPEG, PNG, WebP, HEIF, AVIF or CR3 privacy edit with the matching output enabled";
         *out_bundle = {};
         return r;
     }
@@ -19087,7 +19107,7 @@ prepare_metadata_for_target_impl(
         = project_dng_identity
           || (transfer_safety_mode_is_rendered(raster_safety)
               && (request.target_format == TransferTargetFormat::Exr
-                  || (request.include_xmp_app1 && request.xmp_project_exif
+                  || (request.include_xmp_app1 && project_exif
                       && request.xmp_portable)));
     count_transfer_safety_filter_entries(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,
@@ -19137,7 +19157,7 @@ prepare_metadata_for_target_impl(
             if (facts_without_exif)
                 has_target_image_spec
                     = !inferred && request.include_xmp_app1
-                      && request.xmp_portable && request.xmp_project_exif
+                      && request.xmp_portable && project_exif
                       && ((request.xmp_include_existing
                            && has_kind(target_safe_store,
                                        MetaKeyKind::XmpProperty))
@@ -19664,6 +19684,10 @@ prepare_metadata_for_target_impl(
             if (!request.xmp_project_exif) {
                 xmp_exif_reason  = TransferPolicyReason::ExplicitDrop;
                 xmp_exif_message = "exif-to-xmp projection disabled by request";
+            } else if (!project_exif) {
+                effective_xmp_exif = TransferPolicyAction::Drop;
+                xmp_exif_reason    = TransferPolicyReason::CarrierDisabled;
+                xmp_exif_message = "XMP-only CR3 output preserves camera EXIF";
             } else if (!request.include_xmp_app1) {
                 effective_xmp_exif = TransferPolicyAction::Drop;
                 xmp_exif_reason    = TransferPolicyReason::CarrierDisabled;
@@ -20043,7 +20067,7 @@ prepare_metadata_for_target_impl(
         XmpSidecarRequest xmp_req;
         xmp_req.format       = request.xmp_portable ? XmpSidecarFormat::Portable
                                                     : XmpSidecarFormat::Lossless;
-        xmp_req.include_exif = request.xmp_project_exif;
+        xmp_req.include_exif = project_exif;
         xmp_req.include_iptc = request.xmp_project_iptc;
         xmp_req.include_existing_xmp = request.xmp_include_existing;
         xmp_req.portable_existing_namespace_policy
@@ -20071,8 +20095,7 @@ prepare_metadata_for_target_impl(
         }
         // The decision to replace XMP must not depend on reporting mode.
         const bool check_facts = managed && !add_version && !authored_geometry
-                                 && request.xmp_portable
-                                 && request.xmp_project_exif
+                                 && request.xmp_portable && project_exif
                                  && trace.target_end > trace.target_begin;
         if ((tracking && request.xmp_portable) || check_facts) {
             trace.portable.resize(prepared_store.entries().size());
@@ -23308,7 +23331,12 @@ namespace {
                 ifd_slice = ifds.subspan(*io_ifd_write_pos);
             }
             const ExifDecodeResult one
-                = decode_exif_tiff(payload, *store, ifd_slice, options.exif);
+                = block.format == ContainerFormat::Cr3
+                      ? exif_internal::decode_cr3_cmt_tiff(payload, block.id,
+                                                           *store, ifd_slice,
+                                                           options.exif)
+                      : decode_exif_tiff(payload, *store, ifd_slice,
+                                         options.exif);
             merge_exif_decode_result(&read->exif, one, ifds.size());
             *io_ifd_write_pos = read->exif.ifds_written;
             if (options.exif.decode_embedded_containers) {
@@ -23551,10 +23579,15 @@ namespace {
         exif_scratch.value          = scratch.value;
         exif_scratch.window_options = scratch.window_options;
         const ExifRandomAccessDecodeResult decoded
-            = decode_exif_tiff_random_access(
-                tiff, out->snapshot.store, ifd_slice, exif_scratch,
-                decode_options.exif,
-                remaining_random_access_limits(read_limits, out->input));
+            = block.format == ContainerFormat::Cr3
+                  ? exif_internal::decode_cr3_cmt_tiff_random_access(
+                        tiff, block.id, out->snapshot.store, ifd_slice,
+                        exif_scratch, decode_options.exif,
+                        remaining_random_access_limits(read_limits, out->input))
+                  : decode_exif_tiff_random_access(
+                        tiff, out->snapshot.store, ifd_slice, exif_scratch,
+                        decode_options.exif,
+                        remaining_random_access_limits(read_limits, out->input));
         merge_random_access_state(&out->input, decoded.input);
         merge_exif_decode_result(&out->read.exif, decoded.decode,
                                  scratch.ifds.size());
@@ -36652,9 +36685,14 @@ namespace {
         } else if ((retained_exif && bundle.require_chunk_exif_action)
                    || (retained_xmp && bundle.require_chunk_xmp_action)) {
             result->status  = TransferStatus::Unsupported;
-            result->message = bundle.target_format == TransferTargetFormat::Png
-                                  ? "PNG"
-                                  : "WebP";
+            switch (bundle.target_format) {
+            case TransferTargetFormat::Png: result->message = "PNG"; break;
+            case TransferTargetFormat::Webp: result->message = "WebP"; break;
+            case TransferTargetFormat::Heif: result->message = "HEIF"; break;
+            case TransferTargetFormat::Avif: result->message = "AVIF"; break;
+            case TransferTargetFormat::Cr3: result->message = "CR3"; break;
+            default: result->message = "metadata"; break;
+            }
             result->message
                 += " privacy edit requires replacement or explicit removal of destination ";
             result->message += retained_exif && bundle.require_chunk_exif_action
@@ -37804,18 +37842,26 @@ namespace {
         return true;
     }
 
-    static bool fail_bmff_foreign_meta_merge(EmitTransferResult* out,
-                                             TransferStatus status,
-                                             EmitTransferCode code,
-                                             const char* message) noexcept
+    static bool fail_bmff_edit(EmitTransferResult* out, TransferStatus status,
+                               EmitTransferCode code,
+                               const char* message) noexcept
     {
         if (out) {
             out->status  = status;
             out->code    = code;
             out->errors  = 1U;
-            out->message = std::string("foreign top-level bmff meta merge: ")
-                           + message;
+            out->message = message;
         }
+        return false;
+    }
+    static bool fail_bmff_foreign_meta_merge(EmitTransferResult* out,
+                                             TransferStatus status,
+                                             EmitTransferCode code,
+                                             const char* message) noexcept
+    {
+        fail_bmff_edit(out, status, code, message);
+        if (out)
+            out->message.insert(0, "foreign top-level bmff meta merge: ");
         return false;
     }
 
@@ -37823,6 +37869,8 @@ namespace {
         const PreparedTransferBundle& bundle) noexcept
     {
         BmffMetadataRewritePolicy policy;
+        policy.exif = bundle.remove_existing_exif;
+        policy.xmp  = bundle.remove_existing_xmp;
         for (size_t i = 0; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
             if (block.payload.empty()) {
@@ -38013,6 +38061,25 @@ namespace {
         return true;
     }
 
+    static void bmff_set_mime_family(std::string_view mime,
+                                     BmffForeignIinfEntry* entry) noexcept
+    {
+        // item_type here is for matching. Unchanged infe bytes are copied verbatim.
+        switch (detail::bmff_mime_type(mime, 0U, mime.size())) {
+        case detail::BmffMime::Xmp:
+            entry->item_type = fourcc('m', 'i', 'm', 'e');
+            entry->mime_xmp  = true;
+            break;
+        case detail::BmffMime::C2pa:
+            entry->item_type = fourcc('c', '2', 'p', 'a');
+            break;
+        case detail::BmffMime::Jumbf:
+            entry->item_type = fourcc('j', 'u', 'm', 'b');
+            break;
+        case detail::BmffMime::Other: break;
+        }
+    }
+
     static bool
     bmff_parse_infe_metadata_info(std::span<const std::byte> bytes,
                                   const TransferBmffBox& infe,
@@ -38060,10 +38127,7 @@ namespace {
                                             &content_type)) {
                     return false;
                 }
-                if (content_type == "application/rdf+xml") {
-                    entry.item_type = fourcc('m', 'i', 'm', 'e');
-                    entry.mime_xmp  = true;
-                }
+                bmff_set_mime_family(content_type, &entry);
             }
         } else if (version == 2U || version == 3U) {
             const size_t item_id_width = version == 3U ? 4U : 2U;
@@ -38095,7 +38159,7 @@ namespace {
                                             &content_type)) {
                     return false;
                 }
-                entry.mime_xmp = content_type == "application/rdf+xml";
+                bmff_set_mime_family(content_type, &entry);
             }
         } else {
             return false;
@@ -38544,18 +38608,21 @@ namespace {
         return true;
     }
 
-    struct PreservedBmffXmp final {
+    struct PreservedBmffItems final {
         // Policy applies to all marked meta boxes in one target. Copied data
         // must also fit the local idat (even when extents alias).
         static constexpr size_t kMaxItems = 4096U;
         uint64_t remaining_bytes          = 64U * 1024U * 1024U;
         size_t remaining_items            = kMaxItems;
-        std::vector<std::vector<std::byte>> payloads;
+        bool removed                      = false;
+        std::vector<PreparedTransferBlock> blocks;
     };
 
-    static bool collect_existing_bmff_xmp_payloads_from_meta(
+    static bool collect_marked_bmff_items(
         std::span<const std::byte> bytes, const TransferBmffBox& meta,
-        PreservedBmffXmp* preserved, EmitTransferResult* out) noexcept
+        const PreparedTransferBundle& bundle,
+        const BmffMetadataRewritePolicy& policy, PreservedBmffItems* preserved,
+        EmitTransferResult* out) noexcept
     {
         BmffForeignMetaContext ctx;
         if (!bmff_collect_foreign_meta_context(bytes, meta, &ctx, out,
@@ -38591,16 +38658,24 @@ namespace {
         const uint64_t end   = ctx.idat.offset + ctx.idat.size;
         uint64_t available = std::min(preserved->remaining_bytes, end - begin);
         for (const auto& entry : entries) {
-            if (!entry.mime_xmp
-                && entry.item_type != fourcc('x', 'm', 'l', ' ')) {
+            const auto family = bmff_managed_item_family(entry.item_type,
+                                                         entry.mime_xmp);
+            if (bmff_item_matches_rewrite_policy(entry, policy)) {
+                preserved->removed = true;
                 continue;
             }
+            const bool exif = family == BmffManagedItemFamily::Exif;
+            const bool xmp  = family == BmffManagedItemFamily::Xmp;
+            if (!exif && !xmp && family != BmffManagedItemFamily::Jumbf)
+                continue;
+            if (!validate_chunk_edit(bundle, exif, xmp, out))
+                return false;
             const auto found = locations.find(entry.item_id);
             if (found == locations.end()) {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::Malformed,
                     EmitTransferCode::InvalidPayload,
-                    "marked XMP item has no unique location");
+                    "marked metadata item has no unique location");
             }
             const auto& record = *found->second;
             locations.erase(found);
@@ -38609,13 +38684,13 @@ namespace {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::Malformed,
                     EmitTransferCode::InvalidPayload,
-                    "marked XMP requires local, nonempty idat extents");
+                    "marked metadata requires local, nonempty idat extents");
             }
             if (preserved->remaining_items == 0U) {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::LimitExceeded,
                     EmitTransferCode::InvalidPayload,
-                    "too many preserved XMP items");
+                    "too many preserved metadata items");
             }
             const uint64_t origin = record.construction_method == 0U ? 0U
                                                                      : begin;
@@ -38623,7 +38698,7 @@ namespace {
                 return fail_bmff_foreign_meta_merge(
                     out, TransferStatus::Malformed,
                     EmitTransferCode::InvalidPayload,
-                    "marked XMP base offset is outside idat");
+                    "marked metadata base offset is outside idat");
             }
             const uint64_t base = origin + record.base_offset;
             size_t size         = 0U;
@@ -38634,20 +38709,27 @@ namespace {
                     return fail_bmff_foreign_meta_merge(
                         out, TransferStatus::Malformed,
                         EmitTransferCode::InvalidPayload,
-                        "marked XMP extent is empty or outside idat");
+                        "marked metadata extent is empty or outside idat");
                 }
                 if (extent.length > available) {
                     return fail_bmff_foreign_meta_merge(
                         out, TransferStatus::LimitExceeded,
                         EmitTransferCode::InvalidPayload,
-                        "preserved XMP exceeds idat or aggregate byte budget");
+                        "preserved metadata exceeds idat or aggregate byte budget");
                 }
                 available -= extent.length;
                 size += static_cast<size_t>(extent.length);
             }
             --preserved->remaining_items;
             preserved->remaining_bytes -= size;
-            auto& payload = preserved->payloads.emplace_back();
+            auto& block   = preserved->blocks.emplace_back();
+            block.kind    = exif  ? TransferBlockKind::Exif
+                            : xmp ? TransferBlockKind::Xmp
+                                  : TransferBlockKind::Jumbf;
+            block.route   = exif  ? "bmff:item-exif"
+                            : xmp ? "bmff:item-xmp"
+                                  : "bmff:item-jumb";
+            auto& payload = block.payload;
             payload.reserve(size);
             for (const auto& extent : record.extents) {
                 const auto part
@@ -38655,39 +38737,9 @@ namespace {
                                     static_cast<size_t>(extent.length));
                 payload.insert(payload.end(), part.begin(), part.end());
             }
-        }
-        return true;
-    }
-
-    static bool collect_existing_openmeta_bmff_xmp_payloads(
-        std::span<const std::byte> bytes, PreservedBmffXmp* preserved,
-        EmitTransferResult* out) noexcept
-    {
-        uint64_t offset     = 0U;
-        uint32_t boxes_left = kMaxContainerBlocks;
-        while (offset < bytes.size()) {
-            if (boxes_left-- == 0U) {
-                return fail_bmff_foreign_meta_merge(
-                    out, TransferStatus::LimitExceeded,
-                    EmitTransferCode::InvalidPayload,
-                    "too many BMFF boxes while preserving XMP");
-            }
-            TransferBmffBox box;
-            if (!parse_transfer_bmff_box(bytes, offset, bytes.size(), &box)
-                || box.size == 0U) {
-                return fail_bmff_foreign_meta_merge(
-                    out, TransferStatus::Malformed,
-                    EmitTransferCode::InvalidPayload,
-                    "invalid BMFF box while preserving XMP");
-            }
-            if (box.type == fourcc('m', 'e', 't', 'a')
-                && bmff_meta_has_openmeta_transfer_marker(bytes, box)
-                && !collect_existing_bmff_xmp_payloads_from_meta(bytes, box,
-                                                                 preserved,
-                                                                 out)) {
-                return false;
-            }
-            offset += box.size;
+            if (family == BmffManagedItemFamily::Jumbf
+                && is_c2pa_jumbf_payload(payload))
+                preserved->blocks.pop_back();
         }
         return true;
     }
@@ -39376,8 +39428,7 @@ namespace {
         bool needs_ref_table  = false;
         bool needs_dref_table = false;
         for (size_t i = 0; i < records.size(); ++i) {
-            if (!bmff_removed_item_id(removed_item_ids, records[i].item_id)
-                && records[i].data_reference_index != 0U) {
+            if (records[i].data_reference_index != 0U) {
                 needs_dref_table = true;
                 break;
             }
@@ -39390,9 +39441,6 @@ namespace {
         }
         for (size_t i = 0; i < records.size(); ++i) {
             const BmffForeignIlocRecord& record = records[i];
-            if (bmff_removed_item_id(removed_item_ids, record.item_id)) {
-                continue;
-            }
             if (!bmff_dref_is_self_contained(dref_table,
                                              record.data_reference_index)) {
                 return fail_bmff_foreign_meta_merge(
@@ -39468,32 +39516,351 @@ namespace {
         return true;
     }
 
-    static bool bmff_assign_foreign_merge_item_ids(
-        BmffForeignMetaContext* ctx, std::vector<BmffRewriteItemSource>* items,
+    // Exclusive item bytes can be reclaimed. Preserve live and unclaimed
+    // idat bytes, and never change the length of mdat or a live extent.
+    struct BmffItemRange final {
+        uint64_t begin = 0U;
+        uint64_t end   = 0U;
+        uint64_t total = 0U;
+    };
+
+    struct BmffRetiredStorage final {
+        std::vector<BmffItemRange> idat;
+        std::vector<BmffItemRange> media;
+    };
+
+    static bool bmff_extent_range(const BmffForeignMetaContext& ctx,
+                                  const BmffForeignIlocRecord& record,
+                                  const BmffForeignIlocExtent& extent,
+                                  BmffItemRange* range) noexcept
+    {
+        uint64_t origin = 0U;
+        if (record.construction_method == 1U && ctx.has_idat)
+            origin = ctx.idat.offset + ctx.idat.header_size;
+        else if (record.construction_method != 0U)
+            return false;
+        if (record.base_offset > UINT64_MAX - origin
+            || extent.offset > UINT64_MAX - origin - record.base_offset)
+            return false;
+        range->begin = origin + record.base_offset + extent.offset;
+        if (extent.length > UINT64_MAX - range->begin)
+            return false;
+        range->end = range->begin + extent.length;
+        return record.construction_method == 0U
+               || range->end <= ctx.idat.offset + ctx.idat.size;
+    }
+
+    static bool bmff_inside_payload(const BmffItemRange& range,
+                                    const TransferBmffBox& box) noexcept
+    {
+        return range.begin >= box.offset + box.header_size
+               && range.end <= box.offset + box.size;
+    }
+
+    static bool bmff_box_after(uint64_t offset,
+                               const TransferBmffBox& box) noexcept
+    {
+        return offset < box.offset;
+    }
+
+    static bool bmff_range_less(const BmffItemRange& a,
+                                const BmffItemRange& b) noexcept
+    {
+        return a.begin < b.begin;
+    }
+
+    static bool bmff_range_ends_after(uint64_t offset,
+                                      const BmffItemRange& range) noexcept
+    {
+        return offset < range.end;
+    }
+
+    static bool bmff_in_media(std::span<const TransferBmffBox> top,
+                              const BmffItemRange& range) noexcept
+    {
+        const auto after = std::upper_bound(top.begin(), top.end(), range.begin,
+                                            bmff_box_after);
+        if (after == top.begin())
+            return false;
+        const auto& box = *(after - 1);
+        return box.type == fourcc('m', 'd', 'a', 't')
+               && bmff_inside_payload(range, box);
+    }
+
+    static void bmff_merge_ranges(std::vector<BmffItemRange>& ranges) noexcept
+    {
+        std::sort(ranges.begin(), ranges.end(), bmff_range_less);
+        size_t n = 0U;
+        for (const auto range : ranges) {
+            if (n && ranges[n - 1].end >= range.begin) {
+                auto& previous = ranges[n - 1];
+                if (range.end > previous.end) {
+                    previous.total += range.end - previous.end;
+                    previous.end = range.end;
+                }
+            } else {
+                const uint64_t prior = n ? ranges[n - 1].total : 0U;
+                ranges[n++]          = { range.begin, range.end,
+                                         prior + (range.end - range.begin) };
+            }
+        }
+        ranges.resize(n);
+    }
+
+    static bool
+    bmff_before_live_extent(const std::vector<BmffItemRange>& ranges,
+                            BmffItemRange live, uint64_t* prior) noexcept
+    {
+        const auto next = std::upper_bound(ranges.begin(), ranges.end(),
+                                           live.begin, bmff_range_ends_after);
+        if (next != ranges.end() && next->begin < live.end)
+            return false;
+        *prior = next == ranges.begin() ? 0U : (next - 1)->total;
+        return true;
+    }
+
+    static bool bmff_plan_retired_storage(
+        std::span<const TransferBmffBox> top, const TransferBmffBox& meta,
+        const BmffForeignMetaContext& ctx,
+        const std::vector<BmffForeignIinfEntry>& entries,
+        std::vector<BmffForeignIlocRecord>& records,
+        const std::vector<uint32_t>& removed, BmffRetiredStorage* retired,
         EmitTransferResult* out) noexcept
     {
-        if (!ctx || !items) {
-            return false;
+        // Require one description and one nonempty location per removed
+        // item. An ID shared by metadata and an image is ambiguous even
+        // if their byte ranges do not overlap.
+        std::vector<uint8_t> owners(removed.size());
+        for (const auto& entry : entries) {
+            const auto id = std::lower_bound(removed.begin(), removed.end(),
+                                             entry.item_id);
+            if (id == removed.end() || *id != entry.item_id)
+                continue;
+            auto& state = owners[static_cast<size_t>(id - removed.begin())];
+            if (state)
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "removed metadata has duplicate descriptions");
+            state = 1U;
         }
-        if (items->empty()) {
-            return true;
+        size_t located = 0U;
+        for (const auto& record : records) {
+            const auto id = std::lower_bound(removed.begin(), removed.end(),
+                                             record.item_id);
+            if (id == removed.end() || *id != record.item_id)
+                continue;
+            auto& state = owners[static_cast<size_t>(id - removed.begin())];
+            if (state != 1U || record.extents.empty())
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Malformed,
+                    EmitTransferCode::InvalidPayload,
+                    "removed metadata has no unique location");
+            state = 2U;
+            ++located;
+            for (const auto& extent : record.extents) {
+                BmffItemRange range;
+                if (!extent.length
+                    || !bmff_extent_range(ctx, record, extent, &range))
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidPayload,
+                        "cannot isolate removed metadata extent");
+                if (ctx.has_idat && bmff_inside_payload(range, ctx.idat))
+                    retired->idat.push_back(range);
+                else if (bmff_in_media(top, range))
+                    retired->media.push_back(range);
+                else
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidPayload,
+                        "removed metadata is outside a local idat or mdat payload");
+            }
         }
-        const uint64_t max_output_item_id = static_cast<uint64_t>(
-            std::numeric_limits<uint32_t>::max());
-        if (ctx->max_item_id >= max_output_item_id
-            || items->size() > static_cast<size_t>(max_output_item_id
-                                                   - ctx->max_item_id)) {
+
+        if (located != removed.size())
+            return fail_bmff_foreign_meta_merge(
+                out, TransferStatus::Malformed,
+                EmitTransferCode::InvalidPayload,
+                "removed metadata item has no location");
+        bmff_merge_ranges(retired->idat);
+        bmff_merge_ranges(retired->media);
+        if (!retired->media.empty()
+            && retired->media.back().total > 64U * 1024U * 1024U)
             return fail_bmff_foreign_meta_merge(
                 out, TransferStatus::LimitExceeded,
                 EmitTransferCode::InvalidPayload,
-                "no 32-bit item ids remain for metadata insertion");
+                "retired mdat metadata exceeds edit limit");
+
+        for (auto& record : records) {
+            if (bmff_removed_item_id(removed, record.item_id)
+                || record.construction_method == 2U)
+                continue;  // Retained method 2 references were checked against live items.
+            // Normalize the base before moving extents independently. A
+            // single record can reference both idat and mdat.
+            const bool normalize = ctx.has_idat
+                                   && (record.construction_method == 0U
+                                       || !retired->idat.empty());
+            for (auto& extent : record.extents) {
+                BmffItemRange range;
+                if (!bmff_extent_range(ctx, record, extent, &range))
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "existing iloc extent is out of range");
+                const bool local = ctx.has_idat
+                                   && bmff_inside_payload(range, ctx.idat);
+                if (!local && range.begin < meta.offset + meta.size
+                    && range.end > meta.offset)
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidPayload,
+                        "retained item overlaps rewritten meta outside idat");
+                uint64_t prior     = 0U;
+                const auto& erased = local ? retired->idat : retired->media;
+                if ((!extent.length && !erased.empty())
+                    || !bmff_before_live_extent(erased, range, &prior))
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidPayload,
+                        "removed metadata shares bytes with a retained item");
+                if (normalize)
+                    extent.offset = record.base_offset + extent.offset
+                                    - (local ? prior : 0U);
+            }
+            if (normalize)
+                record.base_offset = 0U;
         }
-        uint64_t next_id = ctx->max_item_id + 1U;
-        for (size_t i = 0; i < items->size(); ++i) {
-            (*items)[i].item_id = static_cast<uint32_t>(next_id);
-            next_id += 1U;
+        return true;
+    }
+
+    static void bmff_append_media_ranges(
+        const TransferBmffBox& box, const std::vector<BmffItemRange>& retired,
+        size_t* next, PreparedTransferPackagePlan* plan) noexcept
+    {
+        uint64_t pos       = box.offset;
+        const uint64_t end = pos + box.size;
+        while (*next < retired.size() && retired[*next].begin < end) {
+            const auto& range = retired[(*next)++];
+            append_package_source_chunk(plan, pos, range.begin - pos);
+            PreparedTransferPackageChunk fill;
+            fill.kind          = TransferPackageChunkKind::InlineBytes;
+            fill.output_offset = package_plan_next_output_offset(*plan);
+            fill.size          = range.end - range.begin;
+            fill.inline_bytes.resize(static_cast<size_t>(fill.size));
+            plan->chunks.push_back(std::move(fill));
+            pos = range.end;
         }
-        ctx->max_item_id = next_id - 1U;
+        append_package_source_chunk(plan, pos, end - pos);
+    }
+
+    // A jumb item can contain ordinary JUMBF metadata or a C2PA manifest.
+    // Inspect its logical payload before deciding which family to retire.
+    static bool
+    bmff_classify_credentials(std::span<const std::byte> bytes,
+                              const BmffForeignMetaContext& ctx,
+                              const std::vector<BmffForeignIlocRecord>& records,
+                              std::vector<BmffForeignIinfEntry>& entries,
+                              EmitTransferResult* out) noexcept
+    {
+        BmffIlocIndex index;
+        std::vector<std::byte> joined;
+        uint64_t remaining = 64U * 1024U * 1024U;
+        for (auto& entry : entries) {
+            if (entry.item_type != fourcc('j', 'u', 'm', 'b'))
+                continue;
+            if (index.empty()) {
+                for (const auto& record : records) {
+                    if (!index.emplace(record.item_id, &record).second)
+                        return fail_bmff_foreign_meta_merge(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "ambiguous JUMBF item location");
+                }
+            }
+            const auto found = index.find(entry.item_id);
+            if (found == index.end() || found->second->extents.empty())
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::Unsupported,
+                    EmitTransferCode::InvalidPayload,
+                    "cannot locate existing JUMBF item");
+            const auto& record = *found->second;
+            std::span<const std::byte> payload;
+            joined.clear();
+            for (const auto& extent : record.extents) {
+                BmffItemRange range;
+                if (!extent.length
+                    || !bmff_extent_range(ctx, record, extent, &range)
+                    || range.end > bytes.size())
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidPayload,
+                        "cannot read existing JUMBF item");
+                if (extent.length > remaining)
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "JUMBF classification exceeds edit limit");
+                remaining -= extent.length;
+                const auto part
+                    = bytes.subspan(static_cast<size_t>(range.begin),
+                                    static_cast<size_t>(extent.length));
+                if (record.extents.size() == 1U)
+                    payload = part;
+                else
+                    joined.insert(joined.end(), part.begin(), part.end());
+            }
+            if (!joined.empty())
+                payload = joined;
+            if (is_c2pa_jumbf_payload(payload))
+                entry.item_type = fourcc('c', '2', 'p', 'a');
+        }
+        return true;
+    }
+
+    // Entity groups and items share the same ID space. Skip only IDs
+    // actually in use so a high group ID does not force a wider item table.
+    static bool bmff_assign_foreign_merge_item_ids(
+        std::span<const std::byte> bytes, BmffForeignMetaContext* ctx,
+        std::vector<BmffRewriteItemSource>* items,
+        EmitTransferResult* out) noexcept
+    {
+        if (items->empty())
+            return true;
+
+        std::vector<uint32_t> groups;
+        if (ctx->has_grpl) {
+            const uint64_t end = ctx->grpl.offset + ctx->grpl.size;
+            uint64_t off       = ctx->grpl.offset + ctx->grpl.header_size;
+            while (off < end) {
+                TransferBmffBox group;
+                uint32_t id = 0U;
+                if (!parse_transfer_bmff_box(bytes, off, end, &group)
+                    || group.size - group.header_size < 12U
+                    || !read_u32be(bytes, off + group.header_size + 4U, &id))
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "grpl entity group is truncated");
+                groups.push_back(id);
+                off += group.size;
+            }
+            std::sort(groups.begin(), groups.end());
+        }
+        uint64_t next = ctx->max_item_id + 1U;
+        for (auto& item : *items) {
+            while (next <= UINT32_MAX
+                   && std::binary_search(groups.begin(), groups.end(),
+                                         static_cast<uint32_t>(next)))
+                ++next;
+            if (next > UINT32_MAX)
+                return fail_bmff_foreign_meta_merge(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "no 32-bit item ids remain for metadata insertion");
+            item.item_id = static_cast<uint32_t>(next++);
+        }
+        ctx->max_item_id = next - 1U;
         return true;
     }
 
@@ -39607,6 +39974,7 @@ namespace {
         std::span<const std::byte> bytes, const BmffForeignMetaContext& ctx,
         const PreparedTransferBundle& bundle,
         const std::vector<BmffRewriteItemSource>& items,
+        const std::vector<BmffItemRange>& retired,
         std::vector<uint64_t>* out_offsets, std::vector<std::byte>* out_box,
         EmitTransferResult* out) noexcept
     {
@@ -39624,11 +39992,17 @@ namespace {
                     out, TransferStatus::Malformed,
                     EmitTransferCode::InvalidPayload, "idat box is malformed");
             }
-            payload.insert(payload.end(),
-                           bytes.begin()
-                               + static_cast<std::ptrdiff_t>(old_begin),
-                           bytes.begin()
-                               + static_cast<std::ptrdiff_t>(old_end));
+            uint64_t pos = old_begin;
+            for (const auto& range : retired) {
+                const auto kept
+                    = bytes.subspan(static_cast<size_t>(pos),
+                                    static_cast<size_t>(range.begin - pos));
+                payload.insert(payload.end(), kept.begin(), kept.end());
+                pos = range.end;
+            }
+            const auto tail = bytes.subspan(static_cast<size_t>(pos),
+                                            static_cast<size_t>(old_end - pos));
+            payload.insert(payload.end(), tail.begin(), tail.end());
         }
 
         for (size_t i = 0; i < items.size(); ++i) {
@@ -39680,13 +40054,22 @@ namespace {
         return true;
     }
 
-    static bool bmff_adjust_foreign_file_offset(uint64_t value,
-                                                uint64_t shifted_begin,
-                                                int64_t delta,
-                                                uint64_t* out_value) noexcept
+    static bool bmff_adjust_foreign_file_offset(
+        uint64_t value, uint64_t shifted_begin, int64_t delta,
+        const BmffForeignMetaContext& ctx, uint64_t new_idat_begin,
+        uint64_t* out_value) noexcept
     {
-        if (!out_value) {
-            return false;
+        // Old method-0 records may point into the existing idat. Its
+        // position within meta changes independently of the file delta.
+        if (new_idat_begin && ctx.has_idat
+            && value >= ctx.idat.offset + ctx.idat.header_size
+            && value < ctx.idat.offset + ctx.idat.size) {
+            const uint64_t relative = value - ctx.idat.offset
+                                      - ctx.idat.header_size;
+            if (relative > UINT64_MAX - new_idat_begin)
+                return false;
+            *out_value = new_idat_begin + relative;
+            return true;
         }
         if (delta == 0 || value < shifted_begin) {
             *out_value = value;
@@ -39858,10 +40241,10 @@ namespace {
                             "existing iloc extent file offset overflowed");
                     }
                     file_offset = records[i].base_offset + extent_offset;
-                    if (!bmff_adjust_foreign_file_offset(file_offset,
-                                                         shifted_range_begin,
-                                                         file_offset_delta,
-                                                         &extent_offset)) {
+                    if (!bmff_adjust_foreign_file_offset(
+                            file_offset, shifted_range_begin, file_offset_delta,
+                            ctx, new_item_payload_file_offset,
+                            &extent_offset)) {
                         return fail_bmff_foreign_meta_merge(
                             out, TransferStatus::LimitExceeded,
                             EmitTransferCode::InvalidPayload,
@@ -39882,6 +40265,7 @@ namespace {
                     uint64_t adjusted_file_offset = 0U;
                     if (!bmff_adjust_foreign_file_offset(
                             file_offset, shifted_range_begin, file_offset_delta,
+                            ctx, new_item_payload_file_offset,
                             &adjusted_file_offset)) {
                         return fail_bmff_foreign_meta_merge(
                             out, TransferStatus::LimitExceeded,
@@ -41914,7 +42298,8 @@ namespace {
     static bool build_bmff_foreign_meta_merged_box(
         std::span<const std::byte> bytes, const TransferBmffBox& meta,
         const PreparedTransferBundle& bundle, bool strip_existing_xmp,
-        uint64_t output_meta_offset, std::vector<std::byte>* out_meta,
+        std::span<const TransferBmffBox> top, uint64_t output_meta_offset,
+        BmffRetiredStorage* retired, std::vector<std::byte>* out_meta,
         EmitTransferResult* out) noexcept
     {
         if (!out_meta) {
@@ -41923,9 +42308,11 @@ namespace {
 
         std::vector<BmffRewriteItemSource> items;
         std::vector<BmffRewritePropertySource> props;
-        if (!collect_bmff_rewrite_sources(bundle, &items, &props, out,
-                                          strip_existing_xmp
-                                              || bundle.remove_existing_icc)) {
+        if (!collect_bmff_rewrite_sources(
+                bundle, &items, &props, out,
+                strip_existing_xmp || has_carrier_removal(bundle)
+                    || bundle.require_chunk_exif_action
+                    || bundle.require_chunk_xmp_action)) {
             return false;
         }
 
@@ -41963,7 +42350,7 @@ namespace {
             return false;
         }
 
-        if (!bmff_assign_foreign_merge_item_ids(&ctx, &items, out)) {
+        if (!bmff_assign_foreign_merge_item_ids(bytes, &ctx, &items, out)) {
             return false;
         }
 
@@ -41993,14 +42380,49 @@ namespace {
             }
         }
 
+        bool retained_exif = false;
+        bool retained_xmp  = false;
+        bool changes       = !items.empty() || !props.empty()
+                       || (bundle.remove_existing_icc
+                           && icc_layout.has_primary_icc);
         std::vector<uint32_t> removed_item_ids;
         for (const auto& entry : entries) {
             const auto scope = metadata_scope.find(entry.item_id);
-            if (bmff_item_matches_rewrite_policy(entry, policy)
-                && (scope == metadata_scope.end()
-                    || (scope->second & kCdscOther) == 0U)) {
-                if (entry.item_id != 0U)
-                    removed_item_ids.push_back(entry.item_id);
+            const bool shared = scope != metadata_scope.end()
+                                && (scope->second & kCdscOther) != 0U;
+            if (bmff_item_matches_rewrite_policy(entry, policy) && !shared) {
+                if (!entry.item_id || entry.item_id == ctx.primary_item_id)
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidPayload,
+                        "metadata item conflicts with the primary item");
+                changes = true;
+                removed_item_ids.push_back(entry.item_id);
+            } else {
+                const auto family = bmff_managed_item_family(entry.item_type,
+                                                             entry.mime_xmp);
+                retained_exif |= family == BmffManagedItemFamily::Exif;
+                retained_xmp |= family == BmffManagedItemFamily::Xmp;
+            }
+        }
+        if (!validate_chunk_edit(bundle, retained_exif, retained_xmp, out))
+            return false;
+        if (!changes) {
+            out_meta->clear();
+            return true;
+        }
+        // Credentials describe the old file even if the caller did not
+        // supply credentials of its own. Keep unrelated JUMBF items.
+        if (!bmff_classify_credentials(bytes, ctx, records, entries, out))
+            return false;
+        for (const auto& entry : entries) {
+            if (entry.item_type == fourcc('c', '2', 'p', 'a')) {
+                if (!entry.item_id || entry.item_id == ctx.primary_item_id)
+                    return fail_bmff_foreign_meta_merge(
+                        out, TransferStatus::Unsupported,
+                        EmitTransferCode::InvalidPayload,
+                        "credential item conflicts with the primary item");
+                removed_item_ids.push_back(entry.item_id);
             }
         }
 
@@ -42013,8 +42435,9 @@ namespace {
                                              &replacements);
 
         if (!bmff_validate_foreign_iloc_records_for_merge(bytes, ctx, records,
-                                                          removed_item_ids,
-                                                          out)) {
+                                                          removed_item_ids, out)
+            || !bmff_plan_retired_storage(top, meta, ctx, entries, records,
+                                          removed_item_ids, retired, out)) {
             return false;
         }
 
@@ -42060,8 +42483,8 @@ namespace {
         std::vector<std::byte> idat_box;
         if (write_idat_box) {
             if (!build_bmff_foreign_merge_idat_box(bytes, ctx, bundle, items,
-                                                   &item_offsets, &idat_box,
-                                                   out)) {
+                                                   retired->idat, &item_offsets,
+                                                   &idat_box, out)) {
                 return false;
             }
         }
@@ -42123,6 +42546,14 @@ namespace {
             if (bmff_removed_item_id(removed_item_ids, record.item_id))
                 continue;
             growth += 18U + 24U * static_cast<uint64_t>(record.extents.size());
+            if (record.construction_method == 1U) {
+                for (const auto& extent : record.extents) {
+                    if (!bmff_u_nbe_fits(output_offset_size, extent.offset))
+                        output_offset_size = extent.offset > UINT32_MAX ? 8U
+                                                                        : 4U;
+                }
+                continue;
+            }
             if (record.construction_method != 0U)
                 continue;
             for (const auto& extent : record.extents) {
@@ -42133,7 +42564,7 @@ namespace {
                         "existing iloc extent file offset overflowed");
                 }
                 const uint64_t absolute = record.base_offset + extent.offset;
-                if (absolute >= payload_end)
+                if (absolute >= payload_end || ctx.has_idat)
                     high_offset = std::max(high_offset, absolute);
             }
         }
@@ -42242,7 +42673,7 @@ namespace {
         const int64_t file_offset_delta = static_cast<int64_t>(merged_meta_size)
                                           - static_cast<int64_t>(meta.size);
         uint64_t new_item_payload_file_offset = 0U;
-        if (!items.empty()) {
+        if (write_idat_box) {
             if (output_meta_offset > std::numeric_limits<uint64_t>::max() - 8U
                 || output_meta_offset + 8U
                        > std::numeric_limits<uint64_t>::max()
@@ -43359,6 +43790,522 @@ namespace {
         return true;
     }
 
+
+    // A source range can only be reused when all of its absolute offsets
+    // remain valid. Inspect the complete layout before emitting any chunks.
+    struct BmffEditLayout final {
+        std::vector<TransferBmffBox> top;
+        const TransferBmffBox* foreign = nullptr;
+        const TransferBmffBox* movie   = nullptr;
+        const TransferBmffBox* packet  = nullptr;
+        uint32_t marked_count          = 0U;
+        uint32_t foreign_count         = 0U;
+        uint32_t movie_count           = 0U;
+        uint32_t packet_count          = 0U;
+        bool cr3                       = false;
+        bool exif_uuid                 = false;
+        bool canon_uuid                = false;
+        bool fragmented                = false;
+        bool credentials               = false;
+    };
+
+    static bool bmff_edit_unsupported(EmitTransferResult* out,
+                                      const char* message) noexcept
+    {
+        return fail_bmff_edit(out, TransferStatus::Unsupported,
+                              EmitTransferCode::InvalidArgument, message);
+    }
+
+    static bool bmff_top_level_credential(std::span<const std::byte> bytes,
+                                          const TransferBmffBox& box) noexcept
+    {
+        // ContentProvenanceBox, C2PA specification section "BMFF embedding".
+        static constexpr std::array<std::byte, 16> provenance = {
+            std::byte { 0xd8 }, std::byte { 0xfe }, std::byte { 0xc3 },
+            std::byte { 0xd6 }, std::byte { 0x1b }, std::byte { 0x0e },
+            std::byte { 0x48 }, std::byte { 0x3c }, std::byte { 0x92 },
+            std::byte { 0x97 }, std::byte { 0x58 }, std::byte { 0x28 },
+            std::byte { 0x87 }, std::byte { 0x7e }, std::byte { 0xc4 },
+            std::byte { 0x81 },
+        };
+        return (box.has_uuid && box.uuid == provenance)
+               || box.type == fourcc('c', '2', 'p', 'a')
+               || (box.type == fourcc('j', 'u', 'm', 'b')
+                   && is_c2pa_jumbf_payload(
+                       bytes.subspan(static_cast<size_t>(box.offset),
+                                     static_cast<size_t>(box.size))));
+    }
+
+    static bool bmff_collect_edit_layout(std::span<const std::byte> bytes,
+                                         BmffEditLayout* layout,
+                                         EmitTransferResult* out) noexcept
+    {
+        bool ftyp       = false;
+        uint64_t offset = 0U;
+        while (offset < bytes.size()) {
+            if (layout->top.size() >= kMaxContainerBlocks)
+                return fail_bmff_edit(out, TransferStatus::LimitExceeded,
+                                      EmitTransferCode::InvalidPayload,
+                                      "too many top-level bmff boxes");
+            auto& box       = layout->top.emplace_back();
+            uint32_t size32 = 0U;
+            if (!parse_transfer_bmff_box(bytes, offset, bytes.size(), &box)
+                || !read_u32be(bytes, offset, &size32))
+                return fail_bmff_edit(out, TransferStatus::Malformed,
+                                      EmitTransferCode::InvalidPayload,
+                                      "failed to parse top-level bmff box");
+            if (size32 == 0U)
+                return bmff_edit_unsupported(
+                    out, "bmff edit does not support top-level size-0 boxes");
+            if (box.type == fourcc('f', 't', 'y', 'p')) {
+                ftyp                 = true;
+                const uint64_t begin = box.offset + box.header_size;
+                for (uint64_t i = begin; box.offset + box.size - i >= 4U;
+                     i += 4U) {
+                    if (i == begin + 4U)
+                        continue;  // Minor version, not a compatible brand.
+                    uint32_t brand = 0U;
+                    if (read_u32be(bytes, i, &brand)
+                        && (brand == fourcc('c', 'r', 'x', ' ')
+                            || brand == fourcc('C', 'R', '3', ' '))) {
+                        layout->cr3 = true;
+                        break;
+                    }
+                }
+            }
+            offset += box.size;
+        }
+        if (!ftyp)
+            return bmff_edit_unsupported(out,
+                                         "input is not a supported bmff file");
+
+        // Pointers are taken only after the vector is complete.
+        for (const auto& box : layout->top) {
+            if (box.type == fourcc('m', 'e', 't', 'a')) {
+                if (bmff_meta_has_openmeta_transfer_marker(bytes, box)) {
+                    ++layout->marked_count;
+                } else {
+                    layout->foreign = &box;
+                    ++layout->foreign_count;
+                }
+            } else if (box.type == fourcc('m', 'o', 'o', 'v')) {
+                layout->movie = &box;
+                ++layout->movie_count;
+            } else if (box.has_uuid && box.uuid == detail::kCr3CanonUuid) {
+                layout->canon_uuid = true;
+            } else if (box.has_uuid && box.uuid == detail::kJp2UuidXmp) {
+                layout->packet = &box;
+                ++layout->packet_count;
+            } else if (box.has_uuid && box.uuid == detail::kJp2UuidExif) {
+                layout->exif_uuid = true;
+            } else if (box.type == fourcc('m', 'o', 'o', 'f')
+                       || box.type == fourcc('s', 'i', 'd', 'x')
+                       || box.type == fourcc('s', 's', 'i', 'x')
+                       || box.type == fourcc('t', 'f', 'r', 'a')
+                       || box.type == fourcc('m', 'f', 'r', 'a')) {
+                layout->fragmented = true;
+            } else if (bmff_top_level_credential(bytes, box)) {
+                layout->credentials = true;
+            }
+        }
+        return true;
+    }
+
+    static bool bmff_inspect_cr3(std::span<const std::byte> bytes, bool* camera,
+                                 uint32_t* packets,
+                                 EmitTransferResult* out) noexcept
+    {
+        // Use the reader's bounded Canon UUID traversal. A private CTBO
+        // table by itself is not a camera EXIF directory.
+        std::array<ContainerBlockRef, 32> small {};
+        std::span<ContainerBlockRef> blocks = small;
+        std::vector<ContainerBlockRef> extra;
+        ScanResult scan = scan_bmff(bytes, blocks);
+        if (scan.status == ScanStatus::OutputTruncated
+            && scan.needed <= kMaxContainerBlocks) {
+            extra.resize(scan.needed);
+            blocks = extra;
+            scan   = scan_bmff(bytes, blocks);
+        }
+        if (scan.status != ScanStatus::Ok)
+            return bmff_edit_unsupported(out,
+                                         "cannot establish CR3 metadata layout");
+        for (const auto& block : blocks.first(scan.written)) {
+            if (block.kind == ContainerBlockKind::Exif
+                && block.id >= fourcc('C', 'M', 'T', '1')
+                && block.id <= fourcc('C', 'M', 'T', '4'))
+                *camera = true;
+            if (block.kind == ContainerBlockKind::Xmp)
+                ++*packets;
+        }
+        return true;
+    }
+
+    static bool bmff_plan_camera_edit(const BmffEditLayout& layout,
+                                      uint32_t packets,
+                                      const PreparedTransferBundle& bundle,
+                                      const BmffMetadataRewritePolicy& policy,
+                                      PreparedTransferPackagePlan* plan,
+                                      EmitTransferResult* out) noexcept
+    {
+        if (!validate_chunk_edit(bundle, true, packets != 0U && !policy.xmp,
+                                 out))
+            return false;
+        if (policy.exif)
+            return bmff_edit_unsupported(
+                out,
+                "CR3 camera EXIF is read-only; disable EXIF for an XMP-only edit");
+        if (bundle.blocks.empty() && !policy.xmp) {
+            append_package_source_chunk(plan, 0U, plan->input_size);
+            return true;
+        }
+        if (bundle.blocks.size() != 1U || !policy.xmp
+            || bundle.blocks.front().route != "bmff:item-xmp"
+            || bundle.blocks.front().payload.empty())
+            return bmff_edit_unsupported(
+                out, "CR3 camera edits require one replacement XMP packet");
+        if (layout.packet_count != 1U || packets != 1U || layout.marked_count
+            || layout.foreign_count || layout.credentials)
+            return bmff_edit_unsupported(
+                out, "CR3 camera edit requires a single unambiguous XMP UUID");
+        const auto& packet  = *layout.packet;
+        const auto& payload = bundle.blocks.front().payload;
+        const uint64_t size = packet.size - packet.header_size;
+        if (payload.size() > size)
+            return bmff_edit_unsupported(
+                out, "replacement XMP exceeds the reserved CR3 packet");
+        if (size > 64U * 1024U * 1024U)
+            return fail_bmff_edit(out, TransferStatus::LimitExceeded,
+                                  EmitTransferCode::InvalidPayload,
+                                  "reserved CR3 XMP packet exceeds edit limit");
+        // Preserve the complete UUID header, CTBO, sample offsets, camera
+        // records and preview. Overwrite all unused old packet bytes.
+        append_package_source_chunk(plan, 0U,
+                                    packet.offset + packet.header_size);
+        append_package_inline_chunk(plan, payload);
+        plan->chunks.back().inline_bytes.resize(static_cast<size_t>(size),
+                                                std::byte { ' ' });
+        plan->chunks.back().size = size;
+        const uint64_t end       = packet.offset + packet.size;
+        append_package_source_chunk(plan, end, plan->input_size - end);
+        out->emitted = 1U;
+        return true;
+    }
+
+    static bool bmff_rebase_movie(std::span<const std::byte> bytes,
+                                  std::span<const TransferBmffBox> top,
+                                  const TransferBmffBox& movie,
+                                  uint64_t shifted_begin, int64_t delta,
+                                  std::vector<std::byte>* updated,
+                                  EmitTransferResult* out) noexcept
+    {
+        if (movie.offset > bytes.size()
+            || movie.size > bytes.size() - movie.offset
+            || movie.header_size > movie.size) {
+            return fail_bmff_edit(out, TransferStatus::Malformed,
+                                  EmitTransferCode::InvalidPayload,
+                                  "bmff moov bounds are invalid");
+        }
+        constexpr uint64_t kMaxMovieCopy = 64U * 1024U * 1024U;
+        if (movie.size > kMaxMovieCopy) {
+            return fail_bmff_edit(out, TransferStatus::LimitExceeded,
+                                  EmitTransferCode::InvalidPayload,
+                                  "bmff moov copy exceeds edit limit");
+        }
+
+        constexpr uint32_t kMoov = fourcc('m', 'o', 'o', 'v');
+        constexpr uint32_t kStbl = fourcc('s', 't', 'b', 'l');
+        constexpr uint32_t kStco = fourcc('s', 't', 'c', 'o');
+        constexpr uint32_t kCo64 = fourcc('c', 'o', '6', '4');
+        struct MovieFrame final {
+            uint64_t cursor        = 0U;
+            uint64_t end           = 0U;
+            uint32_t type          = 0U;
+            bool saw_chunk_offsets = false;
+            bool saw_dinf          = false;
+        };
+
+        constexpr size_t kMaxMovieDepth = 32U;
+        std::array<MovieFrame, kMaxMovieDepth> stack {};
+        const uint64_t movie_end  = movie.offset + movie.size;
+        const uint64_t root_begin = movie.offset + movie.header_size;
+        stack[0U] = MovieFrame { root_begin, movie_end, kMoov, false, false };
+        size_t stack_size     = 1U;
+        uint32_t boxes_seen   = 0U;
+        uint32_t tables_seen  = 0U;
+        uint32_t entries_seen = 0U;
+
+        while (stack_size != 0U) {
+            MovieFrame& frame = stack[stack_size - 1U];
+            if (frame.cursor == frame.end) {
+                stack_size -= 1U;
+                continue;
+            }
+            if (frame.cursor > frame.end
+                || ++boxes_seen > kMaxBmffEditReferences) {
+                return fail_bmff_edit(
+                    out, TransferStatus::LimitExceeded,
+                    EmitTransferCode::InvalidPayload,
+                    "bmff moov child box traversal limit exceeded");
+            }
+
+            TransferBmffBox child;
+            if (!parse_transfer_bmff_box(bytes, frame.cursor, frame.end,
+                                         &child)) {
+                return fail_bmff_edit(out, TransferStatus::Malformed,
+                                      EmitTransferCode::InvalidPayload,
+                                      "invalid child box in bmff moov");
+            }
+            frame.cursor += child.size;
+
+            if (child.has_uuid) {
+                return bmff_edit_unsupported(
+                    out,
+                    "opaque uuid box in bmff moov may contain file offsets");
+            }
+            if (child.type == fourcc('m', 'v', 'e', 'x')
+                || child.type == fourcc('m', 'o', 'o', 'f')
+                || child.type == fourcc('s', 'a', 'i', 'o')
+                || child.type == fourcc('i', 'l', 'o', 'c')
+                || child.type == fourcc('t', 'f', 'h', 'd')
+                || child.type == fourcc('t', 'r', 'u', 'n')
+                || child.type == fourcc('t', 'f', 'r', 'a')
+                || child.type == fourcc('s', 'i', 'd', 'x')) {
+                return bmff_edit_unsupported(
+                    out, "unsupported bmff movie file-offset layout");
+            }
+
+            if (child.type == kStco || child.type == kCo64) {
+                if (frame.type != kStbl) {
+                    return fail_bmff_edit(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "stco or co64 box is outside a sample table");
+                }
+                if (frame.saw_chunk_offsets) {
+                    return fail_bmff_edit(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "sample table has duplicate chunk offset boxes");
+                }
+                frame.saw_chunk_offsets = true;
+                if (++tables_seen > kMaxBmffEditItems) {
+                    return fail_bmff_edit(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "bmff movie has too many chunk offset tables");
+                }
+
+                const uint64_t payload_size   = child.size - child.header_size;
+                const uint64_t width          = child.type == kStco ? 4U : 8U;
+                const uint64_t fullbox_offset = child.offset
+                                                + child.header_size;
+                uint32_t version_flags = 0U;
+                uint32_t entry_count   = 0U;
+                if (payload_size < 8U
+                    || !read_u32be(bytes, fullbox_offset, &version_flags)
+                    || !read_u32be(bytes, fullbox_offset + 4U, &entry_count)) {
+                    return fail_bmff_edit(out, TransferStatus::Malformed,
+                                          EmitTransferCode::InvalidPayload,
+                                          "truncated stco or co64 box");
+                }
+                if (version_flags != 0U) {
+                    return bmff_edit_unsupported(
+                        out, "unsupported stco or co64 version or flags");
+                }
+                if (entry_count > kMaxBmffEditExtents
+                    || entry_count > kMaxBmffEditExtents - entries_seen) {
+                    return fail_bmff_edit(
+                        out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "bmff movie chunk offset entry limit exceeded");
+                }
+                const uint64_t entries_bytes = payload_size - 8U;
+                if (entries_bytes % width != 0U
+                    || entries_bytes / width != entry_count) {
+                    return fail_bmff_edit(out, TransferStatus::Malformed,
+                                          EmitTransferCode::InvalidPayload,
+                                          "invalid stco or co64 entry count");
+                }
+                entries_seen += entry_count;
+
+                const uint64_t first_entry = fullbox_offset + 8U;
+                for (uint32_t entry_index = 0U; entry_index < entry_count;
+                     ++entry_index) {
+                    const uint64_t entry_offset
+                        = first_entry
+                          + static_cast<uint64_t>(entry_index) * width;
+                    if (entry_offset < movie.offset || entry_offset > movie_end
+                        || width > movie_end - entry_offset) {
+                        return fail_bmff_edit(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "stco or co64 entry is outside moov");
+                    }
+
+                    uint64_t media_offset = 0U;
+                    if (width == 4U) {
+                        uint32_t value32 = 0U;
+                        if (!read_u32be(bytes, entry_offset, &value32)) {
+                            return fail_bmff_edit(
+                                out, TransferStatus::Malformed,
+                                EmitTransferCode::InvalidPayload,
+                                "invalid stco entry bounds");
+                        }
+                        media_offset = value32;
+                    } else if (!read_u64be(bytes, entry_offset, &media_offset)) {
+                        return fail_bmff_edit(out, TransferStatus::Malformed,
+                                              EmitTransferCode::InvalidPayload,
+                                              "invalid co64 entry bounds");
+                    }
+                    if (media_offset == UINT64_MAX
+                        || !bmff_in_media(top, BmffItemRange {
+                                                   media_offset,
+                                                   media_offset + 1U, 0U })) {
+                        return fail_bmff_edit(
+                            out, TransferStatus::Malformed,
+                            EmitTransferCode::InvalidPayload,
+                            "chunk offset does not point into an mdat payload");
+                    }
+
+                    uint64_t rebased_offset = media_offset;
+                    if (media_offset >= shifted_begin
+                        && !bmff_apply_signed_delta(media_offset, delta,
+                                                    &rebased_offset)) {
+                        return fail_bmff_edit(
+                            out, TransferStatus::LimitExceeded,
+                            EmitTransferCode::InvalidPayload,
+                            "rebased bmff chunk offset is out of range");
+                    }
+                    if (width == 4U
+                        && rebased_offset
+                               > std::numeric_limits<uint32_t>::max()) {
+                        return bmff_edit_unsupported(
+                            out,
+                            "stco offset no longer fits 32 bits after rebase");
+                    }
+                    if (rebased_offset != media_offset) {
+                        if (updated->empty()) {
+                            const std::span<const std::byte> movie_bytes
+                                = bytes.subspan(
+                                    static_cast<size_t>(movie.offset),
+                                    static_cast<size_t>(movie.size));
+                            updated->assign(movie_bytes.begin(),
+                                            movie_bytes.end());
+                        }
+                        const size_t local_entry = static_cast<size_t>(
+                            entry_offset - movie.offset);
+                        for (uint64_t byte_index = 0U; byte_index < width;
+                             ++byte_index) {
+                            const uint64_t shift = (width - byte_index - 1U)
+                                                   * 8U;
+                            (*updated)[local_entry
+                                       + static_cast<size_t>(byte_index)]
+                                = static_cast<std::byte>(
+                                    (rebased_offset >> shift) & 0xFFU);
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if (child.type == fourcc('d', 'i', 'n', 'f')) {
+                if (frame.type == fourcc('m', 'i', 'n', 'f')) {
+                    if (frame.saw_dinf) {
+                        return fail_bmff_edit(out, TransferStatus::Malformed,
+                                              EmitTransferCode::InvalidPayload,
+                                              "duplicate movie track dinf box");
+                    }
+                    frame.saw_dinf = true;
+                    BmffForeignMetaContext context;
+                    context.dinf     = child;
+                    context.has_dinf = true;
+                    BmffForeignDrefTable dref;
+                    if (!bmff_parse_foreign_self_contained_drefs(bytes, context,
+                                                                 &dref, out)) {
+                        return false;
+                    }
+                    for (size_t i = 0U; i < dref.self_contained.size(); ++i) {
+                        const uint16_t index = static_cast<uint16_t>(i + 1U);
+                        if (!bmff_dref_is_self_contained(dref, index)) {
+                            return bmff_edit_unsupported(
+                                out,
+                                "movie track uses an external data reference");
+                        }
+                    }
+                }
+                continue;
+            }
+
+            const bool container = child.type == fourcc('t', 'r', 'a', 'k')
+                                   || child.type == fourcc('m', 'd', 'i', 'a')
+                                   || child.type == fourcc('m', 'i', 'n', 'f')
+                                   || child.type == kStbl
+                                   || child.type == fourcc('e', 'd', 't', 's')
+                                   || child.type == fourcc('u', 'd', 't', 'a')
+                                   || child.type == fourcc('m', 'e', 't', 'a');
+            if (!container) {
+                continue;
+            }
+            if (stack_size == stack.size()) {
+                return fail_bmff_edit(out, TransferStatus::LimitExceeded,
+                                      EmitTransferCode::InvalidPayload,
+                                      "bmff moov nesting limit exceeded");
+            }
+            uint64_t child_cursor    = child.offset + child.header_size;
+            const uint64_t child_end = child.offset + child.size;
+            if (child.type == fourcc('m', 'e', 't', 'a')) {
+                if (child_end - child_cursor < 4U) {
+                    return fail_bmff_edit(
+                        out, TransferStatus::Malformed,
+                        EmitTransferCode::InvalidPayload,
+                        "truncated movie-level meta fullbox header");
+                }
+                child_cursor += 4U;
+            }
+            stack[stack_size] = MovieFrame { child_cursor, child_end,
+                                             child.type, false, false };
+            stack_size += 1U;
+        }
+        return true;
+    }
+
+
+    static bool bmff_prepare_movie_edit(std::span<const std::byte> bytes,
+                                        const BmffEditLayout& layout,
+                                        const TransferBmffBox& meta,
+                                        size_t updated_size,
+                                        const BmffRetiredStorage& retired,
+                                        std::vector<std::byte>* movie,
+                                        EmitTransferResult* out) noexcept
+    {
+        if (!layout.movie && !layout.fragmented)
+            return true;
+        // Item tables alone cannot prove that a movie sample does not
+        // also reference the bytes we would clear.
+        if (!retired.media.empty())
+            return bmff_edit_unsupported(
+                out, "cannot isolate retired metadata from BMFF movie samples");
+        if (updated_size == meta.size || layout.cr3)
+            return true;
+        const uint64_t shifted_begin = meta.offset + meta.size;
+        bool moves_media             = false;
+        for (const auto& box : layout.top) {
+            if (box.type == fourcc('m', 'd', 'a', 't')
+                && box.offset >= shifted_begin)
+                moves_media = true;
+        }
+        if (!moves_media)
+            return true;
+        if (layout.fragmented || layout.movie_count != 1U)
+            return bmff_edit_unsupported(
+                out, "cannot relocate fragmented or ambiguous BMFF tracks");
+        const int64_t delta = static_cast<int64_t>(updated_size)
+                              - static_cast<int64_t>(meta.size);
+        return bmff_rebase_movie(bytes, layout.top, *layout.movie,
+                                 shifted_begin, delta, movie, out);
+    }
+
     static EmitTransferResult build_prepared_bundle_bmff_package_impl_ex(
         std::span<const std::byte> input_bmff,
         const PreparedTransferBundle& bundle, bool strip_existing_xmp,
@@ -43393,36 +44340,62 @@ namespace {
         plan.target_format    = bundle.target_format;
         plan.input_size       = static_cast<uint64_t>(input_bmff.size());
 
-        const bool unchanged = !allow_empty_metadata
-                               && preserve_empty_edit(bundle,
-                                                      strip_existing_xmp);
-        PreparedTransferBundle meta_bundle = bundle;
-        if (!unchanged && !strip_existing_xmp && !bundle.remove_existing_icc) {
-            bool has_prepared_xmp = false;
-            for (size_t i = 0; i < meta_bundle.blocks.size(); ++i) {
-                if (meta_bundle.blocks[i].route == "bmff:item-xmp"
-                    && !meta_bundle.blocks[i].payload.empty()) {
-                    has_prepared_xmp = true;
-                    break;
-                }
-            }
-            if (!has_prepared_xmp) {
-                PreservedBmffXmp preserved;
-                if (!collect_existing_openmeta_bmff_xmp_payloads(input_bmff,
-                                                                 &preserved,
-                                                                 &out)) {
+
+        if (!validate_chunk_edit(bundle, false, false, &out))
+            return out;
+        if (out_removed_meta_boxes)
+            *out_removed_meta_boxes = 0U;
+
+        BmffEditLayout layout;
+        layout.cr3 = bundle.target_format == TransferTargetFormat::Cr3;
+        if (!bmff_collect_edit_layout(input_bmff, &layout, &out))
+            return out;
+        const bool privacy = bundle.require_chunk_exif_action
+                             || bundle.require_chunk_xmp_action;
+        if (!allow_empty_metadata && !privacy
+            && preserve_empty_edit(bundle, strip_existing_xmp))
+            return unchanged_edit_package(input_bmff.size(), bundle, out_plan);
+
+        BmffMetadataRewritePolicy policy = collect_bmff_metadata_rewrite_policy(
+            bundle);
+        policy.xmp |= strip_existing_xmp;
+        if (layout.cr3
+            && (layout.movie || layout.packet || layout.canon_uuid)) {
+            bool camera      = false;
+            uint32_t packets = 0U;
+            if (!bmff_inspect_cr3(input_bmff, &camera, &packets, &out))
+                return out;
+            if (camera || layout.packet) {
+                if (!bmff_plan_camera_edit(layout, packets, bundle, policy,
+                                           &plan, &out))
                     return out;
-                }
-                for (auto& payload : preserved.payloads) {
-                    PreparedTransferBlock block;
-                    block.kind  = TransferBlockKind::Xmp;
-                    block.order = static_cast<uint32_t>(
-                        meta_bundle.blocks.size());
-                    block.route   = "bmff:item-xmp";
-                    block.payload = std::move(payload);
-                    meta_bundle.blocks.push_back(std::move(block));
-                }
+                plan.output_size = package_plan_next_output_offset(plan);
+                *out_plan        = std::move(plan);
+                out.status       = TransferStatus::Ok;
+                out.code         = EmitTransferCode::None;
+                out.message = out.emitted ? "replaced reserved CR3 XMP packet"
+                                          : "CR3 metadata preserved";
+                return out;
             }
+        }
+        if (!validate_chunk_edit(bundle, layout.exif_uuid,
+                                 layout.packet_count != 0U, &out))
+            return out;
+        if ((layout.exif_uuid && policy.exif)
+            || (layout.packet && policy.xmp)) {
+            bmff_edit_unsupported(
+                &out, "cannot replace a BMFF UUID with a metadata item");
+            return out;
+        }
+        if (layout.foreign_count > 1U) {
+            bmff_edit_unsupported(
+                &out, "bmff edit supports only one foreign top-level meta box");
+            return out;
+        }
+        if (layout.foreign && layout.marked_count) {
+            bmff_edit_unsupported(
+                &out, "cannot merge mixed foreign and marked BMFF metadata");
+            return out;
         }
 
         bool source_has_primary_icc = false;
@@ -43430,163 +44403,106 @@ namespace {
             && !bmff_validate_primary_icc_removal_input(input_bmff,
                                                         bundle.target_format,
                                                         &source_has_primary_icc,
-                                                        &out)) {
+                                                        &out))
             return out;
-        }
-        if (bundle.remove_existing_icc && !source_has_primary_icc
-            && meta_bundle.blocks.empty() && !strip_existing_xmp) {
-            append_package_source_chunk(&plan, 0U,
-                                        static_cast<uint64_t>(
-                                            input_bmff.size()));
-            plan.output_size = package_plan_next_output_offset(plan);
-            const EmitTransferResult validation
-                = validate_prepared_transfer_package_plan(input_bmff, bundle,
-                                                          plan);
-            if (validation.status != TransferStatus::Ok) {
-                return validation;
-            }
-            *out_plan   = std::move(plan);
-            out.status  = TransferStatus::Ok;
-            out.code    = EmitTransferCode::None;
-            out.message = "primary BMFF ICC carrier is absent; input preserved";
-            return out;
-        }
 
-        bool preserve_source_offsets = bundle.target_format
-                                       == TransferTargetFormat::Cr3;
-        bool moved_source_box        = false;
-        bool found_ftyp              = false;
-        bool found_foreign_top_meta  = false;
-        bool merged_foreign_top_meta = false;
-        uint32_t removed_metas       = 0U;
         std::vector<std::byte> meta_box;
-        uint64_t offset = 0U;
-        while (offset < input_bmff.size()) {
-            TransferBmffBox box;
-            if (!parse_transfer_bmff_box(input_bmff, offset, input_bmff.size(),
-                                         &box)) {
-                out.status  = TransferStatus::Malformed;
-                out.code    = EmitTransferCode::InvalidPayload;
-                out.errors  = 1U;
-                out.message = "failed to parse top-level bmff box";
+        std::vector<std::byte> movie;
+        BmffRetiredStorage retired;
+        const bool merged_foreign_top_meta = layout.foreign != nullptr;
+        const uint32_t removed_metas       = layout.marked_count;
+        if (layout.foreign) {
+            const auto& meta = *layout.foreign;
+            if (!build_bmff_foreign_meta_merged_box(input_bmff, meta, bundle,
+                                                    strip_existing_xmp,
+                                                    layout.top, meta.offset,
+                                                    &retired, &meta_box, &out))
                 return out;
+            if (meta_box.empty())
+                return unchanged_edit_package(input_bmff.size(), bundle,
+                                              out_plan);
+            if (!bmff_prepare_movie_edit(input_bmff, layout, meta,
+                                         meta_box.size(), retired, &movie,
+                                         &out))
+                return out;
+        } else {
+            PreservedBmffItems preserved;
+            for (const auto& box : layout.top) {
+                if (box.type == fourcc('m', 'e', 't', 'a')
+                    && !collect_marked_bmff_items(input_bmff, box, bundle,
+                                                  policy, &preserved, &out))
+                    return out;
             }
+            if (!preserved.removed && bundle.blocks.empty()
+                && !allow_empty_metadata
+                && (privacy || has_carrier_removal(bundle)
+                    || strip_existing_xmp))
+                return unchanged_edit_package(input_bmff.size(), bundle,
+                                              out_plan);
+            PreparedTransferBundle meta_bundle = bundle;
+            for (auto& block : preserved.blocks) {
+                block.order = static_cast<uint32_t>(meta_bundle.blocks.size());
+                meta_bundle.blocks.push_back(std::move(block));
+            }
+            uint64_t append_at = input_bmff.size();
+            for (const auto& box : layout.top) {
+                if (box.type == fourcc('m', 'e', 't', 'a'))
+                    append_at -= box.size;
+            }
+            if ((!meta_bundle.blocks.empty()
+                 || (!preserved.removed && !allow_empty_metadata))
+                && !build_bmff_metadata_only_meta_box(meta_bundle, append_at,
+                                                      &meta_box, &out))
+                return out;
+        }
 
-            uint32_t size32 = 0U;
-            if (!read_u32be(input_bmff, offset, &size32)) {
-                out.status  = TransferStatus::Malformed;
-                out.code    = EmitTransferCode::InvalidPayload;
-                out.errors  = 1U;
-                out.message = "failed to read top-level bmff box size";
-                return out;
-            }
-            if (size32 == 0U) {
-                out.status = TransferStatus::Unsupported;
-                out.code   = EmitTransferCode::InvalidArgument;
-                out.errors = 1U;
-                out.message
-                    = "bmff edit does not support top-level size-0 boxes";
-                return out;
-            }
-
-            if (box.type == fourcc('f', 't', 'y', 'p')) {
-                found_ftyp                    = true;
-                const uint64_t payload_offset = box.offset + box.header_size;
-                const uint64_t payload_size   = box.size - box.header_size;
-                if (payload_size >= 8U) {
-                    for (uint64_t i = 0U; i <= payload_size - 4U; i += 4U) {
-                        if (i == 4U) {
-                            continue;
-                        }
-                        uint32_t brand = 0U;
-                        if (read_u32be(input_bmff, payload_offset + i, &brand)
-                            && (brand == fourcc('c', 'r', 'x', ' ')
-                                || brand == fourcc('C', 'R', '3', ' '))) {
-                            preserve_source_offsets = true;
-                            break;
-                        }
-                    }
-                }
-            }
-            if (unchanged) {
-                offset += box.size;
+        size_t next_range     = 0U;
+        uint64_t clear_budget = 64U * 1024U * 1024U;
+        for (const auto& box : layout.top) {
+            if (box.type == fourcc('m', 'e', 't', 'a')) {
+                if (layout.foreign)
+                    append_package_inline_chunk(&plan, meta_box);
                 continue;
             }
-            if (box.type == fourcc('m', 'e', 't', 'a')) {
-                if (bmff_meta_has_openmeta_transfer_marker(input_bmff, box)) {
-                    removed_metas += 1U;
-                } else {
-                    if (found_foreign_top_meta) {
-                        out.status  = TransferStatus::Unsupported;
-                        out.code    = EmitTransferCode::InvalidArgument;
-                        out.errors  = 1U;
-                        out.message = "bmff edit supports only one foreign "
-                                      "top-level meta box";
-                        return out;
-                    }
-                    found_foreign_top_meta = true;
-                    if (build_bmff_foreign_meta_merged_box(
-                            input_bmff, box, meta_bundle, strip_existing_xmp,
-                            package_plan_next_output_offset(plan), &meta_box,
-                            &out)) {
-                        append_package_inline_chunk(
-                            &plan, std::span<const std::byte>(meta_box.data(),
-                                                              meta_box.size()));
-                        merged_foreign_top_meta = true;
-                    } else {
-                        return out;
-                    }
+            if (package_plan_next_output_offset(plan) != box.offset) {
+                if (layout.cr3) {
+                    bmff_edit_unsupported(
+                        &out, "cr3 edit cannot relocate retained source boxes");
+                    return out;
                 }
+                if (layout.fragmented || (layout.movie && !layout.foreign)) {
+                    bmff_edit_unsupported(
+                        &out, "cannot relocate this BMFF movie layout");
+                    return out;
+                }
+            }
+            if (box.type == fourcc('m', 'd', 'a', 't')) {
+                bmff_append_media_ranges(box, retired.media, &next_range,
+                                         &plan);
+            } else if (&box == layout.movie && !movie.empty()) {
+                append_package_inline_chunk(&plan, movie);
+            } else if (layout.credentials
+                       && bmff_top_level_credential(input_bmff, box)) {
+                // The credential describes the old file. Leave the media
+                // positions intact, including when the manifest preceded meta.
+                if (box.size > clear_budget) {
+                    fail_bmff_edit(&out, TransferStatus::LimitExceeded,
+                                   EmitTransferCode::InvalidPayload,
+                                   "BMFF credential removal exceeds edit limit");
+                    return out;
+                }
+                clear_budget -= box.size;
+                std::vector<std::byte> free_box;
+                append_u32be(&free_box, static_cast<uint32_t>(box.size));
+                append_u32be(&free_box, fourcc('f', 'r', 'e', 'e'));
+                free_box.resize(static_cast<size_t>(box.size));
+                append_package_inline_chunk(&plan, free_box);
             } else {
-                if (package_plan_next_output_offset(plan) != box.offset) {
-                    moved_source_box = true;
-                }
                 append_package_source_chunk(&plan, box.offset, box.size);
             }
-            if (box.size == 0U) {
-                break;
-            }
-            offset += box.size;
         }
-
-        if (!found_ftyp) {
-            out.status  = TransferStatus::Unsupported;
-            out.code    = EmitTransferCode::InvalidArgument;
-            out.errors  = 1U;
-            out.message = "input is not a supported bmff file";
-            return out;
-        }
-        if (unchanged) {
-            if (out_removed_meta_boxes)
-                *out_removed_meta_boxes = 0U;
-            return unchanged_edit_package(input_bmff.size(), bundle, out_plan);
-        }
-        // Opaque CR3 records and track tables can retain absolute file offsets.
-        if (preserve_source_offsets && moved_source_box) {
-            out.status  = TransferStatus::Unsupported;
-            out.code    = EmitTransferCode::InvalidArgument;
-            out.errors  = 1U;
-            out.message = "cr3 edit cannot relocate retained source boxes";
-            return out;
-        }
-        if (merged_foreign_top_meta) {
-        } else if (build_bmff_metadata_only_meta_box(
-                       meta_bundle, package_plan_next_output_offset(plan),
-                       &meta_box, &out)) {
-            append_package_inline_chunk(
-                &plan,
-                std::span<const std::byte>(meta_box.data(), meta_box.size()));
-        } else if (allow_empty_metadata
-                   && out.status == TransferStatus::Unsupported
-                   && out.code == EmitTransferCode::InvalidArgument) {
-            out.status = TransferStatus::Ok;
-            out.code   = EmitTransferCode::None;
-            out.errors = 0U;
-            out.message
-                = "bmff rewrite removed prior OpenMeta metadata meta box";
-        } else {
-            return out;
-        }
+        if (!layout.foreign && !meta_box.empty())
+            append_package_inline_chunk(&plan, meta_box);
         plan.output_size = package_plan_next_output_offset(plan);
         if (bundle.remove_existing_icc) {
             const EmitTransferResult validation

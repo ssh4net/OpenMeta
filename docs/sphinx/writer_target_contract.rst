@@ -429,13 +429,9 @@ Target Summary
      - BMFF metadata items (``Exif``, XMP ``mime``, JUMBF/C2PA), bounded
        ``colr/prof`` ICC properties, plus OpenMeta-authored metadata-only
        ``meta`` boxes
-     - Preserve non-``meta`` top-level boxes; replace prior
-       OpenMeta-authored metadata ``meta``; merge/replace/strip item metadata
-       in parseable foreign top-level ``meta`` graphs by extending
-       ``iinf``/``iloc``/``idat``/``iref``; remap unambiguous managed item
-       replacements across ``iref``/version-0 ``grpl``/``ipma``; consolidate
-       multiple valid ``ipma`` tables; replace prior ICC ``colr`` properties
-       and remap ``iprp``/``ipco``/``ipma`` for bounded ICC.
+     - Preserve camera EXIF and patch reserved CR3 XMP. Update item graphs,
+       movie offsets and primary ICC properties for supported HEIF and AVIF
+       layouts.
      - Does not rewrite arbitrary BMFF scene/property graphs.
    * - ``EXR``
      - flat text or typed per-part metadata through the EXR emitter or
@@ -780,10 +776,41 @@ An HEIC or AVIF EXIF/XMP replacement keeps items whose ``cdsc`` references
 describe secondary images. A shared item keeps its payload and secondary
 references while the replacement describes the primary image.
 
-The bounded BMFF edit path preserves non-``meta`` top-level boxes as source
-ranges.
+For a privacy edit, each enabled EXIF and XMP carrier in the destination
+needs a replacement or explicit removal. Use ``--remove-missing exif`` and
+``--remove-missing xmp`` independently when the donor lacks those values.
+If an item must stay for another image, OpenMeta refuses a privacy edit
+that would keep the selected metadata. Disabled carriers remain untouched.
+An empty edit preserves the original bytes, including credentials.
 
-When the target has no foreign top-level ``meta`` box, OpenMeta writes one
+A camera CR3 stores EXIF in Canon records. OpenMeta reads ``CMT2`` as
+``exififd`` and ``CMT4`` as ``gpsifd``. Camera EXIF is read-only. An EXIF
+replacement or removal stops the edit. To update a single existing XMP
+UUID, disable EXIF and supply only a replacement XMP packet that fits
+the reservation. OpenMeta fills unused bytes with spaces and preserves
+every byte outside the packet, including ``CTBO``, the preview and the raw
+samples. It suppresses automatic donor EXIF projection for that request.
+Existing XMP supplied by the caller can still contain camera properties.
+A missing or ambiguous packet, removal of the camera packet and a larger
+replacement are unsupported. Disabling EXIF leaves any camera GPS intact.
+
+For HEIF and AVIF, the editor compacts the retired item extents in ``idat``
+and clears their exclusive byte ranges in ``mdat`` without moving other
+samples within it. It adjusts retained absolute and relative locations,
+including absolute offsets into ``idat``. A shared byte range or an
+unresolved location stops the edit. Clearing old metadata cannot erase
+unreferenced copies left by earlier tools. Changed files lose stale
+C2PA manifests. Other JUMBF items follow the selected transfer policy.
+
+When a larger or smaller ``meta`` moves movie samples, the editor updates
+self-contained ``stco`` and ``co64`` offsets for the affected media boxes.
+Fragmented movies, external tracks, offsets outside media payloads and
+32-bit offsets that would overflow stop the edit. A movie with metadata
+to clear in ``mdat`` also stops the edit because sample ownership is uncertain.
+Item allocation skips entity group IDs. XMP MIME parameters such as
+``charset=utf-8`` do not change the item family.
+
+For other targets without a foreign top-level ``meta`` box, OpenMeta writes one
 metadata-only top-level ``meta`` box using the public bounded contract. That
 box can contain prepared Exif, XMP, JUMBF, C2PA, and ICC ``colr`` property
 payloads. A prior OpenMeta-authored metadata ``meta`` box is removed and

@@ -235,6 +235,69 @@ namespace {
         append_bmff_box(file, fourcc('m', 'o', 'o', 'v'), moov);
     }
 
+    static std::vector<std::byte> make_cr3_cmt2_exposure_tiff()
+    {
+        std::vector<std::byte> tiff;
+        append_bytes(&tiff, "II");
+        append_u16le(&tiff, 42U);
+        append_u32le(&tiff, 8U);
+        append_u16le(&tiff, 1U);
+        append_u16le(&tiff, 0x829AU);
+        append_u16le(&tiff, 5U);
+        append_u32le(&tiff, 1U);
+        append_u32le(&tiff, 26U);
+        append_u32le(&tiff, 0U);
+        append_u32le(&tiff, 1U);
+        append_u32le(&tiff, 40U);
+        return tiff;
+    }
+
+    static std::vector<std::byte> make_cr3_cmt4_gps_tiff()
+    {
+        std::vector<std::byte> tiff;
+        append_bytes(&tiff, "II");
+        append_u16le(&tiff, 42U);
+        append_u32le(&tiff, 8U);
+        append_u16le(&tiff, 2U);
+        append_u16le(&tiff, 0x0001U);
+        append_u16le(&tiff, 2U);
+        append_u32le(&tiff, 2U);
+        append_bytes(&tiff, "N");
+        tiff.push_back(std::byte { 0 });
+        tiff.push_back(std::byte { 0 });
+        tiff.push_back(std::byte { 0 });
+        append_u16le(&tiff, 0x0002U);
+        append_u16le(&tiff, 5U);
+        append_u32le(&tiff, 3U);
+        append_u32le(&tiff, 38U);
+        append_u32le(&tiff, 0U);
+        append_u32le(&tiff, 48U);
+        append_u32le(&tiff, 1U);
+        append_u32le(&tiff, 8U);
+        append_u32le(&tiff, 1U);
+        append_u32le(&tiff, 0U);
+        append_u32le(&tiff, 1U);
+        return tiff;
+    }
+
+    static std::vector<std::byte> make_cr3_cmt_stream_fixture()
+    {
+        std::vector<std::byte> ftyp;
+        append_fourcc(&ftyp, fourcc('c', 'r', 'x', ' '));
+        append_u32be(&ftyp, 0U);
+        append_fourcc(&ftyp, fourcc('i', 's', 'o', 'm'));
+        std::vector<std::byte> file;
+        append_bmff_box(&file, fourcc('f', 't', 'y', 'p'), ftyp);
+
+        const std::vector<std::byte> ifd0 = make_tiff_ifd0_imagewidth_u32(640U);
+        const std::vector<std::byte> exif = make_cr3_cmt2_exposure_tiff();
+        const std::vector<std::byte> gps  = make_cr3_cmt4_gps_tiff();
+        append_cr3_canon_record(&file, fourcc('C', 'M', 'T', '1'), ifd0);
+        append_cr3_canon_record(&file, fourcc('C', 'M', 'T', '2'), exif);
+        append_cr3_canon_record(&file, fourcc('C', 'M', 'T', '4'), gps);
+        return file;
+    }
+
     static std::vector<std::byte>
     make_cr3_cmp1_payload(uint32_t width, uint32_t height,
                           bool wrong_signature = false)
@@ -626,6 +689,26 @@ namespace {
                                                            scratch, options);
     }
 
+    static void expect_cr3_cmt_native_roots(const MetaStore& store)
+    {
+        const auto ifd0_width = store.find_all(exif_key("ifd0", 0x0100U));
+        ASSERT_EQ(ifd0_width.size(), 1U);
+        EXPECT_EQ(store.entry(ifd0_width.front()).value.data.u64, 640U);
+
+        const auto exposure = store.find_all(exif_key("exififd", 0x829AU));
+        ASSERT_EQ(exposure.size(), 1U);
+        EXPECT_EQ(store.entry(exposure.front()).origin.wire_type.code, 5U);
+        EXPECT_EQ(store.entry(exposure.front()).origin.wire_count, 1U);
+        EXPECT_TRUE(store.find_all(exif_key("ifd0", 0x829AU)).empty());
+
+        const auto latitude = store.find_all(exif_key("gpsifd", 0x0002U));
+        ASSERT_EQ(latitude.size(), 1U);
+        EXPECT_EQ(store.entry(latitude.front()).origin.wire_type.code, 5U);
+        EXPECT_EQ(store.entry(latitude.front()).origin.wire_count, 3U);
+        EXPECT_TRUE(store.find_all(exif_key("ifd0", 0x0002U)).empty());
+        EXPECT_TRUE(store.find_all(exif_key("exififd", 0x0002U)).empty());
+    }
+
     static std::vector<std::byte>
     make_heif_exif_ranges(std::span<const std::byte> tiff, uint16_t extents,
                           uint32_t meta_count, bool implicit_width = false)
@@ -787,7 +870,10 @@ TEST(SimpleMetaRead, Cr3CanonMetadataCarriersRemainBounded)
             EXPECT_EQ(file[blocks[0].data_offset + j], payload[j]);
         }
         EXPECT_EQ(file, original);
-        const std::string_view ifd            = i == 2U ? "mk_canon0" : "ifd0";
+        const std::string_view ifd            = i == 2U   ? "mk_canon0"
+                                                : i == 1U ? "exififd"
+                                                : i == 3U ? "gpsifd"
+                                                          : "ifd0";
         const std::span<const EntryId> values = store.find_all(
             exif_key(ifd, 0x0100U));
         if (cmt) {
@@ -813,6 +899,98 @@ TEST(SimpleMetaRead, Cr3CanonMetadataCarriersRemainBounded)
             EXPECT_EQ(truncated_scan.written, 0U);
         }
     }
+}
+
+TEST(SimpleMetaRead, Cr3Cmt2Cmt4UseNativeRootDirectoriesAcrossReadPaths)
+{
+    const std::vector<std::byte> file = make_cr3_cmt_stream_fixture();
+
+    std::array<ContainerBlockRef, 16U> blocks {};
+    std::array<ExifIfdRef, 16U> ifds {};
+    std::array<std::byte, 1024U> payload {};
+    std::array<uint32_t, 32U> indices {};
+    MetaStore simple_store;
+    const SimpleMetaResult simple
+        = simple_meta_read(file, simple_store, blocks, ifds, payload, indices,
+                           SimpleMetaDecodeOptions {});
+    simple_store.finalize();
+    ASSERT_EQ(simple.scan.status, ScanStatus::Ok);
+    ASSERT_EQ(simple.exif.status, ExifDecodeStatus::Ok);
+    expect_cr3_cmt_native_roots(simple_store);
+
+    const ReadTransferSourceSnapshotBytesResult bytes
+        = read_transfer_source_snapshot_bytes(file);
+    ASSERT_EQ(bytes.status, TransferStatus::Ok);
+    expect_cr3_cmt_native_roots(bytes.snapshot.store);
+
+    const ReadTransferSourceSnapshotRandomAccessResult memory
+        = read_cr3_positional(file, nullptr);
+    ASSERT_EQ(memory.status, TransferStatus::Ok);
+    expect_cr3_cmt_native_roots(memory.snapshot.store);
+
+    Cr3BoundedInput input;
+    input.bytes = file;
+    const ReadTransferSourceSnapshotRandomAccessResult callback
+        = read_cr3_positional(file, &input);
+    ASSERT_EQ(callback.status, TransferStatus::Ok);
+    EXPECT_FALSE(input.forbidden_read);
+    expect_cr3_cmt_native_roots(callback.snapshot.store);
+}
+
+TEST(SimpleMetaRead, Cr3GpsOmissionToJpegDropsPositionAndSensorWidthAlias)
+{
+    const std::vector<std::byte> file = make_cr3_cmt_stream_fixture();
+    const ReadTransferSourceSnapshotBytesResult source
+        = read_transfer_source_snapshot_bytes(file);
+    ASSERT_EQ(source.status, TransferStatus::Ok);
+
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Jpeg;
+    request.omit_gps      = true;
+    PreparedTransferBundle bundle;
+    const PrepareTransferResult prepared
+        = prepare_metadata_for_target_snapshot(source.snapshot, request,
+                                               &bundle);
+    ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+
+    const std::array<std::byte, 4U> target = {
+        std::byte { 0xFF },
+        std::byte { 0xD8 },
+        std::byte { 0xFF },
+        std::byte { 0xD9 },
+    };
+    ExecutePreparedTransferOptions execute_options;
+    execute_options.edit_requested = true;
+    execute_options.edit_apply     = true;
+    const ExecutePreparedTransferResult executed
+        = execute_prepared_transfer(&bundle, target, execute_options);
+    ASSERT_EQ(executed.edit_apply.status, TransferStatus::Ok)
+        << executed.edit_apply.message;
+    ASSERT_FALSE(executed.edited_output.empty());
+
+    std::array<ContainerBlockRef, 16U> blocks {};
+    std::array<ExifIfdRef, 16U> ifds {};
+    std::array<std::byte, 1024U> payload {};
+    std::array<uint32_t, 32U> indices {};
+    MetaStore output_store;
+    const SimpleMetaResult output
+        = simple_meta_read(executed.edited_output, output_store, blocks, ifds,
+                           payload, indices, SimpleMetaDecodeOptions {});
+    output_store.finalize();
+    ASSERT_EQ(output.scan.status, ScanStatus::Ok);
+    ASSERT_EQ(output.exif.status, ExifDecodeStatus::Ok);
+    EXPECT_TRUE(output_store.find_all(exif_key("gpsifd", 0x0002U)).empty());
+    EXPECT_TRUE(output_store.find_all(exif_key("gpsifd", 0x0001U)).empty());
+    EXPECT_TRUE(output_store.find_all(exif_key("ifd0", 0x0002U)).empty());
+    EXPECT_EQ(output_store.find_all(exif_key("exififd", 0x829AU)).size(), 1U);
+    EXPECT_TRUE(output_store
+                    .find_all(make_xmp_property_key_view(
+                        "http://ns.adobe.com/tiff/1.0/", "SensorWidth"))
+                    .empty());
+    const std::string_view output_bytes(reinterpret_cast<const char*>(
+                                            executed.edited_output.data()),
+                                        executed.edited_output.size());
+    EXPECT_EQ(output_bytes.find("SensorWidth"), std::string_view::npos);
 }
 
 TEST(SimpleMetaRead, Cr3Cmt3CanonSettingsRespectDecodeOptionAndBounds)

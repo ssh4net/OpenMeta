@@ -582,11 +582,16 @@ Implemented as a bounded BMFF target family:
 - bounded `bmff:item-c2pa`
 - bounded `bmff:property-colr-icc`
 - bounded OpenMeta-managed metadata-only `meta` rewrite path
-- CR3 edits preserve the original offsets of every retained top-level source
-  box. Appending metadata and replacing an EOF metadata box remain supported;
-  removing or resizing an earlier metadata box is rejected when it would move
-  retained boxes. The guard also recognizes CR3 major/compatible brands when
-  a host selects another BMFF target. CTBO and track offsets are not rewritten.
+- CR3 camera records are read-only. An XMP-only replacement must fit the
+  original UUID reservation. It preserves CTBO, track offsets and all other
+  bytes. CR3 layouts without camera records or an XMP UUID retain the
+  metadata-only append and EOF replacement path. The offset guard also
+  recognizes CR3 major and compatible brands under another BMFF target.
+- HEIF and AVIF edits reclaim retired item storage, update absolute and
+  relative item locations, and rebase supported movie chunk tables.
+  Privacy edits require a decision for each enabled destination carrier.
+  See the [writer contract](writer_target_contract.md#heif--avif--cr3)
+  for the supported layouts and refusal cases.
 - constrained foreign top-level `meta` item merge for parseable `iinf`,
   `iloc` version 0/1/2, `pitm`, optional single `idat`, and primary-item `cdsc`
   references

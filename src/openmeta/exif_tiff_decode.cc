@@ -3135,12 +3135,16 @@ namespace {
             entry.origin.maker_note_offset = static_cast<uint16_t>(offset);
     }
 
-    static std::string_view ifd_token(const ExifIfdTokenPolicy& tokens,
-                                      ExifIfdKind kind, uint32_t index,
-                                      std::span<char> scratch) noexcept
+    static std::string_view
+    ifd_token(const ExifIfdTokenPolicy& tokens, ExifIfdKind kind,
+              uint32_t index, std::span<char> scratch,
+              std::string_view root_ifd_token = {}) noexcept
     {
         switch (kind) {
         case ExifIfdKind::Ifd: {
+            if (index == 0U && !root_ifd_token.empty()) {
+                return root_ifd_token;
+            }
             const std::string_view prefix = tokens.ifd_prefix;
             if (prefix.empty()) {
                 return std::string_view();
@@ -5194,7 +5198,8 @@ static ExifDecodeResult
 decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                             MetaStore& store, std::span<ExifIfdRef> out_ifds,
                             const ExifDecodeOptions& options,
-                            uint64_t maker_tiff_base = 0U) noexcept
+                            uint64_t maker_tiff_base        = 0U,
+                            std::string_view root_ifd_token = {}) noexcept
 {
     IfdSink sink;
     sink.out = out_ifds.data();
@@ -5464,7 +5469,7 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
         char token_scratch_buf[64];
         const std::string_view ifd_name
             = ifd_token(options.tokens, task.kind, task.index,
-                        std::span<char>(token_scratch_buf));
+                        std::span<char>(token_scratch_buf), root_ifd_token);
         if (ifd_name.empty()) {
             update_status(&sink.result, ExifDecodeStatus::Malformed);
             continue;
@@ -6530,7 +6535,8 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                           const ExifRandomAccessScratch& scratch,
                           const ExifDecodeOptions& options,
                           const RandomAccessReadLimits& read_limits,
-                          uint64_t maker_tiff_base = 0U) noexcept;
+                          uint64_t maker_tiff_base        = 0U,
+                          std::string_view root_ifd_token = {}) noexcept;
 
 namespace {
 
@@ -7558,7 +7564,8 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                           const ExifRandomAccessScratch& scratch,
                           const ExifDecodeOptions& options,
                           const RandomAccessReadLimits& read_limits,
-                          uint64_t maker_tiff_base) noexcept
+                          uint64_t maker_tiff_base,
+                          std::string_view root_ifd_token) noexcept
 {
     ExifRandomAccessDecodeResult result;
     IfdSink sink;
@@ -7758,7 +7765,7 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
         char token_scratch[64];
         const std::string_view ifd_name
             = ifd_token(options.tokens, task.kind, task.index,
-                        std::span<char>(token_scratch));
+                        std::span<char>(token_scratch), root_ifd_token);
         if (ifd_name.empty()) {
             update_status(&result.decode, ExifDecodeStatus::Malformed);
             continue;
@@ -8095,12 +8102,14 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
 }
 
 
-ExifRandomAccessDecodeResult
-decode_exif_tiff_random_access(
-    const RandomAccessSourceRange& tiff, MetaStore& store,
-    std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
-    const ExifDecodeOptions& options,
-    const RandomAccessReadLimits& read_limits) noexcept
+static ExifRandomAccessDecodeResult
+decode_exif_tiff_random_access_impl(const RandomAccessSourceRange& tiff,
+                                    MetaStore& store,
+                                    std::span<ExifIfdRef> out_ifds,
+                                    const ExifRandomAccessScratch& scratch,
+                                    const ExifDecodeOptions& options,
+                                    const RandomAccessReadLimits& read_limits,
+                                    std::string_view root_ifd_token) noexcept
 {
     ExifRandomAccessDecodeResult result;
     if (!random_access_source_range_valid(tiff)) {
@@ -8125,7 +8134,7 @@ decode_exif_tiff_random_access(
         }
     }
 
-    // Only the public entry point owns the store-wide ceilings. Nested
+    // Top-level decode entry points own the store-wide ceilings. Nested
     // decoders use the remaining counters against this same store.
     store.constrain_resources(options.limits.max_total_entries,
                               options.limits.max_arena_bytes);
@@ -8143,13 +8152,67 @@ decode_exif_tiff_random_access(
                                                        tiff.source_offset),
                                                static_cast<size_t>(tiff.size));
         result.decode = decode_exif_tiff_contiguous(bytes, store, out_ifds,
-                                                    options);
+                                                    options, 0U,
+                                                    root_ifd_token);
         return result;
     }
 
     return decode_exif_tiff_callback(tiff, store, out_ifds, scratch, options,
-                                     read_limits);
+                                     read_limits, 0U, root_ifd_token);
 }
+
+ExifRandomAccessDecodeResult
+decode_exif_tiff_random_access(
+    const RandomAccessSourceRange& tiff, MetaStore& store,
+    std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
+    const ExifDecodeOptions& options,
+    const RandomAccessReadLimits& read_limits) noexcept
+{
+    return decode_exif_tiff_random_access_impl(tiff, store, out_ifds, scratch,
+                                               options, read_limits, {});
+}
+
+namespace exif_internal {
+
+    static std::string_view cr3_cmt_root_ifd_token(uint32_t cmt_id) noexcept
+    {
+        if (cmt_id == 0x434D5432U) {  // CMT2
+            return "exififd";
+        }
+        if (cmt_id == 0x434D5434U) {  // CMT4
+            return "gpsifd";
+        }
+        return {};
+    }
+
+    ExifRandomAccessDecodeResult decode_cr3_cmt_tiff_random_access(
+        const RandomAccessSourceRange& tiff, uint32_t cmt_id, MetaStore& store,
+        std::span<ExifIfdRef> out_ifds, const ExifRandomAccessScratch& scratch,
+        const ExifDecodeOptions& options,
+        const RandomAccessReadLimits& read_limits) noexcept
+    {
+        return decode_exif_tiff_random_access_impl(
+            tiff, store, out_ifds, scratch, options, read_limits,
+            cr3_cmt_root_ifd_token(cmt_id));
+    }
+
+    ExifDecodeResult
+    decode_cr3_cmt_tiff(std::span<const std::byte> tiff_bytes, uint32_t cmt_id,
+                        MetaStore& store, std::span<ExifIfdRef> out_ifds,
+                        const ExifDecodeOptions& options) noexcept
+    {
+        const RandomAccessSource source = make_memory_random_access_source(
+            tiff_bytes);
+        const RandomAccessSourceRange range = make_random_access_source_range(
+            source);
+        return decode_cr3_cmt_tiff_random_access(range, cmt_id, store, out_ifds,
+                                                 ExifRandomAccessScratch {},
+                                                 options,
+                                                 RandomAccessReadLimits {})
+            .decode;
+    }
+
+}  // namespace exif_internal
 
 
 ExifDecodeResult
