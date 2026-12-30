@@ -1,5 +1,16 @@
 # OpenMeta Changes
 
+## 0.8.51 - 2026-12-30
+
+- Create EXIF, IPTC and XMP from ordered names and values in C++ and
+  Python. Discover supported aliases, enum labels and repeatable fields.
+  Keep exact fractions and generate consistent GPS, time and sensitivity
+  companions.
+- Add missing metadata to JPEG and classic TIFF images with verified
+  readback and a report of created, preserved and rejected entries.
+  The new `metacreate` tool writes a separate image or detached metadata.
+  Development ABI 4 stays unchanged.
+
 ## 0.8.50 - 2026-12-30
 
 - Compare camera exposure values exactly, keep matching timestamp

@@ -28285,6 +28285,154 @@ write_prepared_bundle_jpeg_compiled(const PreparedTransferBundle& bundle,
     return r;
 }
 
+// A version requirement and a descriptive bridge create partial EXIF. Bind
+// those fields to this image only. A prepared bundle may be reused with other
+// destinations, so never put destination bytes into the caller's bundle.
+static EmitTransferResult
+bind_partial_exif(std::span<const std::byte> input,
+                  const PreparedTransferBundle& original,
+                  PreparedTransferBundle* resolved) noexcept
+{
+    const auto reject = [](TransferStatus status, std::string_view reason) {
+        EmitTransferResult error;
+        error.status  = status;
+        error.code    = EmitTransferCode::InvalidPayload;
+        error.errors  = 1U;
+        error.message = "cannot preserve destination EXIF: ";
+        error.message.append(reason);
+        return error;
+    };
+    std::vector<ContainerBlockRef> blocks(32U);
+    const PayloadOptions options;
+    auto scan = scan_auto(input, blocks);
+    if (scan.status == ScanStatus::OutputTruncated
+        && scan.needed > blocks.size()) {
+        if (scan.needed > options.limits.max_parts)
+            return reject(TransferStatus::LimitExceeded,
+                          "too many container blocks");
+        blocks.resize(scan.needed);
+        scan = scan_auto(input, blocks);
+    }
+    if (scan.status != ScanStatus::Ok)
+        return reject(TransferStatus::Malformed, "cannot scan image");
+    blocks.resize(scan.written);
+    uint32_t index = scan.written;
+    for (uint32_t i = 0U; i < scan.written; ++i) {
+        const auto& ref = blocks[i];
+        if (ref.kind != ContainerBlockKind::Exif)
+            continue;
+        if (index != scan.written)
+            return reject(TransferStatus::Unsupported,
+                          "multiple EXIF carriers");
+        index = i;
+    }
+    *resolved                       = original;
+    resolved->overlay_existing_exif = false;
+    if (index == scan.written)
+        return {};
+    std::vector<uint32_t> scratch(blocks.size());
+    std::vector<std::byte> existing;
+    auto payload = extract_payload(input, blocks, index, existing, scratch,
+                                   options);
+    if (payload.status == PayloadStatus::OutputTruncated
+        && payload.needed <= TiffReadBudget::kPayload) {
+        existing.resize(static_cast<size_t>(payload.needed));
+        payload = extract_payload(input, blocks, index, existing, scratch,
+                                  options);
+    }
+    if (payload.status != PayloadStatus::Ok || !payload.written
+        || payload.written != existing.size())
+        return reject(payload.status == PayloadStatus::LimitExceeded
+                              || payload.status
+                                     == PayloadStatus::OutputTruncated
+                          ? TransferStatus::LimitExceeded
+                          : TransferStatus::Malformed,
+                      "could not read a complete EXIF payload");
+    std::span<const std::byte> tiff(existing);
+    if (tiff.size() >= 6U && std::memcmp(tiff.data(), "Exif\0\0", 6U) == 0)
+        tiff = tiff.subspan(6U);
+    TiffEndian endian;
+    TiffLayout layout;
+    uint64_t offset = 0;
+    std::string reason;
+    if (!parse_tiff_layout(tiff, &endian, &layout, &offset, &reason))
+        return reject(TransferStatus::Malformed, reason);
+    if (layout.bigtiff)
+        return reject(TransferStatus::Unsupported, "BigTIFF in embedded EXIF");
+    PreparedTransferBlock* replacement = nullptr;
+    for (auto& block : resolved->blocks) {
+        if (block.kind != TransferBlockKind::Exif)
+            continue;
+        if (replacement)
+            return reject(TransferStatus::InvalidArgument,
+                          "multiple prepared EXIF blocks");
+        replacement = &block;
+    }
+    if (!replacement)
+        return reject(TransferStatus::InvalidArgument,
+                      "missing prepared EXIF block");
+    const bool jpeg  = original.target_format == TransferTargetFormat::Jpeg;
+    const bool boxed = original.target_format == TransferTargetFormat::Jp2
+                       || original.target_format == TransferTargetFormat::Jxl
+                       || transfer_target_is_bmff(original.target_format);
+    const std::span<const std::byte> prepared(replacement->payload);
+    const size_t prefix = boxed ? 10U : jpeg ? 6U : 0U;
+    if (prepared.size() <= prefix
+        || (prefix
+            && std::memcmp(prepared.data() + prefix - 6U, "Exif\0\0", 6U) != 0)
+        || (boxed && std::memcmp(prepared.data(), "\0\0\0\6", 4U) != 0))
+        return reject(TransferStatus::Malformed,
+                      "invalid prepared EXIF framing");
+    std::vector<std::byte> app1;
+    append_exif_app1_payload_from_tiff(prepared.subspan(prefix), &app1);
+    std::vector<std::byte> merged;
+    if (!rewrite_tiff_ifd0_tags(tiff, TransferTargetFormat::Jpeg, {}, app1, {},
+                                true, {}, true, &merged, &reason,
+                                jpeg ? kMaxJpegExifTiffBytes
+                                     : TiffReadBudget::kPayload))
+        return reject(tiff_edit_status_from_error(reason), reason);
+    auto& bytes = replacement->payload;
+    bytes.resize(prefix);
+    bytes.insert(bytes.end(), merged.begin(), merged.end());
+    return {};
+}
+
+// Plans normally borrow prepared blocks. Freeze only the destination-specific
+// EXIF chunk in the plan before the temporary overlay goes out of scope.
+template<class Builder>
+static EmitTransferResult
+build_partial_exif_package(std::span<const std::byte> input,
+                           const PreparedTransferBundle& bundle,
+                           PreparedTransferPackagePlan* output,
+                           Builder build) noexcept
+{
+    PreparedTransferBundle resolved;
+    auto result = bind_partial_exif(input, bundle, &resolved);
+    if (result.status != TransferStatus::Ok)
+        return result;
+    PreparedTransferPackagePlan staged;
+    result = build(resolved, &staged);
+    if (result.status != TransferStatus::Ok)
+        return result;
+    for (auto& chunk : staged.chunks) {
+        if ((chunk.kind != TransferPackageChunkKind::PreparedTransferBlock
+             && chunk.kind != TransferPackageChunkKind::PreparedJpegSegment)
+            || chunk.block_index >= resolved.blocks.size()
+            || resolved.blocks[chunk.block_index].kind
+                   != TransferBlockKind::Exif)
+            continue;
+        if (!materialize_prepared_transfer_package_chunk(input, resolved, chunk,
+                                                         &chunk.inline_bytes,
+                                                         &result))
+            return result;
+        chunk.kind             = TransferPackageChunkKind::InlineBytes;
+        chunk.block_index      = 0xFFFFFFFFU;
+        chunk.jpeg_marker_code = 0U;
+    }
+    *output = std::move(staged);
+    return result;
+}
+
 JpegEditPlan
 plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
                                const PreparedTransferBundle& bundle,
@@ -28293,6 +28441,16 @@ plan_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
     JpegEditPlan plan;
     plan.requested_mode = options.mode;
     plan.input_size     = static_cast<uint64_t>(input_jpeg.size());
+    if (bundle.overlay_existing_exif) {
+        PreparedTransferBundle resolved;
+        const auto bound = bind_partial_exif(input_jpeg, bundle, &resolved);
+        if (bound.status != TransferStatus::Ok) {
+            plan.status  = bound.status;
+            plan.message = bound.message;
+            return plan;
+        }
+        return plan_prepared_bundle_jpeg_edit(input_jpeg, resolved, options);
+    }
 
     if (!prepared_carrier_removal_intents_are_valid(bundle)) {
         plan.status = TransferStatus::InvalidArgument;
@@ -28346,6 +28504,14 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
                                 const JpegEditPlan& plan,
                                 std::vector<std::byte>* out_jpeg) noexcept
 {
+    if (bundle.overlay_existing_exif && out_jpeg) {
+        PreparedTransferBundle resolved;
+        const auto bound = bind_partial_exif(input_jpeg, bundle, &resolved);
+        if (bound.status != TransferStatus::Ok)
+            return bound;
+        return apply_prepared_bundle_jpeg_edit(input_jpeg, resolved, plan,
+                                               out_jpeg);
+    }
     EmitTransferResult out;
     if (!out_jpeg) {
         out.status  = TransferStatus::InvalidArgument;
@@ -29063,6 +29229,14 @@ build_prepared_bundle_jpeg_package(
     std::span<const std::byte> input_jpeg, const PreparedTransferBundle& bundle,
     const JpegEditPlan& plan, PreparedTransferPackagePlan* out_plan) noexcept
 {
+    if (bundle.overlay_existing_exif && out_plan)
+        return build_partial_exif_package(
+            input_jpeg, bundle, out_plan,
+            [&](const PreparedTransferBundle& resolved,
+                PreparedTransferPackagePlan* staged) {
+                return build_prepared_bundle_jpeg_package(input_jpeg, resolved,
+                                                          plan, staged);
+            });
     EmitTransferResult out;
     if (!out_plan) {
         out.status  = TransferStatus::InvalidArgument;

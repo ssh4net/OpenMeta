@@ -17,8 +17,10 @@
 #include "openmeta/mapped_file.h"
 #include "openmeta/metadata_capabilities.h"
 #include "openmeta/metadata_concepts.h"
+#include "openmeta/metadata_create_only.h"
 #include "openmeta/metadata_creation.h"
 #include "openmeta/metadata_editing.h"
+#include "openmeta/metadata_named.h"
 #include "openmeta/metadata_xmp_editing.h"
 #include "openmeta/metadata_fuzzy_search.h"
 #include "openmeta/metadata_interpretation.h"
@@ -6656,6 +6658,7 @@ edit_metadata_document(std::shared_ptr<PyDocument> source,
 }
 
 #include "typed_metadata_bindings.inc"
+#include "named_creation_bindings.inc"
 
 static std::shared_ptr<PyDocument>
 translate_creation_dates_document(
@@ -13052,6 +13055,8 @@ NB_MODULE(_openmeta, m)
           "max_text_bytes_per_field"_a = kMetadataCreationMaxTextBytesPerField,
           "max_total_text_bytes"_a     = kMetadataCreationMaxTotalTextBytes,
           "Create a fresh portable XMP metadata document from logical fields.");
+
+    bind_named_creation(m);
 
     nb::class_<PyEntry>(m, "Entry")
         .def_prop_ro("key_kind",

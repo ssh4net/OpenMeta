@@ -22,6 +22,11 @@ def normalize(source: str) -> str:
         "entries": "list[MetadataTypedEntry] | tuple[MetadataTypedEntry, ...]",
         "operations": "list[MetadataTypedEditOperation] | tuple[MetadataTypedEditOperation, ...]",
     }
+    named_fields_type = (
+        "list[tuple[str, str] | list[str]] | "
+        "tuple[tuple[str, str] | list[str], ...]"
+    )
+    named_tags_type = "list[dict[str, str | bool | list[dict[str, str | int]]]]"
 
     # The established transfer APIs take a required output_path after many
     # defaults. Express it by keyword without changing positional calls at runtime.
@@ -46,6 +51,17 @@ def normalize(source: str) -> str:
             line = line.replace("value: object", "value: float")
         if line.startswith("def metadata_typed_integer("):
             line = line.replace("value: object", "value: int")
+        if line.startswith(("def create_named_metadata(", "def create_missing_metadata(")):
+            line = line.replace("fields: object", f"fields: {named_fields_type}")
+        if line.startswith("def create_missing_metadata("):
+            line = line.replace("data: object", "data: bytes")
+            line = line.replace(
+                " -> tuple[bytes, dict]:",
+                " -> tuple[bytes, dict[str, int]]:",
+            )
+        if line.startswith("def metadata_creation_tags("):
+            line = line.replace(" -> list[_Any]:", f" -> {named_tags_type}:")
+            line = line.replace(" -> list:", f" -> {named_tags_type}:")
         if line.lstrip().startswith(("def metadata_typed_", "def create_metadata_store(",
                                       "def edit_metadata_typed(")):
             for name, annotation in typed_args.items():

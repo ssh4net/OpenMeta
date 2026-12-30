@@ -426,6 +426,8 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_concepts.cc
   src/openmeta/metadata_authoring.cc
   src/openmeta/metadata_creation.cc
+  src/openmeta/metadata_named.cc
+  src/openmeta/metadata_create_only.cc
   src/openmeta/metadata_editing.cc
   src/openmeta/metadata_xmp_editing.cc
   src/openmeta/metadata_translation.cc
@@ -682,6 +684,10 @@ if(OPENMETA_BUILD_TOOLS)
   add_executable(metadump src/tools/metadump.cc)
   openmeta_apply_target_settings(metadump)
   target_link_libraries(metadump PRIVATE ${OPENMETA_LIB_TARGET})
+
+  add_executable(metacreate src/tools/metacreate.cc)
+  openmeta_apply_target_settings(metacreate)
+  target_link_libraries(metacreate PRIVATE ${OPENMETA_LIB_TARGET})
 
   add_executable(metatransfer src/tools/metatransfer.cc)
   openmeta_apply_target_settings(metatransfer)
@@ -1082,6 +1088,8 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_standard_validation_test.cc
     tests/gps_edit_test.cc
     tests/metadata_creation_test.cc
+    tests/metadata_named_test.cc
+    tests/metadata_create_only_test.cc
     tests/metadata_editing_test.cc
     tests/metadata_editing_transfer_test.cc
     tests/metadata_xmp_editing_test.cc
@@ -1337,6 +1345,22 @@ if(OPENMETA_BUILD_TESTS)
     )
   endif()
 
+  if(TARGET metacreate)
+    if(OPENMETA_PYTHON_EXECUTABLE)
+      set(_openmeta_creation_python "${OPENMETA_PYTHON_EXECUTABLE}")
+    else()
+      find_program(_openmeta_creation_python NAMES python3 python)
+    endif()
+    if(_openmeta_creation_python)
+      add_test(
+        NAME openmeta_cli_metacreate
+        COMMAND "${_openmeta_creation_python}" -B
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/cli_metacreate_test.py"
+          "$<TARGET_FILE:metacreate>" "$<BOOL:${OPENMETA_EXPAT_FOUND}>"
+      )
+    endif()
+  endif()
+
   if(TARGET metatransfer)
     add_test(
       NAME openmeta_cli_metatransfer_smoke
@@ -1435,7 +1459,7 @@ if(OPENMETA_BUILD_TESTS)
 
   if(TARGET openmeta_python)
     foreach(_openmeta_python_test IN ITEMS metadata_numeric_results document_editing
-            gps_edit transfer_projection transfer_editing jpeg_extended_xmp)
+            gps_edit transfer_projection transfer_editing jpeg_extended_xmp named_creation)
       add_test(
         NAME openmeta_python_${_openmeta_python_test}
         COMMAND ${CMAKE_COMMAND} -E env
@@ -1732,6 +1756,9 @@ if(TARGET metavalidate)
 endif()
 if(TARGET metadump)
   install(TARGETS metadump RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+endif()
+if(TARGET metacreate)
+  install(TARGETS metacreate RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 endif()
 if(TARGET metatransfer)
   install(TARGETS metatransfer RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")

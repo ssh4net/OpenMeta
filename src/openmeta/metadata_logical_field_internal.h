@@ -53,6 +53,12 @@ bool
 metadata_logical_gps_text_is_valid(MetadataCreationFieldKind kind,
                                    std::string_view value) noexcept;
 
+/// Parse an XMP coordinate into exact native TIFF DMS components.
+bool
+metadata_gps_coordinate(std::string_view text, bool latitude,
+                        std::array<URational, 3>* components,
+                        char* reference) noexcept;
+
 bool
 metadata_logical_angle_is_valid(MetadataCreationFieldKind kind,
                                 const MetadataCreationGpsAngle& angle) noexcept;

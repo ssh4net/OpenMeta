@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Check the installed-style command interface without requiring ExifTool or Pillow."""
+
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+import xml.etree.ElementTree as ET
+
+from cli_jpeg_extended_xmp_test import gray_frame
+
+
+def tiff_frame():
+    # One uncompressed 2-by-2 single-channel strip.
+    fields = [
+        (0x100, 4, 2), (0x101, 4, 2), (0x102, 3, 8), (0x103, 3, 1),
+        (0x106, 3, 1), (0x111, 4, 134), (0x115, 3, 1), (0x116, 4, 2),
+        (0x117, 4, 4), (0x11C, 3, 1),
+    ]
+    frame = b"II*\0\x08\0\0\0" + struct.pack("<H", len(fields))
+    for tag, kind, value in fields:
+        frame += struct.pack("<HHII", tag, kind, 1, value)
+    return frame + bytes(4) + b"\x13\x25\x87\xfe"
+
+
+def strip(data):
+    offset = struct.unpack_from("<I", data, 4)[0]
+    count = struct.unpack_from("<H", data, offset)[0]
+    tags = {}
+    for n in range(count):
+        tag, kind, length, value = struct.unpack_from("<HHII", data, offset + 2 + n * 12)
+        assert tag not in tags
+        tags[tag] = kind, length, value
+    start, size = tags[0x111][2], tags[0x117][2]
+    assert tags[0x102][2] == 8 and tags[0x103][2] == 1
+    return data[start:start + size]
+
+
+def check(executable, work, has_expat):
+    def run(*args, success=True):
+        proc = subprocess.run([executable, *args], cwd=work, capture_output=True)
+        assert (proc.returncode == 0) == success, (args, proc.stdout, proc.stderr)
+        return proc.stdout if success else proc.stderr
+
+    tags = run("--list")
+    assert b"ExifIFD:ISO" in tags and b"XMP-dc:Subject" in tags
+    assert b"StripOffsets" not in tags and b"IFD0:Compression" not in tags
+    run("--format", "exif", "--output", "camera.exif", "IFD0:Artist=Sample",
+        "-ExifIFD:WhiteBalance=Manual", "ExifIFD:ExposureTime=1/250")
+    data = (work / "camera.exif").read_bytes()
+    assert data.startswith((b"II*\0", b"MM\0*")) and b"Sample" in data
+    run("--format", "xmp", "--output", "side.xmp", "XMP-dc:Title=Day",
+        "XMP-dc:Title-fr=Jour", "XMP-dc:Creator=A", "XMP-dc:Creator=B",
+        "XMP-iptcExt:PersonInImage=Pat", "XMP-iptcExt:PersonInImage=Alex")
+    root = ET.parse(work / "side.xmp")
+    people = root.find(".//{http://iptc.org/std/Iptc4xmpExt/2008-02-29/}PersonInImage")
+    assert people is not None
+    bag, = people
+    assert bag.tag == "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}Bag"
+    assert [node.text for node in bag] == ["Pat", "Alex"]
+    items = [node.text for node in root.iter() if node.tag.endswith("}li")]
+    assert "Jour" in items and "Day" in items and items.index("A") < items.index("B")
+    run("--format", "iptc", "--output", "field.iim", "IPTC:Keywords=a", "IPTC:Keywords=b")
+    assert (work / "field.iim").read_bytes() == bytes.fromhex("1c02190001611c0219000162")
+    assert b"field 1" in run("--format", "exif", "--output", "bad",
+                            "IFD0:Artist=A", "ExifIFD:ExposureTime=1/0", success=False)
+    run("--format", "xmp", "--output", "bad", "IFD0:Model=Camera", success=False)
+    assert not (work / "bad").exists()
+    run("--format", "exif", "--output", "camera.exif", "IFD0:Artist=Changed",
+        success=False)
+    assert (work / "camera.exif").read_bytes() == data
+
+    for extension, original in (("jpg", gray_frame(True)), ("tif", tiff_frame())):
+        source = work / ("source." + extension)
+        source.write_bytes(original)
+        first = work / ("first." + extension)
+        second = work / ("second." + extension)
+        repeat = work / ("repeat." + extension)
+        fields = ["Artist=Original Artist", "Headline=My Headline"]
+        if has_expat:
+            fields += ["Title=My Title"]
+        run("--preferred", "--input", source, "--output", first, *fields)
+        run("--preferred", "--input", first, "--output", second,
+            "Artist=New Artist", "Credit=New Credit")
+        changed = second.read_bytes()
+        assert source.read_bytes() == original
+        assert b"Original Artist" in changed and b"New Artist" not in changed
+        assert b"My Headline" in changed and b"New Credit" in changed
+        if has_expat:
+            assert b"My Title" in changed
+        if extension == "jpg":
+            assert changed[changed.index(b"\xff\xda"):] == original[original.index(b"\xff\xda"):]
+        else:
+            assert strip(changed) == strip(original)
+        report = run("--preferred", "--input", second, "--output", repeat, *fields)
+        assert b"created=0 " in report and repeat.read_bytes() == changed
+        run("--input", source, "--output", source, "IFD0:Make=Demo", success=False)
+        assert source.read_bytes() == original
+        run("--input", source, "--output", "bad", "IFD0:Artist=A",
+            "IFD0:Compression=6", success=False)
+        assert not (work / "bad").exists()
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Enable assertions.")
+    with tempfile.TemporaryDirectory() as directory:
+        check(str(Path(sys.argv[1]).resolve()), Path(directory), sys.argv[2] == "1")

@@ -1031,6 +1031,20 @@ namespace {
 }  // namespace
 
 bool
+detail::metadata_gps_coordinate(std::string_view value, bool latitude,
+                                std::array<URational, 3>* components,
+                                char* reference) noexcept
+{
+    GpsGroup group;
+    if (value.size() > kMetadataGpsTranslationMaxTextBytesPerProperty
+        || coordinate_text(value, latitude, &group) != Status::Ok)
+        return false;
+    *components = group.components;
+    *reference  = group.reference;
+    return true;
+}
+
+bool
 detail::metadata_logical_gps_text_is_valid(MetadataCreationFieldKind kind,
                                            std::string_view value) noexcept
 {

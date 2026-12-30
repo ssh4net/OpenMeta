@@ -1,5 +1,89 @@
 # Metadata Creation
 
+## Create metadata by name (0.8.51)
+
+Use `metadata_creation_tags()` in C++ or Python, or `metacreate --list`, to
+discover the supported groups, aliases, value types, choices, lists and
+language alternatives. The authoring list is smaller than the read registry.
+A camera file can describe its compression, bit depth and pixel dimensions.
+The named API leaves those facts to the image encoder.
+
+```cpp
+#include "openmeta/metadata_create_only.h"
+
+const openmeta::MetadataAssignment fields[] = {
+    { "IFD0:Artist", "A. Lee" },
+    { "ExifIFD:ExposureCompensation", "-1/3" },
+    { "IPTC:Keywords", "night" },
+    { "IPTC:Keywords", "sky" },
+    { "XMP-dc:Title-fr", "Le ciel" },
+};
+openmeta::MetaStore store;
+const auto result = openmeta::create_named_metadata(fields, &store);
+// Check result.ok() before reading the finalized store.
+// On failure, result.failed_field is zero-based when an input is responsible.
+```
+
+The call borrows the input strings until it returns. It replaces the output
+only on success. Names include their group by default. For an enum, use
+a listed label or append `#` to the name for a numeric code. Repeat a list
+field for each item. Omitting the language on a localized field selects
+`x-default`. Two assignments to one singleton, including aliases, fail.
+
+For signed coordinates and heights use `GPS:GPSLatitude=-33.75`,
+`GPS:GPSLongitude=151.5` and `GPS:GPSAltitude=-8.5`. Creation adds the
+reference fields. A capture time such as `2023:09:23 11:12:13.00450+09:00`
+preserves the digits of the fraction and the UTC offset separately.
+`Composite:ISO` derives the sensitivity fields for a high ISO value.
+`ExifIFD:ISO` addresses the SHORT tag directly. Explicit companion fields
+must agree with the derived values.
+
+The default limits are 1,024 assignments and 8 MiB of names and values
+combined. Each name can use up to 256 bytes and each value up to 1 MiB.
+Callers can lower the field and aggregate limits. Native field limits and
+schema validation still apply.
+
+### Add missing fields to an existing image
+
+Use `create_missing_metadata(input, fields, &output, options)` with the
+original bytes of a JPEG or classic TIFF. Supply a separate output vector.
+OpenMeta checks the result by reading the edited bytes before it replaces the
+vector. An unsupported layout, unreadable carrier or incomplete preservation
+fails the request. XMP edits require Expat for readback. Rewriting a packet
+updates its `x:xmptk` serializer label. OpenMeta verifies the original
+properties, including creator fields, separately from this wrapper.
+The report counts native entries, including companions.
+`preserved` counts existing keys even when the requested value differs.
+`rejected` counts withheld additions in a protected group. Check `ok()`
+before using the counts. Repeating a completed request leaves the bytes
+unchanged.
+
+```python
+import openmeta
+
+fields = [("Artist", "A. Lee"), ("Headline", "Night sky"), ("Title", "Sky")]
+document = openmeta.create_named_metadata(fields, preferred=True)
+with open("photo.jpg", "rb") as image:
+    edited, counts = openmeta.create_missing_metadata(
+        image.read(), fields, preferred=True
+    )
+```
+
+With `preferred`, an unqualified name uses EXIF, then IPTC-IIM, then XMP
+in order of availability. The example selects IFD0 Artist, IPTC Headline
+and XMP-dc Title. A qualified name always selects its specified group.
+
+```sh
+metacreate --format exif --output photo.exif ExifIFD:ExposureTime=1/125
+metacreate --format iptc --output photo.iim IPTC:Keywords=sky IPTC:Keywords=night
+metacreate --format xmp --output photo.xmp XMP-dc:Title-fr=Ciel
+metacreate --input photo.jpg --output copy.jpg --preferred 'Artist=A. Lee' Title=Sky
+```
+
+For detached output, all assignments must belong to the chosen family.
+EXIF output starts at the TIFF header. The command requires a new path,
+leaves the input file alone and refuses to overwrite an existing output.
+
 ## Shared descriptive reconciliation (0.8.27)
 
 The new C++ reconciliation contract 1 resolves five shared DC/IPTC fields and

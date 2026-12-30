@@ -15,6 +15,33 @@
 
 namespace openmeta::detail {
 
+// Indices are PhotographicSensitivity, SensitivityType, SOS, REI,
+// ISOSpeed and its two latitudes. A return of 7 means a complete match.
+// Index 0 denotes an incomplete group. The translator and named author
+// already check each member's native range.
+inline size_t
+sensitivity_group_error(const std::array<bool, 7>& present,
+                        const std::array<uint64_t, 7>& values) noexcept
+{
+    constexpr std::array<uint8_t, 8> masks = { 0U, 1U, 2U, 4U, 3U, 5U, 6U, 7U };
+    if (!present[0] || !present[1] || values[1] >= masks.size()
+        || ((present[5] || present[6])
+            && (!present[4] || !present[5] || !present[6])))
+        return 0U;
+    const uint8_t mask      = masks[static_cast<size_t>(values[1])];
+    uint64_t selected_value = 0U;
+    for (size_t i = 2U; i <= 4U; ++i) {
+        if (!present[i] || (mask & (1U << (i - 2U))) == 0U)
+            continue;
+        const uint64_t bounded = values[i] >= 65535U ? 65535U : values[i];
+        if (bounded != values[0]
+            || (selected_value != 0U && selected_value != values[i]))
+            return i;
+        selected_value = values[i];
+    }
+    return present.size();
+}
+
 // Unknown apertures are omitted. An explicit FNumber is a positive
 // unsigned rational, including when a caller supplies a one-element array.
 inline bool

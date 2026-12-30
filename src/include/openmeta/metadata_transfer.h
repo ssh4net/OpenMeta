@@ -770,6 +770,10 @@ struct PreparedTransferBundle final {
     /// TIFF/DNG. This mode is opt-in and defaults to whole-ExifIFD replacement
     /// behavior.
     bool tiff_merge_existing_exif = false;
+    /// Bind generated version-only or synchronized descriptive fields to the
+    /// destination EXIF during an embedded edit. Fresh emission still uses
+    /// the prepared fields alone. Never enabled for a privacy replacement.
+    bool overlay_existing_exif = false;
     /// Sorted native GPS IFD tags 1..31 to remove during TIFF/DNG editing.
     /// GPSVersionID (tag 0) is structural and is never removed directly.
     /// A nonempty list implies destination merge, even when

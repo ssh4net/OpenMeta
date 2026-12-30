@@ -6363,7 +6363,7 @@ namespace {
         }
         if (prefix == "Iptc4xmpExt"
             && (name == "LocationId" || name == "LocationShown"
-                || name == "LocationCreated")) {
+                || name == "LocationCreated" || name == "PersonInImage")) {
             return PortableIndexedProperty::Container::Bag;
         }
         if (prefix == "Iptc4xmpExt"

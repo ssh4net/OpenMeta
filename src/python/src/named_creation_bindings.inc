@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: Apache-2.0
+
+namespace {
+
+struct PyNamedText final {
+    const char* data = nullptr;
+    size_t size      = 0U;
+};
+
+struct PyNamedFieldView final {
+    PyNamedText name;
+    PyNamedText value;
+};
+
+struct PyNamedCreationRequest final {
+    std::vector<std::string> names;
+    std::vector<std::string> values;
+    std::vector<MetadataAssignment> assignments;
+    MetadataNamedOptions options;
+};
+
+[[noreturn]] static void
+named_creation_input_error(MetadataNamedStatus status, uint32_t field_index,
+                           const char* detail)
+{
+    std::string message = "metadata named creation failed: ";
+    message += metadata_named_status_name(status);
+    if (field_index != kInvalidMetadataCreationFieldIndex) {
+        message += " at field ";
+        message += std::to_string(field_index);
+    }
+    if (detail && detail[0] != '\0') {
+        message += ": ";
+        message += detail;
+    }
+    throw std::invalid_argument(message);
+}
+
+static size_t
+named_sequence_size(nb::handle sequence, uint32_t max_fields)
+{
+    if (!PyList_Check(sequence.ptr()) && !PyTuple_Check(sequence.ptr())) {
+        named_creation_input_error(MetadataNamedStatus::InvalidValue, 0U,
+                                   "fields must be a list or tuple");
+    }
+    const Py_ssize_t count = PyTuple_Check(sequence.ptr())
+                                 ? PyTuple_Size(sequence.ptr())
+                                 : PyList_Size(sequence.ptr());
+    if (count < 0) {
+        throw nb::python_error();
+    }
+    if (static_cast<uint64_t>(count) > max_fields) {
+        named_creation_input_error(MetadataNamedStatus::LimitExceeded,
+                                   max_fields,
+                                   "field count exceeds max_fields");
+    }
+    return static_cast<size_t>(count);
+}
+
+static nb::handle
+named_sequence_item(nb::handle sequence, size_t index)
+{
+    const Py_ssize_t py_index = static_cast<Py_ssize_t>(index);
+    PyObject* item            = PyTuple_Check(sequence.ptr())
+                                    ? PyTuple_GetItem(sequence.ptr(), py_index)
+                                    : PyList_GetItem(sequence.ptr(), py_index);
+    if (!item) {
+        throw nb::python_error();
+    }
+    return nb::handle(item);
+}
+
+static void
+named_pair_size(nb::handle pair, uint32_t field_index)
+{
+    if (!PyTuple_Check(pair.ptr()) && !PyList_Check(pair.ptr())) {
+        named_creation_input_error(MetadataNamedStatus::InvalidValue,
+                                   field_index,
+                                   "each field must be a (name, value) pair");
+    }
+    const Py_ssize_t count = PyTuple_Check(pair.ptr())
+                                 ? PyTuple_Size(pair.ptr())
+                                 : PyList_Size(pair.ptr());
+    if (count < 0) {
+        throw nb::python_error();
+    }
+    if (count != 2) {
+        named_creation_input_error(
+            MetadataNamedStatus::InvalidValue, field_index,
+            "each field must contain exactly two strings");
+    }
+}
+
+static PyNamedText
+named_python_text(nb::handle value, uint32_t field_index, size_t max_bytes,
+                  const char* description)
+{
+    if (!PyUnicode_Check(value.ptr())) {
+        named_creation_input_error(MetadataNamedStatus::InvalidValue,
+                                   field_index, description);
+    }
+    const Py_ssize_t character_count = PyUnicode_GetLength(value.ptr());
+    if (character_count < 0) {
+        throw nb::python_error();
+    }
+    if (static_cast<uint64_t>(character_count) > max_bytes) {
+        named_creation_input_error(MetadataNamedStatus::LimitExceeded,
+                                   field_index, description);
+    }
+    Py_ssize_t byte_count = 0;
+    const char* utf8      = PyUnicode_AsUTF8AndSize(value.ptr(), &byte_count);
+    if (!utf8) {
+        if (PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+            PyErr_Clear();
+            named_creation_input_error(MetadataNamedStatus::InvalidValue,
+                                       field_index,
+                                       "field strings must be valid UTF-8");
+        }
+        throw nb::python_error();
+    }
+    if (byte_count < 0) {
+        named_creation_input_error(MetadataNamedStatus::InvalidValue,
+                                   field_index, description);
+    }
+    const size_t size = static_cast<size_t>(byte_count);
+    if (size > max_bytes) {
+        named_creation_input_error(MetadataNamedStatus::LimitExceeded,
+                                   field_index, description);
+    }
+    return { utf8, size };
+}
+
+static void
+prepare_named_creation_request(nb::handle fields, bool preferred,
+                               uint32_t max_fields, uint64_t max_text_bytes,
+                               PyNamedCreationRequest* request)
+{
+    if (max_fields > kMetadataCreationMaxFields
+        || max_text_bytes > kMetadataCreationMaxTotalTextBytes) {
+        named_creation_input_error(
+            MetadataNamedStatus::InvalidOptions,
+            kInvalidMetadataCreationFieldIndex,
+            "max_fields or max_text_bytes exceeds the native limit");
+    }
+
+    const size_t count        = named_sequence_size(fields, max_fields);
+    uint64_t total_text_bytes = 0U;
+    std::vector<PyNamedFieldView> field_views;
+    field_views.reserve(count);
+    for (size_t i = 0U; i < count; ++i) {
+        const uint32_t field_index = static_cast<uint32_t>(i);
+        const nb::handle pair      = named_sequence_item(fields, i);
+        named_pair_size(pair, field_index);
+        const PyNamedText name
+            = named_python_text(named_sequence_item(pair, 0U), field_index,
+                                kMetadataNamedMaxNameBytes,
+                                "field name must be a string");
+        const PyNamedText value
+            = named_python_text(named_sequence_item(pair, 1U), field_index,
+                                kMetadataCreationMaxTextBytesPerField,
+                                "field value must be a string");
+        if (static_cast<uint64_t>(name.size)
+            > max_text_bytes - total_text_bytes) {
+            named_creation_input_error(MetadataNamedStatus::LimitExceeded,
+                                       field_index,
+                                       "text exceeds max_text_bytes");
+        }
+        total_text_bytes += static_cast<uint64_t>(name.size);
+        if (static_cast<uint64_t>(value.size)
+            > max_text_bytes - total_text_bytes) {
+            named_creation_input_error(MetadataNamedStatus::LimitExceeded,
+                                       field_index,
+                                       "text exceeds max_text_bytes");
+        }
+        total_text_bytes += static_cast<uint64_t>(value.size);
+        field_views.push_back({ name, value });
+    }
+
+    request->names.reserve(count);
+    request->values.reserve(count);
+    request->assignments.reserve(count);
+    for (const PyNamedFieldView& view : field_views) {
+        request->names.emplace_back(view.name.data, view.name.size);
+        request->values.emplace_back(view.value.data, view.value.size);
+    }
+    for (size_t i = 0U; i < count; ++i) {
+        request->assignments.push_back(
+            { std::string_view(request->names[i]),
+              std::string_view(request->values[i]) });
+    }
+
+    request->options.preferred      = preferred;
+    request->options.max_fields     = max_fields;
+    request->options.max_text_bytes = max_text_bytes;
+}
+
+static std::shared_ptr<PyDocument>
+create_named_metadata_document(nb::handle fields, bool preferred,
+                               uint32_t max_fields, uint64_t max_text_bytes)
+{
+    PyNamedCreationRequest request;
+    prepare_named_creation_request(fields, preferred, max_fields,
+                                   max_text_bytes, &request);
+
+    MetaStore created;
+    MetadataNamedResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = openmeta::create_named_metadata(request.assignments, &created,
+                                                 request.options);
+    }
+    if (!result.ok()) {
+        named_creation_input_error(result.status, result.failed_field, nullptr);
+    }
+
+    auto document                        = std::make_shared<PyDocument>();
+    document->store                      = std::move(created);
+    document->result.xmp.entries_decoded = active_xmp_entry_count(
+        document->store);
+    return document;
+}
+
+static std::pair<nb::bytes, nb::dict>
+create_missing_metadata_document(nb::handle data, nb::handle fields,
+                                 bool preferred, uint32_t max_fields,
+                                 uint64_t max_text_bytes)
+{
+    if (!PyBytes_Check(data.ptr())) {
+        throw std::invalid_argument("metadata create-only input must be bytes");
+    }
+
+    nb::object keepalive  = nb::borrow<nb::object>(data);
+    char* input_data      = nullptr;
+    Py_ssize_t input_size = 0;
+    if (PyBytes_AsStringAndSize(keepalive.ptr(), &input_data, &input_size)
+        < 0) {
+        throw nb::python_error();
+    }
+    if (input_size < 0 || (input_size != 0 && !input_data)) {
+        throw std::invalid_argument(
+            "metadata create-only input has invalid bytes");
+    }
+
+    PyNamedCreationRequest request;
+    prepare_named_creation_request(fields, preferred, max_fields,
+                                   max_text_bytes, &request);
+
+    const std::span<const std::byte> input(reinterpret_cast<const std::byte*>(
+                                               input_data),
+                                           static_cast<size_t>(input_size));
+    std::vector<std::byte> output;
+    MetadataCreateOnlyResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = openmeta::create_missing_metadata(input, request.assignments,
+                                                   &output, request.options);
+    }
+    if (!result.ok()) {
+        std::string message = "metadata create-only failed: ";
+        message += metadata_create_only_status_name(result.status);
+        uint32_t failed_field = result.failed_field;
+        if (failed_field == kInvalidMetadataCreationFieldIndex
+            && result.named.failed_field
+                   != kInvalidMetadataCreationFieldIndex) {
+            failed_field = result.named.failed_field;
+        }
+        if (failed_field != kInvalidMetadataCreationFieldIndex) {
+            message += " at field ";
+            message += std::to_string(failed_field);
+        }
+        if (result.named.status != MetadataNamedStatus::Ok) {
+            message += " (named status: ";
+            message += metadata_named_status_name(result.named.status);
+            message += ")";
+        }
+        throw std::invalid_argument(message);
+    }
+
+    nb::dict report;
+    report["created"]   = nb::int_(result.created);
+    report["preserved"] = nb::int_(result.preserved);
+    report["rejected"]  = nb::int_(result.rejected);
+    const char* output_data
+        = output.empty() ? "" : reinterpret_cast<const char*>(output.data());
+    return { nb::bytes(output_data, output.size()), std::move(report) };
+}
+
+static nb::list
+metadata_creation_tags_python()
+{
+    nb::list result;
+    for (const MetadataNamedTag& tag : openmeta::metadata_creation_tags()) {
+        nb::dict entry;
+        entry["name"]       = sv_to_py(tag.name);
+        entry["alias"]      = sv_to_py(tag.alias);
+        entry["type"]       = sv_to_py(tag.type);
+        entry["repeatable"] = nb::bool_(tag.repeatable);
+        entry["localized"]  = nb::bool_(tag.localized);
+
+        nb::list choices;
+        for (const MetadataNamedChoice& choice : tag.choices) {
+            nb::dict item;
+            item["value"] = nb::int_(choice.value);
+            item["label"] = sv_to_py(choice.label);
+            choices.append(std::move(item));
+        }
+        entry["choices"] = std::move(choices);
+        result.append(std::move(entry));
+    }
+    return result;
+}
+
+static void
+bind_named_creation(nb::module_& module)
+{
+    module.def("create_named_metadata", &create_named_metadata_document,
+               "fields"_a, nb::kw_only(), "preferred"_a = false,
+               "max_fields"_a     = kMetadataCreationMaxFields,
+               "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+               "Create a detached metadata document from ordered named fields.");
+    module.def(
+        "create_missing_metadata", &create_missing_metadata_document, "data"_a,
+        "fields"_a, nb::kw_only(), "preferred"_a = false,
+        "max_fields"_a     = kMetadataCreationMaxFields,
+        "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+        "Create missing metadata in a JPEG or TIFF without replacing existing values.");
+    module.def("metadata_creation_tags", &metadata_creation_tags_python,
+               "Return supported named metadata fields and their choices.");
+}
+
+}  // namespace

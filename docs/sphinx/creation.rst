@@ -1,6 +1,41 @@
 Metadata Creation
 =================
 
+Create metadata by name
+-----------------------
+
+Use ``metadata_creation_tags()`` or ``metacreate --list`` to discover supported
+names, aliases, types, enum choices, lists and language alternatives.
+``openmeta/metadata_named.h`` accepts ordered pairs of names and values.
+Use ``openmeta/metadata_create_only.h`` to add missing fields to an existing
+JPEG or classic TIFF. The C++ output changes only after a successful call.
+
+.. code-block:: python
+
+    import openmeta
+
+    fields = [("IFD0:Artist", "A. Lee"), ("ExifIFD:ExposureCompensation", "-1/3"),
+              ("IPTC:Keywords", "sky"), ("IPTC:Keywords", "night")]
+    document = openmeta.create_named_metadata(fields)
+    with open("photo.jpg", "rb") as source:
+        edited, counts = openmeta.create_missing_metadata(source.read(), fields)
+
+Names need a group unless ``preferred=True`` selects the first supported
+location in EXIF, IPTC or XMP. A numeric enum uses a trailing ``#``.
+Use a language suffix such as ``XMP-dc:Title-fr`` for a localized value.
+The input budget is 1,024 assignments and 8 MiB of names and values.
+A failed assignment has a zero-based index. A successful edit reports
+created, preserved and rejected native entries, including companions.
+
+.. code-block:: console
+
+    metacreate --format xmp --output photo.xmp XMP-dc:Title-fr=Ciel
+    metacreate --input photo.tif --output copy.tif --preferred Artist=Lee Title=Sky
+
+The command requires a new output path. A detached output can contain one
+family of metadata. Use ``--format exif`` for TIFF bytes, ``--format iptc``
+for IIM or ``--format xmp`` for an XMP packet.
+
 Shared descriptive reconciliation (0.8.27)
 ------------------------------------------
 

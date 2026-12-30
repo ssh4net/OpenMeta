@@ -4825,28 +4825,18 @@ translate_xmp_sensitivity_metadata(
                                      ? properties[0].entry_id
                                      : result.failed_source_entry;
     if (any_present) {
-        if (!groups[0].present || !groups[1].present
-            || ((groups[5].present || groups[6].present)
-                && (!groups[4].present || !groups[5].present
-                    || !groups[6].present))) {
+        std::array<bool, 7> present {};
+        for (size_t i = 0U; i < groups.size(); ++i)
+            present[i] = groups[i].present;
+        const size_t error = detail::sensitivity_group_error(present, values);
+        if (error == 0U) {
             result.status = Status::IncompleteSource;
             return result;
         }
-        constexpr std::array<uint8_t, 8> masks = { 0U, 1U, 2U, 4U,
-                                                   3U, 5U, 6U, 7U };
-        const uint8_t mask      = masks[static_cast<size_t>(values[1])];
-        uint64_t selected_value = 0U;
-        for (size_t i = 2U; i <= 4U; ++i) {
-            if (!groups[i].present || (mask & (1U << (i - 2U))) == 0U)
-                continue;
-            const uint64_t bounded = values[i] >= 65535U ? 65535U : values[i];
-            if (bounded != values[0]
-                || (selected_value != 0U && selected_value != values[i])) {
-                result.status              = Status::InvalidNumericValue;
-                result.failed_source_entry = properties[i].entry_id;
-                return result;
-            }
-            selected_value = values[i];
+        if (error < groups.size()) {
+            result.status              = Status::InvalidNumericValue;
+            result.failed_source_entry = properties[error].entry_id;
+            return result;
         }
     } else if (!properties[0].found || !properties[0].deleted) {
         result.status = Status::IncompleteSource;
