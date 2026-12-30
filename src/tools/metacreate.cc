@@ -23,10 +23,11 @@ usage(FILE* stream)
     std::fputs(
         "metacreate --list\n"
         "metacreate --format exif|iptc|xmp --output NEW [--preferred] NAME=VALUE ...\n"
-        "metacreate --input JPEG_OR_TIFF --output NEW [--preferred] NAME=VALUE ...\n"
+        "metacreate --input JPEG_OR_TIFF --output NEW [--preferred] [--synchronize] NAME=VALUE ...\n"
         "Use qualified names such as IFD0:Artist or XMP-dc:Title-fr.\n"
         "Repeat list fields for multiple items. Append # for numeric enum codes.\n"
         "--preferred also accepts names without a group. --input adds missing fields only.\n"
+        "--synchronize reconciles supported fields across selected image carriers.\n"
         "Output must be a new file. No metadata is read from a donor image.\n",
         stream);
 }
@@ -127,6 +128,8 @@ parse(int argc, char** argv, Command* command)
                 return false;
         } else if (arg == "--preferred")
             command->options.preferred = true;
+        else if (arg == "--synchronize")
+            command->options.synchronize = true;
         else {
             if (arg.starts_with("--"))
                 return false;
@@ -140,7 +143,8 @@ parse(int argc, char** argv, Command* command)
                 { arg.substr(0U, eq), arg.substr(eq + 1U) });
         }
     }
-    return command->output && *command->output && !command->fields.empty()
+    return (!command->options.synchronize || command->input) && command->output
+           && *command->output && !command->fields.empty()
            && (command->input ? (*command->input && command->format.empty())
                               : !command->format.empty());
 }

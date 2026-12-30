@@ -36,6 +36,32 @@ The command requires a new output path. A detached output can contain one
 family of metadata. Use ``--format exif`` for TIFF bytes, ``--format iptc``
 for IIM or ``--format xmp`` for an XMP packet.
 
+Catalog and synchronization
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Contract 2 provides 157 primary names. They include 11 IFD0, 60 ExifIFD,
+31 GPS, one composite ISO, 20 IPTC and 34 XMP assignments. Use native
+APEX units for shutter and aperture values. ``LensSpecification`` takes
+four numbers in minimum and maximum focal length order followed by their
+maximum apertures. Speed, distance and direction require their unit or
+reference fields. GPS time is UTC.
+
+``synchronize=True`` in Python and ``MetadataNamedOptions::synchronize`` in
+C++ reconcile the 20 shared IPTC and XMP fields. The EXIF bridge covers
+description, a single creator and copyright. Digital creation time uses
+EXIF DateTimeDigitized, XMP CreateDate and the corresponding IPTC pair.
+Conflicts and precision loss fail the request. A synchronized edit
+requires existing selected values to agree with the request.
+
+.. code-block:: console
+
+    metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee IPTC:City=Rome
+
+Non-ASCII prefixed comments, version-specific tags, image layout and
+calibration, related files, private structures and image-relative coordinates
+need their own encoding or image context. The named catalog leaves them out.
+The serializer owns directory links and the generated GPS version.
+
 Shared descriptive reconciliation (0.8.27)
 ------------------------------------------
 

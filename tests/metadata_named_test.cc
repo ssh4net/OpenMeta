@@ -211,6 +211,21 @@ namespace {
             { { "IFD0:Compression", "1" }, Status::UnknownName },
             { { "ExifIFD:PixelXDimension", "123" }, Status::UnknownName },
             { { "ExifIFD:ISO", "65536" }, Status::OutOfRange },
+            { { "IFD0:Orientation#", "9" }, Status::OutOfRange },
+            { { "IFD0:XResolution", "0" }, Status::OutOfRange },
+            { { "ExifIFD:Flash#", "2" }, Status::OutOfRange },
+            { { "ExifIFD:LensInfo", "24 70 2.8" }, Status::InvalidValue },
+            { { "ExifIFD:LensInfo", "24 70 2.8 4 5" }, Status::InvalidValue },
+            { { "ExifIFD:LensInfo", "24 70 2.8 1/0" }, Status::InvalidValue },
+            { { "GPS:GPSTimeStamp", "12:65:00" }, Status::InvalidValue },
+            { { "GPS:GPSDateStamp", "2025:02:29" }, Status::InvalidValue },
+            { { "GPS:GPSSpeed", "0" }, Status::Conflict },
+            { { "GPS:GPSDestDistanceRef", "K" }, Status::Conflict },
+            { { "GPS:GPSMeasureMode", "4" }, Status::InvalidValue },
+            { { "IPTC:Urgency", "9" }, Status::InvalidValue },
+            { { "XMP-xmpRights:Marked", "perhaps" }, Status::InvalidValue },
+            { { "XMP-xmpMM:DocumentID", "not a URI" }, Status::InvalidValue },
+            { { "XMP-xmp:CreateDate", "2024-13-01" }, Status::InvalidValue },
             { { "ExifIFD:WhiteBalance", "M" }, Status::InvalidValue },
             { { "ExifIFD:WhiteBalance#", "Manual" }, Status::InvalidValue },
             { { "ExifIFD:WhiteBalance", "65535" }, Status::OutOfRange },
@@ -291,6 +306,65 @@ namespace {
         limits.max_fields = kMetadataCreationMaxFields + 1U;
         EXPECT_EQ(create_named_metadata(fields, &store, limits).status,
                   Status::InvalidOptions);
+    }
+
+    TEST(NamedMetadata, SynchronizesOnlySupportedGroupsWithoutPartialOutput)
+    {
+        const Field fields[]
+            = { { "IFD0:Artist", "Jane" },
+                { "IPTC:City", "Rome" },
+                { "XMP-photoshop:Credit", "Agency" },
+                { "XMP-xmp:CreateDate", "2024-01-02T00:01:02Z" } };
+        MetaStore store;
+        MetadataNamedOptions options;
+        options.synchronize = true;
+        const auto result   = create_named_metadata(fields, &store, options);
+        ASSERT_TRUE(result.ok()) << metadata_named_status_name(result.status);
+        EXPECT_EQ(result.entries_created, store.entries().size());
+        EXPECT_EQ(text(store, make_xmp_property_key_view(kDc, "creator[1]")),
+                  "Jane");
+        EXPECT_EQ(text(store, make_xmp_property_key_view(
+                                  "http://ns.adobe.com/photoshop/1.0/", "City")),
+                  "Rome");
+        EXPECT_EQ(text(store, make_exif_tag_key_view("exififd", 0x9004U)),
+                  "2024:01:02 00:01:02");
+        EXPECT_EQ(text(store, make_exif_tag_key_view("exififd", 0x9012U)),
+                  "+00:00");
+        EXPECT_TRUE(
+            store.find_all(make_exif_tag_key_view("exififd", 0x9292U)).empty());
+        for (const auto& entry : store.entries())
+            EXPECT_FALSE(any(entry.flags, EntryFlags::Deleted));
+        for (const auto dataset : { 80U, 90U, 110U, 62U, 63U })
+            EXPECT_EQ(store
+                          .find_all(make_iptc_dataset_key_view(
+                              2U, static_cast<uint16_t>(dataset)))
+                          .size(),
+                      1U);
+        const auto original_count = store.entries().size();
+        const auto check = [&](std::span<const Field> request, Status expected,
+                               uint32_t index) {
+            const auto bad = create_named_metadata(request, &store, options);
+            EXPECT_EQ(bad.status, expected);
+            EXPECT_EQ(bad.failed_field, index);
+            EXPECT_EQ(bad.entries_created, 0U);
+            EXPECT_EQ(store.entries().size(), original_count);
+            EXPECT_EQ(text(store, make_exif_tag_key_view("ifd0", 0x013b)),
+                      "Jane");
+        };
+        const Field contradict[] = { { "XMP-dc:Title", "One" },
+                                     { "IPTC:ObjectName", "Two" } };
+        check(contradict, Status::Conflict, 1U);
+        const Field places[] = { { "IPTC:City", "Rome" },
+                                 { "XMP-photoshop:City", "Bern" } };
+        check(places, Status::Conflict, 1U);
+        const Field precision[]
+            = { { "ExifIFD:CreateDate", "2024:01:02 00:01:02.009Z" } };
+        check(precision, Status::Unsupported, 0U);
+        const std::string too_long(33U, 'a');
+        const Field long_city[] = { { "XMP-photoshop:City", too_long } };
+        check(long_city, Status::LimitExceeded, 0U);
+        options.max_fields = 2U;
+        check(fields, Status::LimitExceeded, 2U);
     }
 
 }  // namespace

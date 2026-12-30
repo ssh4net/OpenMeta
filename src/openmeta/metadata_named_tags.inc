@@ -41,70 +41,68 @@ constexpr MetadataNamedChoice kSensitivity[] = {
     { 7, "Standard Output Sensitivity, Recommended Exposure Index and ISO Speed" }
 };
 
+constexpr MetadataNamedChoice kOrientation[] = {
+    { 1, "Horizontal (normal)" }, { 2, "Mirror horizontal" }, { 3, "Rotate 180" },
+    { 4, "Mirror vertical" }, { 5, "Mirror horizontal and rotate 270 CW" },
+    { 6, "Rotate 90 CW" }, { 7, "Mirror horizontal and rotate 90 CW" },
+    { 8, "Rotate 270 CW" }
+};
+constexpr MetadataNamedChoice kResolution[] = {
+    { 1, "None" }, { 2, "Inches" }, { 3, "cm" }
+};
+constexpr MetadataNamedChoice kFocalResolution[] = {
+    { 1, "None" }, { 2, "Inches" }, { 3, "cm" }, { 4, "mm" }, { 5, "um" }
+};
+constexpr MetadataNamedChoice kFlash[] = {
+    { 0, "No Flash" }, { 1, "Fired" }, { 5, "Fired, Return not detected" },
+    { 7, "Fired, Return detected" }, { 9, "On, Fired" }, { 16, "Off, Did not fire" },
+    { 24, "Auto, Did not fire" }, { 25, "Auto, Fired" }, { 32, "No flash function" },
+    { 65, "Fired, Red-eye reduction" }
+};
+constexpr MetadataNamedChoice kSensing[] = {
+    { 1, "Not defined" }, { 2, "One-chip color area" }, { 3, "Two-chip color area" },
+    { 4, "Three-chip color area" }, { 5, "Color sequential area" },
+    { 7, "Trilinear" }, { 8, "Color sequential linear" }
+};
+constexpr MetadataNamedChoice kRendered[] = {
+    { 0, "Normal" }, { 1, "Custom" }
+};
+constexpr MetadataNamedChoice kScene[] = {
+    { 0, "Standard" }, { 1, "Landscape" }, { 2, "Portrait" }, { 3, "Night" }
+};
+constexpr MetadataNamedChoice kGain[] = {
+    { 0, "None" }, { 1, "Low gain up" }, { 2, "High gain up" },
+    { 3, "Low gain down" }, { 4, "High gain down" }
+};
+constexpr MetadataNamedChoice kContrast[] = {
+    { 0, "Normal" }, { 1, "Low" }, { 2, "High" }
+};
+constexpr MetadataNamedChoice kSaturation[] = {
+    { 0, "Normal" }, { 1, "Low" }, { 2, "High" }
+};
+constexpr MetadataNamedChoice kSharpness[] = {
+    { 0, "Normal" }, { 1, "Soft" }, { 2, "Hard" }
+};
+constexpr MetadataNamedChoice kDistance[] = {
+    { 0, "Unknown" }, { 1, "Macro" }, { 2, "Close" }, { 3, "Distant" }
+};
+constexpr MetadataNamedChoice kDifferential[] = {
+    { 0, "No correction" }, { 1, "Differential corrected" }
+};
+
 constexpr Definition kDefinitions[] = {
-    exif("IFD0:Artist", 0x013b, Type::Ascii),
-    exif("IFD0:Make", 0x010f, Type::Ascii),
-    exif("IFD0:Model", 0x0110, Type::Ascii),
-    exif("IFD0:Software", 0x0131, Type::Ascii),
-    exif("IFD0:Copyright", 0x8298, Type::Ascii),
-    exif("IFD0:ImageDescription", 0x010e, Type::Ascii),
-    exif("ExifIFD:LensMake", 0xa433, Type::Ascii),
-    exif("ExifIFD:LensModel", 0xa434, Type::Ascii),
-    exif("ExifIFD:BodySerialNumber", 0xa431, Type::Ascii, "ExifIFD:SerialNumber"),
-    exif("ExifIFD:LensSerialNumber", 0xa435, Type::Ascii),
-    exif("ExifIFD:WhiteBalance", 0xa403, Type::U16, {}, kWhiteBalance),
-    exif("ExifIFD:MeteringMode", 0x9207, Type::U16, {}, kMetering),
-    exif("ExifIFD:ExposureProgram", 0x8822, Type::U16, {}, kProgram),
-    exif("ExifIFD:LightSource", 0x9208, Type::U16, {}, kLight),
-    exif("ExifIFD:ExposureMode", 0xa402, Type::U16, {}, kExposureMode),
-    exif("ExifIFD:ExposureTime", 0x829a, Type::PositiveRatio),
-    exif("ExifIFD:FNumber", 0x829d, Type::PositiveRatio),
-    exif("ExifIFD:ISOSpeedRatings", 0x8827, Type::PositiveShort, "ExifIFD:ISO"),
-    exif("ExifIFD:FocalLength", 0x920a, Type::PositiveRatio),
-    exif("ExifIFD:FocalLengthIn35mmFilm", 0xa405, Type::U16, "ExifIFD:FocalLengthIn35mmFormat"),
-    exif("ExifIFD:ExposureBiasValue", 0x9204, Type::SRational, "ExifIFD:ExposureCompensation"),
-    exif("ExifIFD:DateTimeOriginal", 0x9003, Type::Date, "Composite:SubSecDateTimeOriginal"),
-    exif("ExifIFD:OffsetTimeOriginal", 0x9011, Type::Offset),
-    exif("ExifIFD:SubSecTimeOriginal", 0x9291, Type::Subseconds),
-    exif("IFD0:DateTime", 0x0132, Type::Date, "IFD0:ModifyDate"),
-    exif("ExifIFD:DateTimeDigitized", 0x9004, Type::Date, "ExifIFD:CreateDate"),
-    exif("ExifIFD:OffsetTime", 0x9010, Type::Offset),
-    exif("ExifIFD:OffsetTimeDigitized", 0x9012, Type::Offset),
-    exif("ExifIFD:SubSecTime", 0x9290, Type::Subseconds),
-    exif("ExifIFD:SubSecTimeDigitized", 0x9292, Type::Subseconds),
+#include "metadata_named_generated.inc"
     exif("Composite:ISO", 0x8827, Type::Iso),
-    exif("ExifIFD:SensitivityType", 0x8830, Type::U16, {}, kSensitivity),
-    exif("ExifIFD:StandardOutputSensitivity", 0x8831, Type::U32),
-    exif("ExifIFD:RecommendedExposureIndex", 0x8832, Type::U32),
-    exif("ExifIFD:ISOSpeed", 0x8833, Type::U32),
-    exif("ExifIFD:ISOSpeedLatitudeyyy", 0x8834, Type::U32),
-    exif("ExifIFD:ISOSpeedLatitudezzz", 0x8835, Type::U32),
-    exif("GPS:GPSLatitude", 2, Type::Coordinate, "Composite:GPSLatitude"),
-    exif("GPS:GPSLongitude", 4, Type::Coordinate, "Composite:GPSLongitude"),
-    exif("GPS:GPSLatitudeRef", 1, Type::Reference),
-    exif("GPS:GPSLongitudeRef", 3, Type::Reference),
-    exif("GPS:GPSAltitude", 6, Type::Altitude, "Composite:GPSAltitude"),
-    exif("GPS:GPSAltitudeRef", 5, Type::U8, {}, kAltitudeRef),
-    iptc("IPTC:ObjectName", 5),
-    iptc("IPTC:Headline", 105),
-    iptc("IPTC:Caption-Abstract", 120),
-    iptc("IPTC:By-line", 80),
-    iptc("IPTC:Credit", 110),
-    iptc("IPTC:Source", 115),
-    iptc("IPTC:CopyrightNotice", 116),
-    iptc("IPTC:Keywords", 25),
-    iptc("IPTC:City", 90),
-    iptc("IPTC:Province-State", 95),
-    iptc("IPTC:Country-PrimaryLocationName", 101),
-    iptc("IPTC:Country-PrimaryLocationCode", 100),
-    mapped_xmp("XMP-dc:Title", 5),
-    mapped_xmp("XMP-dc:Description", 120),
-    mapped_xmp("XMP-dc:Rights", 116),
-    mapped_xmp("XMP-dc:Creator", 80),
-    mapped_xmp("XMP-dc:Subject", 25),
-    mapped_xmp("XMP-photoshop:Credit", 110),
-    mapped_xmp("XMP-photoshop:Headline", 105),
-    mapped_xmp("XMP-photoshop:Source", 115),
+    xmp("XMP-xmp:CreatorTool", kXmp, "CreatorTool", Type::Text),
+    xmp("XMP-xmp:CreateDate", kXmp, "CreateDate", Type::XmpDate),
+    xmp("XMP-xmp:ModifyDate", kXmp, "ModifyDate", Type::XmpDate),
+    xmp("XMP-xmp:MetadataDate", kXmp, "MetadataDate", Type::XmpDate),
+    xmp("XMP-photoshop:DateCreated", detail::kIptcXmpNsPhotoshop, "DateCreated", Type::XmpDate),
+    xmp("XMP-xmpRights:Marked", "http://ns.adobe.com/xap/1.0/rights/", "Marked", Type::Boolean),
+    xmp("XMP-xmpRights:WebStatement", "http://ns.adobe.com/xap/1.0/rights/", "WebStatement", Type::Uri),
+    xmp("XMP-xmpMM:DocumentID", kXmpMm, "DocumentID", Type::Uri),
+    xmp("XMP-xmpMM:OriginalDocumentID", kXmpMm, "OriginalDocumentID", Type::Uri),
+    xmp("XMP-xmpMM:InstanceID", kXmpMm, "InstanceID", Type::Uri),
     xmp("XMP-xmp:Rating", kXmp, "Rating", Type::Rating),
     xmp("XMP-xmp:Label", kXmp, "Label", Type::Text),
     xmp("XMP-xmpRights:UsageTerms", "http://ns.adobe.com/xap/1.0/rights/", "UsageTerms", Type::Lang),

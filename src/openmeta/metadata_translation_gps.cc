@@ -1031,6 +1031,17 @@ namespace {
 }  // namespace
 
 bool
+detail::metadata_gps_utc_time(std::string_view text,
+                              std::array<URational, 3>* components) noexcept
+{
+    GpsGroup group;
+    if (!components || timestamp_text(text, &group) != Status::Ok)
+        return false;
+    *components = group.components;
+    return true;
+}
+
+bool
 detail::metadata_gps_coordinate(std::string_view value, bool latitude,
                                 std::array<URational, 3>* components,
                                 char* reference) noexcept

@@ -1032,6 +1032,14 @@ create_missing_metadata(std::span<const std::byte> input,
             = !read.snapshot.store.find_all(candidate_key).empty();
         if (candidate_is_blocked(candidate, requested, read.snapshot)) {
             if (!exact_key_present) {
+                // Adding only the other carrier would publish a partial
+                // list, timestamp or reference/value pair.
+                if (options.synchronize) {
+                    result.status
+                        = MetadataCreateOnlyStatus::IncompatibleMetadata;
+                    result.transfer_status = TransferStatus::Unsupported;
+                    return result;
+                }
                 ++result.rejected;
             }
             continue;
@@ -1115,6 +1123,36 @@ create_missing_metadata(std::span<const std::byte> input,
             if (candidate_key_or_group_matches(candidate.key, requested.arena(),
                                                old_entry,
                                                read.snapshot.store.arena())) {
+                if (options.synchronize) {
+                    // Every member already present in a participating native
+                    // group must agree before its other carriers can be added.
+                    const auto key     = key_view(old_entry.key,
+                                                  read.snapshot.store.arena());
+                    const auto old_ids = read.snapshot.store.find_all(key);
+                    const auto wanted  = requested.find_all(key);
+                    bool matches       = !old_ids.empty()
+                                   && old_ids.size() == wanted.size();
+                    if (matches
+                        && &read.snapshot.store.entry(old_ids.front())
+                               == &old_entry) {
+                        for (size_t i = 0U; i < wanted.size(); ++i) {
+                            if (!same_entry_value(requested,
+                                                  requested.entry(wanted[i]),
+                                                  read.snapshot.store,
+                                                  read.snapshot.store.entry(
+                                                      old_ids[i]))) {
+                                matches = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!matches) {
+                        result.status
+                            = MetadataCreateOnlyStatus::IncompatibleMetadata;
+                        result.transfer_status = TransferStatus::Unsupported;
+                        return result;
+                    }
+                }
                 ++result.preserved;
                 break;
             }
@@ -1161,9 +1199,22 @@ create_missing_metadata(std::span<const std::byte> input,
     merged_snapshot.raw_carrier_bytes_truncated
         = read.snapshot.raw_carrier_bytes_truncated;
     PrepareTransferRequest request;
-    request.target_format        = kind == InputKind::Jpeg
-                                       ? TransferTargetFormat::Jpeg
-                                       : TransferTargetFormat::Tiff;
+    request.target_format = kind == InputKind::Jpeg
+                                ? TransferTargetFormat::Jpeg
+                                : TransferTargetFormat::Tiff;
+    // Orientation describes how to present these unchanged pixels. The
+    // transfer serializer accepts it only as a fact of the target image.
+    for (const auto id : selected_entries) {
+        const auto& entry = requested.entry(id);
+        if (entry.key.kind == MetaKeyKind::ExifTag
+            && entry.key.data.exif_tag.tag == 0x0112U
+            && arena_string(requested.arena(), entry.key.data.exif_tag.ifd)
+                   == "ifd0") {
+            request.target_image_spec.has_orientation = true;
+            request.target_image_spec.orientation     = static_cast<uint16_t>(
+                entry.value.data.u64);
+        }
+    }
     request.include_exif_app1    = has_exif;
     request.include_xmp_app1     = has_xmp;
     request.include_iptc_app13   = has_iptc;

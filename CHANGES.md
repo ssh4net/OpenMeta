@@ -1,5 +1,15 @@
 # OpenMeta Changes
 
+## 0.8.52 - 2026-12-30
+
+- Expand named metadata creation to 157 fields. Generate reviewed
+  assignments from standard EXIF names, native schemas and all 20 shared
+  IPTC/XMP mappings. Check the serialized TIFF, IIM and RDF values.
+- Add opt-in synchronization to C++, Python and `metacreate`. Reject
+  conflicting representations, incomplete existing groups and timestamp
+  precision loss before publishing a result. Named creation and create-only
+  editing now use contract 2. Rebuild against matching ABI 4 headers.
+
 ## 0.8.51 - 2026-12-30
 
 - Create EXIF, IPTC and XMP from ordered names and values in C++ and

@@ -256,6 +256,21 @@ def main():
     assert preserved_doc.find_exif("ifd0", 0x013B)[0].value() == b"First Author"
     assert preserved_doc.find_exif("ifd0", 0x010F)[0].value() == b"Example"
 
+    grouped = openmeta.create_named_metadata(
+        [("IPTC:City", "Rome"), ("XMP-photoshop:Credit", "Agency"),
+         ("XMP-xmp:CreateDate", "2024-01-02T00:01:02Z")],
+        synchronize=True,
+    )
+    assert grouped.find_exif("exififd", 0x9004)[0].value() == b"2024:01:02 00:01:02"
+    assert not grouped.find_exif("exififd", 0x9292)
+    assert any(entry.xmp_path == "City" and _text(entry) == "Rome"
+               for entry in _entry_values(grouped))
+    _expect_status(openmeta.create_named_metadata, "conflict", 1,
+                   [("IPTC:City", "Rome"), ("XMP-photoshop:City", "Bern")],
+                   synchronize=True)
+    _expect_status(openmeta.create_named_metadata, "unsupported", 0,
+                   [("ExifIFD:CreateDate", "2024:01:01 12:34:56.123Z")],
+                   synchronize=True)
     failure_source = _jpeg_1x1()
     failure_original = bytes(failure_source)
     _expect_status(

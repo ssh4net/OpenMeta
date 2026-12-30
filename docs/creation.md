@@ -84,6 +84,78 @@ For detached output, all assignments must belong to the chosen family.
 EXIF output starts at the TIFF header. The command requires a new path,
 leaves the input file alone and refuses to overwrite an existing output.
 
+### Catalog and synchronized creation (0.8.52)
+
+Named creation and create-only editing use contract 2. Discovery lists
+157 primary names. It includes the following groups.
+
+| Group | Names | Coverage and limits |
+| --- | ---: | --- |
+| IFD0 | 11 | Camera, author, software, copyright, description, modification time, print resolution and presentation orientation. |
+| ExifIFD | 60 | Exposure, sensitivity, lens, date, camera identity, flash, rendering, environmental sensors and ASCII UserComment. |
+| GPS | 31 | All native GPS fields except the automatically generated GPSVersionID. |
+| Composite | 1 | Composite:ISO generates a sensitivity group. Grouped dates and signed GPS values use the native descriptors and aliases. |
+| IPTC-IIM | 20 | The full descriptive, priority, location and editorial mapping table. |
+| XMP | 34 | The same 20 property families plus dates, rights, creator tool, document identifiers, labels, ratings and people. |
+
+Use native units. `ShutterSpeedValue`, `ApertureValue` and
+`MaxApertureValue` accept APEX values. `ExposureTime` accepts seconds.
+`LensSpecification` takes four space- or comma-separated fractions or
+decimals in minimum focal length, maximum focal length and corresponding
+maximum aperture order. An unknown aperture may use `0/0`. Use `HH:MM:SS`
+with an optional fraction for UTC GPS time, and `YYYY:MM:DD` for its date.
+Supply speed, distance and direction references with their values. For
+example, `GPS:GPSSpeedRef=K` and `GPS:GPSSpeed=4.5` mean 4.5 km/h.
+Prefixed comments, GPS processing method and area information accept ASCII.
+Use the typed API for already encoded data. A localized property defaults to
+`x-default`. URI inputs need an ASCII scheme and an absolute reference.
+
+Set `MetadataNamedOptions::synchronize` or pass `synchronize=True` in Python
+to reconcile supported native representations before publishing the store.
+For example, this edit adds an author to EXIF, IPTC and XMP and a city to
+IPTC and XMP.
+
+```sh
+metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee IPTC:City=Rome
+```
+
+- Title, description, creator, subject and rights use
+  [descriptive reconciliation](descriptive_reconciliation.md). The EXIF
+  bridge handles description, a single creator and copyright. Localized
+  siblings are retained. The other 15 editorial and location mappings use
+  the IPTC/XMP translators.
+- Digital creation time uses XMP CreateDate, EXIF DateTimeDigitized with
+  companions and IPTC digital creation date/time. A fractional second cannot
+  be represented in IPTC and causes refusal. Capture and modification time
+  stay independent.
+- Other names stay in the selected native group. Existing mismatched values,
+  partial lists and contradictory input groups fail a synchronized edit.
+  Disable synchronization for ordinary create-only preservation. Detached
+  CLI output accepts one family, so `--synchronize` requires `--input`.
+
+### What the catalog excludes
+
+The generator admits only reviewed group and tag pairs with compatible
+types and counts. Run `python3 registry/tools/generate_named_creation.py --check`
+after changing a standard registry, the validation schemas or IPTC mappings.
+Generated tables are checked in. Normal library builds do not run the generator.
+
+| Excluded or partial field | Reason |
+| --- | --- |
+| EXIF and GPS links, GPSVersionID | The serializer owns offsets. GPS creation supplies the version. |
+| Width, height, bit depth, compression, channels, photometric/planar layout, ColorSpace, Gamma, FileSource, SceneType, CFAPattern | A name alone cannot establish the encoded image or color profile. |
+| SubjectArea and SubjectLocation | Pixel coordinates need the target geometry. |
+| Interoperability fields and RelatedSoundFile | These describe another directory, image or file whose relationship needs validation. |
+| ExifVersion, FlashpixVersion, LearningOptOutIn, development/correction fields and newer editor, firmware and author names | The corresponding version and processing context must be selected together. |
+| OECF, spatial frequency response, device settings, composite source counts and exposures | Binary structures and correlated capture history require more than an individual string. |
+| RAW storage, calibration, private tags and MakerNotes | These depend on samples, camera layout, existing offsets or vendor semantics. |
+| Other registry names, IPTC records, XMP schemas and structures | No reviewed conversion in this named interface. Use the appropriate typed or structured API where supported. |
+
+The catalog test creates detached outputs, parses TIFF fields, IIM datasets
+and RDF containers independently, and compares every advertised name and
+alias. With Expat enabled, it also repeats complete JPEG and TIFF edits and
+checks that a second pass leaves all bytes unchanged.
+
 ## Shared descriptive reconciliation (0.8.27)
 
 The new C++ reconciliation contract 1 resolves five shared DC/IPTC fields and

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/metadata_named.h"
+#include "openmeta/meta_edit.h"
+#include "openmeta/metadata_reconcile.h"
+#include "openmeta/metadata_translation.h"
 
 #include "metadata_capture_fields_internal.h"
 #include "metadata_gps_fields_internal.h"
@@ -14,6 +17,7 @@
 #include <charconv>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -29,6 +33,8 @@ namespace {
     using detail::xmp_datetime::parse_xmp_datetime;
     using detail::xmp_datetime::ParsedXmpDateTime;
     constexpr std::string_view kXmp = "http://ns.adobe.com/xap/1.0/";
+
+    constexpr std::string_view kXmpMm = "http://ns.adobe.com/xap/1.0/mm/";
 
     enum class Family : uint8_t { Exif, Iptc, Xmp };
     enum class Type : uint8_t {
@@ -47,6 +53,13 @@ namespace {
         Coordinate,
         Reference,
         Altitude,
+        GpsTime,
+        GpsDate,
+        Prefixed,
+        Lens,
+        XmpDate,
+        Boolean,
+        Uri,
         Text,
         Rating,
         Lang,
@@ -81,6 +94,13 @@ namespace {
         case Type::Coordinate: return "degrees";
         case Type::Reference: return "reference";
         case Type::Altitude: return "metres";
+        case Type::GpsTime: return "utc_time";
+        case Type::GpsDate: return "utc_date";
+        case Type::Lens: return "lens_specification";
+        case Type::Prefixed: return "ascii_comment";
+        case Type::XmpDate: return "xmp_date";
+        case Type::Boolean: return "boolean";
+        case Type::Uri: return "uri";
         case Type::Text: return "text";
         case Type::Rating: return "rating";
         case Type::Lang: return "lang_alt";
@@ -210,6 +230,8 @@ namespace {
         // Fixed before any authoring views are borrowed.
         std::array<char, 128> storage {};
         std::array<URational, 3> components {};
+        std::array<URational, 4> lens {};
+        std::vector<std::byte> encoded;
     };
 
     static bool match_name(std::string_view input, std::string_view name,
@@ -343,6 +365,13 @@ namespace {
         if (def.group == "exififd" && detail::capture_enum_tag(def.id)
             && !detail::capture_enum_code_valid(def.id, number))
             return Status::OutOfRange;
+        if ((def.group == "ifd0" && def.id == 0x0112U
+             && (number < 1U || number > 8U))
+            || (def.group == "ifd0" && def.id == 0x0128U
+                && (number < 1U || number > 3U))
+            || (def.group == "exififd" && def.id == 0xA210U
+                && (number < 1U || number > 5U)))
+            return Status::OutOfRange;
         if (def.type == Type::U8)
             *value = make_value_view_u8(static_cast<uint8_t>(number));
         else if (def.type == Type::U32)
@@ -390,12 +419,12 @@ namespace {
         bool gps_version = false;
         bool full        = false;
 
-        // At most two companions for each of three timestamps, three GPS
+        // At most two companions for each of three timestamps, five GPS
         // references, two ISO companions, GPS version and an IPTC declaration.
         explicit Plan(std::span<const MetadataAssignment> input)
             : fields(input)
             , resolved(input.size())
-            , entries(input.size() + 13U)
+            , entries(input.size() + 15U)
             , owners(entries.size())
         {
         }
@@ -478,7 +507,7 @@ namespace {
     static Status coordinate(Resolved& field, std::string_view text,
                              char* ref) noexcept
     {
-        const bool latitude = field.def->id == 2U;
+        const bool latitude = field.def->id == 2U || field.def->id == 20U;
         if (text.find(',') != std::string_view::npos) {
             return detail::metadata_gps_coordinate(text, latitude,
                                                    &field.components, ref)
@@ -571,10 +600,85 @@ namespace {
         return Status::Ok;
     }
 
+    static Status lens_value(Resolved& field, std::string_view text,
+                             MetaValueView* value) noexcept
+    {
+        // Fixed order: minimum and maximum focal lengths followed by the
+        // corresponding maximum apertures. An unknown aperture is 0/0.
+        for (size_t i = 0; i < field.lens.size(); ++i) {
+            const auto end   = text.find_first_of(" ,");
+            const auto token = text.substr(0, end);
+            if (token.empty())
+                return Status::InvalidValue;
+            if (i >= 2U && token == "0/0") {
+                field.lens[i] = { 0U, 0U };
+            } else {
+                MetaValueView part;
+                const auto status = rational_value(Type::PositiveRatio, token,
+                                                   &part);
+                if (status != Status::Ok)
+                    return status;
+                field.lens[i] = part.scalar.ur;
+            }
+            if (i + 1U == field.lens.size()) {
+                if (end != text.npos)
+                    return Status::InvalidValue;
+                break;
+            }
+            if (end == text.npos)
+                return Status::InvalidValue;
+            text.remove_prefix(end + 1U);
+            while (text.starts_with(' '))
+                text.remove_prefix(1U);
+        }
+        *value = make_value_view_array(MetaElementType::URational,
+                                       std::as_bytes(std::span(field.lens)),
+                                       4U);
+        return Status::Ok;
+    }
+
+    static Status gps_clock(Resolved& field, std::string_view text,
+                            MetaValueView* value) noexcept
+    {
+        ParsedXmpDateTime date;
+        if (field.def->type == Type::GpsDate) {
+            if (text.size() != 10U)
+                return Status::InvalidValue;
+            auto* data = field.storage.data();
+            std::memcpy(data, text.data(), text.size());
+            if (data[4] == ':' && data[7] == ':')
+                data[4] = data[7] = '-';
+            if (!parse_xmp_datetime({ data, text.size() }, &date, false))
+                return Status::InvalidValue;
+            data[4] = data[7] = ':';
+            *value            = make_value_view_text({ data, text.size() },
+                                                     TextEncoding::Ascii);
+            return Status::Ok;
+        }
+        // Reuse the exact GPS timestamp parser. GPSTimeStamp is already in
+        // UTC and carries no date or time-zone offset.
+        if (text.ends_with('Z'))
+            text.remove_suffix(1U);
+        if (text.size() < 8U || text.size() > 18U
+            || text.find_first_not_of("0123456789:.", 0U) != text.npos)
+            return Status::InvalidValue;
+        char data[] = "2000-01-01T00:00:00.000000000Z";
+        std::memcpy(data + 11U, text.data(), text.size());
+        data[11U + text.size()] = 'Z';
+        if (!detail::metadata_gps_utc_time({ data, 12U + text.size() },
+                                           &field.components))
+            return Status::InvalidValue;
+        *value
+            = make_value_view_array(MetaElementType::URational,
+                                    std::as_bytes(std::span(field.components)),
+                                    3U);
+        return Status::Ok;
+    }
+
     static Status exif_value(Plan& plan, uint32_t index,
                              std::string_view text) noexcept
     {
-        const Resolved& field = plan.resolved[index];
+        Resolved& field       = plan.resolved[index];
         const Definition& def = *field.def;
         if (def.group == "gpsifd") {
             if (!plan.gps_version) {
@@ -586,9 +690,30 @@ namespace {
                                                   4U));
                 plan.gps_version = true;
             }
-            if ((def.id == 1U || def.id == 3U || def.id == 5U)
-                && plan.native_index("gpsifd",
-                                     static_cast<uint16_t>(def.id + 1U))
+            // Latitude, longitude and altitude can derive their references.
+            // For speed, heading and distance, callers choose the unit or
+            // frame explicitly. Never guess a measurement system.
+            uint16_t companion = 0U;
+            switch (def.id) {
+            case 1U:
+            case 3U:
+            case 5U:
+            case 12U:
+            case 14U:
+            case 16U:
+            case 19U:
+            case 21U:
+            case 23U:
+            case 25U: companion = static_cast<uint16_t>(def.id + 1U); break;
+            case 13U:
+            case 15U:
+            case 17U:
+            case 24U:
+            case 26U: companion = static_cast<uint16_t>(def.id - 1U); break;
+            default: break;
+            }
+            if (companion
+                && plan.native_index("gpsifd", companion)
                        == kInvalidMetadataCreationFieldIndex)
                 return Status::Conflict;
         }
@@ -610,6 +735,18 @@ namespace {
             plan.append(index, make_exif_tag_key_view("exififd", 0x8833),
                         make_value_view_u32(static_cast<uint32_t>(iso)));
             return Status::Ok;
+        }
+        case Type::Lens: status = lens_value(field, text, &value); break;
+        case Type::GpsTime:
+        case Type::GpsDate: status = gps_clock(field, text, &value); break;
+        case Type::Prefixed: {
+            if (!ascii(text))
+                return Status::InvalidValue;
+            field.encoded.resize(8U + text.size());
+            std::memcpy(field.encoded.data(), "ASCII\0\0", 8U);
+            std::memcpy(field.encoded.data() + 8U, text.data(), text.size());
+            value = make_value_view_bytes(field.encoded);
+            break;
         }
         case Type::Coordinate:
         case Type::Altitude: return gps_value(plan, index, text);
@@ -707,11 +844,43 @@ namespace {
         return Status::Ok;
     }
 
+    static bool absolute_uri(std::string_view text) noexcept
+    {
+        const auto colon = text.find(':');
+        if (colon == text.npos || !colon || colon + 1U == text.size())
+            return false;
+        for (size_t i = 0; i < text.size(); ++i) {
+            const auto c = static_cast<unsigned char>(text[i]);
+            if (c <= 0x20U || c >= 0x7fU)
+                return false;
+            if (i < colon && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z')
+                && !(i > 0U
+                     && ((c >= '0' && c <= '9') || c == '-' || c == '.'
+                         || c == '+')))
+                return false;
+        }
+        return true;
+    }
+
     static Status xmp_value(Plan& plan, uint32_t index,
                             std::string_view text) noexcept
     {
         Resolved& field       = plan.resolved[index];
         const Definition& def = *field.def;
+        if (def.type == Type::XmpDate) {
+            ParsedXmpDateTime date;
+            if (!parse_xmp_datetime(text, &date, true))
+                return Status::InvalidValue;
+        } else if (def.type == Type::Boolean) {
+            if (same(text, "true") || text == "1")
+                text = "True";
+            else if (same(text, "false") || text == "0")
+                text = "False";
+            else
+                return Status::InvalidValue;
+        } else if (def.type == Type::Uri && !absolute_uri(text)) {
+            return Status::InvalidValue;
+        }
         if (def.type == Type::Rating && text != "-1"
             && (text.size() != 1U || text[0] < '0' || text[0] > '5'))
             return Status::OutOfRange;
@@ -835,6 +1004,141 @@ namespace {
         }
         return check_sensitivity(plan);
     }
+
+    using SyncField = MetadataReconcileField;
+    using Mapping   = MetadataDescriptiveTranslationMapping;
+
+    static SyncField sync_group(const Definition& def) noexcept
+    {
+        if (def.family == Family::Exif) {
+            if (def.group == "ifd0") {
+                switch (def.id) {
+                case 0x010EU: return SyncField::Description;
+                case 0x013BU: return SyncField::Creator;
+                case 0x8298U: return SyncField::Rights;
+                default: break;
+                }
+            } else if (def.group == "exififd"
+                       && (def.id == 0x9004U || def.id == 0x9012U
+                           || def.id == 0x9292U)) {
+                return SyncField::CreationTimestamp;
+            }
+            return SyncField::None;
+        }
+        if (def.group == kXmp && def.path == "CreateDate")
+            return SyncField::CreationTimestamp;
+        switch (def.id) {
+        case 5U: return SyncField::Title;
+        case 25U: return SyncField::Keywords;
+        case 80U: return SyncField::Creator;
+        case 116U: return SyncField::Rights;
+        case 120U: return SyncField::Description;
+        default: return SyncField::None;
+        }
+    }
+
+    // A translation pass may reorder the store or add native companions.
+    // Resolve diagnostics against the original assignments, never a derived ID.
+    static MetadataNamedResult sync_failure(const Plan& plan, Status status,
+                                            SyncField group,
+                                            Mapping target) noexcept
+    {
+        for (size_t i = plan.fields.size(); i > 0U; --i) {
+            const auto& def = *plan.resolved[i - 1U].def;
+            if ((group != SyncField::None && sync_group(def) == group)
+                || (target != Mapping::None && def.family != Family::Exif
+                    && def.id && mapping(def.id).mapping == target))
+                return failure(status, static_cast<uint32_t>(i - 1U));
+        }
+        return failure(status);
+    }
+
+    template<class T> static Status sync_status(T code) noexcept
+    {
+        if (code == T::EntryLimitExceeded || code == T::OperationLimitExceeded
+            || code == T::SourceLimitExceeded || code == T::ValueTooLong)
+            return Status::LimitExceeded;
+        if constexpr (std::is_same_v<T, MetadataReconcileStatus>) {
+            if (code == T::Conflict || code == T::AmbiguousSource
+                || code == T::SourceEncodingConflict)
+                return Status::Conflict;
+            if (code == T::UnsupportedPrecision
+                || code == T::UnsupportedSourceShape)
+                return Status::Unsupported;
+        } else if constexpr (std::is_same_v<T, MetadataIptcToXmpStatus>) {
+            if (code == T::DestinationConflict
+                || code == T::SourceEncodingConflict)
+                return Status::Conflict;
+        } else if (code == T::NativeConflict
+                   || code == T::NativeEncodingConflict) {
+            return Status::Conflict;
+        }
+        return Status::ValidationFailed;
+    }
+
+    static MetadataNamedResult synchronize_fields(const Plan& plan,
+                                                  MetaStore* store) noexcept
+    {
+        bool descriptive = false, timestamp = false, iptc = false, xmp = false;
+        for (const auto& field : plan.resolved) {
+            const auto& def  = *field.def;
+            const auto group = sync_group(def);
+            if (group == SyncField::CreationTimestamp)
+                timestamp = true;
+            else if (group != SyncField::None)
+                descriptive = true;
+            else if (def.family == Family::Iptc)
+                iptc = true;
+            else if (def.family == Family::Xmp && def.id != 0U)
+                xmp = true;
+        }
+        if (descriptive) {
+            MetadataReconcileOptions options;
+            options.enable_exif_bridge = true;
+            const auto result = reconcile_descriptive_metadata(*store, options,
+                                                               store);
+            if (result.status != MetadataReconcileStatus::Ok)
+                return sync_failure(plan, sync_status(result.status),
+                                    result.failed_field, Mapping::None);
+        }
+        // The five shared groups above have already voted. Send only the
+        // remaining editorial/location groups through the two translators.
+        if (iptc) {
+            MetadataIptcToXmpOptions options;
+            options.title = options.description = options.creators = false;
+            options.keywords = options.copyright = false;
+            MetaStore next;
+            const auto result = translate_iptc_to_xmp(*store, options, &next);
+            if (result.status != MetadataIptcToXmpStatus::Ok)
+                return sync_failure(plan, sync_status(result.status),
+                                    SyncField::None, result.failed_mapping);
+            *store = std::move(next);
+        }
+        if (xmp) {
+            MetadataIptcTranslationOptions options;
+            options.source_mode = MetadataDescriptiveTranslationSourceMode::All;
+            options.title_to_iptc_object_name
+                = options.description_to_iptc_caption = false;
+            options.creators_to_iptc_bylines = options.keywords_to_iptc_keywords
+                = false;
+            options.copyright_to_iptc_copyright = false;
+            MetaStore next;
+            const auto result = translate_xmp_iptc_metadata(*store, options,
+                                                            &next);
+            if (result.status != MetadataDescriptiveTranslationStatus::Ok)
+                return sync_failure(plan, sync_status(result.status),
+                                    SyncField::None, result.failed_mapping);
+            *store = std::move(next);
+        }
+        if (timestamp) {
+            const auto result = reconcile_creation_timestamp(*store, {}, store);
+            if (result.status != MetadataReconcileStatus::Ok)
+                return sync_failure(plan, sync_status(result.status),
+                                    SyncField::CreationTimestamp,
+                                    Mapping::None);
+        }
+        return {};
+    }
 }  // namespace
 
 std::span<const MetadataNamedTag>
@@ -859,9 +1163,10 @@ create_named_metadata(std::span<const MetadataAssignment> fields,
     MetadataNamedResult result = plan_fields(plan, options);
     if (!result.ok())
         return result;
+    MetaStore staged;
     const auto made
         = create_metadata_store(std::span(plan.entries).first(plan.count),
-                                output);
+                                options.synchronize ? &staged : output);
     if (!made.ok()) {
         result.status = made.status == MetadataAuthoringStatus::LimitExceeded
                             ? Status::LimitExceeded
@@ -872,6 +1177,23 @@ create_named_metadata(std::span<const MetadataAssignment> fields,
         return result;
     }
     result.entries_created = made.entries_created;
+    if (options.synchronize) {
+        result = synchronize_fields(plan, &staged);
+        if (!result.ok())
+            return result;
+        // Reconciliation may leave deletion intents for absent timestamp
+        // companions. A fresh store must not expose or create those fields.
+        bool has_tombstone = false;
+        for (const Entry& entry : staged.entries())
+            has_tombstone |= any(entry.flags, EntryFlags::Deleted);
+        if (has_tombstone) {
+            staged = compact(staged);
+            if (staged.resource_limit_exceeded())
+                return failure(Status::LimitExceeded);
+        }
+        result.entries_created = static_cast<uint32_t>(staged.entries().size());
+        *output                = std::move(staged);
+    }
     return result;
 }
 

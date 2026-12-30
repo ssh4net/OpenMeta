@@ -17,7 +17,7 @@
 OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
-inline constexpr uint32_t kMetadataNamedContractVersion = 1U;
+inline constexpr uint32_t kMetadataNamedContractVersion = 2U;
 inline constexpr uint32_t kMetadataNamedMaxNameBytes    = 256U;
 
 /// Borrowed for the duration of the call. Repeat a name for successive items.
@@ -51,6 +51,9 @@ struct MetadataNamedOptions final {
     /// These two budgets may only be tightened. Both names and values count.
     uint32_t max_fields     = kMetadataCreationMaxFields;
     uint64_t max_text_bytes = kMetadataCreationMaxTotalTextBytes;
+    /// Reconcile shared descriptive, location and editorial fields and the
+    /// digital creation timestamp. Fail on conflicts or precision loss.
+    bool synchronize = false;
 };
 
 enum class MetadataNamedStatus : uint8_t {

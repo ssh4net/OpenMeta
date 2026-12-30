@@ -132,7 +132,8 @@ named_python_text(nb::handle value, uint32_t field_index, size_t max_bytes,
 
 static void
 prepare_named_creation_request(nb::handle fields, bool preferred,
-                               uint32_t max_fields, uint64_t max_text_bytes,
+                               bool synchronize, uint32_t max_fields,
+                               uint64_t max_text_bytes,
                                PyNamedCreationRequest* request)
 {
     if (max_fields > kMetadataCreationMaxFields
@@ -189,6 +190,7 @@ prepare_named_creation_request(nb::handle fields, bool preferred,
               std::string_view(request->values[i]) });
     }
 
+    request->options.synchronize    = synchronize;
     request->options.preferred      = preferred;
     request->options.max_fields     = max_fields;
     request->options.max_text_bytes = max_text_bytes;
@@ -196,10 +198,11 @@ prepare_named_creation_request(nb::handle fields, bool preferred,
 
 static std::shared_ptr<PyDocument>
 create_named_metadata_document(nb::handle fields, bool preferred,
-                               uint32_t max_fields, uint64_t max_text_bytes)
+                               bool synchronize, uint32_t max_fields,
+                               uint64_t max_text_bytes)
 {
     PyNamedCreationRequest request;
-    prepare_named_creation_request(fields, preferred, max_fields,
+    prepare_named_creation_request(fields, preferred, synchronize, max_fields,
                                    max_text_bytes, &request);
 
     MetaStore created;
@@ -222,8 +225,8 @@ create_named_metadata_document(nb::handle fields, bool preferred,
 
 static std::pair<nb::bytes, nb::dict>
 create_missing_metadata_document(nb::handle data, nb::handle fields,
-                                 bool preferred, uint32_t max_fields,
-                                 uint64_t max_text_bytes)
+                                 bool preferred, bool synchronize,
+                                 uint32_t max_fields, uint64_t max_text_bytes)
 {
     if (!PyBytes_Check(data.ptr())) {
         throw std::invalid_argument("metadata create-only input must be bytes");
@@ -242,7 +245,7 @@ create_missing_metadata_document(nb::handle data, nb::handle fields,
     }
 
     PyNamedCreationRequest request;
-    prepare_named_creation_request(fields, preferred, max_fields,
+    prepare_named_creation_request(fields, preferred, synchronize, max_fields,
                                    max_text_bytes, &request);
 
     const std::span<const std::byte> input(reinterpret_cast<const std::byte*>(
@@ -315,13 +318,14 @@ bind_named_creation(nb::module_& module)
 {
     module.def("create_named_metadata", &create_named_metadata_document,
                "fields"_a, nb::kw_only(), "preferred"_a = false,
+               "synchronize"_a    = false,
                "max_fields"_a     = kMetadataCreationMaxFields,
                "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
                "Create a detached metadata document from ordered named fields.");
     module.def(
         "create_missing_metadata", &create_missing_metadata_document, "data"_a,
         "fields"_a, nb::kw_only(), "preferred"_a = false,
-        "max_fields"_a     = kMetadataCreationMaxFields,
+        "synchronize"_a = false, "max_fields"_a = kMetadataCreationMaxFields,
         "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
         "Create missing metadata in a JPEG or TIFF without replacing existing values.");
     module.def("metadata_creation_tags", &metadata_creation_tags_python,

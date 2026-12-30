@@ -19,7 +19,7 @@
 OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
-inline constexpr uint32_t kMetadataCreateOnlyContractVersion = 1U;
+inline constexpr uint32_t kMetadataCreateOnlyContractVersion = 2U;
 
 enum class MetadataCreateOnlyStatus : uint8_t {
     Ok,
@@ -61,7 +61,9 @@ struct MetadataCreateOnlyResult final {
  * The request is authored and validated before the input is classified. The
  * output is replaced only after the edited bytes pass readback verification.
  * Unsupported containers, unsafe carriers, or preservation failures leave the
- * caller's output unchanged.
+ * caller's output unchanged. With synchronize enabled, selected existing
+ * native groups must match the complete request. A conflicting value or an
+ * incomplete existing list/group returns IncompatibleMetadata.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

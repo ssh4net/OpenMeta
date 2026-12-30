@@ -9,6 +9,7 @@ import tempfile
 import xml.etree.ElementTree as ET
 
 from cli_jpeg_extended_xmp_test import gray_frame
+from cli_metacreate_catalog import check_catalog
 
 
 def tiff_frame():
@@ -42,6 +43,8 @@ def check(executable, work, has_expat):
         proc = subprocess.run([executable, *args], cwd=work, capture_output=True)
         assert (proc.returncode == 0) == success, (args, proc.stdout, proc.stderr)
         return proc.stdout if success else proc.stderr
+
+    catalog = check_catalog(run, work)
 
     tags = run("--list")
     assert b"ExifIFD:ISO" in tags and b"XMP-dc:Subject" in tags
@@ -95,6 +98,29 @@ def check(executable, work, has_expat):
             assert strip(changed) == strip(original)
         report = run("--preferred", "--input", second, "--output", repeat, *fields)
         assert b"created=0 " in report and repeat.read_bytes() == changed
+        if has_expat:
+            complete = work / ("complete." + extension)
+            replay = work / ("replay." + extension)
+            all_fields = [name + "=" + value for name, value in catalog]
+            run("--input", source, "--output", complete, *all_fields)
+            report = run("--input", complete, "--output", replay, *all_fields)
+            assert b"created=0 " in report and complete.read_bytes() == replay.read_bytes()
+            synchronized = work / ("synchronized." + extension)
+            rejected = work / ("conflict." + extension)
+            args = ("--synchronize", "--preferred", "--input", first)
+            run(*args, "--output", rejected, "IFD0:Artist=Other", success=False)
+            assert not rejected.exists()
+            run(*args, "--output", rejected, "IPTC:City=Rome",
+                "XMP-photoshop:City=Paris", success=False)
+            assert not rejected.exists()
+            shared = ("Artist=Original Artist", "City=Rome", "XMP-xmp:CreateDate=2024-01-02T00:01:02Z")
+            run(*args, "--output", synchronized, *shared)
+            packet = synchronized.read_bytes()
+            assert b"<dc:creator>" in packet and b"<photoshop:City>Rome" in packet
+            assert b"\x1c\x02\x5a\x00\x04Rome" in packet
+            run("--synchronize", "--preferred", "--input", synchronized,
+                "--output", rejected, *shared)
+            assert rejected.read_bytes() == packet
         run("--input", source, "--output", source, "IFD0:Make=Demo", success=False)
         assert source.read_bytes() == original
         run("--input", source, "--output", "bad", "IFD0:Artist=A",
@@ -105,5 +131,7 @@ def check(executable, work, has_expat):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Enable assertions.")
+    generator = Path(__file__).resolve().parents[1] / "registry/tools/generate_named_creation.py"
+    subprocess.run([sys.executable, "-B", str(generator), "--check"], check=True)
     with tempfile.TemporaryDirectory() as directory:
         check(str(Path(sys.argv[1]).resolve()), Path(directory), sys.argv[2] == "1")

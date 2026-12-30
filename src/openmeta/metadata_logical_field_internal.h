@@ -60,6 +60,10 @@ metadata_gps_coordinate(std::string_view text, bool latitude,
                         char* reference) noexcept;
 
 bool
+metadata_gps_utc_time(std::string_view text,
+                      std::array<URational, 3>* components) noexcept;
+
+bool
 metadata_logical_angle_is_valid(MetadataCreationFieldKind kind,
                                 const MetadataCreationGpsAngle& angle) noexcept;
 
