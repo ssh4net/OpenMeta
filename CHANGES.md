@@ -1,5 +1,20 @@
 # OpenMeta Changes
 
+## 0.8.50 - 2026-12-30
+
+- Compare camera exposure values exactly, keep matching timestamp
+  precision and recognize four matching XMP lens positions. A conflicting
+  value still counts as an omission.
+- Keep the ASCII type and original zero padding of camera names in
+  compatible EXIF output. Use the logical name for portable XMP.
+- Correct a unique decoded LONG sensitivity or signed FNumber during
+  transfer when the standard EXIF type represents the full value.
+  Fresh authoring rules and development ABI 4 stay unchanged.
+- Report misplaced interoperability links and omit an invalid binary
+  InteroperabilityIndex in the supported single-link case. Explain
+  sampled transfer refusals for UserComment, LearningOptOutIn, FNumber
+  and sensitivity without including field contents.
+
 ## 0.8.49 - 2026-12-30
 
 - Keep the original CameraType and CameraID bytes in older Olympus JPEGs

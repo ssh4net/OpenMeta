@@ -295,6 +295,16 @@ requires the supported four-row Kodak DCS directory. The writer verifies
 its decoded entries and computes a new address. See the
 [editing guide](sphinx/transfer_editing.rst) for examples and limits.
 
+When preparing EXIF, OpenMeta reports an IFD0 `0xA005` pointer as
+unmapped. It cannot establish the intended owner from the offset alone.
+One camera layout has a single misplaced LONG pointer, no ExifIFD link
+and a single decoded interoperability directory with a binary
+InteroperabilityIndex (`0x0001`). The standard index requires ASCII.
+In that layout the writer reports the unchanged UNDEFINED index as
+invalid and skips it. Other serializable fields keep their own results.
+The reader still exposes the original fields. Use `Preserve` to refuse
+the write when the selected outputs would lose them.
+
 Position hints belong to the in-memory decode. A newly constructed store
 or a store restored from a version 1 snapshot can lack them. In that case
 `Keep` preserves the opaque value without guaranteeing its position.

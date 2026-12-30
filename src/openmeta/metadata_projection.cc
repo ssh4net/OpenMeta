@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "metadata_learning_fields_internal.h"
 #include "metadata_raster_tags_internal.h"
 #include "metadata_structured_fields_internal.h"
+#include "metadata_text_fields_internal.h"
 #include "transfer_report_internal.h"
 #include "transfer_xmp_internal.h"
 
@@ -9,6 +11,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstring>
 #include <utility>
 
 namespace openmeta {
@@ -91,6 +94,59 @@ namespace {
         return {};
     }
 
+    std::string_view
+    user_comment_failure_name(detail::UserCommentFailure failure) noexcept
+    {
+        using Failure = detail::UserCommentFailure;
+        switch (failure) {
+        case Failure::ShortHeader: return "short-header";
+        case Failure::UnsupportedEncoding: return "unsupported-encoding";
+        case Failure::OddUtf16Size: return "utf16-size";
+        case Failure::InvalidText: return "malformed-text";
+        case Failure::None: break;
+        }
+        return {};
+    }
+
+    std::string_view learning_opt_out_in_failure_name(
+        detail::LearningOptOutInFailure failure) noexcept
+    {
+        using Failure = detail::LearningOptOutInFailure;
+        switch (failure) {
+        case Failure::InvalidLimit: break;
+        case Failure::ShortData: return "short-data";
+        case Failure::OddSize: return "odd-size";
+        case Failure::SetCount: return "set-count";
+        case Failure::PayloadSize: return "payload-size";
+        case Failure::DefaultUsage: return "default-usage";
+        case Failure::InvalidSetting: return "invalid-setting";
+        case Failure::DuplicateUsage: return "duplicate-usage";
+        case Failure::ValueType: return "value-type";
+        case Failure::LengthMismatch: return "length-mismatch";
+        case Failure::None: break;
+        }
+        return {};
+    }
+
+    std::string_view exif_version_diagnostic(const MetaStore& source,
+                                             uint32_t* version) noexcept
+    {
+        *version       = 0U;
+        const auto ids = source.find_all(
+            make_exif_tag_key_view("exififd", 0x9000U));
+        if (ids.empty())
+            return {};
+        if (ids.size() > 1U)
+            return "version-invalid-or-duplicate";
+        const Entry& entry = source.entry(ids.front());
+        if (any(entry.flags, EntryFlags::Unreadable | EntryFlags::Truncated))
+            return "version-incomplete";
+        if (!detail::exif_version_value(source.arena(), entry.value, 0x9000U,
+                                        version))
+            return "version-invalid-or-duplicate";
+        return {};
+    }
+
     std::string_view text(const MetaStore& store, ByteSpan span) noexcept
     {
         const auto data = store.arena().span(span);
@@ -132,9 +188,61 @@ namespace {
         dst->append(digits, result.ptr);
     }
 
-    void append_structured_failure_diagnostic(
-        const MetaStore& source, const PrepareTransferRequest& request,
-        const TransferPropertyReport& report, std::string* message) noexcept
+    std::string_view comment_failure(const MetaStore& source,
+                                     const Entry& entry, Route route) noexcept
+    {
+        const auto& value = entry.value;
+        if (value.kind != MetaValueKind::Bytes)
+            return "value-type";
+        const auto raw = source.arena().span(value.data.span);
+        if (value.count != value.data.span.size || raw.size() != value.count)
+            return "length-mismatch";
+
+        // The EXIF route can copy opaque bytes, except when converting
+        // big-endian Unicode. The XMP route always needs logical text.
+        const bool little = !any(entry.flags, EntryFlags::ValueBigEndian);
+        if (route == Route::Exif
+            && (little || raw.size() < 8U
+                || std::memcmp(raw.data(), "UNICODE\0", 8U) != 0))
+            return {};
+        uint32_t version = 0U;
+        if (route == Route::Xmp
+            || !detail::user_comment_has_utf16_bom(raw.subspan(8U))) {
+            const auto cause = exif_version_diagnostic(source, &version);
+            if (!cause.empty())
+                return cause;
+        }
+        return user_comment_failure_name(
+            detail::user_comment_view_failure(raw, version, little, nullptr));
+    }
+
+    std::string_view capture_scalar_failure(const Entry& entry) noexcept
+    {
+        const auto& v = entry.value;
+        if (v.count == 0U)
+            return "empty-count";
+        if (entry.key.data.exif_tag.tag == 0x829DU) {
+            if (v.count != 1U)
+                return "wrong-count";
+            if (v.kind == MetaValueKind::Scalar
+                && v.elem_type == MetaElementType::URational) {
+                if (!v.data.ur.denom)
+                    return "zero-denominator";
+                if (!v.data.ur.numer)
+                    return "zero-numerator";
+            }
+        }
+        if (entry.origin.wire_type.family == WireFamily::Tiff
+            && entry.origin.wire_type.code
+                   != (entry.key.data.exif_tag.tag == 0x829DU ? 5U : 3U))
+            return "wire-type";
+        return {};
+    }
+
+    void append_value_failure_diagnostic(const MetaStore& source,
+                                         const PrepareTransferRequest& request,
+                                         const TransferPropertyReport& report,
+                                         std::string* message) noexcept
     {
         if (request.max_omission_details == 0U)
             return;
@@ -142,8 +250,6 @@ namespace {
         const auto entries                    = source.entries();
         for (const TransferPropertyOmission& item : report.details) {
             if (item.retained_elsewhere
-                || (item.reason != Reason::Invalid
-                    && item.reason != Reason::Unrepresentable)
                 || (item.route != Route::Exif && item.route != Route::Xmp)
                 || item.source_entry >= entries.size())
                 continue;
@@ -151,30 +257,78 @@ namespace {
             if (entry.key.kind != MetaKeyKind::ExifTag)
                 continue;
             const auto& key = entry.key.data.exif_tag;
-            if (text(source, key.ifd) != "exififd"
-                || !detail::structured_capture_tag(key.tag))
+            if (item.reason == Reason::Unmapped && key.tag == 0xa005U
+                && text(source, key.ifd) == "ifd0") {
+                message->append(" [exif interop-pointer 0xa005 wrong-ifd]");
+                return;
+            }
+            if ((item.reason != Reason::Invalid
+                 && item.reason != Reason::Unrepresentable)
+                || text(source, key.ifd) != "exififd")
                 continue;
-            if (entry.value.kind == MetaValueKind::Bytes
-                && (entry.value.count > kDiagnosticScanLimit
-                    || entry.value.data.span.size > kDiagnosticScanLimit))
+
+            const bool structured = detail::structured_capture_tag(key.tag);
+            std::string_view field;
+            if (structured)
+                field = "structured exif";
+            else if (key.tag == 0x9286U)
+                field = "exif user-comment";
+            else if (key.tag == detail::kLearningOptOutInTag)
+                field = "exif learning-opt-out-in";
+            else if (key.tag == 0x829DU)
+                field = "exif f-number";
+            else if (key.tag == 0x8827U)
+                field = "exif sensitivity";
+            else
+                continue;
+
+            std::string_view cause;
+            // find_all omits deleted entries. Only report a duplicate if
+            // the failing source still has multiple live representations.
+            if (!structured
+                && source.find_all(make_exif_tag_key_view("exififd", key.tag))
+                           .size()
+                       > 1U) {
+                cause = "duplicate";
+            } else if (any(entry.flags,
+                           EntryFlags::Unreadable | EntryFlags::Truncated)) {
+                cause = "incomplete";
+            } else if (entry.value.kind == MetaValueKind::Bytes
+                       && (entry.value.count > kDiagnosticScanLimit
+                           || entry.value.data.span.size
+                                  > kDiagnosticScanLimit)) {
                 return;
-            detail::StructuredCaptureFailure failure
-                = detail::structured_capture_value_failure(source.arena(),
-                                                           key.tag, entry.value,
-                                                           entry.flags);
-            if (failure == detail::StructuredCaptureFailure::None)
-                return;
-            if (failure == detail::StructuredCaptureFailure::ValueType
-                && entry.origin.wire_type.family == WireFamily::Tiff
-                && entry.origin.wire_type.code != 7U)
-                failure = detail::StructuredCaptureFailure::WrongWireType;
-            const std::string_view cause = structured_failure_name(failure);
+            } else if (structured) {
+                auto failure = detail::structured_capture_value_failure(
+                    source.arena(), key.tag, entry.value, entry.flags);
+                if (failure == detail::StructuredCaptureFailure::ValueType
+                    && entry.origin.wire_type.family == WireFamily::Tiff
+                    && entry.origin.wire_type.code != 7U)
+                    failure = detail::StructuredCaptureFailure::WrongWireType;
+                cause = structured_failure_name(failure);
+            } else if (key.tag == 0x829DU || key.tag == 0x8827U) {
+                cause = capture_scalar_failure(entry);
+            } else if (entry.origin.wire_type.family == WireFamily::Tiff
+                       && entry.origin.wire_type.code != 7U) {
+                cause = "wire-type";
+            } else if (key.tag == detail::kLearningOptOutInTag) {
+                cause = learning_opt_out_in_failure_name(
+                    detail::learning_opt_out_in_value_failure(source.arena(),
+                                                              entry.value,
+                                                              entry.flags));
+            } else {
+                cause = comment_failure(source, entry, item.route);
+            }
+            // At most one sampled payload is rechecked, even when its
+            // shape alone cannot explain the omission.
             if (cause.empty())
                 return;
-            message->append(" [structured exif 0x");
+            message->append(" [");
+            message->append(field);
+            message->append(" 0x");
             append_number(message, key.tag, 16);
             message->push_back(' ');
-            message->append(cause.data(), cause.size());
+            message->append(cause);
             message->push_back(']');
             return;
         }
@@ -609,8 +763,8 @@ detail::TransferProjectionTrace::finish(
         || ((request.loss_policy == TransferLossPolicy::Strict || exact)
             && report.omitted > report.filtered)
         || (exact && (report.target_image || report.reindexed))) {
-        append_structured_failure_diagnostic(source, request, report,
-                                             &result->message);
+        append_value_failure_diagnostic(source, request, report,
+                                        &result->message);
         result->status = TransferStatus::Unsupported;
         result->code   = PrepareTransferCode::PropertyLoss;
         ++result->errors;

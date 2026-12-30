@@ -11,6 +11,18 @@ repeated TIFF and DNG edits, preferred custom XMP prefixes and logical
 lens, subject, source and timestamp fields. The changes use development
 ABI 4 and require a rebuild of C++ callers.
 
+## Camera fields in EXIF and XMP (0.8.50)
+
+Use the [projection guide](sphinx/transfer_projection.rst) to check how
+a transfer handles camera names, exposure fractions, dates, versions and
+ordered lens fields. An existing packet can supply extra timestamp digits
+that agree with the camera. Incompatible values remain in the loss report.
+
+A transfer can correct the type of a unique camera sensitivity or FNumber
+without changing its value. An unknown aperture, conflicting duplicates
+or a misplaced interoperability link still require a decision from the
+caller. Request omission details to see the field and reason.
+
 ## Private JPEG directories and structured EXIF (0.8.49)
 
 Enable MakerNote decoding when the destination needs private directory

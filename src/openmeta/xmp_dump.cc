@@ -6,6 +6,7 @@
 #include "metadata_learning_fields_internal.h"
 #include "metadata_logical_field_internal.h"
 #include "metadata_raster_tags_internal.h"
+#include "metadata_ratio_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "metadata_translation_iptc_xmp_mapping_internal.h"
 
@@ -4358,12 +4359,23 @@ namespace {
                || (left == "+00:00" && right == "Z");
     }
 
+    static bool portable_fractions_equal(std::string_view left,
+                                         std::string_view right) noexcept
+    {
+        // An omitted fraction and a measured zero have different precision.
+        while (left.size() > 1U && left.back() == '0')
+            left.remove_suffix(1U);
+        while (right.size() > 1U && right.back() == '0')
+            right.remove_suffix(1U);
+        return left == right;
+    }
+
     static bool
     portable_date_suffixes_compatible(const PortableDateSuffix& left,
                                       const PortableDateSuffix& right) noexcept
     {
         if (!left.fraction.empty() && !right.fraction.empty()
-            && left.fraction != right.fraction)
+            && !portable_fractions_equal(left.fraction, right.fraction))
             return false;
         if (!left.zone.empty() && !right.zone.empty()
             && !portable_zones_equal(left.zone, right.zone))
@@ -4452,7 +4464,7 @@ namespace {
                     && !portable_date_suffixes_compatible(merged_suffix,
                                                           candidate_suffix)))
                 return false;
-            if (merged_fraction.empty())
+            if (merged_fraction.size() < candidate_suffix.fraction.size())
                 merged_fraction.assign(candidate_suffix.fraction);
             if (merged_zone.empty())
                 merged_zone.assign(candidate_suffix.zone);
@@ -4559,10 +4571,17 @@ namespace {
                 date.insert(zone_pos, 1U, '.');
                 date.insert(zone_pos + 1U, fraction.value);
                 fraction_length = fraction.value.size();
+            } else if (portable_fractions_equal(date_suffix.fraction,
+                                                fraction.value)) {
+                if (fraction_length < fraction.value.size()) {
+                    date.insert(20U + fraction_length,
+                                fraction.value.size() - fraction_length, '0');
+                    fraction_length = fraction.value.size();
+                } else {
+                    fraction_status = Outcome::Equivalent;
+                }
             } else {
-                fraction_status = date_suffix.fraction == fraction.value
-                                      ? Outcome::Equivalent
-                                      : Outcome::Conflict;
+                fraction_status = Outcome::Conflict;
             }
         }
         bind_portable_date_suffix(date, fraction_length, zone_length,
@@ -7195,6 +7214,7 @@ namespace {
         PortableExistingXmpPathIndex* existing_xmp_paths = nullptr;
         std::vector<detail::IptcUtf8View> iptc_views;
         bool check_iptc_groups = false;
+        bool check_lens_group  = false;
 
         const MetaValue& iptc_value(size_t index,
                                     const Entry& entry) const noexcept
@@ -7831,53 +7851,27 @@ namespace {
                                        bool allow_negative, int64_t* numerator,
                                        uint64_t* denominator) noexcept
     {
-        if (!numerator || !denominator
-            || (value.kind != MetaValueKind::Text
-                && value.kind != MetaValueKind::Bytes))
+        if ((value.kind != MetaValueKind::Text
+             && value.kind != MetaValueKind::Bytes)
+            || (value.kind == MetaValueKind::Text
+                && (value.text_encoding == TextEncoding::Utf16LE
+                    || value.text_encoding == TextEncoding::Utf16BE)))
             return false;
-        const std::span<const std::byte> raw = arena.span(value.data.span);
-        std::string_view text(reinterpret_cast<const char*>(raw.data()),
-                              raw.size());
+        std::string_view text = arena_string(arena, value.data.span);
+        if (text.size() != value.count || text.size() != value.data.span.size)
+            return false;
         (void)trim_ascii_nuls_and_spaces(text, &text);
-        const size_t slash = text.find('/');
-        if (slash == std::string_view::npos || slash == 0U
-            || slash + 1U >= text.size()
-            || text.find('/', slash + 1U) != std::string_view::npos)
+        detail::capture::ExactRatio ratio;
+        if (text.find('/') == std::string_view::npos
+            || detail::capture::parse_exact_ratio(text, allow_negative, &ratio,
+                                                  false)
+                   != detail::capture::NumericParseStatus::Ok
+            || ratio.numerator > UINT32_MAX || ratio.denominator > UINT32_MAX)
             return false;
-
-        bool negative = false;
-        size_t start  = 0U;
-        if (text[0] == '+' || text[0] == '-') {
-            negative = text[0] == '-';
-            start    = 1U;
-            if (start == slash || (negative && !allow_negative))
-                return false;
-        }
-        uint64_t absolute_numerator = 0U;
-        for (size_t index = start; index < slash; ++index) {
-            const char c = text[index];
-            if (c < '0' || c > '9')
-                return false;
-            const uint64_t digit = static_cast<uint64_t>(c - '0');
-            if (absolute_numerator > (UINT32_MAX - digit) / 10U)
-                return false;
-            absolute_numerator = absolute_numerator * 10U + digit;
-        }
-        uint64_t parsed_denominator = 0U;
-        for (size_t index = slash + 1U; index < text.size(); ++index) {
-            const char c = text[index];
-            if (c < '0' || c > '9')
-                return false;
-            const uint64_t digit = static_cast<uint64_t>(c - '0');
-            if (parsed_denominator > (UINT32_MAX - digit) / 10U)
-                return false;
-            parsed_denominator = parsed_denominator * 10U + digit;
-        }
-        if (parsed_denominator == 0U)
-            return false;
-        *numerator   = negative ? -static_cast<int64_t>(absolute_numerator)
-                                : static_cast<int64_t>(absolute_numerator);
-        *denominator = parsed_denominator;
+        *numerator = static_cast<int64_t>(ratio.numerator);
+        if (ratio.negative)
+            *numerator = -*numerator;
+        *denominator = ratio.denominator;
         return true;
     }
 
@@ -8033,6 +8027,110 @@ namespace {
                && text == portable_iptc_mirror_text(arena, xmp.value);
     }
 
+    static bool exposure_ratio_property(std::string_view name,
+                                        bool* is_signed) noexcept
+    {
+        *is_signed = name == "ShutterSpeedValue" || name == "BrightnessValue"
+                     || name == "ExposureBiasValue"
+                     || name == "ExposureCompensation";
+        return *is_signed || name == "ExposureTime" || name == "FNumber"
+               || name == "ApertureValue" || name == "MaxApertureValue";
+    }
+
+    static bool
+    parse_projection_ratio(std::string_view text, bool is_signed,
+                           detail::capture::ExactRatio* ratio) noexcept
+    {
+        // Compare only exact values representable by the camera field.
+        // Do not round decimal stops or admit a display unit such as "EV".
+        if (text.find_first_of("eE") != std::string_view::npos
+            || detail::capture::parse_exact_ratio(text, is_signed, ratio)
+                   != detail::capture::NumericParseStatus::Ok)
+            return false;
+        if (is_signed)
+            return ratio->denominator <= INT32_MAX
+                   && ratio->numerator
+                          <= (ratio->negative ? 2147483648ULL : 2147483647ULL);
+        return ratio->numerator <= UINT32_MAX
+               && ratio->denominator <= UINT32_MAX;
+    }
+
+    static bool matches_exposure_ratio(const ByteArena& arena,
+                                       const MetaValue& other,
+                                       std::string_view emitted,
+                                       bool is_signed) noexcept
+    {
+        using detail::capture::ExactRatio;
+        ExactRatio winner;
+        if (!parse_projection_ratio(emitted, is_signed, &winner))
+            return false;
+        if (other.kind == MetaValueKind::Scalar && other.count == 1U) {
+            if (is_signed && other.elem_type == MetaElementType::SRational
+                && other.data.sr.denom > 0) {
+                int64_t value = static_cast<int64_t>(winner.numerator);
+                if (winner.negative)
+                    value = -value;
+                return value * other.data.sr.denom
+                       == static_cast<int64_t>(other.data.sr.numer)
+                              * static_cast<int64_t>(winner.denominator);
+            }
+            return !is_signed && other.elem_type == MetaElementType::URational
+                   && other.data.ur.denom != 0U
+                   && winner.numerator * other.data.ur.denom
+                          == winner.denominator * other.data.ur.numer;
+        }
+        ExactRatio candidate;
+        std::string_view text;
+        return detail::native_ascii_view(arena, other, &text)
+               && parse_projection_ratio(text, is_signed, &candidate)
+               && winner.negative == candidate.negative
+               && winner.numerator == candidate.numerator
+               && winner.denominator == candidate.denominator;
+    }
+
+    static bool matches_camera_date(const ByteArena& arena,
+                                    const MetaValue& value,
+                                    std::string_view emitted) noexcept
+    {
+        std::string normalized;
+        PortableDateSuffix supplied;
+        if (!normalize_portable_exif_date(arena, value, &normalized, &supplied))
+            return false;
+        if (normalized == emitted)
+            return true;
+        std::string output;
+        PortableDateSuffix written;
+        return exif_date_text_to_xmp(emitted, &output, &written)
+               && output.compare(0U, 19U, normalized, 0U, 19U) == 0
+               && written.fraction.size() >= supplied.fraction.size()
+               && portable_fractions_equal(written.fraction, supplied.fraction)
+               && portable_zones_equal(written.zone, supplied.zone);
+    }
+
+    // Some packets separate all four EXIF version digits with dots.
+    // Check the digits individually. A decimal or a label is not a version.
+    static bool matches_camera_version(const ByteArena& arena,
+                                       const MetaValue& other,
+                                       std::string_view emitted) noexcept
+    {
+        std::string_view text;
+        if (other.kind == MetaValueKind::Bytes && other.count == 4U)
+            text = arena_string(arena, other.data.span);
+        else if (!detail::native_ascii_view(arena, other, &text))
+            return false;
+        if (emitted.size() == 7U)
+            std::swap(text, emitted);
+        if (emitted.size() != 4U || text.size() != 7U)
+            return false;
+        for (size_t i = 0U; i < 4U; ++i) {
+            if (emitted[i] < '0' || emitted[i] > '9'
+                || (i != 0U && text[2U * i - 1U] != '.')
+                || text[2U * i] != emitted[i])
+                return false;
+        }
+        return true;
+    }
+
     static void record_portable_claim_outcome(
         SpanWriter* w, size_t entry_index, const ByteArena& arena,
         std::span<const Entry> entries, const PortablePropertyClaimMap& claims,
@@ -8052,6 +8150,12 @@ namespace {
         }
         const Entry& source = entries[it->second.source_entry];
         const Entry& other  = entries[entry_index];
+        if (any(source.flags | other.flags,
+                EntryFlags::Truncated | EntryFlags::Unreadable)) {
+            w->record_projection(entry_index,
+                                 detail::ProjectionOutcome::Conflict);
+            return;
+        }
         bool same           = false;
         if (other.key.kind == MetaKeyKind::IptcDataset
             && source.key.kind == MetaKeyKind::XmpProperty)
@@ -8066,20 +8170,41 @@ namespace {
                                     source, other);
         else
             same = portable_values_same_meaning(arena, source, other);
-        if (!same && source.key.kind == MetaKeyKind::ExifTag
-            && other.key.kind == MetaKeyKind::XmpProperty) {
-            const auto emitted = it->second.scalar(*w);
-            same               = matches_emitted_scalar(arena, other, emitted);
-            if (!same && !emitted.empty()
-                && ((prefix == "xmp"
-                     && (name == "ModifyDate" || name == "CreateDate"))
-                    || (prefix == "exif"
-                        && (name == "DateTimeOriginal"
-                            || name == "DateTimeDigitized")))) {
-                std::string normalized;
-                same = normalize_portable_exif_date(arena, other.value,
-                                                    &normalized)
-                       && normalized == emitted;
+        const auto emitted = it->second.scalar(*w);
+        if (!same && !emitted.empty() && source.key.kind == MetaKeyKind::ExifTag
+            && other.key.kind == MetaKeyKind::XmpProperty)
+            same = matches_emitted_scalar(arena, other, emitted);
+        if (!same && !emitted.empty()
+            && source.key.kind != MetaKeyKind::IptcDataset
+            && other.key.kind != MetaKeyKind::IptcDataset) {
+            bool is_signed = false;
+            if (prefix == "exif" && exposure_ratio_property(name, &is_signed))
+                same = matches_exposure_ratio(arena, other.value, emitted,
+                                              is_signed);
+            else if (prefix == "exif"
+                     && (name == "ExifVersion" || name == "FlashpixVersion"))
+                same = matches_camera_version(arena, other.value, emitted);
+            else if (other.key.kind == MetaKeyKind::XmpProperty
+                     && ((prefix == "xmp"
+                          && (name == "ModifyDate" || name == "CreateDate"))
+                         || (prefix == "exif"
+                             && (name == "DateTimeOriginal"
+                                 || name == "DateTimeDigitized"))
+                         || (prefix == "tiff" && name == "DateTime")))
+                same = matches_camera_date(arena, other.value, emitted);
+            else if (prefix == "tiff" && (name == "Make" || name == "Model")
+                     && source.key.kind != other.key.kind) {
+                // Compare the logical names before XML escaping. In particular,
+                // a literal ampersand is distinct from the characters "&amp;".
+                const bool generated = source.key.kind == MetaKeyKind::ExifTag;
+                const auto identity  = detail::padded_camera_identity_value(
+                    arena, generated ? source : other, true);
+                const MetaValue& existing = generated ? other.value
+                                                      : source.value;
+                std::string_view text;
+                same = identity.kind == MetaValueKind::Text
+                       && detail::native_ascii_view(arena, existing, &text)
+                       && arena_string(arena, identity.data.span) == text;
             }
         }
         if (!same && w->profile == XmpPortableProfile::Standard
@@ -8093,6 +8218,119 @@ namespace {
         w->record_projection(entry_index,
                              same ? detail::ProjectionOutcome::Equivalent
                                   : detail::ProjectionOutcome::Conflict);
+    }
+
+    static bool lens_member_equal(const ByteArena& arena, URational expected,
+                                  const MetaValue& value) noexcept
+    {
+        if (value.kind == MetaValueKind::Scalar && value.count == 1U
+            && value.elem_type == MetaElementType::URational) {
+            const URational actual = value.data.ur;
+            if (!expected.denom || !actual.denom)
+                return expected.denom == 0U && actual.denom == 0U
+                       && actual.numer == 0U;
+            return static_cast<uint64_t>(expected.numer) * actual.denom
+                   == static_cast<uint64_t>(actual.numer) * expected.denom;
+        }
+        std::string_view text;
+        if (!detail::native_ascii_view(arena, value, &text))
+            return false;
+        // The validated EXIF array permits unknown apertures at 3 and 4.
+        if (expected.denom == 0U)
+            return text == "0/0";
+        detail::capture::ExactRatio actual;
+        return parse_projection_ratio(text, false, &actual)
+               && expected.numer * actual.denominator
+                      == expected.denom * actual.numerator;
+    }
+
+    // The EXIF array and four XMP properties share a single ordered
+    // sequence. Establish its owner and all four positions before crediting
+    // either representation. Never splice together separate XMP packets.
+    static void record_lens_claim(const MetaStore& store,
+                                  const PortablePropertyClaimMap& claims,
+                                  SpanWriter* writer) noexcept
+    {
+        using Outcome                   = detail::ProjectionOutcome;
+        constexpr std::string_view base = "LensSpecification";
+        const auto entries              = store.entries();
+        const auto& arena               = store.arena();
+        const auto it                   = claims.find({ "exifEX", base });
+        if (it == claims.end()
+            || it->second.shape != PortablePropertyShape::Indexed
+            || it->second.source_entry >= entries.size())
+            return;
+        const EntryId winner = it->second.source_entry;
+        std::array<EntryId, 4> members;
+        members.fill(kInvalidEntryId);
+        EntryId native = kInvalidEntryId;
+        BlockId block  = kInvalidBlockId;
+        for (EntryId id = 0U; id < entries.size(); ++id) {
+            const Entry& e = entries[id];
+            if (any(e.flags, EntryFlags::Deleted))
+                continue;
+            if (detail::primary_exif_entry(arena, e, 0xa432U)) {
+                if (native != kInvalidEntryId
+                    || any(e.flags,
+                           EntryFlags::Truncated | EntryFlags::Unreadable)
+                    || !detail::lens_specification_value_valid(arena, e.value))
+                    return;
+                native = id;
+                continue;
+            }
+            if (e.key.kind != MetaKeyKind::XmpProperty)
+                continue;
+            const auto& key = e.key.data.xmp_property;
+            if (arena_string(arena, key.schema_ns) != kXmpNsExifEX)
+                continue;
+            auto path = arena_string(arena, key.property_path);
+            if (!path.starts_with(base))
+                continue;
+            path.remove_prefix(base.size());
+            if (!path.empty() && path.front() != '[' && path.front() != '/')
+                continue;
+            if (path.size() != 3U || path[0] != '[' || path[2] != ']'
+                || path[1] < '1' || path[1] > '4'
+                || e.origin.block >= store.block_count()
+                || (block != kInvalidBlockId && e.origin.block != block)
+                || any(e.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
+                return;
+            block        = e.origin.block;
+            auto& member = members[static_cast<size_t>(path[1] - '1')];
+            if (member != kInvalidEntryId)
+                return;
+            member = id;
+        }
+        if (native == kInvalidEntryId
+            || std::find(members.begin(), members.end(), kInvalidEntryId)
+                   != members.end())
+            return;
+        const bool native_won = winner == native;
+        auto outcomes         = writer->projection_outcomes;
+        if (native_won) {
+            if (outcomes[native] != Outcome::Emitted)
+                return;
+        } else if (std::find(members.begin(), members.end(), winner)
+                   == members.end()) {
+            return;
+        }
+        std::array<URational, 4> lens;
+        const auto raw = arena.span(entries[native].value.data.span);
+        std::memcpy(lens.data(), raw.data(), raw.size());
+        bool equal = true;
+        for (size_t i = 0U; i < members.size(); ++i) {
+            const EntryId id = members[i];
+            if (!native_won && outcomes[id] != Outcome::Emitted)
+                return;
+            const bool same = lens_member_equal(arena, lens[i],
+                                                entries[id].value);
+            if (native_won)
+                writer->record_projection(id, same ? Outcome::Equivalent
+                                                   : Outcome::Conflict);
+            equal = equal && same;
+        }
+        if (!native_won && equal && outcomes[native] == Outcome::Conflict)
+            outcomes[native] = Outcome::Equivalent;
     }
 
     // An EXIF Flash scalar can replace the five XMP children as a group.
@@ -11839,6 +12077,27 @@ namespace {
         return emit_portable_property(w, prefix, emitted_name, arena, v);
     }
 
+    // TIFF ASCII camera names may be decoded as Bytes when they contain
+    // several terminators. A binary value must not claim an unwritten scalar
+    // and suppress a usable property from the existing XMP packet.
+    static MetaValue portable_exif_source_value(const ByteArena& arena,
+                                                const Entry& entry) noexcept
+    {
+        const auto& key = entry.key.data.exif_tag;
+        if (entry.value.kind != MetaValueKind::Bytes
+            || (key.tag != 0x010fU && key.tag != 0x0110U)
+            || arena_string(arena, key.ifd) != "ifd0")
+            return entry.value;
+        if (any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
+            return {};
+        const auto raw = arena.span(entry.value.data.span);
+        if (raw.size() != entry.value.count || raw.empty())
+            return {};
+        if (bytes_are_ascii_text(raw))
+            return entry.value;
+        return detail::padded_camera_identity_value(arena, entry, true);
+    }
+
     static bool process_portable_exif_entry(
         const ByteArena& arena, std::span<const Entry> entries, const Entry& e,
         bool exiftool_gpsdatetime_alias, XmpPortableProfile profile,
@@ -11889,10 +12148,14 @@ namespace {
             return false;
         }
 
+        const MetaValue value = portable_exif_source_value(arena, e);
+        if (value.kind == MetaValueKind::Empty
+            && e.value.kind == MetaValueKind::Bytes)
+            return false;
         return process_portable_exif_property(arena, entries, prefix, ifd, tag,
                                               portable_tag_name,
-                                              exiftool_gpsdatetime_alias,
-                                              e.value, w, claims, e.flags,
+                                              exiftool_gpsdatetime_alias, value,
+                                              w, claims, e.flags,
                                               e.origin.block,
                                               preserve_xmp_date_precision);
     }
@@ -12572,10 +12835,10 @@ namespace {
                     continue;
                 }
 
-                if (portable_exif_property_would_emit(prefix, ifd, tag,
-                                                      portable_tag_name, arena,
-                                                      entries, e.value, e.flags,
-                                                      options.profile)) {
+                if (portable_exif_property_would_emit(
+                        prefix, ifd, tag, portable_tag_name, arena, entries,
+                        portable_exif_source_value(arena, e), e.flags,
+                        options.profile)) {
                     if (ifd == "exififd" && tag == 0x9286U)
                         (void)out_lang_alt->insert(PortableGeneratedLangAltKey {
                             { prefix, portable_tag_name }, "x-default" });
@@ -15963,6 +16226,9 @@ namespace {
                     const std::string_view raw_name
                         = arena_string(arena,
                                        e.key.data.xmp_property.property_path);
+                    if (schema == kXmpNsExifEX
+                        && raw_name == "LensSpecification[1]")
+                        claims->check_lens_group = true;
                     if (is_simple_xmp_property_name(raw_name)
                         && portable_ns_to_prefix(schema, custom_decls,
                                                  &schema_prefix)) {
@@ -17214,6 +17480,8 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     if (!w.projection_outcomes.empty()) {
         if (claims.check_iptc_groups)
             record_iptc_groups(&w, arena, es, claims, indexed, lang_alt);
+        if (options.include_exif && claims.check_lens_group)
+            record_lens_claim(store, claims, &w);
         if (existing_xmp_paths.contains({ kXmpNsExif, "Flash/Fired" })
             || existing_xmp_paths.contains({ kXmpNsExif, "Flash/exif:Fired" }))
             record_flash_claim(arena, es, claims, &w);

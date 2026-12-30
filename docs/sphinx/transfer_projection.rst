@@ -282,6 +282,16 @@ Author PhotographicSensitivity (0x8827) as SHORT. To express ISO speed
 (0x8833) LONG 100000. A lone 65535 cannot establish the exact speed.
 Decoding old files remains separate from validation of fresh output.
 
+When preparing EXIF or portable XMP, OpenMeta 0.8.50 can correct two
+legacy TIFF types in a copy of the source. PhotographicSensitivity
+stored as LONG becomes SHORT if its value is 1 through 65534. A signed
+FNumber becomes an unsigned rational if both components are positive.
+The numerator and denominator stay unchanged. The source must contain
+one complete, unedited scalar with a matching TIFF type and count.
+OpenMeta does not select a value from a pair, infer extended sensitivity
+or change the source store. This conversion excludes native OpenEXR
+output and requests that include lossless XMP.
+
 Omission reports and strict preparation
 ---------------------------------------
 
@@ -296,6 +306,9 @@ with the timestamp written to the packet, including fractions and offsets.
 It skips the primary links to the EXIF, GPS, SubIFD and interoperability
 directories and the MPF index records (``mpf0`` tags ``0xB000`` to ``0xB004``).
 Private directory links and MPF view attributes can still produce omissions.
+An interoperability pointer (0xA005) belongs in ExifIFD. A pointer with
+that tag in IFD0 remains an unmapped source value. See the
+:doc:`writer_target_contract` for the malformed index case.
 
 The Nikon reader can expose a primary or thumbnail TIFF field a second
 time under ``mk_nikon_preview_0``. The report counts the original field
@@ -401,6 +414,12 @@ OpenMeta compares repeated creators and keywords in output order and
 counts each emitted item at most once. Raw non-ASCII IPTC text requires
 a valid UTF-8 declaration in its own IIM block and a valid field value.
 
+To include the source packet in this comparison, use
+``xmp_include_existing=True`` with ``om.transfer_snapshot_file``. The
+Python function defaults to ``False``. The C++ ``PrepareTransferRequest``
+defaults to ``xmp_include_existing = true``. Set the same option in both
+applications when comparing their results.
+
 OpenMeta compares camera fields with their serialized XMP values. For
 example, a complete set of five EXIF Flash children can match the bits
 of the written Flash code. With the default conflict policy, an existing
@@ -408,6 +427,27 @@ of the written Flash code. With the default conflict policy, an existing
 or a fraction when the local second agrees with EXIF. A different second,
 a conflicting companion field or disagreeing XMP values prevent this
 merge. ``GeneratedWins`` selects the generated value instead.
+
+From 0.8.50, matching fractional seconds can differ in trailing zeros.
+For example, matching ``.045`` and ``.045000`` retain the six digits under
+the default policy. The report distinguishes a missing fraction from a
+measured zero. It recognizes ``Z`` and ``+00:00`` as the same offset.
+
+OpenMeta compares a decimal exposure value such as ``0.008`` with
+``1/125`` using exact arithmetic. A rounded approximation or a string
+with display units still differs. The same comparison applies to
+aperture and signed exposure fields in the EXIF namespace. ExifVersion
+and FlashpixVersion accept four matching digits separated by dots.
+For LensSpecification, the four indexed XMP items must belong to one
+packet and match the EXIF array in order. A duplicate, missing position
+or mixed packet prevents a match. An unknown aperture (``0/0``) can
+match only the same marker in position three or four.
+
+The compatible EXIF writer keeps the full bytes and ASCII type of
+camera Make and Model when only NUL bytes follow a printable ASCII
+name. Portable XMP uses the name without the padding. Nonzero bytes
+after the terminator prevent this interpretation. A usable existing
+XMP value can still supply the property.
 
 When writing little-endian EXIF from a big-endian source, a Unicode
 UserComment with a byte order mark carries its own byte order. Without
@@ -423,7 +463,13 @@ pattern dimensions just because that would make the element count fit.
 If ``Preserve``, ``Strict`` or ``Exact`` returns ``PropertyLoss``, inspect
 ``PrepareTransferResult::message``. From 0.8.49, a sampled omission can
 identify a malformed CFA pattern, OECF table, spatial frequency response
-or device setting. The extra diagnostic includes one tag and a reason.
+or device setting. Version 0.8.50 adds UserComment, LearningOptOutIn,
+FNumber, sensitivity and the misplaced interoperability pointer. For
+example, ``[exif user-comment 0x9286 duplicate]`` identifies multiple
+live entries. ``[exif f-number 0x829d wrong-count]`` means the field
+does not have the single value required for output.
+
+The extra diagnostic includes one tag and a reason.
 It excludes field contents. It uses the existing detail budget and checks
 at most 64 KiB of one value. Set ``max_omission_details`` to zero to omit
 the extra diagnostic. The policy decision and counts are independent of

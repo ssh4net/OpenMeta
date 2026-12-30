@@ -7800,47 +7800,6 @@ namespace {
         return true;
     }
 
-    static MetaValue padded_camera_identity_value(const MetaStore& store,
-                                                  const Entry& entry) noexcept
-    {
-        if (entry.value.kind != MetaValueKind::Bytes
-            || entry.origin.wire_type.family != WireFamily::Tiff
-            || entry.origin.wire_type.code != 2U
-            || entry.key.kind != MetaKeyKind::ExifTag
-            || any(entry.flags, EntryFlags::Deleted)) {
-            return {};
-        }
-        const uint16_t tag = entry.key.data.exif_tag.tag;
-        if ((tag != 0x010FU && tag != 0x0110U)
-            || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
-                   != "ifd0") {
-            return {};
-        }
-
-        const auto raw = store.arena().span(entry.value.data.span);
-        uint32_t size = 0U;
-        for (const std::byte byte : raw) {
-            const uint8_t code = std::to_integer<uint8_t>(byte);
-            if (code == 0U) {
-                break;
-            }
-            if (code < 0x20U || code > 0x7EU) {
-                return {};
-            }
-            ++size;
-        }
-        if (size == 0U || size == raw.size()) {
-            return {};
-        }
-
-        MetaValue text;
-        text.kind          = MetaValueKind::Text;
-        text.text_encoding = TextEncoding::Ascii;
-        text.count         = size;
-        text.data.span     = { entry.value.data.span.offset, size };
-        return text;
-    }
-
     static void note_exif_pack_skip(std::string_view ifd_name,
                                     ExifPackBuild* out) noexcept
     {
@@ -8046,6 +8005,15 @@ namespace {
                     || e.origin.wire_type.code == 6U
                     || e.origin.wire_type.code == 7U)) {
                 out->type = e.origin.wire_type.code;
+            } else if (honor_wire_type_hints
+                       && !any(e.flags, EntryFlags::Dirty | EntryFlags::Derived)
+                       && detail::padded_camera_identity_value(store.arena(), e,
+                                                               true)
+                                  .kind
+                              == MetaValueKind::Text) {
+                // The reader stores multiple trailing NULs as bytes. Keep
+                // both the ASCII type and the entire original padding.
+                out->type = 2U;
             }
             const std::span<const std::byte> bytes = store.arena().span(
                 v.data.span);
@@ -8949,6 +8917,70 @@ namespace {
         return child;
     }
 
+    static EntryId
+    misplaced_undefined_interop_index(const MetaStore& store) noexcept
+    {
+        constexpr EntryFlags rejected_flags
+            = EntryFlags::Dirty | EntryFlags::Deleted | EntryFlags::Derived
+              | EntryFlags::Truncated | EntryFlags::Unreadable;
+        const std::span<const EntryId> misplaced_links = store.find_all(
+            make_exif_tag_key_view("ifd0", 0xA005U));
+        if (misplaced_links.size() != 1U)
+            return kInvalidEntryId;
+        // IFD0/A005 has no standard ownership path to an InteropIFD child.
+        if (!store.find_all(make_exif_tag_key_view("exififd", 0xA005U)).empty()) {
+            return kInvalidEntryId;
+        }
+        const std::span<const EntryId> interop_indices = store.find_all(
+            make_exif_tag_key_view("interopifd", 0x0001U));
+        if (interop_indices.size() != 1U)
+            return kInvalidEntryId;
+
+        const Entry& link  = store.entry(misplaced_links.front());
+        const Entry& index = store.entry(interop_indices.front());
+        if (link.origin.block == kInvalidBlockId
+            || link.origin.block >= store.block_count()
+            || any(link.flags, rejected_flags)
+            || link.origin.wire_type.family != WireFamily::Tiff
+            || link.origin.wire_type.code != 4U || link.origin.wire_count != 1U
+            || link.value.kind != MetaValueKind::Scalar
+            || link.value.elem_type != MetaElementType::U32
+            || link.value.count != 1U || link.value.data.u64 < 8U
+            || link.value.data.u64 > UINT32_MAX) {
+            return kInvalidEntryId;
+        }
+        if (index.origin.block == kInvalidBlockId
+            || index.origin.block >= store.block_count()
+            || index.origin.block == link.origin.block
+            || any(index.flags, rejected_flags)
+            || index.origin.wire_type.family != WireFamily::Tiff
+            || index.origin.wire_type.code != 7U
+            || index.origin.wire_count == 0U
+            || index.value.kind != MetaValueKind::Bytes
+            || index.value.count != index.origin.wire_count
+            || index.value.data.span.size != index.value.count) {
+            return kInvalidEntryId;
+        }
+        const std::span<const std::byte> raw = store.arena().span(
+            index.value.data.span);
+        if (raw.size() != index.value.count)
+            return kInvalidEntryId;
+
+        const std::span<const Entry> entries = store.entries();
+        for (const Entry& entry : entries) {
+            if (any(entry.flags, EntryFlags::Deleted)
+                || entry.key.kind != MetaKeyKind::ExifTag)
+                continue;
+            std::string_view ifd_name;
+            if (ifd_name_for_entry(store, entry, &ifd_name)
+                && ifd_name == "interopifd"
+                && entry.origin.block != index.origin.block) {
+                return kInvalidEntryId;
+            }
+        }
+        return interop_indices.front();
+    }
+
     static ExifPackBuild build_exif_tiff_payload(
         const MetaStore& store, TransferPolicyAction makernote_policy,
         bool include_subifds, bool inject_minimal_dng_version,
@@ -8980,6 +9012,8 @@ namespace {
 
         const std::span<const Entry> source_entries = store.entries();
         EntryId kodak_link                          = kInvalidEntryId;
+        const EntryId rejected_interop_index
+            = misplaced_undefined_interop_index(store);
         for (EntryId source_entry = 0U;
              source_entry < static_cast<EntryId>(source_entries.size());
              ++source_entry) {
@@ -9058,6 +9092,12 @@ namespace {
             // owning note. Do not attach a later block to that owner.
             layout.finish_note();
             const uint16_t tag = e.key.data.exif_tag.tag;
+            if (source_entry == rejected_interop_index) {
+                mark(Outcome::Invalid);
+                out.value_rejected = true;
+                note_exif_pack_skip(ifd_name, &out);
+                continue;
+            }
             if (suppress_ifd0_icc_tag
                 && ifd_ref.slot == ExifIfdSlot::Ifd0 && tag == 34675U) {
                 out.source_count -= 1U;
@@ -9133,8 +9173,8 @@ namespace {
             const Entry* packed_entry = &e;
             Entry normalized;
             if (rendered_target) {
-                const MetaValue identity = padded_camera_identity_value(store,
-                                                                      e);
+                const MetaValue identity
+                    = detail::padded_camera_identity_value(store.arena(), e);
                 if (identity.kind == MetaValueKind::Text) {
                     normalized                   = e;
                     normalized.value             = identity;
@@ -13993,9 +14033,10 @@ namespace {
         }
         if (target.type != 2U || bytes.empty())
             return false;
-        const auto value = entry.value.kind == MetaValueKind::Text
-                               ? entry.value
-                               : padded_camera_identity_value(store, entry);
+        const auto value
+            = entry.value.kind == MetaValueKind::Text
+                  ? entry.value
+                  : detail::padded_camera_identity_value(store.arena(), entry);
         if (value.kind != MetaValueKind::Text || value.count == 0U)
             return false;
         const std::string_view text(reinterpret_cast<const char*>(bytes.data()),
@@ -14207,7 +14248,7 @@ namespace {
             }
             if (normalize_projected_identity
                 && !out_counts->normalize_camera_identity
-                && padded_camera_identity_value(store, entry).kind
+                && detail::padded_camera_identity_value(store.arena(), entry).kind
                        == MetaValueKind::Text) {
                 out_counts->normalize_camera_identity = true;
             }
@@ -14353,6 +14394,43 @@ namespace {
                    || name == "BodySerialNumber" || name == "LensSerialNumber");
     }
 
+    // Some cameras wrote a LONG instead of a SHORT sensitivity, or a
+    // positive signed rational instead of an unsigned FNumber. Correct the
+    // wire type only when the entire decoded field has one exact reading.
+    // Edited values and ambiguous source rows still use normal validation.
+    static EntryId exact_capture_conversion(const MetaStore& src,
+                                            uint16_t tag) noexcept
+    {
+        const auto ids = src.find_all(make_exif_tag_key_view("exififd", tag));
+        if (ids.size() != 1U)
+            return kInvalidEntryId;
+        const Entry& e = src.entry(ids.front());
+        if (e.origin.block >= src.block_count()
+            || any(e.flags, EntryFlags::Deleted | EntryFlags::Dirty
+                                | EntryFlags::Derived | EntryFlags::Truncated
+                                | EntryFlags::Unreadable)
+            || e.origin.wire_type.family != WireFamily::Tiff
+            || e.origin.wire_count != 1U || e.value.count != 1U
+            || e.value.kind != MetaValueKind::Scalar)
+            return kInvalidEntryId;
+        if (tag == 0x829DU && e.origin.wire_type.code == 10U
+            && e.value.elem_type == MetaElementType::SRational
+            && e.value.data.sr.numer > 0 && e.value.data.sr.denom > 0)
+            return ids.front();
+        // 65535 is the escape value for extended sensitivity. Do not
+        // manufacture that claim from a nonconforming LONG.
+        if (tag == 0x8827U && e.origin.wire_type.code == 4U
+            && e.value.elem_type == MetaElementType::U32
+            && e.value.data.u64 > 0U && e.value.data.u64 < UINT16_MAX)
+            return ids.front();
+        return kInvalidEntryId;
+    }
+
+    struct CaptureConversions final {
+        EntryId fnumber     = kInvalidEntryId;
+        EntryId sensitivity = kInvalidEntryId;
+    };
+
     static bool build_target_safe_transfer_store(
         const MetaStore& src, TransferSafetyMode safety,
         const MetadataRawDataDescriptor* raw_descriptor,
@@ -14360,6 +14438,7 @@ namespace {
         std::span<const uint8_t> panasonic_rw2_raw_entries, MetaStore* dst,
         TransferSafetyFilterCounts* out_counts, const DngBackingIdentity* dng,
         bool project_exr_capture, bool normalize_projected_identity,
+        const CaptureConversions& conversions,
         const PrepareTransferRequest& request,
         detail::TransferProjectionTrace* trace) noexcept
     {
@@ -14458,9 +14537,10 @@ namespace {
                                                     dst->arena());
             copied.origin = entry.origin;
             copied.maker_note_record = entry.maker_note_record;
-            const MetaValue identity = normalize_projected_identity
-                ? padded_camera_identity_value(src, entry)
-                : MetaValue {};
+            const MetaValue identity
+                = normalize_projected_identity
+                      ? detail::padded_camera_identity_value(src.arena(), entry)
+                      : MetaValue {};
             const MetaValue& value
                 = identity.kind == MetaValueKind::Text ? identity : entry.value;
             copied.value = copy_meta_value_for_store(value, src.arena(),
@@ -14470,6 +14550,16 @@ namespace {
                     return false;
                 }
                 copied.origin.wire_count = identity.count + 1U;
+            } else if (i == conversions.fnumber) {
+                const SRational ratio = entry.value.data.sr;
+                copied.value
+                    = make_urational(static_cast<uint32_t>(ratio.numer),
+                                     static_cast<uint32_t>(ratio.denom));
+                copied.origin.wire_type.code = 5U;
+            } else if (i == conversions.sensitivity) {
+                copied.value = make_u16(
+                    static_cast<uint16_t>(entry.value.data.u64));
+                copied.origin.wire_type.code = 3U;
             }
             copied.origin.block          = entry.origin.block;
             copied.origin.order_in_block = entry.origin.order_in_block;
@@ -19713,6 +19803,16 @@ prepare_metadata_for_target_impl(
               && (request.target_format == TransferTargetFormat::Exr
                   || (request.include_xmp_app1 && project_exif
                       && request.xmp_portable)));
+    // Use the same typed values for the EXIF encoder and its portable
+    // XMP projection. Lossless XMP represents the original wire values.
+    CaptureConversions conversions;
+    if (request.target_format != TransferTargetFormat::Exr
+        && (!request.include_xmp_app1 || request.xmp_portable)
+        && (request.include_exif_app1
+            || (request.include_xmp_app1 && project_exif))) {
+        conversions.fnumber     = exact_capture_conversion(store, 0x829DU);
+        conversions.sensitivity = exact_capture_conversion(store, 0x8827U);
+    }
     count_transfer_safety_filter_entries(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,
         panasonic_rw2_raw_entries, &filter_counts,
@@ -19723,8 +19823,9 @@ prepare_metadata_for_target_impl(
         || filter_counts.raw_color_calibration > 0U
         || filter_counts.camera_raw_settings > 0U
         || filter_counts.normalize_camera_identity || has_target_image_spec
-        || add_version || project_exr_capture || request.omit_gps
-        || request.omit_personal) {
+        || conversions.fnumber != kInvalidEntryId
+        || conversions.sensitivity != kInvalidEntryId || add_version
+        || project_exr_capture || request.omit_gps || request.omit_personal) {
         TransferSafetyFilterCounts built_filter_counts;
         trace.copied = true;
         if (tracking) {
@@ -19737,7 +19838,7 @@ prepare_metadata_for_target_impl(
                 raw_inapplicable_entries, panasonic_rw2_raw_entries,
                 &target_safe_store, &built_filter_counts,
                 backing_dng ? &identity : nullptr, project_exr_capture,
-                normalize_projected_identity, request,
+                normalize_projected_identity, conversions, request,
                 tracking ? &trace : nullptr)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;

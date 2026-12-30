@@ -472,6 +472,16 @@ Epson note. See :doc:`transfer_editing` for the required read options.
 New stores and version 1 snapshots can lack position information. Check
 the vendor fields your application needs after rewriting.
 
+When preparing EXIF, OpenMeta reports an IFD0 ``0xA005`` pointer as
+unmapped. It cannot establish the intended owner from the offset alone.
+One camera layout has a single misplaced LONG pointer, no ExifIFD link
+and a single decoded interoperability directory with a binary
+InteroperabilityIndex (``0x0001``). The standard index requires ASCII.
+In that layout the writer reports the unchanged UNDEFINED index as
+invalid and skips it. Other serializable fields keep their own results.
+The reader still exposes the original fields. Use ``Preserve`` to refuse
+the write when the selected outputs would lose them.
+
 Deleting the last native EXIF, XMP, IPTC or ICC entry requests removal of the
 enabled carrier. Without a privacy filter, an absent source alone leaves
 destination metadata in place.

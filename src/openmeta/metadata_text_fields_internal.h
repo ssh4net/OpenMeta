@@ -64,6 +64,60 @@ exif_text_view(const ByteArena& arena, const MetaValue& value, bool native,
     return true;
 }
 
+inline MetaValue
+padded_camera_identity_value(const ByteArena& arena, const Entry& entry,
+                             bool zero_padding_only = false) noexcept
+{
+    if (entry.value.kind != MetaValueKind::Bytes
+        || entry.origin.wire_type.family != WireFamily::Tiff
+        || entry.origin.wire_type.code != 2U
+        || entry.key.kind != MetaKeyKind::ExifTag
+        || any(entry.flags, EntryFlags::Deleted)) {
+        return {};
+    }
+    const uint16_t tag = entry.key.data.exif_tag.tag;
+    if (tag != 0x010FU && tag != 0x0110U)
+        return {};
+    const auto ifd = arena.span(entry.key.data.exif_tag.ifd);
+    if (ifd.size() != 4U || std::memcmp(ifd.data(), "ifd0", 4U) != 0)
+        return {};
+    const auto raw = arena.span(entry.value.data.span);
+    uint32_t size  = 0U;
+    for (const std::byte byte : raw) {
+        const uint8_t code = std::to_integer<uint8_t>(byte);
+        if (code == 0U) {
+            break;
+        }
+        if (code < 0x20U || code > 0x7EU) {
+            return {};
+        }
+        ++size;
+    }
+    if (size == 0U || size == raw.size()) {
+        return {};
+    }
+
+    // Rendered output uses the first camera name. When matching the
+    // original identity, only a run of NULs is unambiguous padding.
+    if (zero_padding_only) {
+        if (raw.size() != entry.value.count
+            || raw.size() != entry.origin.wire_count
+            || any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
+            return {};
+        for (std::byte byte : raw.subspan(size)) {
+            if (byte != std::byte { 0 })
+                return {};
+        }
+    }
+
+    MetaValue text;
+    text.kind          = MetaValueKind::Text;
+    text.text_encoding = TextEncoding::Ascii;
+    text.count         = size;
+    text.data.span     = { entry.value.data.span.offset, size };
+    return text;
+}
+
 inline uint16_t
 exif_text_wire_type(const ByteArena& arena, const Entry& e) noexcept
 {
@@ -139,6 +193,14 @@ struct UserCommentView final {
     bool container_endian = false;
 };
 
+enum class UserCommentFailure : uint8_t {
+    None,
+    ShortHeader,
+    UnsupportedEncoding,
+    OddUtf16Size,
+    InvalidText,
+};
+
 inline bool
 user_comment_next(const UserCommentView& view, size_t* offset,
                   uint32_t* code) noexcept
@@ -162,12 +224,12 @@ user_comment_has_utf16_bom(std::span<const std::byte> text) noexcept
                    && text[1] == std::byte { 0xff }));
 }
 
-inline bool
-user_comment_view(std::span<const std::byte> raw, uint32_t version, bool little,
-                  UserCommentView* out) noexcept
+inline UserCommentFailure
+user_comment_view_failure(std::span<const std::byte> raw, uint32_t version,
+                          bool little, UserCommentView* out) noexcept
 {
     if (raw.size() < 8U)
-        return false;
+        return UserCommentFailure::ShortHeader;
     UserCommentView view;
     view.text = raw.subspan(8U);
     if (std::memcmp(raw.data(), "ASCII\0\0\0", 8U) == 0) {
@@ -189,12 +251,12 @@ user_comment_view(std::span<const std::byte> raw, uint32_t version, bool little,
             view.container_endian = true;
         }
     } else {
-        return false;  // JIS and undefined character sets stay opaque.
+        return UserCommentFailure::UnsupportedEncoding;
     }
     const bool utf16 = view.encoding == TextEncoding::Utf16LE
                        || view.encoding == TextEncoding::Utf16BE;
     if (utf16 && view.text.size() % 2U != 0U)
-        return false;
+        return UserCommentFailure::OddUtf16Size;
     const size_t unit = utf16 ? 2U : 1U;
     while (view.text.size() >= unit && view.text.back() == std::byte { 0 }
            && (!utf16 || view.text[view.text.size() - 2U] == std::byte { 0 }))
@@ -204,11 +266,19 @@ user_comment_view(std::span<const std::byte> raw, uint32_t version, bool little,
         uint32_t code = 0U;
         if (!user_comment_next(view, &offset, &code)
             || !capture_xml_character(code))
-            return false;
+            return UserCommentFailure::InvalidText;
     }
     if (out)
         *out = view;
-    return true;
+    return UserCommentFailure::None;
+}
+
+inline bool
+user_comment_view(std::span<const std::byte> raw, uint32_t version, bool little,
+                  UserCommentView* out) noexcept
+{
+    return user_comment_view_failure(raw, version, little, out)
+           == UserCommentFailure::None;
 }
 
 inline bool

@@ -257,6 +257,66 @@ def test_private_jpeg_snapshot(directory):
         assert ("[structured exif 0xa302" in failed["prepare_message"]) == bool(budget)
 
 
+def test_capture_reconciliation(directory):
+    def app1(payload):
+        return b"\xff\xe1" + struct.pack(">H", len(payload) + 2) + payload
+
+    jpeg = jpeg_header()
+    packet = (
+        b"http://ns.adobe.com/xap/1.0/\0"
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description xmlns:tiff="http://ns.adobe.com/tiff/1.0/" '
+        b'xmlns:exif="http://ns.adobe.com/exif/1.0/" '
+        b'tiff:Make="A&amp;B" exif:FNumber="2.800"/>'
+        b"</rdf:RDF></x:xmpmeta>"
+    )
+    options = om.TransferProjectionOptions()
+    options.loss_policy = om.TransferLossPolicy.Preserve
+    options.max_omission_details = 0
+    for order, bom in (("<", b"II"), (">", b"MM")):
+        def ifd(*rows):
+            return (struct.pack(order + "H", len(rows))
+                    + b"".join(struct.pack(order + "HHII", *row) for row in rows)
+                    + bytes(4))
+
+        # A padded ASCII identity, signed FNumber and LONG sensitivity.
+        make = b"A&B\0\0\0"
+        tiff = bom + struct.pack(order + "HI", 42, 8)
+        tiff += ifd((0x010F, 2, 6, 38), (0x8769, 4, 1, 44)) + make
+        tiff += ifd((0x829D, 10, 1, 74), (0x8827, 4, 1, 640))
+        assert len(tiff) == 74
+        exif_segment = app1(b"Exif\0\0" + tiff + struct.pack(order + "ii", 28, 10))
+        dest = directory / ("capture-" + bom.decode() + ".jpg")
+
+        def transfer(xmp_packet):
+            raw = jpeg[:2] + exif_segment + app1(xmp_packet) + jpeg[2:]
+            snap = om.read_bytes(raw).build_transfer_source_snapshot()
+            return om.transfer_snapshot_file(
+                snap, target_bytes=jpeg, edit_target_path="memory.jpg",
+                output_path=str(dest), overwrite_output=True, projection=options,
+                xmp_include_existing=True,
+            )
+
+        result = transfer(packet)
+        assert result["overall_status"] == om.TransferStatus.Ok, result
+        data = dest.read_bytes()
+        assert data.endswith(jpeg[jpeg.index(b"\xff\xda"):])
+        dst = om.read_bytes(data)
+        for ifd_name, tag, wire, value in (
+            ("ifd0", 0x010F, 2, make),
+            ("exififd", 0x829D, 5, (28, 10)),
+            ("exififd", 0x8827, 3, 640),
+        ):
+            field, = dst.find_exif(ifd_name, tag)
+            assert (field.wire_type_code, field.value()) == (wire, value)
+        assert b"<tiff:Make>A&amp;B</tiff:Make>" in data
+        assert b"<exif:FNumber>28/10</exif:FNumber>" in data
+        conflict = transfer(packet.replace(b"2.800", b"2.801"))
+        assert conflict["prepare_code"] == om.PrepareTransferCode.PropertyLoss, conflict
+        assert dest.read_bytes() == data
+
+
 def test_profile_and_files(directory):
     spec = om.TransferTargetImageSpec()
     spec.has_dimensions, spec.width, spec.height = True, 3, 2
@@ -536,6 +596,7 @@ if __name__ == "__main__":
     test_compatibility_packet()
     with tempfile.TemporaryDirectory() as temp:
         test_private_jpeg_snapshot(Path(temp))
+        test_capture_reconciliation(Path(temp))
         test_profile_and_files(Path(temp))
         test_loss(Path(temp))
         test_preserve_copied_iptc(Path(temp))
