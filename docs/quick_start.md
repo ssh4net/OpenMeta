@@ -513,8 +513,10 @@ profile, use `--bmp-remove-icc`.
 generated metadata. Keep EXIF enabled to remove the selected fields
 from TIFF and DNG camera records and retained JPEG FLIR records.
 Either filter drops opaque MakerNotes and DNGPrivateData in TIFF and
-DNG edits. Check free text, unmanaged resources, disabled carriers and
-earlier revisions before publishing sensitive files.
+DNG edits. A Samsung JPEG can retain a mobile country code (`MCCData`)
+in a trailer after the end marker. Check trailers, free text, unmanaged
+resources, disabled carriers and earlier revisions before publishing
+sensitive files.
 
 ### Read Once And Reuse Later
 

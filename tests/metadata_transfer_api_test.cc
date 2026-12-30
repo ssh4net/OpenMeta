@@ -1332,6 +1332,64 @@ append_jp2_box(std::vector<std::byte>* out, uint32_t type,
     out->insert(out->end(), data.begin(), data.end());
 }
 
+static void
+append_jp2_box_extended(std::vector<std::byte>* out, uint32_t type,
+                        std::span<const std::byte> data)
+{
+    append_u32be(out, 1U);
+    append_u32be(out, type);
+    append_test_u_nbe(out, 8U, 16U + data.size());
+    out->insert(out->end(), data.begin(), data.end());
+}
+
+static void
+append_jp2_box_to_end(std::vector<std::byte>* out, uint32_t type,
+                      std::span<const std::byte> data)
+{
+    append_u32be(out, 0U);
+    append_u32be(out, type);
+    out->insert(out->end(), data.begin(), data.end());
+}
+
+struct TestJp2Fragment final {
+    uint64_t offset         = 0U;
+    uint32_t length         = 0U;
+    uint16_t data_reference = 0U;
+};
+
+static std::vector<std::byte>
+build_test_jp2_fragment_table(std::span<const TestJp2Fragment> fragments,
+                              bool flst_to_end = false,
+                              bool ftbl_to_end = false)
+{
+    std::vector<std::byte> flst_payload;
+    append_u16be(&flst_payload, static_cast<uint16_t>(fragments.size()));
+    for (const TestJp2Fragment& fragment : fragments) {
+        append_test_u_nbe(&flst_payload, 8U, fragment.offset);
+        append_u32be(&flst_payload, fragment.length);
+        append_u16be(&flst_payload, fragment.data_reference);
+    }
+
+    std::vector<std::byte> flst_box;
+    if (flst_to_end) {
+        append_jp2_box_to_end(&flst_box, openmeta::fourcc('f', 'l', 's', 't'),
+                              flst_payload);
+    } else {
+        append_jp2_box(&flst_box, openmeta::fourcc('f', 'l', 's', 't'),
+                       flst_payload);
+    }
+
+    std::vector<std::byte> ftbl_box;
+    if (ftbl_to_end) {
+        append_jp2_box_to_end(&ftbl_box, openmeta::fourcc('f', 't', 'b', 'l'),
+                              flst_box);
+    } else {
+        append_jp2_box(&ftbl_box, openmeta::fourcc('f', 't', 'b', 'l'),
+                       flst_box);
+    }
+    return ftbl_box;
+}
+
 static std::vector<std::byte>
 build_test_jp2_colr_icc_box(std::span<const std::byte> icc_profile)
 {
@@ -1711,6 +1769,21 @@ read_test_u32be(std::span<const std::byte> bytes, size_t off,
               << 8U)
            | (static_cast<uint32_t>(std::to_integer<uint8_t>(bytes[off + 3U]))
               << 0U);
+    return true;
+}
+
+static bool
+read_test_u64be(std::span<const std::byte> bytes, size_t off,
+                uint64_t* out) noexcept
+{
+    if (!out || off > bytes.size() || 8U > bytes.size() - off) {
+        return false;
+    }
+    uint64_t value = 0U;
+    for (size_t i = 0U; i < 8U; ++i) {
+        value = (value << 8U) | std::to_integer<uint8_t>(bytes[off + i]);
+    }
+    *out = value;
     return true;
 }
 
@@ -55248,6 +55321,262 @@ TEST(MetadataTransferApi, Jp2FragmentTableEditRefusesStaleCodestreamOffsets)
     EXPECT_NE(result.edit_apply.message.find("fragment-table"),
               std::string::npos);
     EXPECT_TRUE(result.edited_output.empty());
+}
+
+static openmeta::ExecutePreparedTransferResult
+apply_jp2_fragment_edit(std::span<const std::byte> input)
+{
+    using namespace openmeta;
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Jp2;
+    PreparedTransferBlock xmp;
+    xmp.kind    = TransferBlockKind::Xmp;
+    xmp.route   = "jp2:box-xml";
+    xmp.payload = ascii_z("<x:xmpmeta><new/></x:xmpmeta>");
+    bundle.blocks.push_back(std::move(xmp));
+    ExecutePreparedTransferOptions options;
+    options.edit_requested     = true;
+    options.edit_apply         = true;
+    options.strip_existing_xmp = true;
+    return execute_prepared_transfer(&bundle, input, options);
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTableRebasesLocalCodestreamOffsets)
+{
+    using namespace openmeta;
+    const std::vector<std::byte> old_xmp = ascii_z("<x:xmpmeta/>");
+    std::vector<std::byte> old_xmp_box;
+    append_jp2_box(&old_xmp_box, fourcc('x', 'm', 'l', ' '), old_xmp);
+
+    constexpr uint64_t kFragmentTableBoxSize = 46U;
+    const uint64_t old_jp2c_payload_offset   = 32U + old_xmp_box.size()
+                                             + kFragmentTableBoxSize + 16U;
+    constexpr size_t kJp2cPayloadBytes     = 32U;
+    const uint64_t old_mdat_payload_offset = old_jp2c_payload_offset
+                                             + kJp2cPayloadBytes + 8U;
+    const std::array<TestJp2Fragment, 2U> fragments = {
+        TestJp2Fragment { old_jp2c_payload_offset + 3U, 9U, 0U },
+        TestJp2Fragment { old_mdat_payload_offset + 4U, 10U, 0U },
+    };
+    const std::vector<std::byte> fragment_table_box
+        = build_test_jp2_fragment_table(fragments);
+    ASSERT_EQ(fragment_table_box.size(), kFragmentTableBoxSize);
+
+    std::vector<std::byte> metadata_boxes = old_xmp_box;
+    metadata_boxes.insert(metadata_boxes.end(), fragment_table_box.begin(),
+                          fragment_table_box.end());
+    std::vector<std::byte> input = build_minimal_jp2_file(metadata_boxes);
+    std::array<std::byte, kJp2cPayloadBytes> codestream {};
+    for (size_t i = 0U; i < codestream.size(); ++i) {
+        codestream[i] = static_cast<std::byte>(i + 1U);
+    }
+    append_jp2_box_extended(&input, fourcc('j', 'p', '2', 'c'), codestream);
+    std::array<std::byte, 24U> media_data {};
+    for (size_t i = 0U; i < media_data.size(); ++i) {
+        media_data[i] = static_cast<std::byte>(0x80U + i);
+    }
+    append_jp2_box_to_end(&input, fourcc('m', 'd', 'a', 't'), media_data);
+    ASSERT_LT(old_mdat_payload_offset, input.size());
+
+    const auto result = apply_jp2_fragment_edit(input);
+    ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+        << result.edit_apply.message;
+    ASSERT_FALSE(result.edited_output.empty());
+
+    const std::span<const std::byte> output(result.edited_output);
+    size_t table_offset        = SIZE_MAX;
+    size_t jp2c_payload_offset = SIZE_MAX;
+    size_t mdat_payload_offset = SIZE_MAX;
+    for (size_t offset = 0U; offset + 8U <= result.edited_output.size();) {
+        uint32_t lbox     = 0U;
+        uint32_t box_type = 0U;
+        ASSERT_TRUE(read_test_u32be(output, offset, &lbox));
+        ASSERT_TRUE(read_test_u32be(output, offset + 4U, &box_type));
+        uint64_t box_size  = lbox;
+        size_t header_size = 8U;
+        if (lbox == 1U) {
+            ASSERT_TRUE(read_test_u64be(output, offset + 8U, &box_size));
+            header_size = 16U;
+        } else if (lbox == 0U) {
+            box_size = result.edited_output.size() - offset;
+        }
+        ASSERT_GE(box_size, header_size);
+        ASSERT_LE(box_size, result.edited_output.size() - offset);
+        if (box_type == fourcc('f', 't', 'b', 'l')) {
+            table_offset = offset;
+        }
+        if (box_type == fourcc('j', 'p', '2', 'c')) {
+            jp2c_payload_offset = offset + header_size;
+        } else if (box_type == fourcc('m', 'd', 'a', 't')) {
+            mdat_payload_offset = offset + header_size;
+        }
+        if (lbox == 0U) {
+            break;
+        }
+        offset += static_cast<size_t>(box_size);
+    }
+    ASSERT_NE(table_offset, SIZE_MAX);
+    ASSERT_NE(jp2c_payload_offset, SIZE_MAX);
+    ASSERT_NE(mdat_payload_offset, SIZE_MAX);
+    ASSERT_GE(output.size(), jp2c_payload_offset + codestream.size());
+    ASSERT_GE(output.size(), mdat_payload_offset + media_data.size());
+
+    uint64_t first_offset           = 0U;
+    uint64_t second_offset          = 0U;
+    const size_t first_field_offset = table_offset + 8U + 8U + 2U;
+    ASSERT_TRUE(read_test_u64be(output, first_field_offset, &first_offset));
+    ASSERT_TRUE(
+        read_test_u64be(output, first_field_offset + 14U, &second_offset));
+    EXPECT_EQ(first_offset, jp2c_payload_offset + 3U);
+    EXPECT_EQ(second_offset, mdat_payload_offset + 4U);
+    EXPECT_NE(first_offset, fragments[0].offset);
+    EXPECT_NE(second_offset, fragments[1].offset);
+    EXPECT_TRUE(std::equal(codestream.begin(), codestream.end(),
+                           output.begin() + jp2c_payload_offset));
+    EXPECT_TRUE(std::equal(media_data.begin(), media_data.end(),
+                           output.begin() + mdat_payload_offset));
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTableZeroCountIsLegal)
+{
+    using namespace openmeta;
+    const std::vector<TestJp2Fragment> no_fragments;
+    const std::vector<std::byte> table = build_test_jp2_fragment_table(
+        no_fragments);
+    const std::vector<std::byte> input = build_minimal_jp2_file(table);
+    const auto result                  = apply_jp2_fragment_edit(input);
+    EXPECT_EQ(result.edit_apply.status, TransferStatus::Ok)
+        << result.edit_apply.message;
+    EXPECT_FALSE(result.edited_output.empty());
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTablesRejectUnsupportedRecords)
+{
+    using namespace openmeta;
+
+    constexpr uint64_t kPayloadOffset = 32U + 32U + 8U;
+    const std::array<std::byte, 16U> codestream {};
+    for (const TestJp2Fragment fragment : {
+             TestJp2Fragment { kPayloadOffset, 4U, 1U },
+             TestJp2Fragment { kPayloadOffset + 14U, 4U, 0U },
+             TestJp2Fragment { kPayloadOffset, 0U, 0U },
+         }) {
+        const std::array<TestJp2Fragment, 1U> record = { fragment };
+        const std::vector<std::byte> table = build_test_jp2_fragment_table(
+            record);
+        std::vector<std::byte> input = build_minimal_jp2_file(table);
+        append_jp2_box(&input, fourcc('j', 'p', '2', 'c'), codestream);
+        const auto result = apply_jp2_fragment_edit(input);
+        EXPECT_EQ(result.edit_apply.status, TransferStatus::Unsupported);
+        EXPECT_TRUE(result.edited_output.empty());
+    }
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTablesRefuseUnknownLayoutReferences)
+{
+    using namespace openmeta;
+
+    const std::vector<TestJp2Fragment> no_fragments;
+    const std::vector<std::byte> nested_table = build_test_jp2_fragment_table(
+        no_fragments);
+    std::vector<std::byte> j2cx = build_minimal_jp2_file({});
+    append_jp2_box(&j2cx, fourcc('j', '2', 'c', 'x'), nested_table);
+    const auto j2cx_result = apply_jp2_fragment_edit(j2cx);
+    EXPECT_EQ(j2cx_result.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_TRUE(j2cx_result.edited_output.empty());
+
+    std::vector<std::byte> cref = build_minimal_jp2_file({});
+    append_jp2_box(&cref, fourcc('c', 'r', 'e', 'f'), nested_table);
+    const auto cref_result = apply_jp2_fragment_edit(cref);
+    EXPECT_EQ(cref_result.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_TRUE(cref_result.edited_output.empty());
+
+    std::vector<std::byte> external = build_minimal_jp2_file(nested_table);
+    append_jp2_box(&external, fourcc('d', 't', 'b', 'l'), {});
+    const auto external_result = apply_jp2_fragment_edit(external);
+    EXPECT_EQ(external_result.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_TRUE(external_result.edited_output.empty());
+
+    // Point into the payload so only the invalid to-EOF child rejects the edit.
+    const std::array<TestJp2Fragment, 1U> record = {
+        TestJp2Fragment { 32U + 32U + 8U, 8U, 0U },
+    };
+    const std::vector<std::byte> invalid_flst
+        = build_test_jp2_fragment_table(record, true, false);
+    std::vector<std::byte> invalid_flst_input = build_minimal_jp2_file(
+        invalid_flst);
+    std::array<std::byte, 32U> codestream {};
+    append_jp2_box(&invalid_flst_input, fourcc('j', 'p', '2', 'c'), codestream);
+    const auto invalid_flst_result = apply_jp2_fragment_edit(
+        invalid_flst_input);
+    EXPECT_EQ(invalid_flst_result.edit_apply.status,
+              TransferStatus::Unsupported);
+    EXPECT_TRUE(invalid_flst_result.edited_output.empty());
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTablesRequireJp2Brand)
+{
+    using namespace openmeta;
+    const std::vector<TestJp2Fragment> no_fragments;
+    const std::vector<std::byte> table = build_test_jp2_fragment_table(
+        no_fragments);
+    for (const uint32_t brand :
+         { fourcc('j', 'p', 'h', ' '), fourcc('j', 'p', 'x', ' ') }) {
+        std::vector<std::byte> input = build_minimal_jp2_file(table);
+        ASSERT_TRUE(write_test_u32be(&input, 20U, brand));
+        const auto result = apply_jp2_fragment_edit(input);
+        EXPECT_EQ(result.edit_apply.status, TransferStatus::Unsupported);
+        EXPECT_TRUE(result.edited_output.empty());
+    }
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTableToEndBoxesStayBounded)
+{
+    using namespace openmeta;
+    for (const bool table_to_end : { false, true }) {
+        SCOPED_TRACE(table_to_end);
+        auto input = build_minimal_jp2_file({});
+        std::array<std::byte, 24U> codestream {};
+        const uint64_t payload_offset = input.size() + 16U;
+        append_jp2_box_extended(&input, fourcc('j', 'p', '2', 'c'), codestream);
+        const std::array<TestJp2Fragment, 1U> fragments = {
+            TestJp2Fragment { payload_offset + 3U, 8U, 0U },
+        };
+        const auto table = build_test_jp2_fragment_table(fragments, true,
+                                                         table_to_end);
+        input.insert(input.end(), table.begin(), table.end());
+
+        const auto result = apply_jp2_fragment_edit(input);
+        ASSERT_EQ(result.edit_apply.status, TransferStatus::Ok)
+            << result.edit_apply.message;
+        const auto& output = result.edited_output;
+        ASSERT_GT(output.size(), input.size());
+        // Metadata goes between the unchanged codestream and the terminal
+        // table. Its child extends to EOF even for an explicit parent size.
+        EXPECT_TRUE(std::equal(table.rbegin(), table.rend(), output.rbegin()));
+        EXPECT_TRUE(
+            std::equal(input.begin(),
+                       input.end() - static_cast<ptrdiff_t>(table.size()),
+                       output.begin()));
+    }
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTableBudgetRejectsOnlyTheExcess)
+{
+    using namespace openmeta;
+    const auto table = build_test_jp2_fragment_table({});
+    auto input       = build_minimal_jp2_file({});
+    for (size_t i = 0; i < 1024U; ++i)
+        input.insert(input.end(), table.begin(), table.end());
+    const auto allowed = apply_jp2_fragment_edit(input);
+    ASSERT_EQ(allowed.edit_apply.status, TransferStatus::Ok)
+        << allowed.edit_apply.message;
+    EXPECT_GT(allowed.edited_output.size(), input.size());
+
+    input.insert(input.end(), table.begin(), table.end());
+    const auto refused = apply_jp2_fragment_edit(input);
+    EXPECT_EQ(refused.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_TRUE(refused.edited_output.empty());
 }
 
 TEST(MetadataTransferApi, Jp2GrayImageRejectsRgbIccReplacement)

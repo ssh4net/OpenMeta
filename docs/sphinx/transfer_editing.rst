@@ -186,8 +186,9 @@ JP2, JPEG XL and PSD destinations
 
 JP2 image edits use EXIF and XMP UUID boxes. Boxed JPH edits and encoder
 operations keep their existing box types. A JP2 edit preserves unrelated XML,
-including GML. Prepare a new file if an unsupported offset table prevents a
-safe change to the layout.
+including GML. When metadata moves local codestream fragments, the editor
+updates supported top-level ``ftbl`` offsets. It refuses edits that would
+leave unresolved references. See :doc:`writer_target_contract` for limits.
 
 When filtering GPS or personal metadata, check that a selected destination
 carrier can be replaced or removed. An edit fails if it would retain an

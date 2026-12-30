@@ -335,6 +335,9 @@ and a replacement for the same carrier conflict. A removal requires an edit
 and cannot be passed to fresh emit or a carrier adapter.
 
 Use `omit_gps` and `omit_personal` with the relevant output kinds enabled.
+Inspect application trailers separately. For example, a Samsung JPEG can
+retain a mobile country code (`MCCData`) after the end marker.
+
 For a JPEG privacy edit, the donor may never have contained a carrier
 that exists on the destination. Both options require a decision for
 enabled EXIF and XMP. `omit_personal` also requires a decision for IPTC
@@ -678,6 +681,15 @@ OpenMeta replaces matching UUIDs and native `Exif` or XMP `xml` boxes
 for the selected family. It leaves unrelated XML, unknown UUIDs, IPTC
 and GeoTIFF boxes in place.
 
+Use `prepare_metadata_for_target` to build typed blocks. If you construct a
+`TransferBlockKind::Exif` block for `jp2:box-exif` directly, start its
+payload with a four-byte big-endian offset measured from the end of that
+field. Use `00 00 00 00` followed by TIFF, or `00 00 00 06` followed by
+`45 78 69 66 00 00` and TIFF. The serializer uses the second form.
+The JP2 editor removes the offset and any EXIF prefix when it writes the
+UUID. Supply the complete packet for a `TransferBlockKind::Xmp` block
+on `jp2:box-xml`.
+
 The encoder handoff and boxed JPH edits keep `jp2:box-exif` and
 `jp2:box-xml` framing. A caller supplying a raw box with
 `TransferBlockKind::Other` also retains its requested four-character
@@ -690,8 +702,23 @@ container and are not inputs to this edit path. A preserved zero-length box
 stays last; new metadata is inserted before it. Extended sizes and truncated
 UUID headers are checked before any edit output is produced.
 
-OpenMeta refuses a layout change that could invalidate a fragment table
-and checks the ICC profile against the image channels when editing `colr`.
+For a `jp2` image, OpenMeta can relocate a top-level fragment table
+(`ftbl`) with one fragment list (`flst`). Each fragment must have a
+positive length and refer to bytes in a single retained `jp2c` or `mdat`
+payload in the same file. The editor updates each file offset after
+placing the new metadata. Fragment lengths and media bytes stay intact.
+
+The editor accepts up to 1,024 tables occupying at most 4 MiB in total.
+It checks up to 262,144 fragments and 65,536 retained media boxes.
+A table can have zero entries. Put the last table at EOF if its fragment
+list extends to EOF. The editor keeps that table last.
+
+External references, a data reference table alongside a fragment table,
+a top-level `cref` or `j2cx`, and unsupported nested tables stop the edit.
+See [ITU-T T.801, Annex M](https://www.itu.int/epublications/publication/itu-t-t-801-v3-2023-08-information-technology-jpeg-2000-image-coding-system-extensions) for
+the fragment list format.
+
+OpenMeta checks the ICC profile against the image channels when editing `colr`.
 Changing metadata retires stale content credentials. If privacy filtering
 would leave an existing unhandled carrier, the edit stops before writing.
 
@@ -942,6 +969,12 @@ model. The host owns the color conversion and the meaning of the new profile.
 OpenMeta can prepare flat text or typed, per-part EXR metadata for a
 host writer. The writer owns the file, including preservation of existing
 attributes and pixel layout. See [camera metadata for rendered images](sphinx/transfer_projection.rst).
+
+`StandardWithText` keeps representable values and reports omitted fields.
+It allows up to 4,096 attributes. Use `Strict` to reject an incomplete
+projection. A JPEG comment can contain control bytes even when the reader
+classified it as ASCII. The `comment` attribute uses the same `0x` hexadecimal
+form as a byte string in that case. Printable comments remain plain text.
 
 One important host use case is late-bound EXR metadata. Streaming tile or
 scanline writers sometimes only know a value after pixel data is finished,

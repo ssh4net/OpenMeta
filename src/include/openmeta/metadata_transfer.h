@@ -1216,6 +1216,8 @@ struct PrepareTransferRequest final {
     /// PNG, WebP, HEIF, AVIF and CR3 require replacement or removal of
     /// enabled EXIF and XMP. PNG also removes known GPS text and raw profiles.
     /// TIFF and DNG EXIF edits remove the primary GPS directory and opaque notes.
+    /// JPEG trailers can retain a Samsung MCCData mobile country code.
+    /// Check application-specific data separately before sharing an image.
     bool omit_gps = false;
     /// Omit recognized creator, copyright, owner, contact, person and serial
     /// fields from regenerated metadata. With JPEG EXIF enabled, also clear

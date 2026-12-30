@@ -1,5 +1,16 @@
 # OpenMeta Changes
 
+## 0.8.56 - 2026-12-31
+
+- Relocate JP2 fragment offsets when metadata changes move a local
+  codestream or media payload. Keep a final table at EOF when its
+  fragment list extends to EOF. Reject layouts with external or
+  unresolved references before publishing an edit.
+- Preserve byte-oriented comments as hexadecimal strings in OpenEXR
+  `StandardWithText` output when direct text conversion fails.
+- Explain in both transfer CLIs and the C++ options that a Samsung
+  JPEG trailer can retain `MCCData` after `--omit-gps`.
+
 ## 0.8.55 - 2026-12-31
 
 - Preserve JPEG XT layers. Group APP11 fragments by instance and box

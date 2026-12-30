@@ -1804,6 +1804,45 @@ namespace {
         }
     }
 
+    TEST(MetadataProjection, StandardExrKeepsByteOrientedCommentsAsSafeText)
+    {
+        // A JPEG COM segment is a byte string. The reader can classify it
+        // as ASCII even when a control byte prevents a direct text export.
+        for (bool control : { true, false }) {
+            SCOPED_TRACE(control);
+            MetaStore store;
+            Entry comment;
+            comment.origin.block     = store.add_block(BlockInfo {});
+            comment.key              = make_comment_key();
+            comment.origin.wire_type = { WireFamily::Other, 0U };
+            comment.value            = make_text(store.arena(),
+                                      control ? "A\001B" : "Plain",
+                                                 TextEncoding::Ascii);
+            ASSERT_NE(store.add_entry(comment), kInvalidEntryId);
+            store.finalize();
+            PrepareTransferRequest request;
+            request.target_format = TransferTargetFormat::Exr;
+            request.exr_mode      = TransferExrMode::StandardWithText;
+            request.loss_policy   = TransferLossPolicy::Strict;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(store, request,
+                                                            &bundle);
+            ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+            EXPECT_EQ(result.property_report.omitted, 0U);
+            ExrAdapterBatch batch;
+            ASSERT_EQ(build_prepared_exr_attribute_batch(bundle, &batch).status,
+                      ExrAdapterStatus::Ok);
+            ASSERT_EQ(batch.attributes.size(), 1U);
+            const auto& attr = batch.attributes[0];
+            EXPECT_EQ(attr.name, "comment");
+            EXPECT_EQ(attr.type_name, "string");
+            const std::string_view serialized(reinterpret_cast<const char*>(
+                                                  attr.value.data()),
+                                              attr.value.size());
+            EXPECT_EQ(serialized, control ? "0x410142" : "Plain");
+        }
+    }
+
     TEST(MetadataProjection, StrictExrUsesTheLiveValueAndIgnoresDirectoryLinks)
     {
         for (bool deleted_first : { false, true }) {

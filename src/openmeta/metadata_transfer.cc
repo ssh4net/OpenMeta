@@ -575,7 +575,12 @@ namespace {
                                                item.name, item.name,
                                                &value_text, nullptr);
                 if (s == SafeTextStatus::Error) {
-                    if (out_.typed) {
+                    // A container comment carries bytes. The reader may infer
+                    // ASCII even when control bytes need the same hex form
+                    // as an opaque comment. Declared text properties still
+                    // require a valid string in the typed EXR projection.
+                    if (out_.typed
+                        && item.entry->key.kind != MetaKeyKind::Comment) {
                         omit(detail::ProjectionOutcome::Invalid);
                         return;
                     }
@@ -51141,6 +51146,203 @@ append_jp2_metadata_uuid(const PreparedTransferBlock& block,
     return true;
 }
 
+struct Jp2LocalFragmentTable final {
+    TransferBmffBox box;
+    size_t package_chunk_index = SIZE_MAX;
+    uint32_t fragment_count    = 0U;
+    uint64_t records_offset    = 0U;
+};
+
+struct Jp2FragmentPayloadRange final {
+    uint64_t source_begin = 0U;
+    uint64_t source_end   = 0U;
+    uint64_t output_begin = 0U;
+};
+
+// Bound edit bookkeeping: 1024 table descriptors, 4 MiB of copied table boxes,
+// 262144 records and 65536 retained media ranges. Ordinary table-free edits
+// do not allocate or consult these structures.
+static constexpr uint32_t kMaxJp2FragmentTables     = 1024U;
+static constexpr uint32_t kMaxJp2Fragments          = 262144U;
+static constexpr uint32_t kMaxJp2FragmentRanges     = 65536U;
+static constexpr uint64_t kMaxJp2FragmentTableBytes = 4U * 1024U * 1024U;
+
+static constexpr uint64_t kJp2FragmentRecordSize = 14U;
+
+static bool
+inspect_local_jp2_fragment_table(std::span<const std::byte> input,
+                                 const TransferBmffBox& table_box,
+                                 uint32_t* out_count,
+                                 uint64_t* out_records_offset) noexcept
+{
+    if (!out_count || !out_records_offset
+        || table_box.type != fourcc('f', 't', 'b', 'l')
+        || table_box.size < table_box.header_size
+        || table_box.offset > input.size()
+        || table_box.size > input.size() - table_box.offset) {
+        return false;
+    }
+
+    const uint64_t table_end    = table_box.offset + table_box.size;
+    const uint64_t child_offset = table_box.offset + table_box.header_size;
+    TransferBmffBox flst;
+    if (child_offset >= table_end
+        || !parse_transfer_bmff_box(input, child_offset, table_end, &flst)
+        || flst.type != fourcc('f', 'l', 's', 't')
+        || flst.offset + flst.size != table_end
+        || flst.size < flst.header_size + 2U) {
+        return false;
+    }
+
+    uint32_t flst_lbox = 0U;
+    if (!read_u32be(input, flst.offset, &flst_lbox)
+        || (flst_lbox == 0U && flst.offset + flst.size != input.size())) {
+        return false;
+    }
+
+    const uint64_t payload_offset = flst.offset + flst.header_size;
+    const uint16_t count          = read_u16be(input,
+                                               static_cast<size_t>(payload_offset));
+    const uint64_t records_size   = static_cast<uint64_t>(count)
+                                  * kJp2FragmentRecordSize;
+    if (flst.size - flst.header_size != 2U + records_size) {
+        return false;
+    }
+
+    *out_count          = count;
+    *out_records_offset = payload_offset + 2U;
+    return true;
+}
+
+static bool
+relocate_jp2_local_fragment_tables(
+    std::span<const std::byte> input, PreparedTransferPackagePlan* plan,
+    std::span<Jp2LocalFragmentTable> tables) noexcept
+{
+    if (!plan || tables.empty()) {
+        return false;
+    }
+    uint32_t total_fragments = 0U;
+    for (Jp2LocalFragmentTable& table : tables) {
+        if (!inspect_local_jp2_fragment_table(input, table.box,
+                                              &table.fragment_count,
+                                              &table.records_offset)
+            || table.fragment_count > kMaxJp2Fragments - total_fragments) {
+            return false;
+        }
+        total_fragments += table.fragment_count;
+    }
+    if (!total_fragments) {
+        return true;
+    }
+
+    // Source chunks retain complete boxes in source order. A terminal box
+    // keeps its place after the inserted metadata, which now has a size.
+    std::vector<Jp2FragmentPayloadRange> payload_ranges;
+    for (const auto& chunk : plan->chunks) {
+        if (chunk.kind != TransferPackageChunkKind::SourceRange) {
+            continue;
+        }
+        TransferBmffBox media;
+        if (!parse_transfer_bmff_box(input, chunk.source_offset, input.size(),
+                                     &media)
+            || media.size != chunk.size) {
+            return false;
+        }
+        if (media.type != fourcc('j', 'p', '2', 'c')
+            && media.type != fourcc('m', 'd', 'a', 't')) {
+            continue;
+        }
+        if (payload_ranges.size() >= kMaxJp2FragmentRanges
+            || (!payload_ranges.empty()
+                && media.offset < payload_ranges.back().source_end)) {
+            return false;
+        }
+        payload_ranges.push_back({ media.offset + media.header_size,
+                                   media.offset + media.size,
+                                   chunk.output_offset + media.header_size });
+    }
+    for (const Jp2LocalFragmentTable& table : tables) {
+        if (table.fragment_count == 0U) {
+            continue;
+        }
+        if (table.package_chunk_index >= plan->chunks.size()) {
+            return false;
+        }
+
+        PreparedTransferPackageChunk& chunk
+            = plan->chunks[table.package_chunk_index];
+        if (chunk.kind != TransferPackageChunkKind::SourceRange
+            || chunk.source_offset != table.box.offset
+            || chunk.size != table.box.size) {
+            return false;
+        }
+
+        const auto box = input.subspan(static_cast<size_t>(table.box.offset),
+                                       static_cast<size_t>(table.box.size));
+        std::vector<std::byte> rewritten(box.begin(), box.end());
+        for (uint32_t i = 0U; i < table.fragment_count; ++i) {
+            const uint64_t record_offset = table.records_offset
+                                           + static_cast<uint64_t>(i)
+                                                 * kJp2FragmentRecordSize;
+            uint64_t source_offset = 0U;
+            uint32_t length        = 0U;
+            if (!read_u64be(input, record_offset, &source_offset)
+                || !read_u32be(input, record_offset + 8U, &length)
+                || length == 0U
+                || read_u16be(input, static_cast<size_t>(record_offset + 12U))
+                       != 0U) {
+                return false;
+            }
+            const uint64_t field_relative = record_offset - table.box.offset;
+            if (field_relative > table.box.size
+                || 8U > table.box.size - field_relative) {
+                return false;
+            }
+
+            const auto found = std::upper_bound(
+                payload_ranges.begin(), payload_ranges.end(), source_offset,
+                [](uint64_t offset, const Jp2FragmentPayloadRange& range) {
+                    return offset < range.source_begin;
+                });
+            if (found == payload_ranges.begin()) {
+                return false;
+            }
+            const Jp2FragmentPayloadRange& range = *(found - 1);
+            if (source_offset < range.source_begin
+                || source_offset >= range.source_end
+                || static_cast<uint64_t>(length)
+                       > range.source_end - source_offset) {
+                return false;
+            }
+
+            const uint64_t within_payload = source_offset - range.source_begin;
+            if (within_payload > UINT64_MAX - range.output_begin) {
+                return false;
+            }
+            const uint64_t relocated_offset = range.output_begin
+                                              + within_payload;
+            if (relocated_offset > plan->output_size
+                || static_cast<uint64_t>(length)
+                       > plan->output_size - relocated_offset) {
+                return false;
+            }
+
+            const size_t field_offset = static_cast<size_t>(field_relative);
+            for (size_t byte = 0U; byte < 8U; ++byte) {
+                const size_t shift             = (7U - byte) * 8U;
+                rewritten[field_offset + byte] = static_cast<std::byte>(
+                    (relocated_offset >> shift) & 0xFFU);
+            }
+        }
+
+        chunk.kind          = TransferPackageChunkKind::InlineBytes;
+        chunk.source_offset = 0U;
+        chunk.inline_bytes  = std::move(rewritten);
+    }
+    return true;
+}
+
 static EmitTransferResult
 build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
                                   const PreparedTransferBundle& bundle,
@@ -51194,12 +51396,18 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
     plan.target_format    = bundle.target_format;
     plan.input_size       = static_cast<uint64_t>(input_jp2.size());
 
-    bool found_signature = false;
-    bool found_ftyp      = false;
-    bool jp2_brand          = false;
-    bool found_jp2h      = false;
-    bool rewrote_jp2h    = false;
-    bool has_fragment_table = false;
+    bool found_signature                  = false;
+    bool found_ftyp                       = false;
+    bool jp2_brand                        = false;
+    bool found_jp2h                       = false;
+    bool rewrote_jp2h                     = false;
+    bool has_fragment_table               = false;
+    bool has_unrelocatable_fragment_table = false;
+    bool has_data_reference_table         = false;
+    bool has_j2cx                         = false;
+    bool has_cref                         = false;
+    uint64_t fragment_table_bytes         = 0U;
+    std::vector<Jp2LocalFragmentTable> fragment_tables;
     TransferBmffBox terminal_source_box;
     bool has_terminal_source_box = false;
     uint32_t removed_boxes       = 0U;
@@ -51233,9 +51441,25 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
             }
             found_ftyp = true;
             jp2_brand  = major == fourcc('j', 'p', '2', ' ');
-        } else if (box.type == fourcc('f', 't', 'b', 'l')
-                   || box.type == fourcc('f', 'l', 's', 't')) {
+        } else if (box.type == fourcc('f', 't', 'b', 'l')) {
             has_fragment_table = true;
+            if (fragment_tables.size() >= kMaxJp2FragmentTables
+                || box.size
+                       > kMaxJp2FragmentTableBytes - fragment_table_bytes) {
+                has_unrelocatable_fragment_table = true;
+            } else {
+                fragment_tables.push_back({ box, plan.chunks.size() });
+                fragment_table_bytes += box.size;
+            }
+        } else if (box.type == fourcc('f', 'l', 's', 't')) {
+            has_fragment_table               = true;
+            has_unrelocatable_fragment_table = true;
+        } else if (box.type == fourcc('d', 't', 'b', 'l')) {
+            has_data_reference_table = true;
+        } else if (box.type == fourcc('j', '2', 'c', 'x')) {
+            has_j2cx = true;
+        } else if (box.type == fourcc('c', 'r', 'e', 'f')) {
+            has_cref = true;
         } else if (box.type == fourcc('j', 'p', '2', 'h')) {
             if (policy.icc) {
                 if (found_jp2h) {
@@ -51269,11 +51493,18 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
         if (edit.remove(classify_source_jp2_rewrite_family(input_jp2, box),
                         policy)) {
             removed_boxes += 1U;
+            if (box.type == fourcc('f', 't', 'b', 'l')) {
+                has_unrelocatable_fragment_table = true;
+            }
         } else {
             uint32_t encoded_size = 0U;
             read_u32be(input_jp2, box.offset, &encoded_size);
-            if (encoded_size == 0U) {
-                // A to-end box must remain last so appended metadata is visible.
+            // Keep any to-EOF box last. A final ftbl with an explicit
+            // size can also contain an flst child extending to EOF.
+            const bool final_table = box.type == fourcc('f', 't', 'b', 'l')
+                                     && box.size
+                                            == input_jp2.size() - box.offset;
+            if (encoded_size == 0U || final_table) {
                 terminal_source_box     = box;
                 has_terminal_source_box = true;
             } else {
@@ -51303,8 +51534,29 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
             *out_removed_boxes = 0U;
         return unchanged_edit_package(input_jp2.size(), bundle, out_plan);
     }
-    if (has_fragment_table
-        && (removed_boxes != 0U || policy.icc || !bundle.blocks.empty())) {
+    if (has_fragment_table && has_data_reference_table) {
+        has_unrelocatable_fragment_table = true;
+    }
+    const bool rewrites_package = removed_boxes != 0U || policy.icc
+                                  || !bundle.blocks.empty();
+    if (rewrites_package && has_j2cx) {
+        out.status = TransferStatus::Unsupported;
+        out.code   = EmitTransferCode::UnsupportedRoute;
+        out.errors = 1U;
+        out.message
+            = "jp2 metadata edit cannot rewrite a multiple-codestream box";
+        return out;
+    }
+    if (rewrites_package && has_cref) {
+        out.status = TransferStatus::Unsupported;
+        out.code   = EmitTransferCode::UnsupportedRoute;
+        out.errors = 1U;
+        out.message
+            = "jp2 metadata edit cannot preserve top-level codestream references";
+        return out;
+    }
+    if (has_fragment_table && rewrites_package
+        && (!jp2_brand || has_unrelocatable_fragment_table)) {
         out.status = TransferStatus::Unsupported;
         out.code   = EmitTransferCode::UnsupportedRoute;
         out.errors = 1U;
@@ -51369,6 +51621,10 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
     emitted_updates += appended_boxes;
 
     if (has_terminal_source_box) {
+        if (terminal_source_box.type == fourcc('f', 't', 'b', 'l')
+            && !fragment_tables.empty()) {
+            fragment_tables.back().package_chunk_index = plan.chunks.size();
+        }
         append_package_source_chunk(&plan, terminal_source_box.offset,
                                     terminal_source_box.size);
     }
@@ -51389,7 +51645,17 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
     }
 
     plan.output_size = package_plan_next_output_offset(plan);
-    *out_plan        = std::move(plan);
+    if (has_fragment_table && rewrites_package
+        && !relocate_jp2_local_fragment_tables(input_jp2, &plan,
+                                               fragment_tables)) {
+        out.status = TransferStatus::Unsupported;
+        out.code   = EmitTransferCode::UnsupportedRoute;
+        out.errors = 1U;
+        out.message
+            = "jp2 metadata edit cannot relocate fragment-table offsets safely";
+        return out;
+    }
+    *out_plan = std::move(plan);
     if (out_removed_boxes) {
         *out_removed_boxes = removed_boxes;
     }

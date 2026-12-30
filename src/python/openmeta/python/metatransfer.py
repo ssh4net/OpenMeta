@@ -529,7 +529,16 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--no-xmp", action="store_true", help="skip XMP APP1 preparation")
     ap.add_argument("--no-icc", action="store_true", help="skip ICC APP2 preparation")
     ap.add_argument("--no-iptc", action="store_true", help="skip IPTC APP13 preparation")
-    ap.add_argument("--omit-gps", action="store_true", help="omit known GPS fields, including enabled TIFF/DNG EXIF and JPEG FLIR locations. JPEG, PNG and WebP edits require replacement or explicit removal of enabled EXIF and XMP")
+    ap.add_argument(
+        "--omit-gps",
+        action="store_true",
+        help=(
+            "omit known GPS fields, including enabled TIFF/DNG EXIF and JPEG FLIR "
+            "locations. JPEG, PNG and WebP edits require replacement or explicit "
+            "removal of enabled EXIF and XMP. Samsung JPEG trailers can retain "
+            "the mobile country code (MCCData). Check trailers before sharing."
+        ),
+    )
     ap.add_argument("--omit-personal", action="store_true", help="omit known creators, people, owners, rights, contacts and serials, including enabled TIFF/DNG EXIF and JPEG FLIR serials. JPEG, PNG and WebP edits require replacement or explicit removal of enabled EXIF and XMP. On JPEG this also applies to enabled IPTC")
     ap.add_argument("--remove-missing", action="append", choices=("exif", "xmp"), default=[], help="allow removal of this carrier if a JPEG, PNG, WebP, HEIF, AVIF or CR3 privacy edit supplies no replacement. Repeat for each selected carrier")
     ap.add_argument("--jpeg-remove-missing", action="append", choices=("exif", "xmp", "iptc"), default=[], help="allow removal of this carrier if the JPEG privacy edit supplies no replacement. Repeat for each selected carrier")
