@@ -7,6 +7,12 @@ operations creates fresh structured XMP. Existing stores support Add, Replace
 and Remove for whole structures, whole arrays, indexed records and exact language
 members, with one transactional publication and base/output alias support.
 
+Use :doc:`creation` for named structures and custom field declarations.
+For exact typed entries, Python 0.8.57 adds ``metadata_typed_xmp_container``.
+The portable writer accepts IPTC Extension ``ImageRegion`` boundaries,
+ordered vertices, localized names, roles and content types. Cross-image
+transfers exclude these regions by default. See :doc:`transfer_editing`.
+
 Standard scopes and representation
 ----------------------------------
 

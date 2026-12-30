@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 
 from cli_jpeg_extended_xmp_test import gray_frame
 from cli_metacreate_catalog import check_catalog
+from cli_metacreate_structures import check_custom_arguments, custom_arguments, structured_fields
 
 
 def tiff_frame():
@@ -45,6 +46,7 @@ def check(executable, work, has_expat):
         return proc.stdout if success else proc.stderr
 
     catalog = check_catalog(run, work)
+    check_custom_arguments(run, work)
 
     tags = run("--list")
     assert b"ExifIFD:ISO" in tags and b"XMP-dc:Subject" in tags
@@ -101,10 +103,22 @@ def check(executable, work, has_expat):
         if has_expat:
             complete = work / ("complete." + extension)
             replay = work / ("replay." + extension)
-            all_fields = [name + "=" + value for name, value in catalog]
+            width = 3 if extension == "jpg" else 2
+            all_fields = [name + "=" + value for name, value in catalog + structured_fields(width)]
+            all_fields += custom_arguments()
             run("--input", source, "--output", complete, *all_fields)
             report = run("--input", complete, "--output", replay, *all_fields)
-            assert b"created=0 " in report and complete.read_bytes() == replay.read_bytes()
+            assert b"created=0 " in report and b"rejected=0" in report
+            assert complete.read_bytes() == replay.read_bytes()
+            # The existing list has one creator. Its second slot is protected.
+            withheld = work / ("withheld." + extension)
+            report = run("--input", complete, "--output", withheld,
+                         "XMP-dc:Creator=Different", "XMP-dc:Creator=Extra")
+            assert report.strip() == b"created=0 preserved=1 rejected=1"
+            assert withheld.read_bytes() == complete.read_bytes()
+            wrong = [key + "=" + value for key, value in structured_fields(width + 1)]
+            run("--input", source, "--output", "bad", "IFD0:Artist=New", *wrong, success=False)
+            assert not (work / "bad").exists() and source.read_bytes() == original
             synchronized = work / ("synchronized." + extension)
             rejected = work / ("conflict." + extension)
             args = ("--synchronize", "--preferred", "--input", first)

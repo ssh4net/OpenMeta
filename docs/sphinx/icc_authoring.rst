@@ -13,7 +13,12 @@ bundle layouts grow within unfrozen ABI 4: match headers and binaries. See
 OpenMeta 0.8.25 adds ``serialize_icc_profile()`` in
 ``openmeta/icc_serialize.h`` (contract 1). Generic authoring and exact-key typed
 editing contract 2 accept ICC header fields and opaque typed tag payloads.
-The logical-field/Python creation and editing field sets are unchanged.
+Python 0.8.57 exposes ``metadata_typed_icc_header_key``,
+``metadata_typed_icc_tag_key`` and ``metadata_typed_bytes``. Supply the
+unsigned 32-bit signature and the full tag payload, including its type
+header. ``doc.serialize_icc_profile()`` requires a complete profile, clears
+the profile ID and takes a keyword-only ``max_output_bytes`` limit. The
+default and maximum are 64 MiB.
 
 Shared lifecycle
 ----------------

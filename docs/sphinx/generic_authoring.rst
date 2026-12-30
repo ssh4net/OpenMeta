@@ -9,8 +9,8 @@ to author a metadata attribute by exact name and part index. Use
 ``metadata_typed_float`` for finite F32 and F64 values in Python.
 See :doc:`transfer_projection` for value types and reserved names.
 
-Python EXIF and XMP entries
----------------------------
+Python typed entries
+--------------------
 
 Use ``metadata_typed_exif_key`` or ``metadata_typed_xmp_key`` with integer,
 rational, text or array values. Rational arrays take numerator/denominator
@@ -24,6 +24,16 @@ an existing document, see :doc:`editing`.
    key = om.metadata_typed_exif_key("ifd0", 0x0112)
    value = om.metadata_typed_integer(om.MetaElementType.U16, 1)
    doc = om.create_metadata_store([om.metadata_typed_entry(key, value)])
+
+For IPTC use ``metadata_typed_iptc_key(record, dataset)`` and
+``doc.serialize_iptc_iim()``. The result is an unwrapped IIM byte stream.
+It is empty if the document has no IIM datasets. Use
+``metadata_typed_icc_header_key(offset)`` and
+``metadata_typed_icc_tag_key(signature)`` for :doc:`icc_authoring`.
+``metadata_typed_bytes`` copies Python bytes. Use
+``metadata_typed_xmp_container(uri, path, kind)`` to declare a custom
+Struct, Bag, Seq or LangAlt. See :doc:`creation` to create the same shapes
+by name.
 
 Custom structured XMP (0.8.26)
 ------------------------------

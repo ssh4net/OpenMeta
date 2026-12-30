@@ -1,5 +1,21 @@
 # OpenMeta Changes
 
+## 0.8.57 - 2026-12-31
+
+- Add 58 names for contacts, locations, rights owners, licensees, image
+  regions, accessibility text, genre, scene and subject codes. Preserve
+  leading zeros in IPTC code bags. Check pixel bounds against
+  JPEG and TIFF images before adding regions. Keep occupied records intact.
+  Report withheld additions in `metacreate` instead of always printing zero.
+- Declare custom XMP namespaces, nested fields, lists, language alternatives
+  and item types per request in C++, Python and `metacreate`. Rebuild clients
+  for the extended `MetadataNamedOptions` on development ABI 4.
+- Write nested IPTC image regions and retain custom text named `XMLPacket`.
+  Order the default language first. Exclude IPTC regions during cross-image
+  transfers and when removing personal metadata.
+- Create typed IPTC-IIM datasets, ICC fields and tags, byte values and XMP
+  containers in Python. Serialize IIM streams and complete ICC profiles.
+
 ## 0.8.56 - 2026-12-31
 
 - Relocate JP2 fragment offsets when metadata changes move a local

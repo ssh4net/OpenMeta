@@ -19,7 +19,7 @@
 OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
-inline constexpr uint32_t kMetadataCreateOnlyContractVersion = 2U;
+inline constexpr uint32_t kMetadataCreateOnlyContractVersion = 3U;
 
 enum class MetadataCreateOnlyStatus : uint8_t {
     Ok,
@@ -63,7 +63,10 @@ struct MetadataCreateOnlyResult final {
  * Unsupported containers, unsafe carriers, or preservation failures leave the
  * caller's output unchanged. With synchronize enabled, selected existing
  * native groups must match the complete request. A conflicting value or an
- * incomplete existing list/group returns IncompatibleMetadata.
+ * incomplete existing list/group returns IncompatibleMetadata. An occupied
+ * XMP record or list protects the complete root from partial insertions.
+ * New IPTC pixel coordinates and MWG applied dimensions are checked against
+ * the JPEG frame or primary TIFF directory before display orientation.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

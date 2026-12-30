@@ -11,8 +11,13 @@ select complete collections while retaining mixed provenance within one source.
 
 OpenMeta 0.8.25 adds ICC serialization contract 1 in `openmeta/icc_serialize.h`.
 Generic authoring and exact-key typed editing contract 2 accept ICC header
-fields and raw tag payloads. These are C++ APIs; the logical-field and Python
-creation/editing APIs retain their existing field sets.
+fields and raw tag payloads. Python 0.8.57 exposes the same keys through
+`metadata_typed_icc_header_key(offset)` and `metadata_typed_icc_tag_key(signature)`.
+For a tag, supply the big-endian 32-bit signature and `metadata_typed_bytes`
+with the complete type header and payload. Call `doc.serialize_icc_profile()`
+on a complete profile. The Python method clears the profile ID and accepts a
+keyword-only `max_output_bytes` limit from one byte to 64 MiB. The default
+is 64 MiB. Use the C++ serializer for other profile ID policies.
 
 ## Shared lifecycle
 

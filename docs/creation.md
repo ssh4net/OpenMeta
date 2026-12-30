@@ -86,8 +86,9 @@ leaves the input file alone and refuses to overwrite an existing output.
 
 ### Catalog and synchronized creation (0.8.52)
 
-Named creation and create-only editing use contract 2. Discovery lists
-157 primary names. It includes the following groups.
+Named creation and create-only editing use contract 3 as of 0.8.57.
+Discovery lists 215 primary names. Rebuild C++ clients with matching
+headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 
 | Group | Names | Coverage and limits |
 | --- | ---: | --- |
@@ -96,7 +97,7 @@ Named creation and create-only editing use contract 2. Discovery lists
 | GPS | 31 | All native GPS fields except the automatically generated GPSVersionID. |
 | Composite | 1 | Composite:ISO generates a sensitivity group. Grouped dates and signed GPS values use the native descriptors and aliases. |
 | IPTC-IIM | 20 | The full descriptive, priority, location and editorial mapping table. |
-| XMP | 34 | The same 20 property families plus dates, rights, creator tool, document identifiers, labels, ratings and people. |
+| XMP | 92 | The same 20 property families, dates, rights, creator tool, document identifiers, labels, ratings, people and the 58 additional names below. |
 
 Use native units. `ShutterSpeedValue`, `ApertureValue` and
 `MaxApertureValue` accept APEX values. `ExposureTime` accepts seconds.
@@ -155,6 +156,147 @@ The catalog test creates detached outputs, parses TIFF fields, IIM datasets
 and RDF containers independently, and compares every advertised name and
 alias. With Expat enabled, it also repeats complete JPEG and TIFF edits and
 checks that a second pass leaves all bytes unchanged.
+
+### Structured and custom XMP (0.8.57)
+
+Use qualified, case-sensitive paths for records. Replace each `[]` shown
+in the catalog with a positive index. Start at `[1]` and leave no gaps
+within a parent. You may submit records out of order. Repeat a list field
+to add items in input order. Use `-fr` or another language suffix for an
+alternative. The default language is `x-default`.
+
+| Group | New names | What the fields describe |
+| --- | ---: | --- |
+| IPTC Core | 5 | Localized alt text and extended descriptions, intellectual genre, scene codes and subject codes. |
+| IPTC Core | 8 | Creator address, city, region, postal code, country, work phone, email and URL. The short names and `CreatorContactInfo/Ci…` paths select the same fields. |
+| IPTC Extension | 16 | One capture location and any number of depicted locations within the request limits. Both support localized names, location IDs and address fields. |
+| PLUS and XMP Rights | 3 | Licensee names and IDs in an ordered list, plus a bag of owners. |
+| IPTC Extension | 15 | Image regions, including boundaries, names, identifiers, roles and content types. |
+| Metadata Working Group | 11 | Image dimensions, named regions, types, descriptions and normalized rectangular areas. |
+
+Use `XMP-iptcCore:AltTextAccessibility` and `XMP-iptcCore:ExtDescrAccessibility`
+with a language suffix for translations. Use plain text for
+`XMP-iptcCore:IntellectualGenre`. Repeat `XMP-iptcCore:Scene` for each
+six-digit code and `XMP-iptcCore:SubjectCode` for each eight-digit code.
+OpenMeta checks the digit count and retains leading zeros. The caller
+selects codes from the [IPTC scene](https://cv.iptc.org/newscodes/scene/)
+and [legacy subject](https://cv.iptc.org/newscodes/subjectcode/) vocabularies.
+These five names create XMP only.
+
+For example, this command creates a contact record, a capture location,
+two creators and two translations of the same rights statement.
+
+```sh
+metacreate --format xmp --output credits.xmp \
+  XMP-iptcCore:CreatorWorkEmail=desk@example.org \
+  'XMP-iptcExt:LocationCreated[1]/City=Paris' \
+  XMP-dc:Creator=Lee XMP-dc:Creator=Kim \
+  'XMP-dc:Rights=Editorial use' 'XMP-dc:Rights-fr=Usage editorial'
+```
+
+`LocationCreated` accepts only `[1]`. Use `LocationShown[1]`,
+`LocationShown[2]` and so on for places depicted in the photograph.
+Supply an absolute URI for each `LocationId`. A location `CountryCode`
+takes two or three ASCII letters. The caller checks the assigned ISO code.
+
+#### Regions and the target image
+
+The [IPTC Photo Metadata Standard](https://iptc.org/std/photometadata/specification/IPTC-PhotoMetadata-2025.1.html)
+defines coordinates on the stored image before display orientation. Each
+`XMP-iptcExt:ImageRegion[n]` requires a `RegionBoundary`. Set `rbUnit` to
+`relative` or `pixel`. Use nonnegative decimal values. Relative coordinates
+range from 0 to 1.
+
+| `rbShape` | Required fields |
+| --- | --- |
+| `rectangle` | `rbX` and `rbY` at the top left, positive `rbW` and `rbH`. The rectangle must fit. |
+| `circle` | Center `rbX`, `rbY` and positive horizontal radius `rbRx`. The center and radius have independent limits. |
+| `polygon` | One or more ordered `rbVertices[n]/rbX` and `rbVertices[n]/rbY` pairs. |
+
+Each `rId` must be unique within the list. `Name`, `rRole[n]/Name` and
+`rCtype[n]/Name` are localized. Repeat the corresponding
+`xmp:Identifier` field for each term URI.
+
+When an existing region also has localized fields in a custom namespace,
+`PreserveCustom` keeps them separate from IPTC fields with the same local
+name. `KnownPortableOnly` filters the custom fields. A matching local
+name alone never makes a custom value an IPTC translation.
+
+For `XMP-mwg-rs:Regions` set `AppliedToDimensions/stDim:w` and
+`AppliedToDimensions/stDim:h` to positive integer dimensions and
+`AppliedToDimensions/stDim:unit` to `pixel`. Give each `RegionList[n]`
+an `Area` with `stArea:unit=normalized` and `stArea:x`, `stArea:y`,
+`stArea:w` and `stArea:h`. Here `x` and `y` identify the **center**.
+The area must fit the frame.
+
+A detached packet cannot establish the actual image dimensions. During
+create-only insertion, OpenMeta checks pixel bounds and applied dimensions
+against the JPEG frame or primary TIFF directory. If it cannot confirm them,
+it refuses the edit. A populated record or list protects the entire property.
+This prevents a new member from being joined to a different person or place.
+Use [structured editing](structured_xmp_editing.md) or the typed API to
+change existing values.
+
+#### Caller-defined fields
+
+Declare custom fields in the same call. The namespace map goes from URI
+to prefix in C++ and Python. The CLI spelling is `--xmp-namespace PREFIX=URI`
+and `--xmp-field XMP-PREFIX:PATH=TYPE`. Names, namespace bindings and field
+shapes last for this request only.
+
+```cpp
+#include "openmeta/metadata_named.h"
+
+using namespace openmeta;
+const XmpNamespacePrefix namespaces[] = { { "urn:example:lab", "lab" } };
+const MetadataNamedXmpField schema[] = {
+    { "XMP-lab:Session/Crew", XmpContainerKind::Seq },
+    { "XMP-lab:Session/Crew[]/Name" },
+    { "XMP-lab:Session/Crew[]/?rdf:type" },
+};
+const MetadataAssignment values[] = {
+    { "XMP-lab:Session/Crew[1]/Name", "Lee" },
+    { "XMP-lab:Session/Crew[1]/?rdf:type", "Lead" },
+};
+MetadataNamedOptions options;
+options.xmp_namespaces = namespaces;
+options.xmp_fields = schema;
+MetaStore store;
+const auto result = create_named_metadata(values, &store, options);
+```
+
+```python
+import openmeta as om
+
+namespaces = {"urn:example:lab": "lab"}
+schema = {"XMP-lab:Session/Crew": "seq", "XMP-lab:Session/Crew[]/Name": "text"}
+fields = [("XMP-lab:Session/Crew[1]/Name", "Lee")]
+doc = om.create_named_metadata(fields, xmp_namespaces=namespaces, xmp_fields=schema)
+packet, report = doc.dump_xmp_portable(
+    include_existing_xmp=True,
+    existing_namespace_policy=om.XmpExistingNamespacePolicy.PreserveCustom,
+    preferred_prefixes=namespaces,
+)
+```
+
+Use `text` (C++ `None`), `struct`, `seq`, `bag` or `lang_alt`.
+Struct parents can be implicit. Declare a sequence or bag before using
+`[]` for its record fields. Assign values to the leaves. Use a qualified
+child such as `staff:Name` to select a second declared namespace. The
+supported item qualifier is `?rdf:type`. Unused declarations emit nothing.
+The writer identifies properties by URI. Pass preferred prefixes when you
+need specific XML spellings. To read a custom tree back, set
+`preserve_custom_xmp_structures=True` in Python or enable structured decoding
+in C++.
+
+A request accepts up to 64 custom namespaces and 1,024 field declarations.
+Prefixes are at most 64 bytes and URIs at most 4,096 bytes. Field names
+share the 256-byte assignment name limit. The 8 MiB input budget includes
+prefixes, URIs and declaration names. The resulting tree must fit the
+[structured XMP limits](structured_xmp_editing.md), including eight
+expanded levels and 4,096 nodes. Invalid or overlapping declarations, a
+reserved prefix, an undeclared field or an invalid last value fail the
+whole transaction.
 
 ## Shared descriptive reconciliation (0.8.27)
 

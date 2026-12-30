@@ -57,6 +57,145 @@ def _jpeg_1x1():
     )
 
 
+def _test_custom_named_xmp():
+    namespace_uri = "urn:openmeta:test:named:1"
+    namespaces = {namespace_uri: "lab"}
+    declarations = {
+        "XMP-lab:Record": "struct",
+        "XMP-lab:Record/Session": "struct",
+        "XMP-lab:Record/Session/Crew": "seq",
+        "XMP-lab:Record/Session/Crew[]/Name": "text",
+        "XMP-lab:Record/Session/Crew[]/Role": "text",
+        "XMP-lab:Record/Keywords": "bag",
+        "XMP-lab:Record/Labels": "lang_alt",
+    }
+    fields = [
+        ("XMP-lab:Record/Session/Crew[2]/Name", "Mika"),
+        ("XMP-lab:Record/Session/Crew[2]/Role", "editor"),
+        ("XMP-lab:Record/Session/Crew[1]/Name", "Ari"),
+        ("XMP-lab:Record/Session/Crew[1]/Role", "author"),
+        ("XMP-lab:Record/Keywords", "amber"),
+        ("XMP-lab:Record/Keywords", "blue"),
+        ("XMP-lab:Record/Keywords", "amber"),
+        ("XMP-lab:Record/Labels-x-default", "Night walk"),
+        ("XMP-lab:Record/Labels-fr", "Balade du soir"),
+    ]
+
+    def check_document(document):
+        entries = [
+            entry for entry in _entry_values(document)
+            if entry.xmp_schema_ns == namespace_uri
+        ]
+        kinds = {
+            entry.xmp_path: entry.xmp_container_kind
+            for entry in entries
+            if entry.xmp_container_kind != openmeta.XmpContainerKind.None_
+        }
+        expected_kinds = {
+            "Record": openmeta.XmpContainerKind.Struct,
+            "Record/Session": openmeta.XmpContainerKind.Struct,
+            "Record/Session/Crew": openmeta.XmpContainerKind.Seq,
+            "Record/Keywords": openmeta.XmpContainerKind.Bag,
+            "Record/Labels": openmeta.XmpContainerKind.LangAlt,
+        }
+        assert {path: kinds[path] for path in expected_kinds} == expected_kinds
+
+        values = {entry.xmp_path: _text(entry) for entry in entries}
+        assert values["Record/Session/Crew[1]/Name"] == "Ari"
+        assert values["Record/Session/Crew[1]/Role"] == "author"
+        assert values["Record/Session/Crew[2]/Name"] == "Mika"
+        assert values["Record/Session/Crew[2]/Role"] == "editor"
+        bag_values = [
+            _text(entry) for entry in entries
+            if entry.xmp_path.startswith("Record/Keywords[")
+        ]
+        assert sorted(bag_values) == ["amber", "amber", "blue"]
+        assert values["Record/Labels[@xml:lang=x-default]"] == "Night walk"
+        assert values["Record/Labels[@xml:lang=fr]"] == "Balade du soir"
+
+    document = openmeta.create_named_metadata(
+        fields, xmp_namespaces=namespaces, xmp_fields=declarations
+    )
+    check_document(document)
+
+    if openmeta.build_info()["has_expat"]:
+        source = _jpeg_1x1()
+        created, report = openmeta.create_missing_metadata(
+            source, fields, xmp_namespaces=namespaces, xmp_fields=declarations
+        )
+        assert created != source and source == _jpeg_1x1()
+        assert report["created"] > 0
+        assert report["preserved"] == 0 and report["rejected"] == 0
+        packet, _ = document.dump_xmp_portable(
+            include_exif=False,
+            include_existing_xmp=True,
+            include_iptc=False,
+            existing_namespace_policy=openmeta.XmpExistingNamespacePolicy.PreserveCustom,
+        )
+        assert packet
+        check_document(
+            openmeta.read_bytes(packet, preserve_custom_xmp_structures=True)
+        )
+        check_document(
+            openmeta.read_bytes(created, preserve_custom_xmp_structures=True)
+        )
+
+    # Prefixes and custom declarations belong to each call. Reusing the same
+    # qualified field without its schema in either API stays an unknown name.
+    _expect_status(
+        openmeta.create_named_metadata,
+        "unknown_name", 0,
+        [("XMP-lab:Record/Labels-x-default", "Night walk")],
+    )
+    failed_input = _jpeg_1x1()
+    _expect_status(
+        openmeta.create_missing_metadata,
+        "unknown_name", 0,
+        failed_input,
+        [("XMP-lab:Record/Labels-x-default", "Night walk")],
+    )
+    assert failed_input == _jpeg_1x1()
+
+    # Python dictionaries and strings are validated before native dispatch;
+    # custom schemas and namespace prefixes each have independent count caps.
+    for reason, invalid in (
+        ("dict of URI to prefix", {"xmp_namespaces": []}),
+        ("xmp_fields must be a dict", {"xmp_fields": []}),
+        ("XMP namespace prefix must be a string", {"xmp_namespaces": {namespace_uri: 1}}),
+        ("XMP field name must be a string", {"xmp_fields": {1: "text"}}),
+        ("XMP field type", {"xmp_fields": {"XMP-lab:Bad": 1}}),
+        ("expected text, struct, bag, seq or lang_alt", {"xmp_fields": {"XMP-lab:Bad": "array"}}),
+        ("too many preferred XMP namespace prefixes", {
+            "xmp_namespaces": {f"urn:openmeta:test:{i}": f"p{i}" for i in range(65)},
+        }),
+        ("too many custom XMP declarations", {
+            "xmp_namespaces": namespaces,
+            "xmp_fields": {f"XMP-lab:Field{i}": "text" for i in range(1025)},
+        }),
+    ):
+        _expect_status(openmeta.create_named_metadata, reason, None, [], **invalid)
+
+    name = "XMP-lab:Label"
+    budget_fields = [(name, "é")]
+    schema = {"xmp_namespaces": namespaces, "xmp_fields": {name: "text"}}
+    # The field name appears once in the schema and once in the assignment.
+    exact = len((namespace_uri + "lab" + name + name + "é").encode("utf-8"))
+    assert openmeta.create_named_metadata(budget_fields, max_text_bytes=exact, **schema)
+    if openmeta.build_info()["has_expat"]:
+        created, report = openmeta.create_missing_metadata(
+            _jpeg_1x1(), budget_fields, max_text_bytes=exact, **schema
+        )
+        assert created and report["created"] == 1
+    for function, arguments in (
+        (openmeta.create_named_metadata, (budget_fields,)),
+        (openmeta.create_missing_metadata, (_jpeg_1x1(), budget_fields)),
+    ):
+        _expect_status(function, "limit_exceeded", 0, *arguments,
+                       max_text_bytes=exact - 1, **schema)
+        _expect_status(function, "limit_exceeded", None, *arguments,
+                       max_text_bytes=len(namespace_uri), **schema)
+
+
 def main():
     tags = openmeta.metadata_creation_tags()
     assert isinstance(tags, list) and tags
@@ -79,6 +218,11 @@ def main():
 
     assert _find_tag(tags, "IPTC:Keywords")["repeatable"]
     assert _find_tag(tags, "XMP-dc:Creator")["repeatable"]
+    for name in ("AltTextAccessibility", "ExtDescrAccessibility"):
+        assert _find_tag(tags, "XMP-iptcCore:" + name)["localized"]
+    for name, kind in (("Scene", "scene_code"), ("SubjectCode", "subject_code")):
+        code = _find_tag(tags, "XMP-iptcCore:" + name)
+        assert code["repeatable"] and code["type"] == kind
     assert _find_tag(tags, "ExifIFD:WhiteBalance")["choices"]
     assert any(
         tag["localized"]
@@ -135,6 +279,8 @@ def main():
         and entry.xmp_path.startswith("creator[")
     ]
     assert creators == ["Alice", "Bob"]
+
+    _test_custom_named_xmp()
 
     xmp_text_limit = 1024 * 1024
     exact_xmp_value = "é" * (xmp_text_limit // 2)

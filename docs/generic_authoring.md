@@ -181,7 +181,7 @@ layout, black/white levels, color transforms, exposure, and other image- or
 frame-dependent facts. Supply validation context where available, and do not
 reuse constant capture metadata for values that can vary per frame.
 
-### Python EXIF and XMP entries
+### Python typed entries
 
 `create_metadata_store` accepts a list or tuple of `metadata_typed_entry`
 objects. Build keys with `metadata_typed_exif_key(ifd, tag)` or
@@ -206,6 +206,32 @@ two exact fractions. Select `MetadataAuthoringDuplicatePolicy.RejectExactKeys`
 when duplicate keys must fail at creation. For writeback of custom XMP,
 select `XmpExistingNamespacePolicy.PreserveCustom` on the relevant output
 path. Creation alone does not select an export policy.
+
+From 0.8.57, use `metadata_typed_iptc_key(record, dataset)` for IPTC-IIM,
+`metadata_typed_icc_header_key(offset)` for ICC header fields and
+`metadata_typed_icc_tag_key(signature)` for ICC tags. The signature is an
+unsigned 32-bit integer. `metadata_typed_bytes` copies Python `bytes`,
+including embedded zeros. Use `metadata_typed_xmp_container` to declare
+an explicit custom XMP structure or list.
+
+```python
+import openmeta as om
+
+uri = "urn:example:lab"
+doc = om.create_metadata_store([
+    om.metadata_typed_entry(om.metadata_typed_iptc_key(2, 5), om.metadata_typed_text("Sky")),
+    om.metadata_typed_xmp_container(uri, "Tags", om.XmpContainerKind.Bag),
+    om.metadata_typed_entry(om.metadata_typed_xmp_key(uri, "Tags[1]"), om.metadata_typed_text("blue")),
+])
+iim = doc.serialize_iptc_iim(max_output_bytes=1024)
+```
+
+`serialize_iptc_iim` returns the unwrapped IIM stream. With no datasets
+it returns empty bytes. `serialize_icc_profile` requires a complete
+[ICC profile](icc_authoring.md) and clears its profile ID. Both methods
+accept a keyword-only `max_output_bytes` limit from one byte to 64 MiB.
+The default is 64 MiB. A failed serialization raises an
+exception without returning partial bytes.
 
 Existing stores can use the same borrowed entry/value types through
 `edit_metadata_typed(...)`. See [exact typed editing](editing.md#exact-typed-keys-056)

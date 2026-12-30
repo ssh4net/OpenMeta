@@ -201,7 +201,7 @@ Regions, panoramas and auxiliary images
 ---------------------------------------
 
 The example uses the default transfer policy. This excludes recognized
-region lists, panorama geometry, depth data, gain maps, auxiliary
+IPTC Extension and MWG region lists, panorama geometry, depth data, gain maps, auxiliary
 image references and the source subject identifier (``rdf:about``).
 The same rule applies to XMP merged from a destination or sidecar.
 A missing structure declaration below an excluded root does not block

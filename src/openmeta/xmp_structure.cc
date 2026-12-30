@@ -1121,6 +1121,29 @@ namespace {
 
 }  // namespace
 
+XmpStructureBuildResult
+finalize_xmp_structure_tree(XmpStructureTree* tree) noexcept
+{
+    if (!tree)
+        return build_error(XmpStructureStatus::InvalidOptions, kInvalidEntryId);
+    std::sort(tree->nodes.begin(), tree->nodes.end(), node_less);
+    for (size_t i = 1U; i < tree->nodes.size(); ++i) {
+        if (tree->nodes[i - 1U].schema_namespace_index
+                == tree->nodes[i].schema_namespace_index
+            && tree->nodes[i - 1U].path == tree->nodes[i].path) {
+            return build_error(XmpStructureStatus::InvalidMetadata,
+                               tree->nodes[i].entry);
+        }
+    }
+
+    EntryId failed_entry = kInvalidEntryId;
+    if (!assign_node_parents(tree, &failed_entry)
+        || !build_ordered_children(tree, &failed_entry)) {
+        return build_error(XmpStructureStatus::InvalidMetadata, failed_entry);
+    }
+    return XmpStructureBuildResult {};
+}
+
 bool
 xmp_structure_limits_valid(const XmpStructureLimits& limits) noexcept
 {
@@ -1738,21 +1761,10 @@ prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
             return build_error(XmpStructureStatus::InvalidMetadata, id);
         candidate.nodes.push_back(node);
     }
-    std::sort(candidate.nodes.begin(), candidate.nodes.end(), node_less);
-    for (size_t i = 1U; i < candidate.nodes.size(); ++i) {
-        if (candidate.nodes[i - 1U].schema_namespace_index
-                == candidate.nodes[i].schema_namespace_index
-            && candidate.nodes[i - 1U].path == candidate.nodes[i].path) {
-            return build_error(XmpStructureStatus::InvalidMetadata,
-                               candidate.nodes[i].entry);
-        }
-    }
-
-    EntryId failed_entry = kInvalidEntryId;
-    if (!assign_node_parents(&candidate, &failed_entry)
-        || !build_ordered_children(&candidate, &failed_entry)) {
-        return build_error(XmpStructureStatus::InvalidMetadata, failed_entry);
-    }
+    const XmpStructureBuildResult finalized = finalize_xmp_structure_tree(
+        &candidate);
+    if (!finalized.ok())
+        return finalized;
 
     *output = std::move(candidate);
     return XmpStructureBuildResult {};

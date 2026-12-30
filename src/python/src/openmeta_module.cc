@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../../openmeta/atomic_file_internal.h"
+#include "../../openmeta/xmp_sidecar_read_internal.h"
+#include "array_bytes.h"
 #include "openmeta/build_info.h"
 #include "openmeta/ccm_query.h"
 #include "openmeta/compatibility_dump.h"
@@ -12,7 +15,9 @@
 #include "openmeta/geotiff_key_names.h"
 #include "openmeta/gps_edit.h"
 #include "openmeta/icc_interpret.h"
+#include "openmeta/icc_serialize.h"
 #include "openmeta/interop_export.h"
+#include "openmeta/iptc_iim_serialize.h"
 #include "openmeta/libraw_adapter.h"
 #include "openmeta/mapped_file.h"
 #include "openmeta/metadata_capabilities.h"
@@ -20,13 +25,13 @@
 #include "openmeta/metadata_create_only.h"
 #include "openmeta/metadata_creation.h"
 #include "openmeta/metadata_editing.h"
-#include "openmeta/metadata_named.h"
-#include "openmeta/metadata_xmp_editing.h"
 #include "openmeta/metadata_fuzzy_search.h"
 #include "openmeta/metadata_interpretation.h"
+#include "openmeta/metadata_named.h"
 #include "openmeta/metadata_query.h"
 #include "openmeta/metadata_transfer.h"
 #include "openmeta/metadata_translation.h"
+#include "openmeta/metadata_xmp_editing.h"
 #include "openmeta/ocio_adapter.h"
 #include "openmeta/orientation.h"
 #include "openmeta/phaseone_geometry.h"
@@ -36,9 +41,6 @@
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
 #include "openmeta/xmp_structure.h"
-#include "../../openmeta/atomic_file_internal.h"
-#include "array_bytes.h"
-#include "../../openmeta/xmp_sidecar_read_internal.h"
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
@@ -12105,9 +12107,10 @@ NB_MODULE(_openmeta, m)
                      [](const PyDocument& d) {
                          return static_cast<uint64_t>(d.result.payload.needed);
                      })
-        .def_prop_ro("xmp_read_complete", &document_xmp_read_complete,
-                     "The scan and requested XMP reads completed, including "
-                     "a valid container with no XMP. Decode options still apply.")
+        .def_prop_ro(
+            "xmp_read_complete", &document_xmp_read_complete,
+            "The scan and requested XMP reads completed, including "
+            "a valid container with no XMP. Decode options still apply.")
         .def_prop_ro("xmp_status",
                      [](const PyDocument& d) { return d.result.xmp.status; })
         .def_prop_ro("xmp_entries_decoded",
@@ -12951,6 +12954,15 @@ NB_MODULE(_openmeta, m)
             "conflict_policy"_a    = XmpConflictPolicy::CurrentBehavior,
             "profile"_a            = XmpPortableProfile::Compatibility,
             "preferred_prefixes"_a = nb::none())
+        .def("serialize_iptc_iim", &serialize_iptc_iim_python, nb::kw_only(),
+             "max_output_bytes"_a = kPyMetadataTypedMaxValueBytes,
+             "Serialize active IPTC-IIM datasets as an unwrapped byte stream. "
+             "An empty document returns empty bytes.")
+        .def("serialize_icc_profile", &serialize_icc_profile_python,
+             nb::kw_only(),
+             "max_output_bytes"_a = kPyMetadataTypedMaxValueBytes,
+             "Serialize a complete canonical ICC profile. The profile ID "
+             "bytes are cleared.")
         .def(
             "prepare_exr_attributes",
             [](std::shared_ptr<PyDocument> d,

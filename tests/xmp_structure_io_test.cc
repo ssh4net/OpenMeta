@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../src/openmeta/xmp_patch_internal.h"
+#include "../src/openmeta/xmp_projection_internal.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/meta_store.h"
 #include "openmeta/meta_value.h"
@@ -25,6 +26,8 @@ namespace openmeta {
 namespace {
 
     static constexpr std::string_view kRootNs = "urn:test:custom:root";
+    static constexpr std::string_view kIptc4xmpExtNs
+        = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
 
     static void add_container(MetaStore* store, BlockId block,
                               std::string_view schema_ns, std::string_view path,
@@ -40,10 +43,10 @@ namespace {
         (void)store->add_entry(entry);
     }
 
-    static void add_text(MetaStore* store, BlockId block,
-                         std::string_view schema_ns, std::string_view path,
-                         std::string_view text,
-                         EntryFlags flags = EntryFlags::None)
+    static EntryId add_text(MetaStore* store, BlockId block,
+                            std::string_view schema_ns, std::string_view path,
+                            std::string_view text,
+                            EntryFlags flags = EntryFlags::None)
     {
         Entry entry;
         entry.key   = make_xmp_property_key(store->arena(), schema_ns, path);
@@ -52,7 +55,7 @@ namespace {
         entry.origin.wire_type  = WireType { WireFamily::Other, 0U };
         entry.origin.wire_count = static_cast<uint32_t>(text.size());
         entry.flags             = flags;
-        (void)store->add_entry(entry);
+        return store->add_entry(entry);
     }
 
     static MetaStore make_tree_store()
@@ -922,6 +925,350 @@ TEST(XmpStructureIo, CustomAttributesMixedArraysAndRelativeNamespacesRoundtrip)
         ASSERT_EQ(roundtrip_result.status, XmpDecodeStatus::Ok) << index;
         EXPECT_EQ(tree_signature(roundtrip), expected) << index;
     }
+}
+
+TEST(XmpStructureIo, PromotesScalarIptcCoreTextAndCodeLists)
+{
+    constexpr std::string_view core
+        = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    add_text(&store, block, core, "AltTextAccessibility", "Portrait");
+    add_text(&store, block, core, "ExtDescrAccessibility", "Facing the camera");
+    add_text(&store, block, core, "IntellectualGenre", "Reportage");
+    add_text(&store, block, core, "Scene", "010100");
+    add_text(&store, block, core, "SubjectCode", "01002003");
+    store.finalize();
+    const auto packet = render_custom_tree(store);
+    const auto xml    = as_string(packet);
+    ASSERT_FALSE(xml.empty());
+    EXPECT_NE(
+        xml.find(
+            "<Iptc4xmpCore:IntellectualGenre>Reportage</Iptc4xmpCore:IntellectualGenre>"),
+        xml.npos);
+    EXPECT_NE(xml.find("xml:lang=\"x-default\">Portrait</rdf:li>"), xml.npos);
+    EXPECT_NE(xml.find("xml:lang=\"x-default\">Facing the camera</rdf:li>"),
+              xml.npos);
+    EXPECT_NE(xml.find("<rdf:li>010100</rdf:li>"), xml.npos);
+    EXPECT_NE(xml.find("<rdf:li>01002003</rdf:li>"), xml.npos);
+    EXPECT_NE(xml.find("<rdf:Bag>"), xml.npos);
+    EXPECT_EQ(xml.find("<rdf:Seq>"), xml.npos);
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    MetaStore decoded;
+    ASSERT_EQ(decode_xmp_packet(packet, decoded).status, XmpDecodeStatus::Ok);
+    EXPECT_TRUE(has_text_at(decoded,
+                            "AltTextAccessibility[@xml:lang=x-default]",
+                            "Portrait", core));
+    EXPECT_TRUE(has_text_at(decoded,
+                            "ExtDescrAccessibility[@xml:lang=x-default]",
+                            "Facing the camera", core));
+    EXPECT_TRUE(has_text_at(decoded, "Scene[1]", "010100", core));
+    EXPECT_TRUE(has_text_at(decoded, "SubjectCode[1]", "01002003", core));
+#endif
+}
+
+TEST(XmpStructureIo, FlatIptcImageRegionShapesSerializeAndReadBack)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    // Deliberately add sparse region and vertex indices out of order. The
+    // portable array positions must follow numeric selector order.
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[10]/rId", "region-10");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[10]/Name[@xml:lang=en-US]", "Polygon");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[10]/RegionBoundary/rbShape", "polygon");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[10]/RegionBoundary/rbUnit", "relative");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[10]/RegionBoundary/rbVertices[10]/rbX", "0.75");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[10]/RegionBoundary/rbVertices[10]/rbY", "0.63");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[10]/RegionBoundary/rbVertices[3]/rbX", "0.25");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[10]/RegionBoundary/rbVertices[3]/rbY", "0.44");
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[2]/rId", "region-2");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/Name[@xml:lang=x-default]", "Face");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/RegionBoundary/rbShape", "rectangle");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/RegionBoundary/rbUnit", "relative");
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[2]/RegionBoundary/rbX",
+             "0.2");
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[2]/RegionBoundary/rbY",
+             "0.1");
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[2]/RegionBoundary/rbW",
+             "0.3");
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[2]/RegionBoundary/rbH",
+             "0.4");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/RegionBoundary/rbRx", "0.05");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/rRole[1]/Name[@xml:lang=x-default]", "subject");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/rRole[1]/xmp:Identifier[1]", "urn:example:role");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/rCtype[1]/Name[@xml:lang=x-default]", "face");
+    add_text(&store, block, kIptc4xmpExtNs,
+             "ImageRegion[2]/rCtype[1]/xmp:Identifier[1]", "urn:example:type");
+    store.finalize();
+
+    for (const Entry& entry : store.entries())
+        EXPECT_EQ(xmp_container_kind(entry), XmpContainerKind::None);
+
+    XmpPortableOptions options;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::KnownPortableOnly;
+    options.structures.max_nodes = 1U;
+    const XmpDumpResult measured = dump_xmp_portable(store, {}, options);
+    ASSERT_EQ(measured.status, XmpDumpStatus::OutputTruncated);
+    std::vector<std::byte> output(static_cast<size_t>(measured.needed));
+    const XmpDumpResult emitted = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(emitted.status, XmpDumpStatus::Ok);
+    const std::string_view xml = as_string(
+        std::span<const std::byte>(output.data(), output.size()));
+    EXPECT_NE(xml.find("<Iptc4xmpExt:ImageRegion>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<rdf:Bag>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<rdf:Seq>"), std::string_view::npos);
+    EXPECT_NE(xml.find(
+                  "<Iptc4xmpExt:RegionBoundary rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<Iptc4xmpExt:rRole>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<Iptc4xmpExt:rCtype>"), std::string_view::npos);
+    const size_t region_two = xml.find("region-2");
+    const size_t region_ten = xml.find("region-10");
+    ASSERT_NE(region_two, std::string_view::npos);
+    ASSERT_NE(region_ten, std::string_view::npos);
+    EXPECT_LT(region_two, region_ten);
+    const size_t vertex_three = xml.find(">0.25</Iptc4xmpExt:rbX>");
+    const size_t vertex_ten   = xml.find(">0.75</Iptc4xmpExt:rbX>");
+    ASSERT_NE(vertex_three, std::string_view::npos);
+    ASSERT_NE(vertex_ten, std::string_view::npos);
+    EXPECT_LT(vertex_three, vertex_ten);
+
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    MetaStore decoded;
+    const std::span<const std::byte> packet(reinterpret_cast<const std::byte*>(
+                                                xml.data()),
+                                            xml.size());
+    ASSERT_EQ(decode_xmp_packet(packet, decoded).status, XmpDecodeStatus::Ok);
+    EXPECT_TRUE(
+        has_text_at(decoded, "ImageRegion[1]/rId", "region-2", kIptc4xmpExtNs));
+    EXPECT_TRUE(has_text_at(decoded, "ImageRegion[1]/Name[@xml:lang=x-default]",
+                            "Face", kIptc4xmpExtNs));
+    EXPECT_TRUE(has_text_at(decoded, "ImageRegion[1]/RegionBoundary/rbRx",
+                            "0.05", kIptc4xmpExtNs));
+    EXPECT_TRUE(has_text_at(decoded,
+                            "ImageRegion[1]/rRole[1]/xmp:Identifier[1]",
+                            "urn:example:role", kIptc4xmpExtNs));
+    EXPECT_TRUE(
+        has_text_at(decoded,
+                    "ImageRegion[1]/rCtype[1]/Name[@xml:lang=x-default]",
+                    "face", kIptc4xmpExtNs));
+    EXPECT_TRUE(has_text_at(decoded,
+                            "ImageRegion[2]/RegionBoundary/rbVertices[1]/rbX",
+                            "0.25", kIptc4xmpExtNs));
+    EXPECT_TRUE(has_text_at(decoded,
+                            "ImageRegion[2]/RegionBoundary/rbVertices[2]/rbY",
+                            "0.63", kIptc4xmpExtNs));
+#endif
+}
+
+TEST(XmpStructureIo, LocalizedRegionFieldsRetainTheirOwnNamespace)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    constexpr std::string_view standard
+        = "ImageRegion[1]/Name[@xml:lang=x-default]";
+    constexpr std::string_view custom
+        = "ImageRegion[1]/nsu_75726e3a6c6162:Name[@xml:lang=fr]";
+    const auto first  = add_text(&store, block, kIptc4xmpExtNs, standard,
+                                 "Face");
+    const auto second = add_text(&store, block, kIptc4xmpExtNs, custom,
+                                 "Visage");
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.include_existing_xmp = true;
+    request.portable_existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    request.portable_preferred_prefixes = { { "urn:lab", "lab" } };
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    ASSERT_EQ(detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes)
+                  .status,
+              XmpDumpStatus::Ok);
+    EXPECT_EQ(outcomes[first], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[second], detail::ProjectionOutcome::Emitted);
+    const std::string_view xml = as_string(output);
+    EXPECT_NE(xml.find("xmlns:lab=\"urn:lab\""), std::string_view::npos);
+    EXPECT_NE(xml.find("<Iptc4xmpExt:Name>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<lab:Name>"), std::string_view::npos);
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    MetaStore decoded;
+    XmpDecodeOptions decode;
+    decode.preserve_custom_structures = true;
+    ASSERT_EQ(
+        decode_xmp_packet(output, decoded, EntryFlags::None, decode).status,
+        XmpDecodeStatus::Ok);
+    EXPECT_TRUE(has_text_at(decoded, standard, "Face", kIptc4xmpExtNs));
+    EXPECT_TRUE(has_text_at(decoded, custom, "Visage", kIptc4xmpExtNs));
+#endif
+
+    request.portable_existing_namespace_policy
+        = XmpExistingNamespacePolicy::KnownPortableOnly;
+    ASSERT_EQ(detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes)
+                  .status,
+              XmpDumpStatus::Ok);
+    EXPECT_EQ(outcomes[first], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[second], detail::ProjectionOutcome::Filtered);
+    const std::string_view filtered = as_string(output);
+    EXPECT_EQ(filtered.find("urn:lab"), std::string_view::npos);
+    EXPECT_EQ(filtered.find("Visage"), std::string_view::npos);
+    EXPECT_NE(filtered.find("Face"), std::string_view::npos);
+}
+
+TEST(XmpStructureIo, UnsupportedFlatIptcImageRegionPathIsTransactional)
+{
+    for (const auto path :
+         { "ImageRegion[1]/RegionBoundary/Unsupported/Leaf",
+           "ImageRegion[1]/rId/", "ImageRegion[1][2]/rId",
+           "ImageRegion[1]/RegionBoundary/rbVertices[1][2]/rbX",
+           "ImageRegion[1]/nsu_00:Name[@xml:lang=en]" }) {
+        SCOPED_TRACE(path);
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[1]/rId",
+                 "region-1");
+        add_text(&store, block, kIptc4xmpExtNs, path, "reject");
+        store.finalize();
+
+        XmpPortableOptions options;
+        options.include_existing_xmp = true;
+        std::array<std::byte, 16U> output;
+        output.fill(std::byte { 0x5a });
+        const XmpDumpResult rejected = dump_xmp_portable(store, output,
+                                                         options);
+        EXPECT_EQ(rejected.status, XmpDumpStatus::InvalidMetadata);
+        bool unchanged = true;
+        for (const std::byte value : output)
+            unchanged = unchanged && value == std::byte { 0x5a };
+        EXPECT_TRUE(unchanged);
+
+        options.include_existing_xmp = false;
+        const XmpDumpResult filtered = dump_xmp_portable(store, {}, options);
+        EXPECT_EQ(filtered.status, XmpDumpStatus::OutputTruncated);
+    }
+}
+
+TEST(XmpStructureIo, FlatIptcImageRegionProjectionAndFiltering)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const EntryId first     = add_text(&store, block, kIptc4xmpExtNs,
+                                       "ImageRegion[2]/rId", "face");
+    const EntryId duplicate = add_text(&store, block, kIptc4xmpExtNs,
+                                       "ImageRegion[2]/rId", "face");
+    const EntryId conflict  = add_text(&store, block, kIptc4xmpExtNs,
+                                       "ImageRegion[2]/rId", "subject");
+    store.finalize();
+
+    XmpSidecarRequest request;
+    request.format               = XmpSidecarFormat::Portable;
+    request.include_existing_xmp = true;
+    request.include_exif         = false;
+    request.include_iptc         = false;
+    request.portable_profile     = XmpPortableProfile::Standard;
+    request.portable_existing_standard_namespace_policy
+        = XmpExistingStandardNamespacePolicy::CanonicalizeManaged;
+    std::vector<std::byte> output;
+    std::vector<detail::ProjectionOutcome> outcomes(store.entries().size());
+    const XmpDumpResult projected
+        = detail::dump_xmp_sidecar_tracked(store, &output, request, outcomes);
+    ASSERT_EQ(projected.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               output.size());
+    EXPECT_NE(xml.find("<Iptc4xmpExt:ImageRegion>"), std::string_view::npos);
+    EXPECT_EQ(outcomes[first], detail::ProjectionOutcome::Emitted);
+    EXPECT_EQ(outcomes[duplicate], detail::ProjectionOutcome::Equivalent);
+    EXPECT_EQ(outcomes[conflict], detail::ProjectionOutcome::Conflict);
+
+    XmpPortableOptions filtered_options;
+    std::array<std::byte, 4096U> filtered_output {};
+    const XmpDumpResult filtered = dump_xmp_portable(store, filtered_output,
+                                                     filtered_options);
+    ASSERT_EQ(filtered.status, XmpDumpStatus::Ok);
+    const std::string_view filtered_xml = as_string(
+        std::span<const std::byte>(filtered_output.data(),
+                                   static_cast<size_t>(filtered.written)));
+    EXPECT_EQ(filtered_xml.find("ImageRegion"), std::string_view::npos);
+    EXPECT_EQ(filtered_xml.find("Iptc4xmpExt"), std::string_view::npos);
+}
+
+TEST(XmpStructureIo, FlatIptcImageRegionCoexistsWithCustomStructureLimits)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    add_container(&store, block, kRootNs, "Record", XmpContainerKind::Struct);
+    add_text(&store, block, kRootNs, "Record/Value", "custom");
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[1]/rId", "region-1");
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_existing_xmp = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    options.existing_standard_namespace_policy
+        = XmpExistingStandardNamespacePolicy::CanonicalizeManaged;
+    options.profile                      = XmpPortableProfile::Standard;
+    options.structures.max_nodes         = 2U;
+    options.structures.max_request_bytes = 128U;
+    const XmpDumpResult measured = dump_xmp_portable(store, {}, options);
+    ASSERT_EQ(measured.status, XmpDumpStatus::OutputTruncated);
+    std::vector<std::byte> output(static_cast<size_t>(measured.needed));
+    const XmpDumpResult emitted = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(emitted.status, XmpDumpStatus::Ok);
+    const std::string_view xml = as_string(
+        std::span<const std::byte>(output.data(),
+                                   static_cast<size_t>(emitted.written)));
+    EXPECT_NE(xml.find("xmlns:Iptc4xmpExt=\""), std::string_view::npos);
+    EXPECT_NE(xml.find("<Iptc4xmpExt:ImageRegion>"), std::string_view::npos);
+    EXPECT_NE(xml.find("xmlns:omns1=\"urn:test:custom:root\""),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<omns1:Record rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<omns1:Value>custom</omns1:Value>"),
+              std::string_view::npos);
+}
+
+TEST(XmpStructureIo, FlatIptcImageRegionChargesActualValueSpanBytes)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    const std::string too_large(16U * 1024U * 1024U + 1U, 'x');
+    add_text(&store, block, kIptc4xmpExtNs, "ImageRegion[1]/rId", too_large);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_existing_xmp = true;
+    std::array<std::byte, 32U> output;
+    output.fill(std::byte { 0x5a });
+    const std::array<std::byte, 32U> initial = output;
+    const XmpDumpResult rejected = dump_xmp_portable(store, output, options);
+    EXPECT_EQ(rejected.status, XmpDumpStatus::LimitExceeded);
+    EXPECT_EQ(output, initial);
 }
 
 TEST(XmpStructureIo, CustomRegionListDescriptionAttributesRoundtrip)

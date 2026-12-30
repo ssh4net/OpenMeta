@@ -18,6 +18,9 @@ def normalize(source: str) -> str:
     typed_args = {
         "ifd": "str", "tag": "int", "schema_ns": "str", "property_path": "str",
         "numer": "int", "denom": "int", "part_index": "int", "name": "str",
+        "record": "int", "dataset": "int", "offset": "int",
+        "signature": "int", "kind": "XmpContainerKind",
+        "max_output_bytes": "int",
         "values": "list[_Any] | tuple[_Any, ...]",
         "entries": "list[MetadataTypedEntry] | tuple[MetadataTypedEntry, ...]",
         "operations": "list[MetadataTypedEditOperation] | tuple[MetadataTypedEditOperation, ...]",
@@ -51,7 +54,12 @@ def normalize(source: str) -> str:
             line = line.replace("value: object", "value: float")
         if line.startswith("def metadata_typed_integer("):
             line = line.replace("value: object", "value: int")
+        if line.startswith("def metadata_typed_bytes("):
+            line = line.replace("value: object", "value: bytes")
         if line.startswith(("def create_named_metadata(", "def create_missing_metadata(")):
+            for name in ("xmp_namespaces", "xmp_fields"):
+                line = line.replace(f"{name}: object | None", f"{name}: dict[str, str] | None")
+                line = line.replace(f"{name}: object", f"{name}: dict[str, str] | None")
             line = line.replace("fields: object", f"fields: {named_fields_type}")
         if line.startswith("def create_missing_metadata("):
             line = line.replace("data: object", "data: bytes")
@@ -63,7 +71,9 @@ def normalize(source: str) -> str:
             line = line.replace(" -> list[_Any]:", f" -> {named_tags_type}:")
             line = line.replace(" -> list:", f" -> {named_tags_type}:")
         if line.lstrip().startswith(("def metadata_typed_", "def create_metadata_store(",
-                                      "def edit_metadata_typed(")):
+                                      "def edit_metadata_typed(",
+                                      "def serialize_iptc_iim(",
+                                      "def serialize_icc_profile(")):
             for name, annotation in typed_args.items():
                 line = line.replace(f"{name}: object", f"{name}: {annotation}")
         if ", *, " not in line and re.match(r"def (?:unsafe_)?transfer_(?:snapshot_)?file\(", line):

@@ -207,6 +207,297 @@ def _test_typed_authoring_and_editing():
     assert all_sources.translation_result["entries_added"] == 3
 
 
+def _test_typed_iptc_icc_and_custom_xmp():
+    element_type = openmeta.MetaElementType
+    typed_entry = openmeta.metadata_typed_entry
+    typed_text = openmeta.metadata_typed_text
+    iptc_key = openmeta.metadata_typed_iptc_key(2, 5)
+    icc_header_key = openmeta.metadata_typed_icc_header_key(80)
+    icc_tag_key = openmeta.metadata_typed_icc_tag_key(0x7A7A7A31)
+    icc_tag_bytes = b"data\x00\x00\x00\x00payload"
+
+    families = openmeta.create_metadata_store(
+        [
+            typed_entry(iptc_key, typed_text("typed headline")),
+            typed_entry(
+                icc_header_key,
+                openmeta.metadata_typed_integer(element_type.U32, 0x4F4D5441),
+            ),
+            typed_entry(
+                icc_tag_key, openmeta.metadata_typed_bytes(icc_tag_bytes)
+            ),
+        ]
+    )
+    assert families[0].key_kind == openmeta.MetaKeyKind.IptcDataset
+    assert (families[0].iptc_record, families[0].iptc_dataset) == (2, 5)
+    assert families[0].value() == b"typed headline"
+    assert families[1].key_kind == openmeta.MetaKeyKind.IccHeaderField
+    assert families[1].icc_header_offset == 80
+    assert families[1].value() == 0x4F4D5441
+    assert families[2].key_kind == openmeta.MetaKeyKind.IccTag
+    assert families[2].icc_tag_signature == 0x7A7A7A31
+    assert families[2].value() == icc_tag_bytes
+    assert iptc_key.iptc_record == 2 and iptc_key.iptc_dataset == 5
+    assert icc_header_key.icc_header_offset == 80
+    assert icc_tag_key.icc_tag_signature == 0x7A7A7A31
+    assert families.serialize_iptc_iim() == (
+        b"\x1c\x02\x05\x00\x0e" + b"typed headline"
+    )
+    assert openmeta.create_metadata_store([]).serialize_iptc_iim() == b""
+
+    def expect_runtime_error(call, text):
+        try:
+            call()
+        except RuntimeError as error:
+            assert text in str(error), str(error)
+        else:
+            raise AssertionError(f"operation did not fail with {text}")
+
+    def expect_value_error(call, text):
+        try:
+            call()
+        except ValueError as error:
+            assert text in str(error), str(error)
+        else:
+            raise AssertionError(f"operation did not fail with {text}")
+
+    expect_runtime_error(
+        lambda: families.serialize_iptc_iim(max_output_bytes=18),
+        "limit_exceeded",
+    )
+    expect_value_error(
+        lambda: families.serialize_iptc_iim(max_output_bytes=0),
+        "serialization limit",
+    )
+    try:
+        families.serialize_iptc_iim(64)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("serializer output limit was not keyword-only")
+    scalar_iptc = openmeta.create_metadata_store(
+        [
+            typed_entry(
+                iptc_key,
+                openmeta.metadata_typed_integer(element_type.U8, 7),
+            )
+        ]
+    )
+    expect_runtime_error(scalar_iptc.serialize_iptc_iim, "invalid_metadata")
+
+    for invalid_call in (
+        lambda: openmeta.metadata_typed_iptc_key(256, 5),
+        lambda: openmeta.metadata_typed_iptc_key(2, 256),
+        lambda: openmeta.metadata_typed_icc_header_key(1 << 32),
+        lambda: openmeta.metadata_typed_icc_tag_key(1 << 32),
+        lambda: openmeta.metadata_typed_bytes("not bytes"),
+        lambda: openmeta.metadata_typed_bytes(b"long", max_bytes=3),
+    ):
+        try:
+            invalid_call()
+        except (ValueError, OverflowError):
+            pass
+        else:
+            raise AssertionError("invalid typed metadata input was accepted")
+
+    schema = "urn:openmeta:python:typed-structure:1"
+    container = openmeta.metadata_typed_xmp_container
+    xmp_key = openmeta.metadata_typed_xmp_key
+    structures = openmeta.create_metadata_store(
+        [
+            container(schema, "Record", openmeta.XmpContainerKind.Struct),
+            container(schema, "Record/Contact", openmeta.XmpContainerKind.Struct),
+            typed_entry(
+                xmp_key(schema, "Record/Contact/Email"),
+                typed_text("creator@example.test"),
+            ),
+            container(schema, "Record/Keywords", openmeta.XmpContainerKind.Bag),
+            typed_entry(
+                xmp_key(schema, "Record/Keywords[1]"), typed_text("night")
+            ),
+            typed_entry(
+                xmp_key(schema, "Record/Keywords[2]"), typed_text("night")
+            ),
+            typed_entry(
+                xmp_key(schema, "Record/Keywords[3]"), typed_text("city")
+            ),
+            container(schema, "Record/Steps", openmeta.XmpContainerKind.Seq),
+            typed_entry(
+                xmp_key(schema, "Record/Steps[1]"), typed_text("capture")
+            ),
+            typed_entry(
+                xmp_key(schema, "Record/Steps[2]"), typed_text("edit")
+            ),
+            container(schema, "Record/Labels", openmeta.XmpContainerKind.LangAlt),
+            typed_entry(
+                xmp_key(schema, "Record/Labels[@xml:lang=x-default]"),
+                typed_text("Night walk"),
+            ),
+            typed_entry(
+                xmp_key(schema, "Record/Labels[@xml:lang=en-US]"),
+                typed_text("Evening walk"),
+            ),
+        ]
+    )
+    expected_kinds = {
+        "Record": openmeta.XmpContainerKind.Struct,
+        "Record/Contact": openmeta.XmpContainerKind.Struct,
+        "Record/Keywords": openmeta.XmpContainerKind.Bag,
+        "Record/Steps": openmeta.XmpContainerKind.Seq,
+        "Record/Labels": openmeta.XmpContainerKind.LangAlt,
+    }
+    actual_kinds = {
+        item.xmp_path: item.xmp_container_kind
+        for item in structures
+        if item.xmp_schema_ns == schema
+        and item.xmp_container_kind != openmeta.XmpContainerKind.None_
+    }
+    assert actual_kinds == expected_kinds
+
+    def xmp_value(document, path):
+        matches = [
+            item
+            for item in document
+            if item.xmp_schema_ns == schema and item.xmp_path == path
+        ]
+        assert len(matches) == 1
+        return matches[0].value()
+
+    assert xmp_value(structures, "Record/Contact/Email") == b"creator@example.test"
+
+    try:
+        container(schema, "Record/Invalid", openmeta.XmpContainerKind.None_)
+    except ValueError as error:
+        assert "Struct, Bag, Seq, or LangAlt" in str(error)
+    else:
+        raise AssertionError("None was accepted as a custom XMP container")
+
+    packet, _ = structures.dump_xmp_portable(
+        include_exif=False,
+        include_existing_xmp=True,
+        include_iptc=False,
+        existing_namespace_policy=openmeta.XmpExistingNamespacePolicy.PreserveCustom,
+    )
+    assert packet
+    if openmeta.build_info()["has_expat"]:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "typed-structure.tif"
+            path.write_bytes(_small_tiff())
+            path.with_suffix(".xmp").write_bytes(packet)
+            restored = openmeta.read(
+                str(path),
+                include_xmp_sidecar=True,
+                preserve_custom_xmp_structures=True,
+            )
+            restored_kinds = {
+                item.xmp_path: item.xmp_container_kind
+                for item in restored
+                if item.xmp_schema_ns == schema
+                and item.xmp_container_kind != openmeta.XmpContainerKind.None_
+            }
+            assert restored_kinds == expected_kinds
+            assert xmp_value(restored, "Record/Contact/Email") == b"creator@example.test"
+            assert xmp_value(restored, "Record/Labels[@xml:lang=en-US]") == b"Evening walk"
+            bag_values = [
+                item.value()
+                for item in restored
+                if item.xmp_schema_ns == schema
+                and item.xmp_path.startswith("Record/Keywords[")
+            ]
+            assert bag_values.count(b"night") == 2
+            assert bag_values.count(b"city") == 1
+            seq_values = {
+                item.xmp_path: item.value()
+                for item in restored
+                if item.xmp_schema_ns == schema
+                and item.xmp_path.startswith("Record/Steps[")
+            }
+            assert [
+                seq_values["Record/Steps[1]"],
+                seq_values["Record/Steps[2]"],
+            ] == [b"capture", b"edit"]
+            assert xmp_value(
+                restored, "Record/Labels[@xml:lang=x-default]"
+            ) == b"Night walk"
+            del restored  # Release the mapped TIFF before removing the temporary directory.
+
+    complete_icc = openmeta.create_metadata_store(
+        [
+            typed_entry(
+                openmeta.metadata_typed_icc_header_key(8),
+                openmeta.metadata_typed_integer(element_type.U32, 0x04400000),
+            ),
+            typed_entry(
+                openmeta.metadata_typed_icc_header_key(12),
+                openmeta.metadata_typed_integer(element_type.U32, 0x6D6E7472),
+            ),
+            typed_entry(
+                openmeta.metadata_typed_icc_header_key(16),
+                openmeta.metadata_typed_integer(element_type.U32, 0x52474220),
+            ),
+            typed_entry(
+                openmeta.metadata_typed_icc_header_key(20),
+                openmeta.metadata_typed_integer(element_type.U32, 0x58595A20),
+            ),
+            typed_entry(
+                openmeta.metadata_typed_icc_header_key(24),
+                openmeta.metadata_typed_array(
+                    element_type.U16, [2026, 11, 2, 3, 4, 5]
+                ),
+            ),
+            typed_entry(
+                openmeta.metadata_typed_icc_header_key(68),
+                openmeta.metadata_typed_array(
+                    element_type.SRational,
+                    [(63190, 65536), (65536, 65536), (54061, 65536)],
+                ),
+            ),
+            typed_entry(
+                openmeta.metadata_typed_icc_header_key(84),
+                openmeta.metadata_typed_bytes(bytes(range(16))),
+            ),
+            typed_entry(icc_tag_key, openmeta.metadata_typed_bytes(icc_tag_bytes)),
+        ]
+    )
+    icc_profile = complete_icc.serialize_icc_profile()
+    assert int.from_bytes(icc_profile[:4], "big") == len(icc_profile)
+    assert icc_profile[36:40] == b"acsp"
+    assert icc_profile[84:100] == bytes(16)
+    assert int.from_bytes(icc_profile[128:132], "big") == 1
+    tag_signature, tag_offset, tag_size = struct.unpack(
+        ">III", icc_profile[132:144]
+    )
+    assert tag_signature == 0x7A7A7A31
+    assert icc_profile[tag_offset : tag_offset + tag_size] == icc_tag_bytes
+    expect_runtime_error(
+        lambda: complete_icc.serialize_icc_profile(
+            max_output_bytes=len(icc_profile) - 1
+        ),
+        "limit_exceeded",
+    )
+
+    expect_value_error(
+        lambda: openmeta.create_metadata_store(
+            [
+                typed_entry(
+                    icc_tag_key,
+                    openmeta.metadata_typed_bytes(
+                        b"data\x01\x00\x00\x00payload"
+                    ),
+                )
+            ],
+            validate=False,
+        ),
+        "invalid_value",
+    )
+    incomplete_icc = openmeta.create_metadata_store(
+        [typed_entry(icc_tag_key, openmeta.metadata_typed_bytes(icc_tag_bytes))]
+    )
+    expect_runtime_error(
+        incomplete_icc.serialize_icc_profile, "invalid_metadata"
+    )
+
+
 def _assert_payload_owned(document, expected_payload):
     for block_index in range(len(document.blocks)):
         try:
@@ -370,6 +661,7 @@ def main():
         raise AssertionError("read_bytes exposed filesystem sidecar discovery")
 
     _test_typed_authoring_and_editing()
+    _test_typed_iptc_icc_and_custom_xmp()
 
 
 if __name__ == "__main__":

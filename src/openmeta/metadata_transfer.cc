@@ -65,6 +65,7 @@
 #include "interop_safety_internal.h"
 #include "interop_value_format_internal.h"
 #include "meta_store_resource_internal.h"
+#include "metadata_create_only_internal.h"
 #include "metadata_logical_field_internal.h"
 #include "mrw_decode_internal.h"
 #include "raf_decode_internal.h"
@@ -809,6 +810,7 @@ namespace {
     };
 
     struct TransferPrepareCapabilities final {
+        bool create_only_regions                   = false;
         bool jpeg_jumbf_passthrough                = false;
         bool jxl_jumbf_passthrough                 = false;
         bool bmff_jumbf_passthrough                = false;
@@ -14128,7 +14130,9 @@ namespace {
 
     static bool entry_is_image_dependent_for_target_transfer(
         const MetaStore& store, const Entry& entry, bool rendered,
-        bool plain_tiff = false, bool xmp_image_data_unchanged = false) noexcept
+        bool plain_tiff = false,
+        detail::XmpStructureRootFilter omit_image_root
+        = detail::image_bound_xmp) noexcept
     {
         if (any(entry.flags, EntryFlags::Deleted)) {
             return false;
@@ -14189,7 +14193,7 @@ namespace {
                     return true;
                 }
             }
-            if (!xmp_image_data_unchanged && detail::image_bound_xmp(ns, path))
+            if (omit_image_root && omit_image_root(ns, path))
                 return true;
             if ((plain_tiff || rendered) && is_interop_property(ns, path))
                 return true;
@@ -14684,7 +14688,8 @@ namespace {
         TransferSafetyFilterCounts* out_counts,
         const DngBackingIdentity* dng     = nullptr,
         bool normalize_projected_identity = false, bool plain_tiff = false,
-        bool xmp_image_data_unchanged = false) noexcept
+        detail::XmpStructureRootFilter omit_image_root
+        = detail::image_bound_xmp) noexcept
     {
         if (!out_counts) {
             return;
@@ -14704,8 +14709,7 @@ namespace {
                 out_counts->normalize_camera_identity = true;
             }
             if (entry_is_image_dependent_for_target_transfer(
-                    store, entry, filter_raw, plain_tiff,
-                    xmp_image_data_unchanged)) {
+                    store, entry, filter_raw, plain_tiff, omit_image_root)) {
                 out_counts->image_properties += 1U;
                 continue;
             }
@@ -14891,6 +14895,7 @@ namespace {
         bool project_exr_capture, bool normalize_projected_identity,
         const CaptureConversions& conversions,
         const PrepareTransferRequest& request,
+        detail::XmpStructureRootFilter omit_image_root,
         detail::TransferProjectionTrace* trace) noexcept
     {
         if (!dst) {
@@ -14947,7 +14952,7 @@ namespace {
             if (entry_is_image_dependent_for_target_transfer(
                     src, entry, filter_raw,
                     request.target_format == TransferTargetFormat::Tiff,
-                    request.xmp_image_data_unchanged)) {
+                    omit_image_root)) {
                 if (out_counts) {
                     out_counts->image_properties += 1U;
                     out_counts->exif_image_properties
@@ -19142,6 +19147,10 @@ namespace {
                 || (request.omit_personal
                     && detail::xmp_region_or_subject(ns, path)))
                 continue;
+            // IPTC ImageRegion is a standard XMP property. Its decoded
+            // fields have no custom container declarations.
+            if (detail::iptc_image_region(ns, path))
+                continue;
             if (path.find_first_of("/[") != std::string_view::npos
                 && (declared.empty() || !declared[i]))
                 return "image-bound XMP needs structured decoding";
@@ -19243,6 +19252,13 @@ namespace {
                 return "XMP references missing JPEG auxiliary image data";
         }
         return nullptr;
+    }
+
+    static bool omit_non_region_image_root(std::string_view ns,
+                                           std::string_view path) noexcept
+    {
+        return detail::image_bound_xmp(ns, path)
+               && !detail::creation_region(ns, path);
     }
 
     static detail::XmpStructureRootFilter
@@ -20400,11 +20416,14 @@ prepare_metadata_for_target_impl(
         return r;
     }
 
+    const auto omit_image_root = caps.create_only_regions
+                                     ? omit_non_region_image_root
+                                     : omitted_image_roots(request);
     detail::XmpStructureTree custom_structures;
     detail::XmpStructureBuildResult custom_check
         = detail::prepare_xmp_structure_tree(store, request.xmp_structures,
                                              &custom_structures,
-                                             omitted_image_roots(request));
+                                             omit_image_root);
     const bool portable_xmp_requested
         = transfer_target_supports_xmp_blocks(request.target_format)
           && request.include_xmp_app1 && request.xmp_portable;
@@ -20421,7 +20440,7 @@ prepare_metadata_for_target_impl(
         if (!aliases.empty())
             custom_check = detail::prepare_xmp_structure_tree_range(
                 store, 0U, store.entries().size(), request.xmp_structures,
-                &custom_structures, omitted_image_roots(request), aliases);
+                &custom_structures, omit_image_root, aliases);
     }
     if (!custom_check.ok()
         && (custom_xmp_selected
@@ -20569,8 +20588,7 @@ prepare_metadata_for_target_impl(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,
         panasonic_rw2_raw_entries, &filter_counts,
         backing_dng ? &identity : nullptr, normalize_projected_identity,
-        request.target_format == TransferTargetFormat::Tiff,
-        request.xmp_image_data_unchanged);
+        request.target_format == TransferTargetFormat::Tiff, omit_image_root);
     if (filter_counts.image_properties > 0U
         || filter_counts.raw_color_calibration > 0U
         || filter_counts.camera_raw_settings > 0U
@@ -20591,7 +20609,7 @@ prepare_metadata_for_target_impl(
                 &target_safe_store, &built_filter_counts,
                 backing_dng ? &identity : nullptr, project_exr_capture,
                 normalize_projected_identity, conversions, request,
-                tracking ? &trace : nullptr)) {
+                omit_image_root, tracking ? &trace : nullptr)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -22869,10 +22887,11 @@ apply_snapshot_raw_jumbf_append_result(
     }
 }
 
-PrepareTransferResult
-prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
-                                     const PrepareTransferRequest& request,
-                                     PreparedTransferBundle* out_bundle) noexcept
+static PrepareTransferResult
+prepare_metadata_for_target_snapshot_impl(const TransferSourceSnapshot& snapshot,
+                                          const PrepareTransferRequest& request,
+                                          PreparedTransferBundle* out_bundle,
+                                          bool create_only_regions) noexcept
 {
     if (!out_bundle)
         return prepare_metadata_for_target_impl(snapshot.store, request, {},
@@ -22889,6 +22908,7 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
         caps  = snapshot_raw_passthrough_capabilities_from_audit(audit);
     }
 
+    caps.create_only_regions = create_only_regions;
     MetaStore store = snapshot.store;
     store.finalize();
     bool exif_replacement_required = false;
@@ -22931,6 +22951,24 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
         apply_snapshot_raw_jumbf_append_result(appended, &result, out_bundle);
     }
     return result;
+}
+
+PrepareTransferResult
+prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
+                                     const PrepareTransferRequest& request,
+                                     PreparedTransferBundle* out_bundle) noexcept
+{
+    return prepare_metadata_for_target_snapshot_impl(snapshot, request,
+                                                     out_bundle, false);
+}
+
+PrepareTransferResult
+detail::prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
+                                     const PrepareTransferRequest& request,
+                                     PreparedTransferBundle* out_bundle) noexcept
+{
+    return prepare_metadata_for_target_snapshot_impl(snapshot, request,
+                                                     out_bundle, true);
 }
 
 static BuildPreparedC2paBindingResult

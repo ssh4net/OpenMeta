@@ -4,8 +4,13 @@
 
 #include "openmeta/container_scan.h"
 #include "openmeta/exif_tiff_decode.h"
+#include "openmeta/image_quick_info.h"
 #include "openmeta/metadata_authoring.h"
 #include "openmeta/metadata_editing.h"
+
+#include "metadata_create_only_internal.h"
+#include "metadata_named_xmp_internal.h"
+#include "xmp_structure_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -182,19 +187,40 @@ namespace {
         if (candidate_ns != target_ns) {
             return false;
         }
+        const auto candidate_path
+            = arena_string(candidate_arena,
+                           candidate.data.xmp_property.property_path);
+        const auto target_path
+            = arena_string(target_arena,
+                           target.data.xmp_property.property_path);
+        const size_t base_end = candidate_path.find_first_of("[/");
+        const auto root       = candidate_path.substr(0, base_end);
+        if (target_path.substr(0, target_path.find_first_of("[/")) != root)
+            return false;
+        // A record and its indexed descendants form one property. Filling
+        // holes from another request could join different people or regions.
+        if (candidate_path.find('/') != std::string_view::npos
+            || target_path.find('/') != std::string_view::npos
+            || detail::xmp_structure_namespace_is_custom(candidate_ns))
+            return true;
+        constexpr std::string_view marker = "[@xml:lang=";
+        if (base_end != std::string_view::npos
+            && candidate_path.substr(base_end).starts_with(marker)
+            && target_path.substr(base_end).starts_with(marker)
+            && candidate_path.ends_with(']') && target_path.ends_with(']')) {
+            const size_t start = base_end + marker.size();
+            return detail::xmp_structure_language_equal(
+                candidate_path.substr(start, candidate_path.size() - start - 1U),
+                target_path.substr(start, target_path.size() - start - 1U));
+        }
+
         // Indexed paths are the decoded members of one native XMP bag/sequence.
         std::string_view candidate_base;
         std::string_view target_base;
         bool candidate_indexed = false;
         bool target_indexed    = false;
-        if (!xmp_list_base(
-                arena_string(candidate_arena,
-                             candidate.data.xmp_property.property_path),
-                &candidate_base, &candidate_indexed)
-            || !xmp_list_base(
-                arena_string(target_arena,
-                             target.data.xmp_property.property_path),
-                &target_base, &target_indexed)) {
+        if (!xmp_list_base(candidate_path, &candidate_base, &candidate_indexed)
+            || !xmp_list_base(target_path, &target_base, &target_indexed)) {
             return false;
         }
         return (candidate_indexed || target_indexed)
@@ -791,7 +817,8 @@ namespace {
                    && value_byte_view(right_store, right, &b)
                    && bytes_equal(a, b);
         }
-        return left.value.kind == MetaValueKind::Empty;
+        return left.value.kind == MetaValueKind::Empty
+               && xmp_container_kind(left) == xmp_container_kind(right);
     }
 
     static bool relocatable_directory_pointer(const MetaKey& key,
@@ -914,6 +941,54 @@ namespace {
         return true;
     }
 
+    static bool region_canvas_matches(std::span<const std::byte> input,
+                                      InputKind kind,
+                                      const detail::NamedRegionBounds& bounds,
+                                      bool iptc, bool mwg,
+                                      uint32_t* failed) noexcept
+    {
+        const bool absolute = iptc
+                              && bounds.minimum_width.field
+                                     != kInvalidMetadataCreationFieldIndex;
+        if (!absolute && !mwg)
+            return true;
+        // The native JPEG canvas and primary TIFF IFD precede display
+        // orientation. EXIF PixelXDimension may refer to a different image.
+        QuickInfoOptions options;
+        options.mode   = kind == InputKind::Jpeg ? QuickInfoMode::HeaderOnly
+                                                 : QuickInfoMode::ExifOnly;
+        options.fields = QuickInfoFields::Dimensions;
+        const auto header
+            = read_image_quick_info(make_random_access_source_range(
+                                        make_memory_random_access_source(input)),
+                                    options);
+        const auto size = kind == InputKind::Jpeg
+                              ? header.info.header_dimensions
+                              : header.info.ifd0_dimensions;
+        if (!header.ok() || !size.valid()) {
+            *failed = absolute ? bounds.minimum_width.field
+                               : bounds.applied_width.field;
+            return false;
+        }
+        if (absolute
+            && (size.width < bounds.minimum_width.pixels
+                || size.height < bounds.minimum_height.pixels)) {
+            *failed = size.width < bounds.minimum_width.pixels
+                          ? bounds.minimum_width.field
+                          : bounds.minimum_height.field;
+            return false;
+        }
+        if (mwg
+            && (size.width != bounds.applied_width.pixels
+                || size.height != bounds.applied_height.pixels)) {
+            *failed = size.width != bounds.applied_width.pixels
+                          ? bounds.applied_width.field
+                          : bounds.applied_height.field;
+            return false;
+        }
+        return true;
+    }
+
     static bool jpeg_pixels_unchanged(std::span<const std::byte> before,
                                       std::span<const std::byte> after) noexcept
     {
@@ -944,7 +1019,9 @@ create_missing_metadata(std::span<const std::byte> input,
     }
 
     MetaStore requested;
-    result.named = create_named_metadata(fields, &requested, options);
+    detail::NamedRegionBounds region_bounds;
+    result.named = detail::build_named_store(fields, &requested, options,
+                                             &region_bounds);
     if (!result.named.ok()) {
         result.status       = MetadataCreateOnlyStatus::NamedCreationFailed;
         result.failed_field = result.named.failed_field;
@@ -1060,6 +1137,8 @@ create_missing_metadata(std::span<const std::byte> input,
 
     bool has_exif           = false;
     bool has_xmp            = false;
+    bool add_iptc_regions   = false;
+    bool add_mwg_regions    = false;
     bool has_iptc           = false;
     bool new_non_ascii_iptc = false;
     for (const EntryId id : candidate_entries) {
@@ -1084,6 +1163,13 @@ create_missing_metadata(std::span<const std::byte> input,
             has_exif = true;
         } else if (candidate.key.kind == MetaKeyKind::XmpProperty) {
             has_xmp = true;
+            const auto& prop = candidate.key.data.xmp_property;
+            const auto uri   = arena_string(requested.arena(), prop.schema_ns);
+            const auto path  = arena_string(requested.arena(),
+                                            prop.property_path);
+            add_iptc_regions |= uri == detail::kNamedIptcExt
+                                && path.starts_with("ImageRegion[");
+            add_mwg_regions |= uri == detail::kNamedMwg && path == "Regions";
         } else if (candidate.key.kind == MetaKeyKind::IptcDataset) {
             has_iptc = true;
             if (!charset_marker) {
@@ -1094,6 +1180,12 @@ create_missing_metadata(std::span<const std::byte> input,
         }
     }
 
+    if (!region_canvas_matches(input, kind, region_bounds, add_iptc_regions,
+                               add_mwg_regions, &result.failed_field)) {
+        result.status          = MetadataCreateOnlyStatus::IncompatibleMetadata;
+        result.transfer_status = TransferStatus::Unsupported;
+        return result;
+    }
     if (existing_iptc && new_non_ascii_iptc
         && !iptc_existing_utf8_marker(read.snapshot.store)) {
         result.status          = MetadataCreateOnlyStatus::IncompatibleMetadata;
@@ -1222,6 +1314,9 @@ create_missing_metadata(std::span<const std::byte> input,
     request.xmp_project_exif     = false;
     request.xmp_project_iptc     = false;
     request.xmp_include_existing = true;
+    if (has_xmp && !options.xmp_namespaces.empty())
+        request.xmp_preferred_prefixes.assign(options.xmp_namespaces.begin(),
+                                              options.xmp_namespaces.end());
     request.xmp_existing_namespace_policy
         = XmpExistingNamespacePolicy::PreserveCustom;
     request.xmp_existing_standard_namespace_policy
@@ -1233,7 +1328,7 @@ create_missing_metadata(std::span<const std::byte> input,
 
     PreparedTransferBundle bundle;
     const PrepareTransferResult prepared
-        = prepare_metadata_for_target_snapshot(merged_snapshot, request,
+        = detail::prepare_create_only_snapshot(merged_snapshot, request,
                                                &bundle);
     if (prepared.status != TransferStatus::Ok || prepared.errors != 0U
         || prepared.property_report.truncated) {

@@ -12,6 +12,10 @@ struct PyMetadataTypedKey final {
     uint16_t tag = 0U;
     uint32_t part_index = 0U;
     std::string name;
+    uint16_t iptc_record       = 0U;
+    uint16_t iptc_dataset      = 0U;
+    uint32_t icc_header_offset = 0U;
+    uint32_t icc_tag_signature = 0U;
     std::string schema_ns;
     std::string property_path;
 };
@@ -41,6 +45,38 @@ struct PyMetadataTypedEditOperation final {
     PyMetadataTypedEntry entry;
     uint32_t occurrence = kMetadataTypedEditingUniqueOccurrence;
 };
+
+static nb::object
+metadata_typed_key_iptc_record(const PyMetadataTypedKey& key)
+{
+    if (key.kind != MetaKeyKind::IptcDataset)
+        return nb::none();
+    return nb::int_(key.iptc_record);
+}
+
+static nb::object
+metadata_typed_key_iptc_dataset(const PyMetadataTypedKey& key)
+{
+    if (key.kind != MetaKeyKind::IptcDataset)
+        return nb::none();
+    return nb::int_(key.iptc_dataset);
+}
+
+static nb::object
+metadata_typed_key_icc_header_offset(const PyMetadataTypedKey& key)
+{
+    if (key.kind != MetaKeyKind::IccHeaderField)
+        return nb::none();
+    return nb::int_(key.icc_header_offset);
+}
+
+static nb::object
+metadata_typed_key_icc_tag_signature(const PyMetadataTypedKey& key)
+{
+    if (key.kind != MetaKeyKind::IccTag)
+        return nb::none();
+    return nb::int_(key.icc_tag_signature);
+}
 
 static std::string
 python_bounded_utf8(nb::handle value, uint32_t max_bytes,
@@ -228,6 +264,38 @@ metadata_typed_xmp_key(nb::handle schema_ns, nb::handle property_path,
     return key;
 }
 
+static std::shared_ptr<PyMetadataTypedKey>
+metadata_typed_iptc_key(nb::handle record, nb::handle dataset)
+{
+    auto key         = std::make_shared<PyMetadataTypedKey>();
+    key->kind        = MetaKeyKind::IptcDataset;
+    key->iptc_record = static_cast<uint16_t>(
+        python_unsigned_integer(record, UINT8_MAX, "IPTC record"));
+    key->iptc_dataset = static_cast<uint16_t>(
+        python_unsigned_integer(dataset, UINT8_MAX, "IPTC dataset"));
+    return key;
+}
+
+static std::shared_ptr<PyMetadataTypedKey>
+metadata_typed_icc_header_key(nb::handle offset)
+{
+    auto key               = std::make_shared<PyMetadataTypedKey>();
+    key->kind              = MetaKeyKind::IccHeaderField;
+    key->icc_header_offset = static_cast<uint32_t>(
+        python_unsigned_integer(offset, UINT32_MAX, "ICC header offset"));
+    return key;
+}
+
+static std::shared_ptr<PyMetadataTypedKey>
+metadata_typed_icc_tag_key(nb::handle signature)
+{
+    auto key               = std::make_shared<PyMetadataTypedKey>();
+    key->kind              = MetaKeyKind::IccTag;
+    key->icc_tag_signature = static_cast<uint32_t>(
+        python_unsigned_integer(signature, UINT32_MAX, "ICC tag signature"));
+    return key;
+}
+
 static std::shared_ptr<PyMetadataTypedValue>
 metadata_typed_integer(MetaElementType element_type, nb::handle value)
 {
@@ -332,6 +400,36 @@ metadata_typed_text(nb::handle text, TextEncoding encoding, uint64_t max_bytes)
     typed->kind          = MetaValueKind::Text;
     typed->text_encoding = encoding;
     typed->count         = static_cast<uint32_t>(typed->text.size());
+    return typed;
+}
+
+static std::shared_ptr<PyMetadataTypedValue>
+metadata_typed_bytes(nb::handle value, uint64_t max_bytes)
+{
+    if (max_bytes > kPyMetadataTypedMaxValueBytes) {
+        throw std::invalid_argument("max_bytes exceeds the Python limit");
+    }
+    if (!PyBytes_Check(value.ptr())) {
+        throw std::invalid_argument("byte value must be bytes");
+    }
+    char* bytes           = nullptr;
+    Py_ssize_t byte_count = 0;
+    if (PyBytes_AsStringAndSize(value.ptr(), &bytes, &byte_count) < 0) {
+        throw nb::python_error();
+    }
+    if (byte_count < 0 || static_cast<uint64_t>(byte_count) > max_bytes
+        || static_cast<uint64_t>(byte_count) > UINT32_MAX) {
+        throw std::invalid_argument("byte value exceeds the byte limit");
+    }
+    auto typed       = std::make_shared<PyMetadataTypedValue>();
+    typed->kind      = MetaValueKind::Bytes;
+    typed->elem_type = MetaElementType::U8;
+    typed->count     = static_cast<uint32_t>(byte_count);
+    typed->payload.resize(static_cast<size_t>(byte_count));
+    if (byte_count != 0) {
+        std::memcpy(typed->payload.data(), bytes,
+                    static_cast<size_t>(byte_count));
+    }
     return typed;
 }
 
@@ -473,7 +571,15 @@ metadata_typed_key_view(const PyMetadataTypedKey& key)
     }
     if (key.kind == MetaKeyKind::ExrAttribute)
         return make_exr_attribute_key_view(key.part_index, key.name);
-    return make_xmp_property_key_view(key.schema_ns, key.property_path);
+    if (key.kind == MetaKeyKind::IptcDataset)
+        return make_iptc_dataset_key_view(key.iptc_record, key.iptc_dataset);
+    if (key.kind == MetaKeyKind::IccHeaderField)
+        return make_icc_header_field_key_view(key.icc_header_offset);
+    if (key.kind == MetaKeyKind::IccTag)
+        return make_icc_tag_key_view(key.icc_tag_signature);
+    if (key.kind == MetaKeyKind::XmpProperty)
+        return make_xmp_property_key_view(key.schema_ns, key.property_path);
+    return MetaKeyView {};
 }
 
 static MetaValueView
@@ -485,6 +591,9 @@ metadata_typed_value_view(const PyMetadataTypedValue& value)
     if (value.kind == MetaValueKind::Array) {
         return make_value_view_array(value.elem_type, value.payload,
                                      value.count);
+    }
+    if (value.kind == MetaValueKind::Bytes) {
+        return make_value_view_bytes(value.payload);
     }
     if (value.kind != MetaValueKind::Scalar) {
         return MetaValueView {};
@@ -545,6 +654,27 @@ metadata_typed_entry(std::shared_ptr<PyMetadataTypedKey> key,
     entry.wire_type  = { wire_family, wire_type_code };
     entry.wire_count = wire_count;
     return entry;
+}
+
+static PyMetadataTypedEntry
+metadata_typed_xmp_container(nb::handle schema_ns, nb::handle property_path,
+                             XmpContainerKind kind, uint32_t max_key_bytes)
+{
+    const uint8_t kind_value = static_cast<uint8_t>(kind);
+    if (kind_value < static_cast<uint8_t>(XmpContainerKind::Struct)
+        || kind_value > static_cast<uint8_t>(XmpContainerKind::LangAlt)) {
+        throw std::invalid_argument(
+            "custom XMP container kind must be Struct, Bag, Seq, or LangAlt");
+    }
+    const std::shared_ptr<PyMetadataTypedKey> key
+        = metadata_typed_xmp_key(schema_ns, property_path, max_key_bytes);
+    const MetadataAuthoringEntry declaration
+        = make_xmp_container_entry(key->schema_ns, key->property_path, kind);
+    auto value = std::make_shared<PyMetadataTypedValue>();
+    return metadata_typed_entry(key, std::move(value),
+                                declaration.wire_type.family,
+                                declaration.wire_type.code,
+                                declaration.wire_count);
 }
 
 static PyMetadataTypedEditOperation
@@ -645,6 +775,108 @@ create_metadata_store_python(nb::handle entries, uint32_t max_entries,
     document->result.xmp.entries_decoded = active_xmp_entry_count(
         document->store);
     return document;
+}
+
+static void
+validate_metadata_serialization_limit(uint64_t max_output_bytes)
+{
+    if (max_output_bytes == 0U
+        || max_output_bytes > kPyMetadataTypedMaxValueBytes
+        || max_output_bytes > UINT32_MAX
+        || max_output_bytes
+               > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw std::invalid_argument(
+            "max_output_bytes is outside the Python serialization limit");
+    }
+}
+
+static nb::bytes
+serialize_iptc_iim_python(std::shared_ptr<PyDocument> document,
+                          uint64_t max_output_bytes)
+{
+    validate_metadata_serialization_limit(max_output_bytes);
+    IptcIimSerializeOptions options;
+    options.max_output_bytes = max_output_bytes;
+    IptcIimSerializeResult measured;
+    {
+        nb::gil_scoped_release gil_release;
+        measured = serialize_iptc_iim(document->store, std::span<std::byte> {},
+                                      options);
+    }
+    if (measured.status == IptcIimSerializeStatus::NoIptcData) {
+        return nb::bytes("", 0U);
+    }
+    if (measured.status != IptcIimSerializeStatus::OutputTruncated) {
+        std::string message = "IPTC-IIM serialization failed: ";
+        message += iptc_iim_serialize_status_name(measured.status);
+        throw std::runtime_error(message);
+    }
+    if (measured.needed == 0U || measured.needed > max_output_bytes
+        || measured.needed
+               > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw std::runtime_error(
+            "IPTC-IIM serializer returned an invalid size");
+    }
+    std::vector<std::byte> output(static_cast<size_t>(measured.needed));
+    IptcIimSerializeResult serialized;
+    {
+        nb::gil_scoped_release gil_release;
+        serialized = serialize_iptc_iim(document->store,
+                                        std::span<std::byte>(output.data(),
+                                                             output.size()),
+                                        options);
+    }
+    if (!serialized.ok() || serialized.written != measured.needed
+        || serialized.needed != measured.needed) {
+        std::string message = "IPTC-IIM serialization failed: ";
+        message += iptc_iim_serialize_status_name(serialized.status);
+        throw std::runtime_error(message);
+    }
+    return nb::bytes(reinterpret_cast<const char*>(output.data()),
+                     static_cast<size_t>(serialized.written));
+}
+
+static nb::bytes
+serialize_icc_profile_python(std::shared_ptr<PyDocument> document,
+                             uint64_t max_output_bytes)
+{
+    validate_metadata_serialization_limit(max_output_bytes);
+    IccProfileSerializeOptions options;
+    options.max_output_bytes  = max_output_bytes;
+    options.profile_id_policy = IccProfileIdPolicy::Clear;
+    IccProfileSerializeResult measured;
+    {
+        nb::gil_scoped_release gil_release;
+        measured = serialize_icc_profile(document->store,
+                                         std::span<std::byte> {}, options);
+    }
+    if (measured.status != IccProfileSerializeStatus::OutputTruncated) {
+        std::string message = "ICC profile serialization failed: ";
+        message += icc_profile_serialize_status_name(measured.status);
+        throw std::runtime_error(message);
+    }
+    if (measured.needed == 0U || measured.needed > max_output_bytes
+        || measured.needed
+               > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        throw std::runtime_error("ICC serializer returned an invalid size");
+    }
+    std::vector<std::byte> output(static_cast<size_t>(measured.needed));
+    IccProfileSerializeResult serialized;
+    {
+        nb::gil_scoped_release gil_release;
+        serialized = serialize_icc_profile(document->store,
+                                           std::span<std::byte>(output.data(),
+                                                                output.size()),
+                                           options);
+    }
+    if (!serialized.ok() || serialized.written != measured.needed
+        || serialized.needed != measured.needed) {
+        std::string message = "ICC profile serialization failed: ";
+        message += icc_profile_serialize_status_name(serialized.status);
+        throw std::runtime_error(message);
+    }
+    return nb::bytes(reinterpret_cast<const char*>(output.data()),
+                     static_cast<size_t>(serialized.written));
 }
 
 static std::shared_ptr<PyDocument>
@@ -807,6 +1039,10 @@ bind_typed_metadata(nb::module_& module)
                              return nb::none();
                          return nb::str(key.name.c_str(), key.name.size());
                      })
+        .def_prop_ro("iptc_record", &metadata_typed_key_iptc_record)
+        .def_prop_ro("iptc_dataset", &metadata_typed_key_iptc_dataset)
+        .def_prop_ro("icc_header_offset", &metadata_typed_key_icc_header_offset)
+        .def_prop_ro("icc_tag_signature", &metadata_typed_key_icc_tag_signature)
         .def_prop_ro("schema_ns",
                      [](const PyMetadataTypedKey& key) -> nb::object {
                          if (key.kind != MetaKeyKind::XmpProperty) {
@@ -877,6 +1113,13 @@ bind_typed_metadata(nb::module_& module)
     module.def("metadata_typed_exr_key", &metadata_typed_exr_key,
                "part_index"_a, "name"_a, "max_key_bytes"_a = 255U,
                "Create a part-specific EXR attribute key.");
+    module.def("metadata_typed_iptc_key", &metadata_typed_iptc_key, "record"_a,
+               "dataset"_a, "Create an 8-bit IPTC-IIM record and dataset key.");
+    module.def("metadata_typed_icc_header_key", &metadata_typed_icc_header_key,
+               "offset"_a, "Create a bounded ICC header-field offset key.");
+    module.def("metadata_typed_icc_tag_key", &metadata_typed_icc_tag_key,
+               "signature"_a,
+               "Create an ICC tag key from its unsigned 32-bit signature.");
     module.def("metadata_typed_float", &metadata_typed_float, "element_type"_a,
                "value"_a, "Create a finite F32 or F64 scalar.");
     module.def("metadata_typed_xmp_key", &metadata_typed_xmp_key, "schema_ns"_a,
@@ -898,10 +1141,18 @@ bind_typed_metadata(nb::module_& module)
                "encoding"_a  = TextEncoding::Utf8,
                "max_bytes"_a = kPyMetadataTypedMaxValueBytes,
                "Create bounded UTF-8 or ASCII text.");
+    module.def("metadata_typed_bytes", &metadata_typed_bytes, "value"_a,
+               "max_bytes"_a = kPyMetadataTypedMaxValueBytes,
+               "Copy a bounded Python bytes value into owned metadata storage.");
     module.def("metadata_typed_entry", &metadata_typed_entry, "key"_a,
                "value"_a, "wire_family"_a = WireFamily::None,
                "wire_type_code"_a = 0U, "wire_count"_a = 0U,
                "Pair an exact key and typed value with optional wire hints.");
+    module.def(
+        "metadata_typed_xmp_container", &metadata_typed_xmp_container,
+        "schema_ns"_a, "property_path"_a, "kind"_a,
+        "max_key_bytes"_a = kPyMetadataTypedMaxKeyBytes,
+        "Create an explicit custom XMP Struct, Bag, Seq, or LangAlt declaration.");
     module.def("metadata_typed_add", &metadata_typed_add, "entry"_a);
     module.def("metadata_typed_set", &metadata_typed_set, "entry"_a,
                "occurrence"_a = kMetadataTypedEditingUniqueOccurrence);
@@ -916,7 +1167,7 @@ bind_typed_metadata(nb::module_& module)
                "max_value_bytes"_a  = kPyMetadataTypedMaxValueBytes,
                "duplicate_policy"_a = MetadataAuthoringDuplicatePolicy::Allow,
                "validate"_a         = true,
-               "Create a detached typed EXIF/XMP store. "
+               "Create a detached typed EXIF/XMP/IPTC-IIM/ICC/EXR store. "
                "Entries are validated and copied into owned storage.");
 }
 

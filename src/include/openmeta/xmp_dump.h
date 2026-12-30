@@ -15,7 +15,7 @@
 
 /**
  * \file xmp_dump.h
- * \brief XMP sidecar generation for a decoded \ref MetaStore.
+ * \brief XMP sidecar generation for a decoded \ref openmeta::MetaStore.
  */
 
 OPENMETA_PUBLIC_BEGIN
@@ -119,6 +119,8 @@ struct XmpPortableOptions final {
     /// \note Currently simple `property_path` values, indexed `[n]` paths,
     /// bounded lang-alt paths like `title[@xml:lang=x-default]`, bounded
     /// one-level structured paths like `CreatorContactInfo/CiEmailWork`,
+    /// standard IPTC Extension ImageRegion names, roles, content types,
+    /// boundaries and ordered polygon vertices, and
     /// bounded qualified one-level structured child paths like
     /// `LocationShown[1]/xmp:Identifier[1]`,
     /// `LocationShown[1]/exif:GPSLatitude`,
@@ -192,13 +194,13 @@ struct XmpPortableOptions final {
     std::vector<XmpNamespacePrefix> preferred_prefixes {};
 };
 
-/// Sidecar format selection for \ref dump_xmp_sidecar.
+/// Sidecar format selection for \ref openmeta::dump_xmp_sidecar.
 enum class XmpSidecarFormat : uint8_t {
     Lossless,
     Portable,
 };
 
-/// High-level sidecar options for \ref dump_xmp_sidecar.
+/// High-level sidecar options for \ref openmeta::dump_xmp_sidecar.
 struct XmpSidecarOptions final {
     XmpSidecarFormat format = XmpSidecarFormat::Lossless;
     XmpDumpOptions lossless;

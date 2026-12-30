@@ -16,6 +16,9 @@ struct PyNamedCreationRequest final {
     std::vector<std::string> names;
     std::vector<std::string> values;
     std::vector<MetadataAssignment> assignments;
+    std::vector<XmpNamespacePrefix> namespaces;
+    std::vector<std::string> declaration_names;
+    std::vector<MetadataNamedXmpField> declarations;
     MetadataNamedOptions options;
 };
 
@@ -130,10 +133,52 @@ named_python_text(nb::handle value, uint32_t field_index, size_t max_bytes,
     return { utf8, size };
 }
 
+static uint64_t
+prepare_named_xmp_schema(nb::handle namespaces, nb::handle fields,
+                         PyNamedCreationRequest* request)
+{
+    request->namespaces             = python_xmp_prefixes(namespaces);
+    request->options.xmp_namespaces = request->namespaces;
+    uint64_t bytes                  = 0U;
+    for (const auto& binding : request->namespaces)
+        bytes += binding.uri.size() + binding.prefix.size();
+    if (fields.is_none())
+        return bytes;
+    if (!PyDict_Check(fields.ptr()))
+        throw std::invalid_argument(
+            "xmp_fields must be a dict of qualified names to types");
+    const Py_ssize_t count = PyDict_Size(fields.ptr());
+    if (count < 0)
+        throw nb::python_error();
+    if (static_cast<size_t>(count) > kMetadataCreationMaxFields)
+        throw std::invalid_argument("too many custom XMP declarations");
+    request->declaration_names.reserve(static_cast<size_t>(count));
+    request->declarations.reserve(static_cast<size_t>(count));
+    Py_ssize_t position = 0;
+    PyObject *name = nullptr, *type = nullptr;
+    while (PyDict_Next(fields.ptr(), &position, &name, &type)) {
+        XmpContainerKind kind;
+        const auto spelling = python_bounded_utf8(nb::handle(type), 8U,
+                                                  "XMP field type");
+        if (!metadata_named_xmp_kind(spelling, &kind))
+            throw std::invalid_argument(
+                "expected text, struct, bag, seq or lang_alt in xmp_fields");
+        request->declaration_names.push_back(
+            python_bounded_utf8(nb::handle(name), kMetadataNamedMaxNameBytes,
+                                "XMP field name"));
+        bytes += request->declaration_names.back().size();
+        request->declarations.push_back(
+            { request->declaration_names.back(), kind });
+    }
+    request->options.xmp_fields = request->declarations;
+    return bytes;
+}
+
 static void
 prepare_named_creation_request(nb::handle fields, bool preferred,
                                bool synchronize, uint32_t max_fields,
                                uint64_t max_text_bytes,
+                               nb::handle xmp_namespaces, nb::handle xmp_fields,
                                PyNamedCreationRequest* request)
 {
     if (max_fields > kMetadataCreationMaxFields
@@ -145,7 +190,12 @@ prepare_named_creation_request(nb::handle fields, bool preferred,
     }
 
     const size_t count        = named_sequence_size(fields, max_fields);
-    uint64_t total_text_bytes = 0U;
+    uint64_t total_text_bytes = prepare_named_xmp_schema(xmp_namespaces,
+                                                         xmp_fields, request);
+    if (total_text_bytes > max_text_bytes)
+        named_creation_input_error(MetadataNamedStatus::LimitExceeded,
+                                   kInvalidMetadataCreationFieldIndex,
+                                   "schema exceeds max_text_bytes");
     std::vector<PyNamedFieldView> field_views;
     field_views.reserve(count);
     for (size_t i = 0U; i < count; ++i) {
@@ -199,11 +249,13 @@ prepare_named_creation_request(nb::handle fields, bool preferred,
 static std::shared_ptr<PyDocument>
 create_named_metadata_document(nb::handle fields, bool preferred,
                                bool synchronize, uint32_t max_fields,
-                               uint64_t max_text_bytes)
+                               uint64_t max_text_bytes,
+                               nb::handle xmp_namespaces, nb::handle xmp_fields)
 {
     PyNamedCreationRequest request;
     prepare_named_creation_request(fields, preferred, synchronize, max_fields,
-                                   max_text_bytes, &request);
+                                   max_text_bytes, xmp_namespaces, xmp_fields,
+                                   &request);
 
     MetaStore created;
     MetadataNamedResult result;
@@ -226,7 +278,9 @@ create_named_metadata_document(nb::handle fields, bool preferred,
 static std::pair<nb::bytes, nb::dict>
 create_missing_metadata_document(nb::handle data, nb::handle fields,
                                  bool preferred, bool synchronize,
-                                 uint32_t max_fields, uint64_t max_text_bytes)
+                                 uint32_t max_fields, uint64_t max_text_bytes,
+                                 nb::handle xmp_namespaces,
+                                 nb::handle xmp_fields)
 {
     if (!PyBytes_Check(data.ptr())) {
         throw std::invalid_argument("metadata create-only input must be bytes");
@@ -246,7 +300,8 @@ create_missing_metadata_document(nb::handle data, nb::handle fields,
 
     PyNamedCreationRequest request;
     prepare_named_creation_request(fields, preferred, synchronize, max_fields,
-                                   max_text_bytes, &request);
+                                   max_text_bytes, xmp_namespaces, xmp_fields,
+                                   &request);
 
     const std::span<const std::byte> input(reinterpret_cast<const std::byte*>(
                                                input_data),
@@ -316,17 +371,20 @@ metadata_creation_tags_python()
 static void
 bind_named_creation(nb::module_& module)
 {
-    module.def("create_named_metadata", &create_named_metadata_document,
-               "fields"_a, nb::kw_only(), "preferred"_a = false,
-               "synchronize"_a    = false,
-               "max_fields"_a     = kMetadataCreationMaxFields,
-               "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
-               "Create a detached metadata document from ordered named fields.");
+    module.def(
+        "create_named_metadata", &create_named_metadata_document, "fields"_a,
+        nb::kw_only(), "preferred"_a = false, "synchronize"_a = false,
+        "max_fields"_a     = kMetadataCreationMaxFields,
+        "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+        "xmp_namespaces"_a = nb::none(), "xmp_fields"_a = nb::none(),
+        "Create a detached metadata document from ordered named fields. "
+        "Pass per-request URI-to-prefix and qualified-name-to-type dictionaries.");
     module.def(
         "create_missing_metadata", &create_missing_metadata_document, "data"_a,
         "fields"_a, nb::kw_only(), "preferred"_a = false,
         "synchronize"_a = false, "max_fields"_a = kMetadataCreationMaxFields,
         "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+        "xmp_namespaces"_a = nb::none(), "xmp_fields"_a = nb::none(),
         "Create missing metadata in a JPEG or TIFF without replacing existing values.");
     module.def("metadata_creation_tags", &metadata_creation_tags_python,
                "Return supported named metadata fields and their choices.");

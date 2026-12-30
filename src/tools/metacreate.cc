@@ -28,6 +28,9 @@ usage(FILE* stream)
         "Repeat list fields for multiple items. Append # for numeric enum codes.\n"
         "--preferred also accepts names without a group. --input adds missing fields only.\n"
         "--synchronize reconciles supported fields across selected image carriers.\n"
+        "Replace [] in a listed name with [1], [2], ... for successive records.\n"
+        "--xmp-namespace PREFIX=URI binds a custom namespace for this request.\n"
+        "--xmp-field XMP-PREFIX:PATH=TYPE declares text, struct, bag, seq or lang_alt.\n"
         "Output must be a new file. No metadata is read from a donor image.\n",
         stream);
 }
@@ -64,6 +67,7 @@ list_tags()
 
 bool
 serialize(const MetaStore& store, std::string_view format,
+          std::span<const XmpNamespacePrefix> namespaces,
           std::vector<std::byte>* output)
 {
     const auto kind = format == "exif"   ? MetaKeyKind::ExifTag
@@ -92,6 +96,9 @@ serialize(const MetaStore& store, std::string_view format,
     }
     XmpPortableOptions options;
     options.include_existing_xmp    = true;
+    options.existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    options.preferred_prefixes.assign(namespaces.begin(), namespaces.end());
     options.include_exif            = false;
     options.include_iptc            = false;
     options.limits.max_output_bytes = 64ULL * 1024U * 1024U;
@@ -109,6 +116,8 @@ struct Command final {
     std::string_view format;
     MetadataNamedOptions options;
     std::vector<MetadataAssignment> fields;
+    std::vector<XmpNamespacePrefix> namespaces;
+    std::vector<MetadataNamedXmpField> schema;
 };
 
 bool
@@ -130,7 +139,30 @@ parse(int argc, char** argv, Command* command)
             command->options.preferred = true;
         else if (arg == "--synchronize")
             command->options.synchronize = true;
-        else {
+        else if ((arg == "--xmp-namespace" || arg == "--xmp-field")
+                 && i + 1 < argc) {
+            const std::string_view spec(argv[++i]);
+            const size_t sep = spec.find('=');
+            if (sep == 0U || sep == std::string_view::npos
+                || sep + 1U == spec.size())
+                return false;
+            const auto name  = spec.substr(0U, sep);
+            const auto value = spec.substr(sep + 1U);
+            if (arg == "--xmp-namespace") {
+                if (command->namespaces.size() >= kMaxXmpNamespacePrefixes
+                    || name.size() > kMaxXmpNamespacePrefixBytes
+                    || value.size() > kMaxXmpNamespaceUriBytes)
+                    return false;
+                command->namespaces.push_back(
+                    { std::string(value), std::string(name) });
+            } else {
+                XmpContainerKind kind;
+                if (command->schema.size() >= kMetadataCreationMaxFields
+                    || !metadata_named_xmp_kind(value, &kind))
+                    return false;
+                command->schema.push_back({ name, kind });
+            }
+        } else {
             if (arg.starts_with("--"))
                 return false;
             if (arg.starts_with('-'))
@@ -143,6 +175,8 @@ parse(int argc, char** argv, Command* command)
                 { arg.substr(0U, eq), arg.substr(eq + 1U) });
         }
     }
+    command->options.xmp_namespaces = command->namespaces;
+    command->options.xmp_fields     = command->schema;
     return (!command->options.synchronize || command->input) && command->output
            && *command->output && !command->fields.empty()
            && (command->input ? (*command->input && command->format.empty())
@@ -189,6 +223,7 @@ main(int argc, char** argv)
     std::vector<std::byte> output;
     uint32_t created   = 0U;
     uint32_t preserved = 0U;
+    uint32_t rejected  = 0U;
     if (command.input) {
         MappedFile input;
         if (input.open(command.input) != MappedFileStatus::Ok)
@@ -205,6 +240,7 @@ main(int argc, char** argv)
                 result.failed_field);
         created   = result.created;
         preserved = result.preserved;
+        rejected  = result.rejected;
     } else {
         MetaStore store;
         const auto result = create_named_metadata(command.fields, &store,
@@ -212,7 +248,7 @@ main(int argc, char** argv)
         if (!result.ok())
             return report_error(metadata_named_status_name(result.status),
                                 result.failed_field);
-        if (!serialize(store, command.format, &output))
+        if (!serialize(store, command.format, command.namespaces, &output))
             return report_error("cannot represent all fields in selected format",
                                 kInvalidMetadataCreationFieldIndex);
         created = result.entries_created;
@@ -224,8 +260,9 @@ main(int argc, char** argv)
                                 ? "output already exists"
                                 : "cannot publish output",
                             kInvalidMetadataCreationFieldIndex);
-    std::printf("created=%u preserved=%u rejected=0\n",
+    std::printf("created=%u preserved=%u rejected=%u\n",
                 static_cast<unsigned>(created),
-                static_cast<unsigned>(preserved));
+                static_cast<unsigned>(preserved),
+                static_cast<unsigned>(rejected));
     return 0;
 }

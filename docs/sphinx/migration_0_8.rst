@@ -11,6 +11,18 @@ Package selection does not guarantee unchanged experimental APIs or binary
 compatibility. ABI label 4 alone does not establish compatibility with older
 binaries.
 
+Named creation in 0.8.57
+------------------------
+
+Rebuild C++ applications and Python extensions after the change to
+``MetadataNamedOptions`` on development ABI 4. Named creation and
+create-only editing use contract 3. For indexed names replace ``[]`` in
+catalog results with actual one-based indices. See :doc:`creation`.
+
+Image transfers now exclude IPTC Extension ``ImageRegion`` by default.
+The existing unchanged-image option can retain regions on compatible
+JPEG transfers. Create-only editing preserves regions on the same image.
+
 Transfer and JP2 editing in 0.8.55
 ----------------------------------
 

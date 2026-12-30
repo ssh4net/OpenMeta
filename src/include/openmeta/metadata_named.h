@@ -4,6 +4,7 @@
 #include "openmeta/api.h"
 #include "openmeta/metadata_authoring.h"
 #include "openmeta/metadata_creation.h"
+#include "openmeta/xmp_dump.h"
 
 #include <cstdint>
 #include <span>
@@ -17,7 +18,7 @@
 OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
-inline constexpr uint32_t kMetadataNamedContractVersion = 2U;
+inline constexpr uint32_t kMetadataNamedContractVersion = 3U;
 inline constexpr uint32_t kMetadataNamedMaxNameBytes    = 256U;
 
 /// Borrowed for the duration of the call. Repeat a name for successive items.
@@ -41,19 +42,41 @@ struct MetadataNamedTag final {
     std::span<const MetadataNamedChoice> choices {};
 };
 
-/// Returns immutable, process-lifetime descriptors for supported assignments.
+/// Returns immutable, process-lifetime descriptors for built-in assignments.
+/// Replace each [] with a canonical positive index, starting at one.
 std::span<const MetadataNamedTag>
 metadata_creation_tags() noexcept;
+
+/// Per-request custom XMP schema. The qualified name starts with XMP-prefix:.
+/// Use [] for each array of records, for example XMP-lab:Jobs[]/Title.
+/// None denotes text. Bag and Seq take repeated values or indexed records.
+/// LangAlt takes a language suffix. Parent structures can be implicit.
+/// Array parents must be declared. Indices are dense from one per parent.
+/// The supported record-item qualifier is ?rdf:type.
+struct MetadataNamedXmpField final {
+    std::string_view name;
+    XmpContainerKind kind = XmpContainerKind::None;
+};
+
+/// Parse a custom field type (text, struct, bag, seq or lang_alt).
+bool
+metadata_named_xmp_kind(std::string_view type, XmpContainerKind* kind) noexcept;
 
 struct MetadataNamedOptions final {
     /// Also accept unqualified names in JPEG/TIFF preferred group order.
     bool preferred = false;
-    /// These two budgets may only be tightened. Both names and values count.
+    /// These budgets may only be tightened. Text includes names and values,
+    /// namespace URIs, prefixes and custom field names. The field count limits
+    /// assignments. At most 1,024 custom field declarations may be supplied.
     uint32_t max_fields     = kMetadataCreationMaxFields;
     uint64_t max_text_bytes = kMetadataCreationMaxTotalTextBytes;
     /// Reconcile shared descriptive, location and editorial fields and the
     /// digital creation timestamp. Fail on conflicts or precision loss.
     bool synchronize = false;
+    /// Borrowed until return. Explicit URI/prefix pairs and custom field
+    /// shapes are local to this request. Unused declarations write nothing.
+    std::span<const XmpNamespacePrefix> xmp_namespaces {};
+    std::span<const MetadataNamedXmpField> xmp_fields {};
 };
 
 enum class MetadataNamedStatus : uint8_t {

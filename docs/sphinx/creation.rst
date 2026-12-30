@@ -39,8 +39,8 @@ for IIM or ``--format xmp`` for an XMP packet.
 Catalog and synchronization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Contract 2 provides 157 primary names. They include 11 IFD0, 60 ExifIFD,
-31 GPS, one composite ISO, 20 IPTC and 34 XMP assignments. Use native
+Contract 3 provides 215 primary names. They include 11 IFD0, 60 ExifIFD,
+31 GPS, one composite ISO, 20 IPTC and 92 XMP assignments. Use native
 APEX units for shutter and aperture values. ``LensSpecification`` takes
 four numbers in minimum and maximum focal length order followed by their
 maximum apertures. Speed, distance and direction require their unit or
@@ -57,10 +57,74 @@ requires existing selected values to agree with the request.
 
     metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee IPTC:City=Rome
 
-Non-ASCII prefixed comments, version-specific tags, image layout and
-calibration, related files, private structures and image-relative coordinates
-need their own encoding or image context. The named catalog leaves them out.
-The serializer owns directory links and the generated GPS version.
+Non-ASCII prefixed comments, version-specific tags, image layout,
+calibration, related files and private camera structures need additional
+encoding or image context. The serializer owns directory links and the
+generated GPS version.
+
+Structured and custom XMP
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+OpenMeta 0.8.57 adds 53 names for creator contact information, locations,
+licensees, rights owners, and IPTC and MWG image regions. Rebuild C++ clients
+with the expanded ``MetadataNamedOptions`` on development ABI 4.
+
+Use the qualified names in ``metacreate --list``. Replace each ``[]`` in a
+record path with an index starting at one. Records may arrive out of order.
+Leave no gaps within a parent. Repeat list fields in item order and use
+a language suffix for localized text. Populated record and list roots are
+preserved as a whole during create-only edits.
+
+.. code-block:: console
+
+    metacreate --format xmp --output place.xmp XMP-iptcCore:CreatorCity=Rome 'XMP-iptcExt:LocationCreated[1]/City=Paris' 'XMP-iptcExt:LocationShown[1]/City=Florence'
+
+IPTC Core ``AltTextAccessibility`` and ``ExtDescrAccessibility`` accept
+language suffixes. ``IntellectualGenre`` is plain text. Repeat ``Scene``
+and ``SubjectCode`` for each code. Supply six and eight ASCII digits,
+respectively, including leading zeros. The caller checks vocabulary
+membership. These properties use XMP only.
+
+``LocationCreated`` accepts one record. ``LocationShown`` accepts multiple
+records. Each ``ImageRegion[n]/RegionBoundary`` needs ``rbShape`` and
+``rbUnit``. Use ``relative`` or ``pixel`` units. Rectangles take ``rbX``,
+``rbY``, ``rbW`` and ``rbH`` from the top left. Circles take a center
+and horizontal radius ``rbRx``. Polygons take ordered ``rbVertices[n]``
+with paired ``rbX`` and ``rbY``. MWG areas use normalized center coordinates
+and require matching pixel dimensions in ``AppliedToDimensions``. Create-only
+edits check pixel bounds against the JPEG frame or primary TIFF directory,
+before display orientation. A detached XMP packet cannot verify the image.
+For localized fields on an existing region, ``PreserveCustom`` keeps each
+namespace distinct even when two fields share a local name. With
+``KnownPortableOnly`` the writer filters the custom fields.
+
+Use ``--xmp-namespace PREFIX=URI`` and ``--xmp-field XMP-PREFIX:PATH=TYPE``
+for custom properties. In C++ supply borrowed ``xmp_namespaces`` and
+``xmp_fields`` spans. Python accepts two dictionaries.
+
+.. code-block:: python
+
+    import openmeta as om
+
+    groups = {"urn:example:lab": "lab"}
+    schema = {"XMP-lab:Session/Crew": "seq",
+              "XMP-lab:Session/Crew[]/Name": "text"}
+    doc = om.create_named_metadata(
+        [("XMP-lab:Session/Crew[1]/Name", "Lee")],
+        xmp_namespaces=groups, xmp_fields=schema,
+    )
+    packet, report = doc.dump_xmp_portable(
+        include_existing_xmp=True,
+        existing_namespace_policy=om.XmpExistingNamespacePolicy.PreserveCustom,
+        preferred_prefixes=groups,
+    )
+
+Field types are ``text``, ``struct``, ``bag``, ``seq`` and ``lang_alt``.
+An indexed record can carry the ``?rdf:type`` qualifier. A request can
+supply 64 namespace bindings and 1,024 declarations within the combined
+8 MiB text budget. Unused declarations emit nothing. The tree must also
+fit the limits in :doc:`structured_xmp_editing`. Pass
+``preserve_custom_xmp_structures=True`` when reading it back in Python.
 
 Shared descriptive reconciliation (0.8.27)
 ------------------------------------------

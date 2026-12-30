@@ -5,6 +5,8 @@ from fractions import Fraction
 import struct
 import xml.etree.ElementTree as ET
 
+from cli_metacreate_structures import check_structured_catalog
+
 
 # (name, tag, TIFF type, input[, decoded value]). Counts are checked by
 # comparing tuples, complete text and binary prefixes including their lengths.
@@ -109,6 +111,10 @@ XMP = {
     "xmpMM:DocumentID": "urn:example:document", "xmpMM:OriginalDocumentID": "urn:example:original",
     "xmpMM:InstanceID": "urn:example:instance", "xmp:Rating": "4", "xmp:Label": "Blue",
     "xmpRights:UsageTerms": "Editorial use", "iptcExt:PersonInImage": "Model",
+    "iptcCore:AltTextAccessibility": "Two boats at sunrise",
+    "iptcCore:ExtDescrAccessibility": "Two fishing boats near the south pier.",
+    "iptcCore:IntellectualGenre": "Reportage",
+    "iptcCore:Scene": "010100", "iptcCore:SubjectCode": "01002003",
 }
 
 NS = {
@@ -223,15 +229,20 @@ def check_catalog(run, work):
     for path, value in properties.items():
         node = packet.find(".//" + path, NS)
         assert node is not None, path
+        if path in ("iptcCore:AltTextAccessibility", "iptcCore:ExtDescrAccessibility",
+                    "iptcCore:Scene", "iptcCore:SubjectCode"):
+            assert len(node) == 1, path
         if list(node):
             container, = node
             shape = {"dc:creator": "Seq", "dc:subject": "Bag", "iptcExt:PersonInImage": "Bag",
+                     "iptcCore:Scene": "Bag", "iptcCore:SubjectCode": "Bag",
                      "photoshop:SupplementalCategories": "Bag"}.get(path, "Alt")
             assert container.tag == "{" + NS["rdf"] + "}" + shape, path
             node, = container
             if shape == "Alt":
                 assert node.get("{http://www.w3.org/XML/1998/namespace}lang") == "x-default"
         assert node.text == value, (path, node.text, value)
+    names.update(check_structured_catalog(run, work))
     assert len(aliases) == len(table)
     assert {key.lower() for key in names} == {
         key.lower() for pair in aliases.items() for key in pair if key

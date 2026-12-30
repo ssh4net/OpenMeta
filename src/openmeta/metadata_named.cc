@@ -8,6 +8,7 @@
 #include "metadata_capture_fields_internal.h"
 #include "metadata_gps_fields_internal.h"
 #include "metadata_logical_field_internal.h"
+#include "metadata_named_xmp_internal.h"
 #include "metadata_ratio_internal.h"
 #include "metadata_translation_iptc_xmp_mapping_internal.h"
 #include "xmp_datetime_internal.h"
@@ -63,6 +64,8 @@ namespace {
         Text,
         Rating,
         Lang,
+        SceneCode,
+        SubjectCode,
         Bag,
         Seq
     };
@@ -104,6 +107,8 @@ namespace {
         case Type::Text: return "text";
         case Type::Rating: return "rating";
         case Type::Lang: return "lang_alt";
+        case Type::SceneCode: return "scene_code";
+        case Type::SubjectCode: return "subject_code";
         case Type::Bag: return "bag";
         case Type::Seq: return "seq";
         }
@@ -153,7 +158,8 @@ namespace {
         return { { name,
                    {},
                    type_name(type),
-                   type == Type::Seq || type == Type::Bag,
+                   type == Type::Seq || type == Type::Bag
+                       || type == Type::SceneCode || type == Type::SubjectCode,
                    type == Type::Lang },
                  Family::Xmp,
                  type,
@@ -173,14 +179,27 @@ namespace {
         return xmp(name, item.schema_ns, item.property_root, type, id);
     }
 
+    constexpr Definition contact(std::string_view name, std::string_view alias,
+                                 std::string_view path) noexcept
+    {
+        Definition def = xmp(name, detail::kIptcXmpNsIptcCore, path,
+                             Type::Text);
+        def.tag.alias  = alias;
+        return def;
+    }
+
 #include "metadata_named_tags.inc"
 
     constexpr size_t kTagCount = std::size(kDefinitions);
     constexpr auto catalog() noexcept
     {
-        std::array<MetadataNamedTag, kTagCount> tags {};
-        for (size_t i = 0U; i < tags.size(); ++i)
+        std::array<MetadataNamedTag,
+                   kTagCount + std::size(detail::kNamedStructuredTags)>
+            tags {};
+        for (size_t i = 0U; i < kTagCount; ++i)
             tags[i] = kDefinitions[i].tag;
+        for (size_t i = 0U; i < std::size(detail::kNamedStructuredTags); ++i)
+            tags[kTagCount + i] = detail::kNamedStructuredTags[i];
         return tags;
     }
     constexpr auto kTags = catalog();
@@ -412,6 +431,7 @@ namespace {
     struct Plan final {
         std::span<const MetadataAssignment> fields;
         std::vector<Resolved> resolved;
+        detail::NamedXmpPlan structures;
         std::vector<MetadataAuthoringEntry> entries;
         std::vector<uint32_t> owners;
         size_t count     = 0U;
@@ -429,20 +449,28 @@ namespace {
         {
         }
 
-        void append(uint32_t index, MetaKeyView key,
-                    MetaValueView value) noexcept
+        void append(uint32_t index,
+                    const MetadataAuthoringEntry& entry) noexcept
         {
             if (count == entries.size()) {
                 full = true;
                 return;
             }
-            entries[count]  = { key, value };
+            entries[count]  = entry;
             owners[count++] = index;
+        }
+
+        void append(uint32_t index, MetaKeyView key,
+                    MetaValueView value) noexcept
+        {
+            append(index, { key, value });
         }
 
         uint32_t native_index(std::string_view ifd, uint16_t tag) const noexcept
         {
             for (uint32_t i = 0; i < resolved.size(); ++i) {
+                if (!resolved[i].def)
+                    continue;
                 const Definition& d = *resolved[i].def;
                 if (d.family == Family::Exif && d.group == ifd && d.id == tag)
                     return i;
@@ -833,24 +861,6 @@ namespace {
         return Status::Ok;
     }
 
-    static bool absolute_uri(std::string_view text) noexcept
-    {
-        const auto colon = text.find(':');
-        if (colon == text.npos || !colon || colon + 1U == text.size())
-            return false;
-        for (size_t i = 0; i < text.size(); ++i) {
-            const auto c = static_cast<unsigned char>(text[i]);
-            if (c <= 0x20U || c >= 0x7fU)
-                return false;
-            if (i < colon && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z')
-                && !(i > 0U
-                     && ((c >= '0' && c <= '9') || c == '-' || c == '.'
-                         || c == '+')))
-                return false;
-        }
-        return true;
-    }
-
     static Status xmp_value(Plan& plan, uint32_t index,
                             std::string_view text) noexcept
     {
@@ -860,6 +870,15 @@ namespace {
             ParsedXmpDateTime date;
             if (!parse_xmp_datetime(text, &date, true))
                 return Status::InvalidValue;
+        } else if (def.type == Type::SceneCode
+                   || def.type == Type::SubjectCode) {
+            // NewsCodes are fixed-width strings. Keep leading zeroes and
+            // leave membership in the caller's vocabulary to the caller.
+            const size_t width = def.type == Type::SceneCode ? 6U : 8U;
+            if (text.size() != width
+                || text.find_first_not_of("0123456789")
+                       != std::string_view::npos)
+                return Status::InvalidValue;
         } else if (def.type == Type::Boolean) {
             if (same(text, "true") || text == "1")
                 text = "True";
@@ -867,7 +886,7 @@ namespace {
                 text = "False";
             else
                 return Status::InvalidValue;
-        } else if (def.type == Type::Uri && !absolute_uri(text)) {
+        } else if (def.type == Type::Uri && !detail::named_absolute_uri(text)) {
             return Status::InvalidValue;
         }
         if (def.type == Type::Rating && text != "-1"
@@ -947,6 +966,11 @@ namespace {
     plan_fields(Plan& plan, const MetadataNamedOptions& options) noexcept
     {
         uint64_t remaining = options.max_text_bytes;
+        const Status schema = detail::validate_named_xmp_options(options,
+                                                                 &remaining);
+        if (schema != Status::Ok)
+            return failure(schema);
+        std::vector<uint32_t> structured;
         std::array<uint32_t, kTagCount> counts {};
         for (uint32_t i = 0U; i < plan.fields.size(); ++i) {
             const MetadataAssignment input = plan.fields[i];
@@ -959,6 +983,13 @@ namespace {
             Resolved& field     = plan.resolved[i];
             const Status status = resolve(input.name, options.preferred,
                                           &field);
+            if (status == Status::UnknownName
+                && input.name.starts_with("XMP-")) {
+                if (structured.empty())
+                    structured.reserve(plan.fields.size());
+                structured.push_back(i);
+                continue;
+            }
             if (status != Status::Ok)
                 return failure(status, i);
             field.ordinal
@@ -978,7 +1009,35 @@ namespace {
                 return failure(Status::InvalidValue, i);
         }
 
+        if (!structured.empty()) {
+            const auto result = detail::plan_named_xmp(plan.fields, structured,
+                                                       options,
+                                                       &plan.structures);
+            if (!result.ok())
+                return result;
+            if (plan.structures.entries.size() < structured.size())
+                return failure(Status::ValidationFailed);
+            const size_t extra = plan.structures.entries.size()
+                                 - structured.size();
+            plan.entries.resize(plan.entries.size() + extra);
+            plan.owners.resize(plan.entries.size());
+        }
+
+        size_t next = 0U;
         for (uint32_t i = 0U; i < plan.fields.size(); ++i) {
+            if (!plan.resolved[i].def) {
+                // Each selected field contributes a leaf, preceded by any
+                // new parent declarations. Keep native assignment order.
+                const auto& entries = plan.structures.entries;
+                if (next == entries.size() || entries[next].field != i)
+                    return failure(Status::ValidationFailed, i);
+                do {
+                    plan.append(i, entries[next++].entry);
+                } while (next < entries.size() && entries[next].field == i);
+                if (plan.full)
+                    return failure(Status::LimitExceeded, i);
+                continue;
+            }
             const std::string_view value = plan.fields[i].value;
             Status status                = Status::Unsupported;
             switch (plan.resolved[i].def->family) {
@@ -1033,6 +1092,8 @@ namespace {
                                             Mapping target) noexcept
     {
         for (size_t i = plan.fields.size(); i > 0U; --i) {
+            if (!plan.resolved[i - 1U].def)
+                continue;
             const auto& def = *plan.resolved[i - 1U].def;
             if ((group != SyncField::None && sync_group(def) == group)
                 || (target != Mapping::None && def.family != Family::Exif
@@ -1070,6 +1131,8 @@ namespace {
     {
         bool descriptive = false, timestamp = false, iptc = false, xmp = false;
         for (const auto& field : plan.resolved) {
+            if (!field.def)
+                continue;
             const auto& def  = *field.def;
             const auto group = sync_group(def);
             if (group == SyncField::CreationTimestamp)
@@ -1141,6 +1204,15 @@ create_named_metadata(std::span<const MetadataAssignment> fields,
                       MetaStore* output,
                       const MetadataNamedOptions& options) noexcept
 {
+    return detail::build_named_store(fields, output, options, nullptr);
+}
+
+MetadataNamedResult
+detail::build_named_store(std::span<const MetadataAssignment> fields,
+                          MetaStore* output,
+                          const MetadataNamedOptions& options,
+                          NamedRegionBounds* bounds) noexcept
+{
     if (!output)
         return failure(Status::NullOutput);
     if (options.max_fields > kMetadataCreationMaxFields
@@ -1183,6 +1255,8 @@ create_named_metadata(std::span<const MetadataAssignment> fields,
         result.entries_created = static_cast<uint32_t>(staged.entries().size());
         *output                = std::move(staged);
     }
+    if (bounds)
+        *bounds = plan.structures.bounds;
     return result;
 }
 

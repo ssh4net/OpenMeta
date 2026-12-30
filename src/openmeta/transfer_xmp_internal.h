@@ -5,6 +5,21 @@
 
 namespace openmeta::detail {
 
+inline bool
+iptc_image_region(std::string_view ns, std::string_view path) noexcept
+{
+    return ns == "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+           && path.substr(0, path.find_first_of("/[")) == "ImageRegion";
+}
+
+inline bool
+creation_region(std::string_view ns, std::string_view path) noexcept
+{
+    return iptc_image_region(ns, path)
+           || (ns == "http://www.metadataworkinggroup.com/schemas/regions/"
+               && path.substr(0, path.find_first_of("/[")) == "Regions");
+}
+
 // Match the complete root, including its declaration and all descendants.
 // Dots in custom XML names are legal and do not separate path components.
 inline bool
@@ -12,8 +27,8 @@ xmp_region_or_subject(std::string_view ns, std::string_view path) noexcept
 {
     if (ns == "http://www.w3.org/1999/02/22-rdf-syntax-ns#")
         return path == "About";
-    if (ns == "http://www.metadataworkinggroup.com/schemas/regions/")
-        return path.substr(0, path.find_first_of("/[")) == "Regions";
+    if (creation_region(ns, path))
+        return true;
     if (ns == "http://ns.microsoft.com/photo/1.2/")
         return path.substr(0, path.find_first_of("/[")) == "RegionInfo";
     return false;

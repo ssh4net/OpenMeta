@@ -168,6 +168,11 @@ xmp_structure_language_equal(std::string_view a, std::string_view b) noexcept;
 bool
 xmp_structure_language_is_default(std::string_view language) noexcept;
 
+/// Sorts and validates a completed tree's nodes, parent links, and child
+/// order. The caller must establish namespace indices and node paths first.
+XmpStructureBuildResult
+finalize_xmp_structure_tree(XmpStructureTree* tree) noexcept;
+
 /// Only complete roots can be excluded. All declaration keys still count
 /// against the input budget. Other roots retain their original EntryIds.
 using XmpStructureRootFilter = bool (*)(std::string_view schema_ns,

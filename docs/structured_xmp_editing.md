@@ -226,6 +226,11 @@ and validates the detached store. It does not project EXIF or IPTC into XMP.
 The original resource limits still apply. A lower limit or an invalid XMP tree
 can cause failure. The output then stays unchanged, even for aliased input.
 
+For fresh creation by name, use [structured and custom XMP](creation.md#structured-and-custom-xmp-0857).
+Python 0.8.57 also accepts `metadata_typed_xmp_container(uri, path, kind)`
+as an entry in `create_metadata_store`. Use `metadata_typed_xmp_key`
+and a text value for each leaf. Declare every container on the typed route.
+
 Python callers can read with `preserve_custom_xmp_structures=True` and use
 `doc.xmp_only()`. Inspect `doc.xmp_read_complete` and `entry.xmp_container_kind`.
 An entry can declare `Struct`, `Bag`, `Seq` or `LangAlt`. A leaf has kind
@@ -235,7 +240,11 @@ cannot identify the intended entry. Set the decode flag on snapshot reads
 and again when a transfer reads additional providers.
 
 Standalone portable dumps can retain supported region and depth structures.
-Image transfers exclude recognized image-specific trees by default. Only use
+Portable output supports IPTC Extension `ImageRegion` boundaries,
+ordered vertices, localized names, roles and content types. An unsupported
+selected member fails the dump before it writes a partial record.
+Image transfers exclude recognized image-specific trees by default,
+including IPTC Extension and MWG regions. Only use
 `xmp_image_data_unchanged` for compatible JPEG edits with the same pixels,
 orientation, geometry and auxiliary data. See the
 [editing example and CLI options](sphinx/transfer_editing.rst). The public
