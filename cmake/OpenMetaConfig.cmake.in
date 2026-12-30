@@ -28,7 +28,8 @@ if(@OPENMETA_CONFIG_HAS_STATIC_TARGET@)
   endif()
 
   if(@OPENMETA_CONFIG_HAS_EXPAT@)
-    find_dependency(EXPAT)
+    # Match the EXPAT::EXPAT target recorded by the static export.
+    find_dependency(EXPAT MODULE)
   endif()
 
   if(@OPENMETA_CONFIG_HAS_OPENSSL@)

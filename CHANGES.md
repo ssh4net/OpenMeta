@@ -1,5 +1,19 @@
 # OpenMeta Changes
 
+## 0.8.54 - 2026-12-30
+
+- Reserve a fixed C2PA carrier on a finished unsigned image and expose
+  the exact data-hash ranges or BMFF hash mode to an external signer.
+  Cover JPEG, PNG, WebP, boxed JPEG XL, TIFF, DNG, HEIF and AVIF.
+- Match native v1 and v2 claim boxes with their detached signatures and
+  use the actual claim bytes for the existing signer handoff. Check the
+  referenced binding and reserved data range before embedding. Leave
+  signature, digest and trust verification to the host.
+- Add standalone `metatransfer --c2pa-reserve` and `--c2pa-embed` modes
+  with JSON ranges and a byte-for-byte prepared image check.
+- Resolve the static Expat dependency consistently in the build and
+  installed package when consumers prefer CMake config files.
+
 ## 0.8.53 - 2026-12-30
 
 - Preserve destination EXIF on partial writes. Reconcile explicit version

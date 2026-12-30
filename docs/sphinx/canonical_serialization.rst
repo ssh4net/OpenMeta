@@ -47,6 +47,40 @@ snapshot v1, IIM serializer contract 1, signer packages and Host Adoption Profil
 v1 are unchanged. No atomics, mutexes or automatic cross-family synchronization
 were added. Full RDF authoring remains open; bounded ICC construction is covered by 0.8.25 above.
 
+Fixed C2PA reservation for external signing
+-------------------------------------------
+
+After all edits, pass an unsigned image, its format and either an SDK
+placeholder or a logical JUMBF size to ``reserve_c2pa_manifest()`` in
+``openmeta/c2pa_embedding.h``. Keep the resulting ``PreparedC2paEmbedding``
+alive. Sign its complete ``image()`` with the host SDK.
+
+* For JPEG, PNG, WebP, boxed JPEG XL, TIFF and DNG, use the exact
+  ``data_hash_exclusions()``. A WebP pad byte stays in the hash.
+* For HEIF and AVIF, use the SDK's BMFF hash operation on the stream.
+  The reserved UUID follows ``ftyp`` and the byte range list is empty.
+
+Pass the signed store to ``embed_c2pa_manifest()`` and verify the finished
+file externally. OpenMeta checks the single claim, signature link, binding
+kind and data-hash range. The signer and verifier own the digest, signature
+and certificate trust. The default limits are 1 GiB for the finished image
+and 64 MiB for the logical store. Existing credentials, MPF, CR3 and raw
+JPEG XL codestreams are outside this first-signature path.
+
+Both standalone commands write new files and print JSON byte ranges.
+Run the first command, sign the reserved asset with its reported exclusions,
+then run the second command with the same inputs.
+
+.. code-block:: console
+
+   $ metatransfer --c2pa-reserve jpeg edited.jpg --bytes 65536 -o reserved.jpg
+   $ metatransfer --c2pa-embed jpeg edited.jpg --bytes 65536 --prepared reserved.jpg --manifest signed.bin -o final.jpg
+
+The second command checks that the reconstructed reservation matches the
+prepared file. Use ``--placeholder FILE`` in both commands for an SDK-sized
+reservation. The earlier ``--dump-c2pa-binding`` format omits the manifest
+and describes a different operation.
+
 Edited-snapshot C2PA signing (0.8.23)
 -------------------------------------
 

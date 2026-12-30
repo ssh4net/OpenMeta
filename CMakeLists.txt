@@ -243,7 +243,9 @@ endif()
 
 set(OPENMETA_EXPAT_FOUND OFF)
 if(OPENMETA_WITH_EXPAT)
-  find_package(EXPAT QUIET)
+  # FindEXPAT supplies the EXPAT::EXPAT target and library paths used
+  # for XML_STATIC. A config-first lookup may only define expat::expat.
+  find_package(EXPAT QUIET MODULE)
   if(EXPAT_FOUND)
     set(OPENMETA_EXPAT_FOUND ON)
   endif()
@@ -449,6 +451,7 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_store_validate.cc
   src/openmeta/metadata_projection.cc
   src/openmeta/metadata_transfer.cc
+  src/openmeta/c2pa_embedding.cc
   src/openmeta/psd_edit.cc
   src/openmeta/bmp_edit.cc
   src/openmeta/netpbm_transfer.cc
@@ -1035,6 +1038,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/jp2_rewrite_test.cc
     tests/bmff_fields_decode_test.cc
     tests/c2pa_container_test.cc
+    tests/c2pa_embedding_test.cc
     tests/c2pa_snapshot_context_test.cc
     tests/jumbf_decode_test.cc
     tests/libraw_adapter_test.cc

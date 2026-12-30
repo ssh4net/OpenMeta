@@ -1,5 +1,12 @@
 # API Stability
 
+## Fixed C2PA embedding
+
+`openmeta/c2pa_embedding.h` adds an experimental reservation for external
+signing on development ABI 4. The separate prepared signing-context and
+signed-package representations retain their wire formats.
+See [fixed image reservations](canonical_serialization.md#reserve-the-final-image-for-an-external-signer).
+
 ## Camera transfer and native EXR keys
 
 Authoring and exact typed editing now use contract 4. Preparation options,

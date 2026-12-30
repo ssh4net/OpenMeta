@@ -5,6 +5,7 @@
 #include "bmff_metadata_internal.h"
 #include "bmff_raster_codec_internal.h"
 #include "bmp_edit_internal.h"
+#include "c2pa_embedding_internal.h"
 #include "container_edit_scan_internal.h"
 #include "crt_file_compat.h"
 #include "exif_tiff_decode_internal.h"
@@ -4988,10 +4989,141 @@ namespace {
                && child_prefix[parent_prefix.size()] == '.';
     }
 
+    // Match a carrier reservation to the assertion named by this claim.
+    // These are structural checks only. The signer and verifier own the
+    // signature, the content digest and the exact BMFF hash rules.
+    static bool
+    transfer_c2pa_binding_matches(const MetaStore& store,
+                                  std::string_view claim,
+                                  const PreparedC2paEmbedding& plan) noexcept
+    {
+        const auto parent = [](std::string_view path) noexcept {
+            const size_t split = path.rfind('.');
+            return split == std::string_view::npos ? std::string_view {}
+                                                   : path.substr(0U, split);
+        };
+        const auto owner = parent(parent(parent(claim)));
+        std::string_view owner_label;
+        if (owner.empty()
+            || !read_transfer_jumbf_field_text(
+                store, std::string(owner) + ".jumb_label", &owner_label))
+            return false;
+        const bool bmff = plan.binding() == C2paBindingKind::BmffHash;
+        std::string_view binding_box, label;
+        constexpr std::string_view label_suffix = ".jumb_label";
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::JumbfField
+                || entry.value.kind != MetaValueKind::Text)
+                continue;
+            const auto field = arena_string(store.arena(),
+                                            entry.key.data.jumbf_field.field);
+            if (!field.ends_with(label_suffix))
+                continue;
+            const auto path = field.substr(0U,
+                                           field.size() - label_suffix.size());
+            if (parent(parent(path)) != owner)
+                continue;
+            const auto name      = arena_string(store.arena(),
+                                                entry.value.data.span);
+            const bool data_hash = name == "c2pa.hash.data";
+            const bool bmff_hash = name == "c2pa.hash.bmff.v3"
+                                   || name == "c2pa.hash.bmff.v2"
+                                   || name == "c2pa.hash.bmff";
+            if (!data_hash && !bmff_hash)
+                continue;
+            std::string_view group;
+            if (!binding_box.empty() || bmff_hash != bmff
+                || !read_transfer_jumbf_field_text(
+                    store, std::string(parent(path)) + ".jumb_label", &group)
+                || group != "c2pa.assertions")
+                return false;
+            binding_box = path;
+            label       = name;
+        }
+        if (binding_box.empty())
+            return false;
+
+        const std::string relative  = "c2pa.assertions/" + std::string(label);
+        const std::string short_uri = "self#jumbf=" + relative;
+        const std::string full_uri
+            = "self#jumbf=/c2pa/" + std::string(owner_label) + "/" + relative;
+        const std::string claim_path     = std::string(claim) + ".";
+        const std::string assertion_path = std::string(binding_box) + ".";
+        const auto exclusions            = plan.data_hash_exclusions();
+        bool referenced = false, has_digest = false, start = false,
+             length = false, uuid = false;
+        std::string_view content;
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::JumbfCborKey)
+                continue;
+            auto key          = arena_string(store.arena(),
+                                             entry.key.data.jumbf_cbor_key.key);
+            const auto& value = entry.value;
+            if (key.starts_with(claim_path) && key.ends_with("].url")
+                && value.kind == MetaValueKind::Text) {
+                const auto path = key.substr(claim_path.size());
+                if (!path.starts_with("created_assertions[")
+                    && !path.starts_with("assertions["))
+                    continue;
+                const auto url = arena_string(store.arena(), value.data.span);
+                if (url == short_uri || url == full_uri) {
+                    MetaKeyView hash;
+                    hash.kind = MetaKeyKind::JumbfCborKey;
+                    const std::string ref
+                        = std::string(key.substr(0U, key.size() - 3U)) + "hash";
+                    hash.data.jumbf_cbor_key.key = ref;
+                    const auto ids               = store.find_all(hash);
+                    if (referenced || ids.size() != 1U)
+                        return false;
+                    const auto& bytes = store.entry(ids.front()).value;
+                    referenced        = bytes.kind == MetaValueKind::Bytes
+                                 && !store.arena().span(bytes.data.span).empty();
+                }
+            }
+            if (!key.starts_with(assertion_path))
+                continue;
+            const size_t sep = key.find(".cbor.", assertion_path.size());
+            if (sep == std::string_view::npos)
+                continue;
+            const auto prefix = key.substr(0U, sep);
+            if (parent(prefix) != binding_box
+                || (!content.empty() && content != prefix))
+                return false;
+            content = prefix;
+            key.remove_prefix(sep + 6U);
+            if (key == "hash") {
+                if (has_digest || value.kind != MetaValueKind::Bytes
+                    || store.arena().span(value.data.span).empty())
+                    return false;
+                has_digest = true;
+            } else if (bmff && key.starts_with("exclusions[")
+                       && key.ends_with("].xpath")) {
+                if (value.kind == MetaValueKind::Text
+                    && arena_string(store.arena(), value.data.span) == "/uuid")
+                    uuid = true;
+            } else if (!bmff && key.starts_with("exclusions[")) {
+                uint64_t number = 0U;
+                if (exclusions.size() != 1U
+                    || !meta_scalar_to_u64(value, &number))
+                    return false;
+                if (key == "exclusions[0].start" && !start
+                    && number == exclusions.front().offset)
+                    start = true;
+                else if (key == "exclusions[0].length" && !length
+                         && number == exclusions.front().size)
+                    length = true;
+                else
+                    return false;
+            }
+        }
+        return referenced && has_digest && (bmff ? uuid : (start && length));
+    }
     static bool validate_transfer_c2pa_semantics(
         std::span<const std::byte> logical_payload,
         const PreparedTransferC2paSignRequest& request,
-        ValidatePreparedC2paSignResult* out) noexcept
+        ValidatePreparedC2paSignResult* out,
+        std::span<const std::byte>* native_claim = nullptr,
+        const PreparedC2paEmbedding* reservation = nullptr) noexcept
     {
         if (!out) {
             return false;
@@ -5287,6 +5419,35 @@ namespace {
             }
         }
 
+        // A standard manifest puts the claim inside its own labelled box.
+        // Match exactly that CBOR payload, never an assertion or thumbnail.
+        if (native_claim && manifest_prefix.ends_with(".cbor")) {
+            const std::string box(
+                manifest_prefix.substr(0U, manifest_prefix.size() - 5U));
+            uint64_t offset = 0U, size = 0U, payload_size = 0U;
+            if (!read_transfer_jumbf_field_u64(store, box + ".offset", &offset)
+                || !read_transfer_jumbf_field_u64(store, box + ".size", &size)
+                || !read_transfer_jumbf_field_u64(store, box + ".payload_size",
+                                                  &payload_size)
+                || offset > logical_payload.size()
+                || size > logical_payload.size() - offset || payload_size == 0U
+                || payload_size > size || size - payload_size < 8U) {
+                return fail_transfer_c2pa_semantic_validation(
+                    out, "claim_payload_missing",
+                    "missing native claim payload", TransferStatus::Malformed);
+            }
+            if (reservation
+                && !transfer_c2pa_binding_matches(store, manifest_prefix,
+                                                  *reservation)) {
+                return fail_transfer_c2pa_semantic_validation(
+                    out, "reservation_mismatch",
+                    "signed claim does not reference the reserved content binding",
+                    TransferStatus::Malformed);
+            }
+            *native_claim = logical_payload.subspan(
+                static_cast<size_t>(offset + size - payload_size),
+                static_cast<size_t>(payload_size));
+        }
         out->semantic_status = TransferC2paSemanticStatus::Ok;
         out->semantic_reason = "ok";
         return true;
@@ -36071,13 +36232,15 @@ namespace {
             return out;
         }
 
+        std::span<const std::byte> manifest_builder_payload;
         if (!validate_transfer_c2pa_semantics(input.signed_c2pa_logical_payload,
-                                              request, &out)) {
+                                              request, &out,
+                                              &manifest_builder_payload)) {
             return out;
         }
         if (request.requires_manifest_builder) {
-            std::span<const std::byte> manifest_builder_payload;
-            if (!extract_first_cbor_box_payload(
+            if (manifest_builder_payload.empty()
+                && !extract_first_cbor_box_payload(
                     input.signed_c2pa_logical_payload,
                     &manifest_builder_payload)) {
                 (void)fail_transfer_c2pa_semantic_validation(
@@ -53116,5 +53279,324 @@ persist_prepared_transfer_file_result(
     out.message = "persisted transfer outputs";
     return out;
 }
+
+namespace detail {
+
+    bool C2paEmbeddingBuilder::existing_manifest(
+        Bytes image, const ContainerBlockRef& block) noexcept
+    {
+        if (!is_source_jumbf_block(block))
+            return false;
+        if (block.format == ContainerFormat::Png
+            || block.format == ContainerFormat::Webp
+            || block.compression != BlockCompression::None
+            || block.chunking != BlockChunking::None
+            || block.id == fourcc('c', '2', 'p', 'a'))
+            return true;
+        // JPEG XL data_offset skips the box header. Classify the whole box,
+        // including its original 32-bit, extended or open-ended length.
+        const bool container = block.format == ContainerFormat::Jxl;
+        const uint64_t off = container ? block.outer_offset : block.data_offset;
+        const uint64_t len = container ? block.outer_size : block.data_size;
+        return off > image.size() || len > image.size() - off
+               || is_c2pa_jumbf_payload(
+                   image.subspan(static_cast<size_t>(off),
+                                 static_cast<size_t>(len)));
+    }
+
+    C2paEmbeddingResult C2paEmbeddingBuilder::jpeg_position(Bytes image,
+                                                            Plan* plan) noexcept
+    {
+        if (!c2pa_context_jpeg_framing_is_complete(image))
+            return { TransferStatus::Malformed, "incomplete JPEG framing" };
+        const auto scan = scan_leading_jpeg_segments(image, true);
+        if (scan.status != TransferStatus::Ok)
+            return { scan.status, scan.message };
+        if (scan.mpf.tiff_offset != 0U)
+            return { TransferStatus::Unsupported,
+                     "C2PA reservation does not relocate JPEG MPF offsets" };
+        if (count_existing_jpeg_segments_by_route(scan, "jpeg:app11-c2pa")
+            != 0U)
+            return { TransferStatus::Unsupported,
+                     "JPEG already contains C2PA" };
+        std::array<uint64_t, 1024> used {};
+        for (const auto* group :
+             { &scan.leading_segments, &scan.later_segments }) {
+            for (const auto& segment : *group) {
+                if (segment.jumbf_header_size == 0U)
+                    continue;
+                const auto id = segment.jumbf_box_number;
+                used[id / 64U] |= uint64_t { 1U } << (id % 64U);
+            }
+        }
+        // Leave JFIF and EXIF in their conventional leading positions.
+        plan->carrier_.offset = 2U;
+        for (const auto& segment : scan.leading_segments) {
+            if (segment.marker != 0xE0U && segment.route != "jpeg:app1-exif")
+                break;
+            plan->carrier_.offset = segment.payload_off + segment.payload_len;
+        }
+        for (uint32_t i = 0; i < 65536U; ++i) {
+            const auto id = static_cast<uint16_t>(0x0211U + i);
+            if ((used[id / 64U] & (uint64_t { 1U } << (id % 64U))) == 0U) {
+                plan->jpeg_instance_ = id;
+                return { TransferStatus::Ok, {} };
+            }
+        }
+        return { TransferStatus::LimitExceeded, "no free JPEG APP11 instance" };
+    }
+
+    bool C2paEmbeddingBuilder::jpeg_segments(Bytes logical, uint16_t instance,
+                                             Buffer* out) noexcept
+    {
+        std::vector<PreparedTransferBlock> segments;
+        uint32_t order = 0U;
+        if (!append_jpeg_app11_jumbf_segments(logical, TransferBlockKind::C2pa,
+                                              &order, &segments, nullptr))
+            return false;
+        for (auto& segment : segments) {
+            segment.payload[2] = static_cast<std::byte>(instance >> 8U);
+            segment.payload[3] = static_cast<std::byte>(instance & 0xffU);
+            if (!append_jpeg_segment(out, 0xEBU, segment.payload))
+                return false;
+        }
+        return !segments.empty();
+    }
+
+    uint32_t C2paEmbeddingBuilder::png_crc(Bytes payload) noexcept
+    {
+        return png_chunk_crc({ 'c', 'a', 'B', 'X' }, payload);
+    }
+
+    C2paEmbeddingResult
+    C2paEmbeddingBuilder::tiff_directory(Bytes image, uint64_t limit,
+                                         Plan* plan) noexcept
+    {
+        TiffEndian endian {};
+        TiffLayout layout;
+        uint64_t page = 0;
+        std::string message;
+        if (!parse_tiff_layout(image, &endian, &layout, &page, &message)
+            || !page)
+            return { TransferStatus::Malformed,
+                     "invalid TIFF header or first directory" };
+        std::array<uint64_t, 64> seen {};
+        uint64_t last_link = 0;
+        size_t pages       = 0;
+        uint64_t remaining = 65536U;
+        while (page != 0U) {
+            if (pages == seen.size())
+                return { TransferStatus::LimitExceeded,
+                         "too many TIFF pages for C2PA reservation" };
+            if (std::find(seen.begin(), seen.end(), page) != seen.end())
+                return { TransferStatus::Malformed, "cyclic TIFF page chain" };
+            seen[pages++]    = page;
+            uint64_t entries = 0U, count = 0U;
+            const auto status = encoded_tiff_ifd_table(image, endian, layout,
+                                                       page, &entries, &count,
+                                                       &message);
+            if (status != TransferStatus::Ok)
+                return { status, std::move(message) };
+            if (count > remaining)
+                return { TransferStatus::LimitExceeded,
+                         "too many TIFF entries for C2PA reservation" };
+            remaining -= count;
+            for (uint64_t i = 0; i < count; ++i) {
+                const size_t pos = static_cast<size_t>(
+                    entries + i * layout.ifd_entry_size);
+                if (read_u16_tiff(image, pos, endian) == 0xCD41U)
+                    return { TransferStatus::Unsupported,
+                             "TIFF already contains C2PA" };
+            }
+            last_link        = entries + count * layout.ifd_entry_size;
+            const size_t pos = static_cast<size_t>(last_link);
+            page = layout.bigtiff ? read_u64_tiff(image, pos, endian)
+                                  : read_u32_tiff(image, pos, endian);
+        }
+        // Append a dedicated, aligned final IFD. Do not move image pages,
+        // MakerNotes or strip/tile offsets. Only the final next-IFD link changes.
+        const auto align = [&](uint64_t x) {
+            return (x + layout.alignment - 1U) & ~(layout.alignment - 1U);
+        };
+        const uint64_t directory = align(image.size());
+        const uint64_t tag       = directory + layout.ifd_count_size;
+        const uint64_t payload   = align(tag + layout.ifd_entry_size
+                                         + layout.ifd_next_offset_size);
+        if (payload > limit || plan->manifest_bytes_ > limit - payload
+            || (!layout.bigtiff && payload + plan->manifest_bytes_ > UINT32_MAX))
+            return { TransferStatus::LimitExceeded,
+                     "TIFF C2PA reservation exceeds the output limit" };
+        Buffer& out = plan->image_;
+        out.reserve(static_cast<size_t>(payload + plan->manifest_bytes_));
+        out.assign(image.begin(), image.end());
+        out.resize(static_cast<size_t>(payload));
+        const size_t off = static_cast<size_t>(tag);
+        if (layout.bigtiff)
+            write_u64_tiff(&out, static_cast<size_t>(directory), 1U, endian);
+        else
+            write_u16_tiff(&out, static_cast<size_t>(directory), 1U, endian);
+        write_u16_tiff(&out, off, 0xCD41U, endian);
+        write_u16_tiff(&out, off + 2U, 7U, endian);
+        if (!write_tiff_offset_field(&out, static_cast<size_t>(last_link),
+                                     directory, layout, endian, &message)
+            || !write_tiff_count_field(&out, off + 4U, plan->manifest_bytes_,
+                                       layout, endian, &message)
+            || !write_tiff_offset_field(&out, off + (layout.bigtiff ? 12U : 8U),
+                                        payload, layout, endian, &message))
+            return { TransferStatus::LimitExceeded, std::move(message) };
+        plan->carrier_.offset = payload;
+        return { TransferStatus::Ok, {} };
+    }
+
+    // Insert the provenance box immediately after ftyp, before mdat and moov.
+    // The iloc record parser has checked every field and extent width. Keep its
+    // wire layout unchanged and relocate only file-relative quantities.
+    C2paEmbeddingResult C2paEmbeddingBuilder::bmff_image(Bytes image,
+                                                         Bytes carrier,
+                                                         Plan* plan) noexcept
+    {
+        BmffEditLayout layout;
+        EmitTransferResult parsed;
+        if (!bmff_collect_edit_layout(image, &layout, &parsed))
+            return { parsed.status, std::move(parsed.message) };
+        if (layout.credentials || layout.cr3 || layout.fragmented
+            || layout.movie_count > 1U
+            || layout.foreign_count + layout.marked_count != 1U
+            || layout.top.empty()
+            || layout.top.front().type != fourcc('f', 't', 'y', 'p'))
+            return { TransferStatus::Unsupported,
+                     "expected an unsigned, non-fragmented HEIF or AVIF image" };
+        const auto& ftyp         = layout.top.front();
+        const size_t at          = static_cast<size_t>(ftyp.size);
+        const size_t brand_begin = static_cast<size_t>(ftyp.header_size);
+        if (at - brand_begin < 8U || (at - brand_begin) % 4U != 0U
+            || at - brand_begin > 65536U)
+            return { TransferStatus::Malformed,
+                     "invalid HEIF or AVIF file type box" };
+        BmffTransferBrandFlags brands;
+        for (size_t pos = brand_begin; pos < at; pos += 4U) {
+            uint32_t brand = 0U;
+            if (pos != brand_begin + 4U && read_u32be(image, pos, &brand))
+                bmff_transfer_note_brand(brand, &brands);
+        }
+        if (!bmff_transfer_brand_matches_target(brands, plan->format_))
+            return { TransferStatus::Unsupported,
+                     "HEIF or AVIF brands do not match signing target" };
+        const size_t shift    = carrier.size();
+        plan->binding_        = C2paBindingKind::BmffHash;
+        plan->carrier_.offset = at;
+        Buffer& out           = plan->image_;
+        out.reserve(image.size() + shift);
+        out.insert(out.end(), image.begin(),
+                   image.begin() + static_cast<ptrdiff_t>(at));
+        out.insert(out.end(), carrier.begin(), carrier.end());
+        out.insert(out.end(), image.begin() + static_cast<ptrdiff_t>(at),
+                   image.end());
+        for (const auto& box : layout.top) {
+            if (box.type == fourcc('f', 't', 'y', 'p') && box.offset != 0U)
+                return { TransferStatus::Malformed,
+                         "duplicate BMFF file type box" };
+            if (box.type == fourcc('u', 'u', 'i', 'd')
+                || box.type == fourcc('m', 'e', 'c', 'o'))
+                return { TransferStatus::Unsupported,
+                         "opaque BMFF box may depend on file offsets" };
+            if (box.type == fourcc('m', 'o', 'o', 'v')) {
+                Buffer movie;
+                if (!bmff_rebase_movie(image, layout.top, box, at,
+                                       static_cast<int64_t>(shift), &movie,
+                                       &parsed))
+                    return { parsed.status, std::move(parsed.message) };
+                if (movie.size() != box.size)
+                    return { TransferStatus::InternalError,
+                             "unexpected BMFF movie length" };
+                std::memcpy(out.data() + box.offset + shift, movie.data(),
+                            movie.size());
+            }
+            if (box.type != fourcc('m', 'e', 't', 'a'))
+                continue;
+            BmffForeignMetaContext ctx;
+            std::vector<BmffForeignIlocRecord> records;
+            if (!bmff_collect_foreign_meta_context(image, box, &ctx, &parsed,
+                                                   kMaxContainerBlocks,
+                                                   layout.marked_count != 0U)
+                || !bmff_collect_foreign_iloc_records(image, &ctx, &records,
+                                                      &parsed)
+                || !bmff_validate_foreign_iloc_records_for_merge(image, ctx,
+                                                                 records, {},
+                                                                 &parsed))
+                return { parsed.status, std::move(parsed.message) };
+            const size_t offset_width = ctx.iloc_sizes0 >> 4U;
+            const size_t length_width = ctx.iloc_sizes0 & 15U;
+            const size_t index_width  = ctx.iloc_sizes1 & 15U;
+            const size_t base_width   = ctx.iloc_sizes1 >> 4U;
+            const auto shift_field    = [&](size_t pos, size_t width,
+                                         uint64_t old) noexcept {
+                if (!width || width > 8U || pos > image.size()
+                    || width > image.size() - pos || old > UINT64_MAX - shift)
+                    return false;
+                const uint64_t value = old + shift;
+                if (width < 8U && value >= (uint64_t { 1U } << (width * 8U)))
+                    return false;
+                for (size_t i = 0; i < width; ++i)
+                    out[pos + shift + i] = static_cast<std::byte>(
+                        (value >> (8U * (width - 1U - i))) & 0xffU);
+                return true;
+            };
+            size_t pos = ctx.iloc_record_off;
+            for (const auto& record : records) {
+                pos += ctx.iloc_version == 2U ? 4U : 2U;
+                if (ctx.iloc_version != 0U)
+                    pos += 2U;
+                pos += 2U;
+                const bool absolute   = record.construction_method == 0U;
+                const bool moved_base = absolute && !record.extents.empty()
+                                        && shift_field(pos, base_width,
+                                                       record.base_offset);
+                pos += base_width + 2U;
+                for (const auto& extent : record.extents) {
+                    pos += index_width;
+                    if (absolute) {
+                        if (record.base_offset > image.size()
+                            || extent.offset > image.size() - record.base_offset
+                            || record.base_offset + extent.offset < at
+                            || extent.length > image.size() - record.base_offset
+                                                   - extent.offset)
+                            return { TransferStatus::Malformed,
+                                     "invalid absolute BMFF item extent" };
+                        if (!moved_base
+                            && !shift_field(pos, offset_width, extent.offset))
+                            return {
+                                TransferStatus::LimitExceeded,
+                                "BMFF item offset no longer fits its field"
+                            };
+                    }
+                    pos += offset_width + length_width;
+                }
+            }
+        }
+        return { TransferStatus::Ok, {} };
+    }
+
+    C2paEmbeddingResult C2paEmbeddingBuilder::validate(const Plan& plan,
+                                                       Bytes logical) noexcept
+    {
+        PreparedTransferC2paSignRequest request;
+        request.manifest_label            = "c2pa";
+        request.requires_content_binding  = true;
+        request.requires_manifest_builder = true;
+        ValidatePreparedC2paSignResult checked;
+        Bytes native_claim;
+        if (!validate_transfer_c2pa_semantics(logical, request, &checked,
+                                              &native_claim, &plan))
+            return { checked.status, std::move(checked.message) };
+        if (native_claim.empty())
+            return {
+                TransferStatus::Malformed,
+                "expected a claim box with a linked signature in the manifest store"
+            };
+        return { TransferStatus::Ok, {} };
+    }
+
+}  // namespace detail
 
 }  // namespace openmeta

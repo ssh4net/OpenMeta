@@ -66,6 +66,8 @@ namespace {
             std::string jumb_label;
         };
         std::vector<ParsedBox> boxes;
+        int32_t native_claim_box = -1;
+        std::string native_claim_prefix;
         JumbfDecodeOptions options;
         mutable JumbfDecodeResult result;
         size_t entry_begin                       = 0U;
@@ -5710,6 +5712,163 @@ namespace {
         }
     }
 
+    // Standard C2PA stores keep the claim CBOR and COSE_Sign1 in sibling
+    // superboxes. The flattened "manifests.*.claims[]" keys used by some
+    // sources are absent. Use their projection vocabulary for the linked
+    // graph, leaving the decoded CBOR keys and their original paths intact.
+    static bool
+    project_single_box_claim(DecodeContext* ctx, ManifestProjection* manifest,
+                             ClaimProjection* claim,
+                             SignatureProjection* signature) noexcept
+    {
+        if (ctx->native_claim_box < 0 || ctx->native_claim_prefix.empty()) {
+            return false;
+        }
+        const auto& claim_box
+            = ctx->boxes[static_cast<size_t>(ctx->native_claim_box)];
+        const int32_t parent = claim_box.parent_index;
+        if (parent < 0)
+            return false;
+        const auto& owner = ctx->boxes[static_cast<size_t>(parent)];
+        if (owner.parent_index < 0 || owner.jumb_label.empty()
+            || ctx->boxes[static_cast<size_t>(owner.parent_index)].jumb_label
+                   != "c2pa") {
+            return false;
+        }
+
+        std::span<const std::byte> cose;
+        int32_t signature_index = -1;
+        for (size_t i = 0; i < ctx->boxes.size(); ++i) {
+            if (!consume_semantic_work(ctx))
+                return false;
+            const auto& box = ctx->boxes[i];
+            if (box.parent_index == parent
+                && box.jumb_label == "c2pa.signature") {
+                if (signature_index >= 0)
+                    return false;
+                signature_index = static_cast<int32_t>(i);
+            } else if (signature_index >= 0
+                       && box.parent_index == signature_index
+                       && box.type == fourcc('c', 'b', 'o', 'r')) {
+                if (!cose.empty() || box.payload.empty())
+                    return false;
+                cose = box.payload;
+            }
+        }
+        if (cose.empty()
+            || !consume_semantic_work(ctx,
+                                      saturating_mul_u64(cose.size(), 4U))) {
+            return false;
+        }
+        C2paVerifySignatureCandidate candidate;
+        if (!cose_decode_sign1_from_cbor_payload(cose, ctx->options.limits,
+                                                 &candidate)
+            || !candidate.has_cose_protected_bytes
+            || candidate.cose_signature_bytes.empty()
+            || !candidate.cose_payload_is_null
+            || !cose_extract_algorithm_from_protected_header(
+                candidate.cose_protected_bytes, &signature->algorithm)) {
+            return false;
+        }
+
+        const std::string signature_uri = "self#jumbf=/c2pa/" + owner.jumb_label
+                                          + "/c2pa.signature";
+        const std::string base = ctx->native_claim_prefix + ".";
+        bool signature_matched = false;
+        std::string_view last_ref;
+        bool url              = false;
+        bool hash             = false;
+        uint64_t hits         = 0U;
+        const auto finish_ref = [&]() {
+            if (last_ref.empty() || !url || !hash)
+                return;
+            ClaimProjection::AssertionProjection a;
+            a.prefix = claim->prefix + ".assertions["
+                       + std::to_string(claim->assertions.size()) + "]";
+            a.key_hits = hits;
+            claim->assertions.push_back(std::move(a));
+        };
+        manifest->prefix             = ctx->native_claim_prefix;
+        manifest->is_active_manifest = true;
+        claim->prefix                = manifest->prefix + ".claims[0]";
+        for (const Entry& e : decode_entries(*ctx)) {
+            if (!consume_semantic_work(ctx))
+                return false;
+            if (e.origin.block != ctx->block
+                || e.key.kind != MetaKeyKind::JumbfCborKey)
+                continue;
+            std::string_view key
+                = arena_string_view(ctx->store->arena(),
+                                    e.key.data.jumbf_cbor_key.key);
+            if (!consume_semantic_key_work(ctx, key))
+                return false;
+            if (!key.starts_with(base))
+                continue;
+            key.remove_prefix(base.size());
+            ++claim->key_hits;
+            std::string_view text;
+            if (e.value.kind == MetaValueKind::Text) {
+                text = arena_string_view(ctx->store->arena(),
+                                         e.value.data.span);
+                if (!consume_semantic_work(ctx,
+                                           semantic_byte_quanta(text.size())))
+                    return false;
+            }
+            if (key == "signature") {
+                if (signature_matched
+                    || (text != signature_uri
+                        && text != "self#jumbf=c2pa.signature")) {
+                    return false;
+                }
+                signature_matched = true;
+            } else if (key == "claim_generator_info.name"
+                       || key == "claim_generator"
+                       || key == "claim_generator_info[0].name") {
+                if (!text.empty() && claim->claim_generator.empty()) {
+                    claim->has_claim_generator = true;
+                    claim->claim_generator.assign(text);
+                }
+            } else if (key.starts_with("created_assertions[")
+                       || key.starts_with("gathered_assertions[")
+                       || key.starts_with("assertions[")) {
+                const auto pos   = key.find("].");
+                const auto begin = key.find('[') + 1U;
+                if (pos == std::string_view::npos || pos <= begin
+                    || key.substr(begin, pos - begin)
+                               .find_first_not_of("0123456789")
+                           != std::string_view::npos)
+                    continue;
+                const auto ref = key.substr(0U, pos + 1U);
+                if (ref != last_ref) {
+                    finish_ref();
+                    last_ref = ref;
+                    hits     = 0U;
+                    hash     = false;
+                    url      = false;
+                }
+                ++hits;
+                const auto suffix = key.substr(pos + 2U);
+                if (suffix == "url")
+                    url = text.starts_with("self#jumbf=") && text.size() > 11U;
+                if (suffix == "hash")
+                    hash = e.value.kind == MetaValueKind::Bytes
+                           && !ctx->store->arena()
+                                   .span(e.value.data.span)
+                                   .empty();
+            }
+        }
+        finish_ref();
+        if (!signature_matched)
+            return false;
+        signature->prefix         = claim->prefix + ".signatures[0]";
+        signature->key_hits       = 1U;
+        signature->has_algorithm  = true;
+        claim->signature_key_hits = 1U;
+        claim->signatures.push_back(
+            { signature->prefix, 1U, true, signature->algorithm });
+        return true;
+    }
+
     static bool append_c2pa_semantic_fields(DecodeContext* ctx) noexcept
     {
         if (!ctx || !ctx->store
@@ -6109,6 +6268,26 @@ namespace {
             has_signature = has_signature || (label_signature_count != 0U);
         }
 
+        if (claims.empty() && signatures.empty() && manifests.empty()
+            && label_claim_count == 1U && label_signature_count == 1U) {
+            ManifestProjection manifest;
+            ClaimProjection claim;
+            SignatureProjection signature;
+            if (project_single_box_claim(ctx, &manifest, &claim, &signature)) {
+                for (const auto& assertion : claim.assertions) {
+                    assertion_key_hits += assertion.key_hits;
+                    global_assertions.push_back(assertion.prefix);
+                }
+                has_assertions      = !global_assertions.empty();
+                has_claim_generator = claim.has_claim_generator;
+                claim_generator     = claim.claim_generator;
+                claims.push_back(std::move(claim));
+                signatures.push_back(std::move(signature));
+                manifests.push_back(std::move(manifest));
+            }
+            if (ctx->result.status != JumbfDecodeStatus::Ok)
+                return false;
+        }
         const bool use_label_counts = have_label_summary && claims.empty()
                                       && signatures.empty();
         uint64_t signature_linked_count                        = 0U;
@@ -12739,6 +12918,20 @@ namespace {
                 && box.type == fourcc('c', 'b', 'o', 'r')) {
                 std::string cbor_prefix(box_path);
                 cbor_prefix.append(".cbor");
+                if (parent_box_index >= 0) {
+                    const auto& label
+                        = ctx->boxes[static_cast<size_t>(parent_box_index)]
+                              .jumb_label;
+                    if (label == "c2pa.claim" || label == "c2pa.claim.v2") {
+                        // Exactly one CBOR payload can identify a single claim.
+                        if (ctx->native_claim_box == -1) {
+                            ctx->native_claim_box    = parent_box_index;
+                            ctx->native_claim_prefix = cbor_prefix;
+                        } else {
+                            ctx->native_claim_box = -2;
+                        }
+                    }
+                }
                 if (!decode_cbor_payload(ctx, payload, cbor_prefix)) {
                     return false;
                 }

@@ -1292,6 +1292,53 @@ if(NOT _first_binding STREQUAL _first_output OR _first_binding STREQUAL "ffd8ffd
   message(FATAL_ERROR "first signing request did not bind the actual JPEG edit")
 endif()
 
+# Reserve on the actual edited image. Require byte-identical input again
+# before consuming any signer output. Never overwrite an input or output.
+set(_reserve_image "${WORK_DIR}/first.jpg")
+set(_reserve_prepared "${WORK_DIR}/reserved.jpg")
+set(_reserve_output "${WORK_DIR}/final.jpg")
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --c2pa-reserve jpeg "${_reserve_image}"
+          --bytes 4096 -o "${_reserve_prepared}"
+  RESULT_VARIABLE _rv OUTPUT_VARIABLE _json ERROR_VARIABLE _err
+)
+if(NOT _rv EQUAL 0)
+  message(FATAL_ERROR "C2PA reservation failed\n${_err}")
+endif()
+string(JSON _type GET "${_json}" binding)
+string(JSON _capacity GET "${_json}" manifest_bytes)
+string(JSON _offset GET "${_json}" carrier offset)
+string(JSON _length GET "${_json}" carrier size)
+string(JSON _start GET "${_json}" data_hash_exclusions 0 offset)
+string(JSON _bytes GET "${_json}" data_hash_exclusions 0 size)
+file(SIZE "${_reserve_image}" _original_size)
+file(SIZE "${_reserve_prepared}" _prepared_size)
+math(EXPR _expected "${_original_size} + 4108")
+if(NOT _type STREQUAL "data_hash" OR NOT _capacity EQUAL 4096
+   OR NOT _bytes EQUAL 4108 OR NOT _offset EQUAL _start
+   OR NOT _length EQUAL _bytes OR NOT _prepared_size EQUAL _expected)
+  message(FATAL_ERROR "wrong C2PA range\n${_json}")
+endif()
+file(SHA256 "${_reserve_image}" _before)
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --c2pa-reserve jpeg "${_reserve_image}"
+          --bytes 4096 -o "${_reserve_image}"
+  RESULT_VARIABLE _rv OUTPUT_QUIET ERROR_QUIET
+)
+file(SHA256 "${_reserve_image}" _after)
+if(_rv EQUAL 0 OR NOT _before STREQUAL _after)
+  message(FATAL_ERROR "C2PA reservation replaced the original")
+endif()
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --c2pa-embed jpeg "${_reserve_image}"
+          --bytes 4097 --prepared "${_reserve_prepared}"
+          --manifest "${_reserve_image}" -o "${_reserve_output}"
+  RESULT_VARIABLE _rv OUTPUT_QUIET ERROR_VARIABLE _err
+)
+if(NOT _rv EQUAL 1 OR NOT _err MATCHES "Prepared asset differs" OR EXISTS "${_reserve_output}")
+  message(FATAL_ERROR "C2PA embedding failed to reject a changed reservation\n${_err}")
+endif()
+
 file(READ "${_c2pa_binding_out}" _c2pa_binding_hex HEX)
 if(NOT _c2pa_binding_hex STREQUAL "ffd8ffd9")
   message(FATAL_ERROR

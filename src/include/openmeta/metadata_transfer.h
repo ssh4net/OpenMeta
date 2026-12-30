@@ -3386,6 +3386,8 @@ apply_prepared_c2pa_signed_package(
  * This reconstructs the deterministic rewrite-without-C2PA byte sequence
  * described by \p request by combining preserved source ranges from
  * \p target_input with prepared target carrier chunks from \p bundle.
+ * For a fixed final carrier and explicit exclusions, use the separate
+ * reservation workflow in `openmeta/c2pa_embedding.h`.
  */
 BuildPreparedC2paBindingResult
 build_prepared_c2pa_sign_request_binding(

@@ -1,6 +1,13 @@
 API Stability
 =============
 
+Fixed C2PA embedding
+--------------------
+
+``openmeta/c2pa_embedding.h`` adds an experimental reservation for external
+signing on development ABI 4. Existing signed packages keep their wire
+formats. See :doc:`canonical_serialization` for the fixed carrier workflow.
+
 Logical authoring and transfer edits
 ------------------------------------
 

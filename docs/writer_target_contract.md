@@ -937,6 +937,14 @@ OpenMeta supplies the prepared attribute value but does not patch an existing
 EXR file; variable-length header changes could otherwise require moving later
 file structures.
 
+## Fixed C2PA embedding
+
+Finish all edits before signing. The
+[reservation API](canonical_serialization.md#reserve-the-final-image-for-an-external-signer)
+supplies an unsigned final image with a fixed slot and exclusion ranges,
+or a BMFF UUID slot for a BMFF-aware signer. Completion only replaces that
+slot. The host supplies the signed store and verifies the result externally.
+
 ## Non-Goals
 
 The writer contract does not promise:
@@ -945,5 +953,4 @@ The writer contract does not promise:
 - rewriting arbitrary existing BMFF item/property graphs
 - synthesizing missing JP2 `jp2h` or WebP `VP8X` structures
 - file-level EXR metadata rewrite
-- signed C2PA rewrite or trust-policy parity beyond the bounded staged
-  handoff paths
+- signing keys, trust decisions or arbitrary multi-manifest rewrites

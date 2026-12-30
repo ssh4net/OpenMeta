@@ -5,6 +5,7 @@
 #include "cli_parse.h"
 #include "cli_text_safety.h"
 #include "openmeta/build_info.h"
+#include "openmeta/c2pa_embedding.h"
 #include "openmeta/console_format.h"
 #include "openmeta/dng_sdk_adapter.h"
 #include "openmeta/exr_adapter.h"
@@ -20,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -50,6 +52,13 @@ namespace {
     {
         std::printf(
             "Usage: %s [options] <file> [file...]\n"
+            "\n"
+            "Fixed C2PA reservation for an external signer (standalone modes):\n"
+            "  --c2pa-reserve FORMAT IMAGE (--bytes N | --placeholder FILE) -o NEW_FILE\n"
+            "  --c2pa-embed FORMAT IMAGE (--bytes N | --placeholder FILE)\n"
+            "               --prepared FILE --manifest FILE -o NEW_FILE\n"
+            "  FORMAT is jpeg, png, webp, tiff, dng, jxl, heif, heic or avif.\n"
+            "  Both print JSON byte ranges. Hash the reserved image and verify the result externally.\n"
             "\n"
             "Transfer smoke tool (thin wrapper):\n"
             "  read/decode -> prepare_metadata_for_target_file -> execute_prepared_transfer_file\n"
@@ -1953,6 +1962,137 @@ namespace {
         }
     }
 
+    // This mode operates on a finished image. Mixing ordinary metadata
+    // edits into either half would change the bytes a remote signer sees.
+    static int c2pa_embedding_command(int argc, char** argv, bool finish)
+    {
+        using Format = TransferTargetFormat;
+        struct Target {
+            std::string_view name;
+            Format format;
+        };
+        constexpr Target targets[]
+            = { { "jpeg", Format::Jpeg }, { "png", Format::Png },
+                { "webp", Format::Webp }, { "jxl", Format::Jxl },
+                { "tiff", Format::Tiff }, { "dng", Format::Dng },
+                { "heif", Format::Heif }, { "heic", Format::Heif },
+                { "avif", Format::Avif } };
+        const auto syntax = []() {
+            std::fputs(
+                "Expected --c2pa-reserve or --c2pa-embed followed by FORMAT IMAGE "
+                "(--bytes N | --placeholder FILE) [--prepared FILE --manifest FILE] -o NEW_FILE\n",
+                stderr);
+            return 2;
+        };
+        if (argc < 8 || argc % 2 != 0)
+            return syntax();
+        const auto* target
+            = std::find_if(std::begin(targets), std::end(targets),
+                           [&](const Target& t) { return t.name == argv[2]; });
+        if (target == std::end(targets))
+            return syntax();
+        uint64_t capacity       = 0;
+        const char *placeholder = nullptr, *prepared = nullptr,
+                   *manifest = nullptr, *output = nullptr;
+        for (int i = 4; i < argc; i += 2) {
+            const std::string_view flag = argv[i];
+            const char* value           = argv[i + 1];
+            if (!*value)
+                return syntax();
+            if (flag == "--bytes" && !capacity && !placeholder) {
+                if (!parse_u64_arg(value, &capacity) || !capacity)
+                    return syntax();
+            } else if (flag == "--placeholder" && !capacity && !placeholder)
+                placeholder = value;
+            else if (finish && flag == "--prepared" && !prepared)
+                prepared = value;
+            else if (finish && flag == "--manifest" && !manifest)
+                manifest = value;
+            else if ((flag == "-o" || flag == "--output") && !output)
+                output = value;
+            else
+                return syntax();
+        }
+        if (!output || (!capacity && !placeholder)
+            || (finish && (!prepared || !manifest)))
+            return syntax();
+
+        const C2paEmbeddingLimits limits;
+        const auto map = [](const char* name, uint64_t max_bytes,
+                            MappedFile* f) {
+            if (f->open(name, max_bytes) == MappedFileStatus::Ok)
+                return true;
+            std::fprintf(stderr, "Cannot read bounded C2PA input %s\n",
+                         console_path(name).c_str());
+            return false;
+        };
+        const auto failed = [](const C2paEmbeddingResult& r) {
+            std::fprintf(stderr, "C2PA operation failed (%d) %s\n",
+                         static_cast<int>(r.status),
+                         console_text(r.message).c_str());
+            return 1;
+        };
+        // Include framing for a segmented JPEG or a complete SDK wrapper.
+        const uint64_t max_wrapper = uint64_t { limits.max_manifest_bytes }
+                                     + 1024U * 1024U;
+        MappedFile image, slot;
+        if (!map(argv[3], limits.max_output_bytes, &image)
+            || (placeholder && !map(placeholder, max_wrapper, &slot)))
+            return 1;
+        PreparedC2paEmbedding plan;
+        const auto reserved
+            = placeholder ? reserve_c2pa_manifest(image.bytes(), target->format,
+                                                  slot.bytes(), &plan, limits)
+                          : reserve_c2pa_manifest(image.bytes(), target->format,
+                                                  capacity, &plan, limits);
+        if (!reserved.ok())
+            return failed(reserved);
+
+        std::vector<std::byte> finished;
+        if (finish) {
+            MappedFile asset, signed_data;
+            if (!map(prepared, limits.max_output_bytes, &asset)
+                || !map(manifest, max_wrapper, &signed_data))
+                return 1;
+            if (!std::ranges::equal(plan.image(), asset.bytes())) {
+                std::fputs(
+                    "Prepared asset differs from the exact reserved image\n",
+                    stderr);
+                return 1;
+            }
+            const auto embedded = embed_c2pa_manifest(plan, signed_data.bytes(),
+                                                      &finished);
+            if (!embedded.ok())
+                return failed(embedded);
+        }
+        const auto bytes = finish ? std::span<const std::byte>(finished)
+                                  : plan.image();
+        if (!write_file_bytes(false, output, bytes)) {
+            std::fprintf(stderr, "Cannot create a new output file %s\n",
+                         console_path(output).c_str());
+            return 1;
+        }
+        const auto print_range = [](C2paByteRange range) {
+            std::printf("{\"offset\":%llu,\"size\":%llu}",
+                        static_cast<unsigned long long>(range.offset),
+                        static_cast<unsigned long long>(range.size));
+        };
+        std::printf("{\"binding\":\"%s\",\"manifest_bytes\":%u,\"carrier\":",
+                    plan.binding() == C2paBindingKind::BmffHash ? "bmff_hash"
+                                                                : "data_hash",
+                    static_cast<unsigned>(plan.manifest_bytes()));
+        print_range(plan.carrier());
+        std::printf(",\"data_hash_exclusions\":[");
+        bool first = true;
+        for (const auto& range : plan.data_hash_exclusions()) {
+            if (!first)
+                std::putchar(',');
+            print_range(range);
+            first = false;
+        }
+        std::puts("]}");
+        return 0;
+    }
 }  // namespace
 }  // namespace openmeta
 
@@ -1961,6 +2101,11 @@ int
 main(int argc, char** argv)
 {
     using namespace openmeta;
+
+    if (argc > 1 && std::string_view(argv[1]) == "--c2pa-reserve")
+        return c2pa_embedding_command(argc, argv, false);
+    if (argc > 1 && std::string_view(argv[1]) == "--c2pa-embed")
+        return c2pa_embedding_command(argc, argv, true);
 
     bool show_build_info      = true;
     bool force                = false;

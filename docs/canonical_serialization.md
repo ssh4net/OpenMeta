@@ -227,6 +227,77 @@ belong to the destination. `metatransfer --dump-c2pa-binding` follows
 the same rule. That stream excludes the manifest. It is not a signed
 asset and does not describe a reserved slot.
 
+### Reserve the final image for an external signer
+
+Finish all image and metadata edits first. For a first signature on
+an unsigned image, include `openmeta/c2pa_embedding.h`. The reservation
+owns the exact bytes for the signer, including a placeholder and all
+container lengths and offsets. The old rewrite stream above omits the
+carrier and cannot supply the exclusion offsets.
+
+```cpp
+openmeta::PreparedC2paEmbedding slot;
+auto r = openmeta::reserve_c2pa_manifest(
+    image, openmeta::TransferTargetFormat::Jpeg, sdk_placeholder, &slot);
+if (!r.ok()) return r;
+
+// Host operation. Pass the complete stream and the returned byte ranges.
+// A BMFF-aware signer takes the stream without DataHash byte ranges.
+const auto manifest = sign_with_host_sdk(
+    slot.image(), slot.binding(), slot.data_hash_exclusions());
+return openmeta::embed_c2pa_manifest(slot, manifest, &output);
+```
+
+The host supplies `sign_with_host_sdk`. It owns signing keys, credentials,
+the content digest and verification. The placeholder overload uses the
+logical size of a manifest store or the matching SDK envelope. A second
+overload takes the logical byte count including the outer `jumb` header.
+The reserved image can differ from a signer's original placeholder bytes.
+Always hash `slot.image()`. Keep the reservation alive until completion.
+
+| Image | Reserved carrier | Signer input |
+|---|---|---|
+| JPEG | One or more contiguous APP11 segments | Exclude the complete segment sequence |
+| PNG | One `caBX` chunk after IHDR | Exclude the length, type, data and CRC |
+| WebP | A trailing `C2PA` chunk | Exclude the header and data. Include any RIFF pad byte in the hash |
+| Boxed JPEG XL | A `jumb` box before image data | Exclude the box |
+| TIFF, BigTIFF and DNG | Tag `0xCD41` in a new final IFD | Exclude only the fixed-size value. The tag count and offsets are final |
+| HEIF and AVIF | A C2PA UUID manifest box after `ftyp` | Use the signer's BMFF hash operation on the complete asset |
+
+The default limits are 1 GiB for the finished image and 64 MiB for the
+logical store. The minimum reservation is 46 bytes. The logical store
+cannot exceed 64 MiB, even if the caller raises the limit. The JUMBF
+decoder also applies its structure, key, value and work limits.
+Reservation rejects existing credentials, indexed MPF JPEGs, raw JPEG XL
+codestreams, CR3 and layouts whose offsets cannot be preserved. Use a
+supported unsigned output as the starting point.
+
+Embedding accepts a single native manifest with a linked claim, binding
+assertion and detached COSE signature. For a data hash the claim must
+reference the reservation's exact exclusion. BMFF requires a referenced
+BMFF hash assertion with a UUID exclusion. OpenMeta checks structure
+and placement. The caller must verify the digest, signature and trust
+chain on the resulting file. A shorter manifest fills the outer box
+with a `skip` child or up to seven zero bytes. A failed operation leaves
+the output unchanged. Synchronize access to mutable outputs in the host.
+
+The command-line modes create new files. Both print a JSON object with
+`manifest_bytes`, `binding`, `carrier` and `data_hash_exclusions`.
+Offsets are zero-based. Each size is a byte count. For example, reserve
+a JPEG using a placeholder from the signer, sign `reserved.jpg` externally
+with the reported exclusions, then supply the returned bytes.
+
+```sh
+metatransfer --c2pa-reserve jpeg edited.jpg --placeholder slot.bin -o reserved.jpg
+metatransfer --c2pa-embed jpeg edited.jpg --placeholder slot.bin \
+  --prepared reserved.jpg --manifest signed.bin -o final.jpg
+```
+
+Use `--bytes 65536` in both commands to request a known logical capacity.
+The second command rebuilds the same reservation from the original
+unsigned image and checks the prepared file byte for byte. Neither mode
+edits metadata or contacts a signing service.
+
 ## EXIF/TIFF
 
 `openmeta/exif_tiff_serialize.h` exposes the same deterministic EXIF/TIFF
