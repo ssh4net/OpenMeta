@@ -216,6 +216,17 @@ in version 1. Binding equality applies to the prepared rewrite options; changing
 edit options such as XMP stripping after preparing a signing request is outside
 that binding contract. This adds no cryptographic signer or prepared IPTC patch API.
 
+### First C2PA signing request
+
+An explicit `TransferPolicyAction::Rewrite` can request a first signature
+when the donor has no manifest. For separate files, use
+`prepare_metadata_for_existing_target_file` with the actual image bytes
+or `prepare_c2pa_signing_context` with the matching target. The prepared
+properties come from the donor. All file ranges and the planned edit
+belong to the destination. `metatransfer --dump-c2pa-binding` follows
+the same rule. That stream excludes the manifest. It is not a signed
+asset and does not describe a reserved slot.
+
 ## EXIF/TIFF
 
 `openmeta/exif_tiff_serialize.h` exposes the same deterministic EXIF/TIFF

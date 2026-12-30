@@ -1492,9 +1492,10 @@ namespace {
             ExrProjectionCandidate& candidate
                 = (*out)[exr_projection_input_index(spec->field)];
             if (any(entry.flags, EntryFlags::Deleted)) {
-                candidate.deleted = true;
+                candidate.deleted = !candidate.entry;
                 continue;
             }
+            candidate.deleted = false;
             if (!candidate.entry) {
                 candidate.entry = &entry;
                 candidate.id    = id;
@@ -1843,6 +1844,19 @@ build_exr_attribute_batch(const MetaStore& store, ExrAdapterBatch* out,
             continue;
         }
 
+        const auto name = arena_string(store.arena(),
+                                       entry.key.data.exr_attribute.name);
+        if (!detail::exr_wire_name_valid(name)) {
+            result.failed_entry = static_cast<EntryId>(i);
+            ++result.errors;
+            result.message = "invalid EXR attribute name";
+            if (options.fail_on_unencodable) {
+                result.status = ExrAdapterStatus::Unsupported;
+                return result;
+            }
+            ++result.skipped;
+            continue;
+        }
         std::string_view type_name;
         bool is_opaque = false;
         if (!resolve_exr_type_name(store, entry, &type_name, &is_opaque)) {
@@ -1864,8 +1878,7 @@ build_exr_attribute_batch(const MetaStore& store, ExrAdapterBatch* out,
 
         ExrAdapterAttribute attr;
         attr.part_index = entry.key.data.exr_attribute.part_index;
-        attr.name.assign(
-            arena_string(store.arena(), entry.key.data.exr_attribute.name));
+        attr.name.assign(name);
         attr.type_name.assign(type_name.data(), type_name.size());
         attr.is_opaque = is_opaque;
         if (!encode_exr_attribute_value(store, entry, type_name, is_opaque,

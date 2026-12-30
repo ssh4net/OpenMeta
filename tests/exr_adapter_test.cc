@@ -1112,6 +1112,42 @@ TEST(ExrAdapter, CanSkipOpaqueAttributes)
 }
 
 
+TEST(ExrAdapter, ValidatesWireNamesBeforePublishingTheBatch)
+{
+    for (const auto& name : { std::string(), std::string(256U, 'a'),
+                              std::string("a\0b", 3U), std::string("a\tb") }) {
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        const auto add      = [&](std::string_view key) {
+            Entry entry;
+            entry.origin.block = block;
+            entry.key          = make_exr_attribute_key(store.arena(), 0U, key);
+            entry.value        = make_i32(4);
+            (void)store.add_entry(entry);
+        };
+        const std::string longest(255U, 'x');
+        add(longest);
+        add(name);
+        store.finalize();
+        ExrAdapterBatch batch;
+        batch.encoding_version = 42U;
+        auto result            = build_exr_attribute_batch(store, &batch);
+        EXPECT_EQ(result.status, ExrAdapterStatus::Unsupported) << name.size();
+        EXPECT_EQ(result.failed_entry, 1U);
+        EXPECT_EQ(batch.encoding_version, 42U);
+        EXPECT_TRUE(batch.attributes.empty());
+        ExrAdapterOptions options;
+        options.fail_on_unencodable = false;
+        result = build_exr_attribute_batch(store, &batch, options);
+        EXPECT_EQ(result.status, ExrAdapterStatus::Ok);
+        EXPECT_EQ(result.skipped, 1U);
+        EXPECT_EQ(result.exported, 1U);
+        ASSERT_EQ(batch.attributes.size(), 1U);
+        EXPECT_EQ(batch.attributes[0].name, longest);
+    }
+}
+
+
 TEST(ExrAdapter, RejectsAmbiguousArrayWithoutWireType)
 {
     MetaStore store;

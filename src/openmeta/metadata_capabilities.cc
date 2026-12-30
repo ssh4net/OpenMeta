@@ -96,6 +96,12 @@ set_icc_capability(MetadataCapability* cap) noexcept
     if (!cap || !is_primary_still_transfer_target(cap->format)) {
         return;
     }
+    if (cap->format == TransferTargetFormat::Jxl) {
+        // The profile belongs to the encoded image. The encoder handoff
+        // accepts it, but box scanning and box edits cannot access it.
+        cap->transfer_prepare = MetadataCapabilitySupport::Supported;
+        return;
+    }
     cap->read              = MetadataCapabilitySupport::Supported;
     cap->structured_decode = MetadataCapabilitySupport::Supported;
     cap->transfer_prepare  = MetadataCapabilitySupport::Supported;
@@ -128,8 +134,9 @@ set_makernote_capability(MetadataCapability* cap) noexcept
     if (!cap) {
         return;
     }
-    if (cap->format == TransferTargetFormat::Jpeg || is_tiff_family(cap->format)
-        || cap->format == TransferTargetFormat::Cr3) {
+    // MakerNotes travel inside the supported EXIF carriers. Validation
+    // and preservation depend on the vendor layout and available space.
+    if (is_primary_still_transfer_target(cap->format)) {
         cap->read              = MetadataCapabilitySupport::Bounded;
         cap->structured_decode = MetadataCapabilitySupport::Bounded;
         cap->transfer_prepare  = MetadataCapabilitySupport::Bounded;

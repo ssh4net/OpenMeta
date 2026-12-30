@@ -1124,6 +1124,69 @@ namespace {
         EXPECT_TRUE(found);
     }
 
+    TEST(ContainerScan, BmffTopLevelContentProvenanceManifest)
+    {
+        for (const bool avif : { false, true }) {
+            std::vector<std::byte> file;
+            std::vector<std::byte> ftyp;
+            append_fourcc(&ftyp, avif ? fourcc('a', 'v', 'i', 'f')
+                                      : fourcc('h', 'e', 'i', 'c'));
+            append_u32be(&ftyp, 0U);
+            append_fourcc(&ftyp, fourcc('m', 'i', 'f', '1'));
+            append_bmff_box(&file, fourcc('f', 't', 'y', 'p'), ftyp);
+            std::vector<std::byte> uuid;
+            append_u32be(&uuid, 0xd8fec3d6U);
+            append_u32be(&uuid, 0x1b0e483cU);
+            append_u32be(&uuid, 0x92975828U);
+            append_u32be(&uuid, 0x877ec481U);
+            append_fullbox_header(&uuid, 0U);
+            append_fourcc(&uuid, fourcc('m', 'a', 'n', 'i'));
+            append_fourcc(&uuid, fourcc('f', 'e', 's', 't'));
+            uuid.push_back(std::byte { 0 });
+            append_u64be(&uuid, 0x1122U);  // reserved for auxiliary data
+            append_u32be(&uuid, 8U);
+            append_fourcc(&uuid, fourcc('j', 'u', 'm', 'b'));
+            const auto outer = file.size();
+            append_bmff_box(&file, fourcc('u', 'u', 'i', 'd'), uuid);
+            std::vector<std::byte> nested(file.begin() + outer, file.end());
+            append_bmff_box(&file, fourcc('m', 'o', 'o', 'v'), nested);
+            auto other = uuid;
+            other[20]  = std::byte { 'x' };
+            append_bmff_box(&file, fourcc('u', 'u', 'i', 'd'), other);
+            other     = uuid;
+            other[28] = std::byte { 'x' };
+            append_bmff_box(&file, fourcc('u', 'u', 'i', 'd'), other);
+            other.resize(28U);
+            append_bmff_box(&file, fourcc('u', 'u', 'i', 'd'), other);
+            constexpr uint32_t media_size = 1U << 20U;
+            append_u32be(&file, media_size + 8U);
+            append_fourcc(&file, fourcc('m', 'd', 'a', 't'));
+            const auto media = file.size();
+            file.resize(media + media_size);
+            std::array<ContainerBlockRef, 2> blocks {};
+            const auto scan = scan_auto(file, blocks);
+            ASSERT_EQ(scan.status, ScanStatus::Ok);
+            ASSERT_EQ(scan.written, 1U);
+            EXPECT_EQ(blocks[0].format,
+                      avif ? ContainerFormat::Avif : ContainerFormat::Heif);
+            EXPECT_EQ(blocks[0].kind, ContainerBlockKind::Jumbf);
+            EXPECT_EQ(blocks[0].outer_offset, outer);
+            EXPECT_EQ(blocks[0].outer_size, 53U);
+            EXPECT_EQ(blocks[0].data_offset, outer + 45U);
+            EXPECT_EQ(blocks[0].data_size, 8U);
+            expect_random_access_parity(
+                file, media + 4096U, file.size() - 4096U,
+                [](auto bytes, auto out) { return scan_bmff(bytes, out); },
+                [](const auto& range, auto out, const auto& scratch) {
+                    return scan_bmff_random_access(range, out, scratch);
+                },
+                [](const auto& range, const auto& scratch) {
+                    return measure_scan_bmff_random_access(range, scratch);
+                });
+        }
+    }
+
+
     TEST(ContainerScan, BmffUuidExifPayload)
     {
         std::vector<std::byte> file;

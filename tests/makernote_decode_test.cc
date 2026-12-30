@@ -16512,6 +16512,85 @@ TEST(MakerNoteDecode, JpegReservesOnlyIndependentOlympusIdentifiers)
     }
 }
 
+TEST(MakerNoteDecode, JpegRetainsBigEndianCommentAndSharedEpsonSuffix)
+{
+    constexpr std::string_view body("UNICODE\0\0G\0r\0\xFC\0\xDF\0e", 18U);
+    constexpr uint32_t size   = 512U;
+    constexpr uint32_t header = 26U;
+    for (const uint16_t type : { uint16_t { 7 }, uint16_t { 2 } }) {
+        SCOPED_TRACE(type);
+        // The UNDEFINED version is shared with a 512-byte Epson value.
+        // The ASCII-labelled version is an ordinary, separate comment.
+        const bool shared = type == 7U;
+        std::vector<std::byte> note;
+        append_bytes(&note, shared ? "EPSON" : "OTHER");
+        note.resize(8U);
+        append_u16be(&note, 1U);
+        append_u16be(&note, 0x020AU);
+        append_u16be(&note, 7U);
+        append_u32be(&note, size);
+        append_u32be(&note, 0U);
+        append_u32be(&note, 0U);
+        ASSERT_EQ(note.size(), header);
+        note.resize(header + size - (shared ? body.size() : 0U),
+                    std::byte { 0x19 });
+        auto tiff = make_test_tiff_with_makernote_big_endian_parent(
+            shared ? "EPSON" : "OTHER", note);
+        const auto old_start = static_cast<uint32_t>(tiff.size() - note.size());
+        const auto start     = old_start + 12U;
+        tiff.insert(tiff.begin() + old_start - 4, 12U, std::byte { 0 });
+        write_u16be_at(&tiff, start - 30U, 2U);
+        write_u32be_at(&tiff, start - 20U, start);
+        write_u32be_at(&tiff, start + 18U, start + header);
+        write_u16be_at(&tiff, start - 16U, 0x9286U);
+        write_u16be_at(&tiff, start - 14U, type);
+        write_u32be_at(&tiff, start - 12U, static_cast<uint32_t>(body.size()));
+        write_u32be_at(&tiff, start - 8U, static_cast<uint32_t>(tiff.size()));
+        append_bytes(&tiff, body);
+        for (const bool callback : { false, true }) {
+            SCOPED_TRACE(callback);
+            MetaStore store;
+            ExifDecodeOptions options;
+            options.decode_makernote = true;
+            const auto decoded
+                = callback
+                      ? decode_makernote_callback_with_poisoned_scratch(tiff,
+                                                                        store)
+                            .decode
+                      : decode_exif_tiff(tiff, store, {}, options);
+            ASSERT_EQ(decoded.status, ExifDecodeStatus::Ok);
+            store.finalize();
+            const auto* comment = find_entry(store, "exififd", 0x9286U);
+            ASSERT_NE(comment, nullptr);
+            EXPECT_TRUE(any(comment->flags, EntryFlags::ValueBigEndian));
+            PrepareTransferRequest request;
+            request.include_xmp_app1 = false;
+            PreparedTransferBundle bundle;
+            const auto prepared = prepare_metadata_for_target(store, request,
+                                                              &bundle);
+            ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            const auto packed
+                = std::span(bundle.blocks.front().payload).subspan(6U);
+            if (shared) {
+                ASSERT_GE(packed.size(), start + header + size);
+                EXPECT_EQ(std::memcmp(packed.data() + start + header,
+                                      tiff.data() + start + header, size),
+                          0);
+            }
+            MetaStore reread;
+            ASSERT_EQ(decode_exif_tiff(packed, reread, {}, options).status,
+                      ExifDecodeStatus::Ok);
+            reread.finalize();
+            const auto* output = find_entry(reread, "exififd", 0x9286U);
+            ASSERT_NE(output, nullptr);
+            const auto bytes = reread.arena().span(output->value.data.span);
+            ASSERT_EQ(bytes.size(), body.size());
+            EXPECT_EQ(std::memcmp(bytes.data(), body.data(), body.size()), 0);
+        }
+    }
+}
+
 TEST(MakerNoteDecode, JpegSharesEpsonCommentAndKeepsMissingValuesUnreadable)
 {
     constexpr uint32_t tail = 49U;

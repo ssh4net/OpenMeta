@@ -753,6 +753,58 @@ namespace {
                 TransferStatus::Ok);
             ASSERT_FALSE(bundle.blocks.empty());
             EXPECT_EQ(bundle.blocks.front().kind, TransferBlockKind::Exif);
+            const auto versioned = execute_prepared_transfer(&bundle, input,
+                                                             options);
+            ASSERT_EQ(versioned.edit_plan_status, TransferStatus::Ok)
+                << versioned.edit_plan_message;
+            ASSERT_EQ(versioned.edit_apply.status, TransferStatus::Ok)
+                << versioned.edit_apply.message;
+            const auto decoded = read_transfer_source_snapshot_bytes(
+                versioned.edited_output);
+            ASSERT_EQ(decoded.status, TransferStatus::Ok);
+            EXPECT_TRUE(store_has_exif_text(decoded.snapshot.store, "ifd0",
+                                            0x013BU, "Test Author"));
+            EXPECT_TRUE(store_has_active_exif_tag(decoded.snapshot.store,
+                                                  "exififd", 0x9000U));
+            expect_carrier_output(input, bundle, versioned.edited_output);
+            // An edit must not pick up data from the previous destination.
+            const auto fresh = execute_prepared_transfer(&bundle, bare,
+                                                         options);
+            ASSERT_EQ(fresh.edit_apply.status, TransferStatus::Ok);
+            const auto checked = read_transfer_source_snapshot_bytes(
+                fresh.edited_output);
+            EXPECT_FALSE(store_has_active_exif_tag(checked.snapshot.store,
+                                                   "ifd0", 0x013BU));
+
+            MetaStore description;
+            Entry dc;
+            dc.key   = make_xmp_property_key(description.arena(),
+                                             "http://purl.org/dc/elements/1.1/",
+                                             "description[@xml:lang=x-default]");
+            dc.value = make_text(description.arena(), "Caption",
+                                 TextEncoding::Utf8);
+            ASSERT_NE(description.add_entry(dc), kInvalidEntryId);
+            description.finalize();
+            request                                = {};
+            request.target_format                  = format;
+            request.xmp_sync_descriptive_to_native = true;
+            ASSERT_EQ(prepare_metadata_for_target(description, request, &bundle)
+                          .status,
+                      TransferStatus::Ok);
+            const auto synced = execute_prepared_transfer(&bundle, input,
+                                                          options);
+            ASSERT_EQ(synced.edit_plan_status, TransferStatus::Ok)
+                << synced.edit_plan_message;
+            ASSERT_EQ(synced.edit_apply.status, TransferStatus::Ok)
+                << synced.edit_apply.message;
+            const auto reread = read_transfer_source_snapshot_bytes(
+                synced.edited_output);
+            ASSERT_EQ(reread.status, TransferStatus::Ok);
+            EXPECT_TRUE(store_has_exif_text(reread.snapshot.store, "ifd0",
+                                            0x010EU, "Caption"));
+            EXPECT_TRUE(store_has_exif_text(reread.snapshot.store, "ifd0",
+                                            0x013BU, "Test Author"));
+            expect_carrier_output(input, bundle, synced.edited_output);
         }
     }
 

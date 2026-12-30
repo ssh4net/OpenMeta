@@ -42,6 +42,12 @@ An unrelated donor cannot establish the display orientation of the output.
 Privacy edits with a separate donor
 ------------------------------------
 
+The filters cover recognized fields in the selected metadata carriers.
+They do not sanitize an entire file. For example, some Samsung cameras
+append ``MCCData`` after the JPEG end marker. This mobile country code can
+disclose a country even after ``--omit-gps``. The editor preserves the
+trailer. Check application-specific data separately before sharing.
+
 For JPEG, PNG, WebP, HEIF, AVIF and CR3, a privacy filter stops an edit
 if the donor has no EXIF and the editor would keep enabled destination
 EXIF. To preserve unrelated values, read and edit the destination

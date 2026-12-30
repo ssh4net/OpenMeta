@@ -959,6 +959,55 @@ TEST(JumbfDecode, JumdLabelUsesToggleAtOffsetSixteen)
     EXPECT_TRUE(unlabeled_store.find_all(detected_key).empty());
 }
 
+TEST(JumbfDecode, CountsClaimsWithoutThumbnailAssertions)
+{
+    const std::array cbor = { std::byte { 0xA1 }, std::byte { 0x61 },
+                              std::byte { 'a' }, std::byte { 1 } };
+    auto children         = make_claim_jumb_box("c2pa.claim.v2", cbor);
+    const auto thumb      = make_claim_jumb_box("c2pa.thumbnail.claim", cbor);
+    const auto assertions = make_jumb_box_with_label("c2pa.assertions", thumb);
+    children.insert(children.end(), assertions.begin(), assertions.end());
+    const auto manifest = make_jumb_box_with_label("urn:c2pa:test", children);
+    const auto input    = make_jumb_box_with_label("c2pa", manifest);
+    MetaStore store;
+    const auto read = decode_jumbf_payload(input, store);
+    ASSERT_EQ(read.status, JumbfDecodeStatus::Ok);
+    store.finalize();
+    EXPECT_EQ(read_jumbf_field_u64(store, "c2pa.semantic.manifest_count"), 1U);
+    EXPECT_EQ(read_jumbf_field_u64(store, "c2pa.semantic.claim_count"), 1U);
+}
+
+TEST(JumbfDecode, IgnoresOnlyAllZeroC2paReservationTails)
+{
+    const auto claim    = make_sample_jumbf_payload();
+    const auto plain    = make_jumb_box_with_label("c2pa", claim);
+    const auto original = measure_jumbf_structure(plain);
+    ASSERT_EQ(original.status, JumbfDecodeStatus::Ok);
+    for (size_t pad : { 1U, 7U, 8U, 1532U }) {
+        auto payload = claim;
+        payload.insert(payload.end(), pad, std::byte { 0 });
+        const auto data     = make_jumb_box_with_label("c2pa", payload);
+        const auto estimate = measure_jumbf_structure(data);
+        EXPECT_EQ(estimate.status, JumbfDecodeStatus::Ok);
+        EXPECT_EQ(estimate.boxes_scanned, original.boxes_scanned);
+        EXPECT_EQ(estimate.max_box_depth, original.max_box_depth);
+        MetaStore store;
+        const auto read = decode_jumbf_payload(data, store);
+        ASSERT_EQ(read.status, JumbfDecodeStatus::Ok);
+        EXPECT_EQ(read.boxes_decoded, original.boxes_scanned);
+        payload[claim.size()] = std::byte { 0x7F };
+        const auto invalid    = make_jumb_box_with_label("c2pa", payload);
+        EXPECT_EQ(measure_jumbf_structure(invalid).status,
+                  JumbfDecodeStatus::Malformed);
+    }
+    auto ordinary = claim;
+    ordinary.insert(ordinary.end(), 16U, std::byte { 0 });
+    EXPECT_EQ(measure_jumbf_structure(
+                  make_jumb_box_with_label("other", ordinary))
+                  .status,
+              JumbfDecodeStatus::Malformed);
+}
+
 TEST(JumbfDecode, OrdinaryPayloadReportsConsumedSemanticBudget)
 {
     const std::vector<std::byte> payload = make_sample_jumbf_payload();

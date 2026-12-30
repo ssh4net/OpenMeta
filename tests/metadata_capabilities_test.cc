@@ -129,3 +129,29 @@ TEST(MetadataCapabilities, IptcDistinguishesNativeCarrierFromProjection)
     EXPECT_EQ(png.raw_preservation,
               openmeta::MetadataCapabilitySupport::Unsupported);
 }
+
+TEST(MetadataCapabilities, DistinguishesEncoderIccFromEmbeddedExifNotes)
+{
+    using namespace openmeta;
+    using Support      = MetadataCapabilitySupport;
+    using Family       = MetadataCapabilityFamily;
+    using Format       = TransferTargetFormat;
+    const auto profile = metadata_capability(Format::Jxl, Family::Icc);
+    EXPECT_EQ(profile.read, Support::Unsupported);
+    EXPECT_EQ(profile.structured_decode, Support::Unsupported);
+    EXPECT_EQ(profile.transfer_prepare, Support::Supported);
+    EXPECT_EQ(profile.target_edit, Support::Unsupported);
+    EXPECT_EQ(profile.raw_preservation, Support::Unsupported);
+    for (auto format : { Format::Png, Format::Webp, Format::Heif, Format::Avif,
+                         Format::Jxl, Format::Jp2, Format::Psd }) {
+        SCOPED_TRACE(static_cast<int>(format));
+        const auto note = metadata_capability(format, Family::MakerNote);
+        EXPECT_EQ(note.read, Support::Bounded);
+        EXPECT_EQ(note.structured_decode, Support::Bounded);
+        EXPECT_EQ(note.transfer_prepare, Support::Bounded);
+        EXPECT_EQ(note.target_edit, Support::Bounded);
+        EXPECT_EQ(note.raw_preservation, Support::Bounded);
+    }
+    EXPECT_EQ(metadata_capability(Format::Exr, Family::MakerNote).read,
+              Support::Unsupported);
+}

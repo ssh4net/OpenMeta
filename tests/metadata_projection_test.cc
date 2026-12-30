@@ -1746,6 +1746,100 @@ namespace {
         return store.add_entry(entry);
     }
 
+    TEST(MetadataProjection, MixedExrRejectsOnlyUnwritableTextAndReportsTheLoss)
+    {
+        constexpr auto schema = "http://ns.adobe.com/xap/1.0/";
+        for (bool overflow : { false, true }) {
+            SCOPED_TRACE(overflow);
+            MetaStore store;
+            const auto block = store.add_block(BlockInfo {});
+            add_exif_projection_value(&store, 0x829DU, make_urational(28U, 10U),
+                                      { WireFamily::Tiff, 5U }, 1U,
+                                      EntryFlags::None, block);
+            if (overflow) {
+                for (unsigned n = 0; n < 4096U; ++n) {
+                    add_xmp_text(store, block, schema,
+                                 "Field" + std::to_string(n), "kept");
+                }
+            } else {
+                add_xmp_text(store, block, schema, std::string(256U, 'x'),
+                             "long");
+                add_xmp_text(store, block, schema, "Bad\tName", "control");
+                add_xmp_text(store, block, schema, "Broken", "\xFF");
+                add_xmp_text(store, block, schema, "Keep", "kept");
+            }
+            store.finalize();
+            PrepareTransferRequest request;
+            request.target_format = TransferTargetFormat::Exr;
+            request.exr_mode      = TransferExrMode::StandardWithText;
+            PreparedTransferBundle bundle;
+            auto result = prepare_metadata_for_target(store, request, &bundle);
+            ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+            EXPECT_EQ(result.property_report.omitted, overflow ? 1U : 3U)
+                << result.message;
+            ExrAdapterBatch batch;
+            ASSERT_EQ(build_prepared_exr_attribute_batch(bundle, &batch).status,
+                      ExrAdapterStatus::Ok);
+            EXPECT_EQ(batch.attributes.size(), overflow ? 4096U : 2U);
+            EXPECT_EQ(std::count_if(batch.attributes.begin(),
+                                    batch.attributes.end(),
+                                    [](const auto& a) {
+                                        return a.name == "aperture"
+                                               && a.type_name == "float";
+                                    }),
+                      1);
+            EXPECT_EQ(std::count_if(batch.attributes.begin(),
+                                    batch.attributes.end(),
+                                    [](const auto& a) {
+                                        return a.type_name == "string"
+                                               && std::ranges::equal(
+                                                   a.value, wire_bytes("kept"));
+                                    }),
+                      overflow ? 4095 : 1);
+            request.loss_policy = TransferLossPolicy::Strict;
+            result = prepare_metadata_for_target(store, request, &bundle);
+            EXPECT_EQ(result.code, PrepareTransferCode::PropertyLoss)
+                << result.message;
+            EXPECT_TRUE(bundle.blocks.empty());
+        }
+    }
+
+    TEST(MetadataProjection, StrictExrUsesTheLiveValueAndIgnoresDirectoryLinks)
+    {
+        for (bool deleted_first : { false, true }) {
+            MetaStore store;
+            const auto block = store.add_block(BlockInfo {});
+            add_exif_projection_value(&store, 0x8769U, make_u32(100U),
+                                      { WireFamily::Tiff, 4U }, 1U,
+                                      EntryFlags::None, block, "ifd0");
+            for (bool deleted : { deleted_first, !deleted_first }) {
+                add_exif_projection_value(&store, 0x829DU,
+                                          make_urational(deleted ? 4U : 2U, 1U),
+                                          { WireFamily::Tiff, 5U }, 1U,
+                                          deleted ? EntryFlags::Deleted
+                                                  : EntryFlags::None,
+                                          block);
+            }
+            store.finalize();
+            PrepareTransferRequest request;
+            request.target_format = TransferTargetFormat::Exr;
+            request.exr_mode      = TransferExrMode::Standard;
+            request.loss_policy   = TransferLossPolicy::Strict;
+            PreparedTransferBundle bundle;
+            const auto result = prepare_metadata_for_target(store, request,
+                                                            &bundle);
+            ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+            ExrAdapterBatch batch;
+            ASSERT_EQ(build_prepared_exr_attribute_batch(bundle, &batch).status,
+                      ExrAdapterStatus::Ok);
+            ASSERT_EQ(batch.attributes.size(), 1U);
+            EXPECT_EQ(batch.attributes.front().name, "aperture");
+            EXPECT_TRUE(std::ranges::equal(
+                batch.attributes.front().value,
+                wire_bytes(std::string_view("\0\0\0\x40", 4U))));
+        }
+    }
+
     static std::string_view projection_xml(const PreparedTransferBundle& bundle)
     {
         const auto& bytes = bundle.generated_xmp_sidecar;

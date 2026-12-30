@@ -5546,8 +5546,32 @@ namespace {
                     return;
                 }
             } else if (box.type == fourcc('u', 'u', 'i', 'd') && box.has_uuid) {
-                if (format == ContainerFormat::Jp2
-                    && bmff_emit_jp2_uuid_payload(bytes, box, sink)) {
+                if (depth == 0U && box.uuid == detail::kBmffC2paUuid
+                    && (format == ContainerFormat::Heif
+                        || format == ContainerFormat::Avif)) {
+                    // A ContentProvenanceBox can also carry a Merkle tree.
+                    // Only the manifest purpose is followed by a JUMBF store.
+                    const uint64_t payload = box.offset + box.header_size;
+                    uint32_t version_flags = 0;
+                    if (box.end - payload
+                            >= detail::kBmffC2paManifestPrefix + 8U
+                        && read_u32be(bytes, payload, &version_flags)
+                        && version_flags == 0U
+                        && match(bytes, payload + 4U, "manifest", 9U)) {
+                        ContainerBlockRef block;
+                        block.format       = format;
+                        block.kind         = ContainerBlockKind::Jumbf;
+                        block.outer_offset = box.offset;
+                        block.outer_size   = box.size;
+                        block.data_offset  = payload
+                                            + detail::kBmffC2paManifestPrefix;
+                        block.data_size = box.end - block.data_offset;
+                        block.id        = box.type;
+                        block.chunking  = BlockChunking::Jp2UuidPayload;
+                        sink_emit(sink, block);
+                    }
+                } else if (format == ContainerFormat::Jp2
+                           && bmff_emit_jp2_uuid_payload(bytes, box, sink)) {
                     // handled
                 } else if (box.uuid == detail::kJp2UuidExif
                            || box.uuid == kJp2UuidGeoTiff) {
@@ -6178,6 +6202,7 @@ scan_tiff(std::span<const std::byte> bytes,
                 block.data_offset  = value_off;
                 block.data_size    = value_bytes;
                 block.id           = tag;
+                block.group        = ifd_off;
                 sink_emit(&sink, block);
             } else if (tag == 0x927C) {  // MakerNote
                 ContainerBlockRef block;

@@ -172,6 +172,93 @@ namespace {
         return tiff;
     }
 
+    TEST(GpsEdit, ChecksPagesAndSubIfdsBehindAnOrdinaryPreview)
+    {
+        using namespace container_test;
+        for (const bool big : { false, true }) {
+            const TiffFixtureVariant variant { false, big };
+            for (const bool subifd : { false, true }) {
+                for (const uint16_t photo :
+                     { uint16_t { 1 }, uint16_t { 32803 },
+                       uint16_t { 34892 } }) {
+                    SCOPED_TRACE(photo);
+                    auto tiff = bytes(big ? "MM" : "II");
+                    append_tiff_uint(&tiff, 2U, 42U, big);
+                    append_tiff_uint(&tiff, 4U, 8U, big);
+                    append_tiff_uint(&tiff, 2U, subifd ? 2U : 1U, big);
+                    append_tiff_scalar_entry(&tiff, variant, 262U, 3U, 2U);
+                    if (subifd)
+                        append_tiff_scalar_entry(&tiff, variant, 0x014AU, 4U,
+                                                 38U);
+                    append_tiff_uint(&tiff, 4U, subifd ? 0U : 26U, big);
+                    append_tiff_uint(&tiff, 2U, 1U, big);
+                    append_tiff_scalar_entry(&tiff, variant, 262U, 3U, photo);
+                    append_tiff_uint(&tiff, 4U, 0U, big);
+                    Bytes output      = bytes("untouched");
+                    const auto edited = edit_gps_position(tiff, position(),
+                                                          &output);
+                    if (photo == 1U) {
+                        EXPECT_TRUE(edited.ok()) << edited.message;
+                    } else {
+                        EXPECT_EQ(edited.status, GpsEditStatus::Unsupported)
+                            << edited.message;
+                        EXPECT_EQ(output, bytes("untouched"));
+                    }
+                }
+            }
+        }
+    }
+
+    TEST(GpsEdit, RecognizesPrivateRawStorageWithoutRejectingAMakeAlone)
+    {
+        using namespace container_test;
+        for (bool big : { false, true }) {
+            const TiffFixtureVariant variant { false, big };
+            for (bool canon : { false, true }) {
+                for (bool raw : { false, true }) {
+                    SCOPED_TRACE(big);
+                    SCOPED_TRACE(canon);
+                    SCOPED_TRACE(raw);
+                    auto tiff = bytes(big ? "MM" : "II");
+                    append_tiff_uint(&tiff, 2U, 42U, big);
+                    append_tiff_uint(&tiff, 4U, 8U, big);
+                    append_tiff_uint(&tiff, 2U, 4U, big);
+                    append_tiff_entry(&tiff, variant, 258U, 3U, 3U, {}, 86U);
+                    append_tiff_scalar_entry(&tiff, variant, 262U, 3U, 2U);
+                    append_tiff_entry(&tiff, variant, 271U, 2U, canon ? 6U : 5U,
+                                      {}, 80U);
+                    append_tiff_scalar_entry(&tiff, variant, 0x8769U, 4U, 62U);
+                    append_tiff_uint(&tiff, 4U, 0U, big);
+                    append_tiff_uint(&tiff, 2U, 1U, big);
+                    append_tiff_entry(&tiff, variant, 0x927CU, 7U, 18U, {},
+                                      92U);
+                    append_tiff_uint(&tiff, 4U, 0U, big);
+                    ASSERT_EQ(tiff.size(), 80U);
+                    append_bytes(&tiff, bytes(canon ? "Canon" : "SONY"));
+                    tiff.resize(86U);
+                    for (unsigned i = 0U; i < 3U; ++i)
+                        append_tiff_uint(&tiff, 2U, canon ? 8U : 14U, big);
+                    append_tiff_uint(&tiff, 2U, 1U, big);
+                    append_tiff_scalar_entry(&tiff, variant,
+                                             raw ? (canon ? 0x0081U : 3U) : 2U,
+                                             4U, 110U);
+                    append_tiff_uint(&tiff, 4U, 0U, big);
+                    append_bytes(&tiff, bytes("image"));
+                    Bytes output      = bytes("sentinel");
+                    const auto edited = edit_gps_position(tiff, position(),
+                                                          &output);
+                    if (raw) {
+                        EXPECT_EQ(edited.status, GpsEditStatus::Unsupported)
+                            << edited.message;
+                        EXPECT_EQ(output, bytes("sentinel"));
+                    } else {
+                        EXPECT_TRUE(edited.ok()) << edited.message;
+                    }
+                }
+            }
+        }
+    }
+
     TEST(GpsEdit, UsesTargetVersionAndPreservesCameraData)
     {
         for (bool big : { false, true }) {

@@ -1,5 +1,20 @@
 # OpenMeta Changes
 
+## 0.8.53 - 2026-12-30
+
+- Preserve destination EXIF on partial writes. Reconcile explicit version
+  requests with removals and refuse ambiguous TIFF privacy edits. Check
+  preview pages and SubIFDs before modifying GPS on ordinary TIFF files.
+- Keep valid OpenEXR text fields when a name, encoding or attribute limit
+  prevents a complete transfer. Report omissions, honor strict mode and
+  suppress duplicate per-directory ICC and IPTC decoding.
+- Recognize Nikon 2.10 and 2.11 MakerNotes and Epson Unicode comments.
+  Share IPTC query names and correct the ICC and MakerNote capabilities.
+- Detect HEIF and AVIF C2PA UUID boxes, retire stale TIFF manifests on
+  change, and distinguish real claims from thumbnails and padding.
+  Bind first-signature requests to the destination, including edits with
+  a separate donor.
+
 ## 0.8.52 - 2026-12-30
 
 - Expand named metadata creation to 157 fields. Generate reviewed

@@ -36819,6 +36819,18 @@ TEST(MetadataTransferApi, AuditsNikonMakerNoteOffsetLayoutsConservatively)
     EXPECT_FALSE(type3_audit.vendor_checksum_validation_available);
     EXPECT_FALSE(type3_audit.semantic_roundtrip_validation_available);
 
+    for (const auto revision : { 0x10U, 0x11U, 0xFFU }) {
+        auto revised = type3;
+        revised[7]   = static_cast<std::byte>(revision);
+        openmeta::MetaStore revised_store;
+        ASSERT_TRUE(
+            build_makernote_transfer_store(revised, "Nikon", &revised_store));
+        const auto audit = openmeta::makernote_layout_transfer_audit_from_store(
+            revised_store);
+        EXPECT_EQ(audit.embedded_tiff_validation_passed, revision != 0xFFU);
+        EXPECT_EQ(audit.recognized_payload_count, revision != 0xFFU ? 1U : 0U);
+        EXPECT_FALSE(audit.vendor_private_offsets_verified);
+    }
     const openmeta::TransferMakerNoteAudit generic_audit
         = openmeta::makernote_transfer_audit_from_store(type3_store);
     EXPECT_EQ(generic_audit.trust,

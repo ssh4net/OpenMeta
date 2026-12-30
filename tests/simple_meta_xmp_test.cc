@@ -419,6 +419,19 @@ TEST(SimpleMetaRead, DecodesIccAndIptcStoredInExifTags)
     }
     EXPECT_GT(icc_entries, 0U);
     EXPECT_GT(iptc_entries, 0U);
+    MetaStore direct;
+    const auto scanned = run_simple_meta(tiff, &direct);
+    ASSERT_EQ(scanned.exif.status, ExifDecodeStatus::Ok);
+    uint32_t direct_icc  = 0U;
+    uint32_t direct_iptc = 0U;
+    for (const auto& entry : direct.entries()) {
+        if (entry.key.kind == MetaKeyKind::IccHeaderField)
+            ++direct_icc;
+        if (entry.key.kind == MetaKeyKind::IptcDataset)
+            ++direct_iptc;
+    }
+    EXPECT_EQ(direct_icc, icc_entries);
+    EXPECT_EQ(direct_iptc, iptc_entries);
 }
 
 TEST(SimpleMetaRead, TiffIptcTagIsDecodedOncePerPhysicalCarrier)

@@ -4018,6 +4018,8 @@ main(int argc, char** argv)
               && !image_spec.has_orientation;
         const bool prepare_against_target
             = sync_prepare_against_target || dng_prepare_against_target
+              || (options.prepare.profile.c2pa == TransferPolicyAction::Rewrite
+                  && !target_path.empty() && c2pa_wrapper_target_ok)
               || options.prepare.xmp_image_data_unchanged
               || inspect_privacy_orientation;
         MappedFile mapped_edit_file;

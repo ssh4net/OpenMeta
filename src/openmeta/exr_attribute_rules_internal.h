@@ -25,10 +25,8 @@ omit_exr_metadata_name(std::string_view name, bool gps, bool personal) noexcept
                    || name == "cameraUuid"));
 }
 
-// The encoder owns the physical image, layout, chunk table and multipart
-// identity. A metadata request is never allowed to replace these attributes.
 inline bool
-exr_metadata_name_allowed(std::string_view name) noexcept
+exr_wire_name_valid(std::string_view name) noexcept
 {
     if (name.empty() || name.size() > 255U || !exif_text_valid(name))
         return false;
@@ -37,6 +35,16 @@ exr_metadata_name_allowed(std::string_view name) noexcept
         if (byte < 0x20U || byte == 0x7FU)
             return false;
     }
+    return true;
+}
+
+// The encoder owns the physical image, layout, chunk table and multipart
+// identity. A metadata request is never allowed to replace these attributes.
+inline bool
+exr_metadata_name_allowed(std::string_view name) noexcept
+{
+    if (!exr_wire_name_valid(name))
+        return false;
     static constexpr std::string_view structural[] = {
         "channels",
         "compression",

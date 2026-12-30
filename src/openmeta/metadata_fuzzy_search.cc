@@ -7,6 +7,8 @@
 #include "openmeta/geotiff_key_names.h"
 #include "openmeta/meta_flags.h"
 
+#include "iptc_names_internal.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -390,36 +392,6 @@ namespace {
         return best;
     }
 
-    static const char* iptc_dataset_name(uint16_t record,
-                                         uint16_t dataset) noexcept
-    {
-        if (record != 2U) {
-            return "";
-        }
-        switch (dataset) {
-        case 5U: return "ObjectName";
-        case 25U: return "Keywords";
-        case 40U: return "Instructions";
-        case 80U: return "By-line";
-        case 85U: return "By-lineTitle";
-        case 105U: return "Headline";
-        case 110U: return "Credit";
-        case 115U: return "Source";
-        case 116U: return "CopyrightNotice";
-        case 120U: return "Caption-Abstract";
-        case 122U: return "CaptionWriter";
-        case 130U: return "ImageType";
-        case 131U: return "ImageOrientation";
-        case 150U: return "AudioType";
-        case 151U: return "AudioSamplingRate";
-        case 152U: return "AudioSamplingResolution";
-        case 153U: return "AudioDuration";
-        case 154U: return "AudioOutcue";
-        default: break;
-        }
-        return "";
-    }
-
     static const char* icc_header_name(uint32_t offset) noexcept
     {
         switch (offset) {
@@ -463,8 +435,9 @@ namespace {
             break;
         case MetaKeyKind::IptcDataset:
             out.group = "iptc";
-            out.name  = iptc_dataset_name(entry.key.data.iptc_dataset.record,
-                                          entry.key.data.iptc_dataset.dataset);
+            out.name
+                = detail::iptc_dataset_name(entry.key.data.iptc_dataset.record,
+                                            entry.key.data.iptc_dataset.dataset);
             break;
         case MetaKeyKind::XmpProperty:
             out.group = arena_string(store.arena(),

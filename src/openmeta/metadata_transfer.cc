@@ -468,12 +468,37 @@ namespace {
         append_hex_bytes(raw, max_value_bytes, out);
     }
 
+    // Remember each base name's next suffix to keep duplicate-heavy input
+    // bounded by the number of emitted names, including literal "#2" keys.
+    using ExrNameMap = std::map<std::string, uint32_t, std::less<>>;
+    static std::string
+    make_unique_exr_attribute_name(ExrNameMap& names,
+                                   const std::string& base) noexcept
+    {
+        auto [it, inserted] = names.try_emplace(base, 2U);
+        if (inserted)
+            return base;
+        while (it->second != 0U) {
+            std::string name = base + "#" + std::to_string(it->second++);
+            if (names.try_emplace(name, 2U).second)
+                return name;
+        }
+        return {};
+    }
+
+    struct ExrTextProjection final {
+        ExrNameMap names;
+        std::vector<ExrProjectedTextAttribute> attributes;
+        size_t capacity = SIZE_MAX;
+        size_t omitted  = 0U;
+        bool typed      = false;
+    };
+
     class ExrStringAttributeCollectSafeSink final : public MetadataSink {
     public:
         ExrStringAttributeCollectSafeSink(
             const ByteArena& arena, std::span<const Entry> entries,
-            std::vector<ExrProjectedTextAttribute>* out,
-            uint32_t max_value_bytes,
+            ExrTextProjection& out, uint32_t max_value_bytes,
             std::span<detail::ProjectionOutcome> outcomes) noexcept
             : arena_(arena)
             , entries_(entries)
@@ -487,7 +512,7 @@ namespace {
 
         void on_item(const ExportItem& item) noexcept override
         {
-            if (status_ != InteropSafetyStatus::Ok || !out_ || !item.entry) {
+            if (!item.entry) {
                 return;
             }
 
@@ -497,6 +522,19 @@ namespace {
             if (!outcomes_.empty()
                 && outcomes_[index] != detail::ProjectionOutcome::Unmapped)
                 return;
+            const auto omit = [&](detail::ProjectionOutcome reason) {
+                ++out_.omitted;
+                if (!outcomes_.empty())
+                    outcomes_[index] = reason;
+            };
+            if (out_.attributes.size() >= out_.capacity) {
+                omit(detail::ProjectionOutcome::Unrepresentable);
+                return;
+            }
+            if (!exr_projected_attribute_name_is_safe(item.name)) {
+                omit(detail::ProjectionOutcome::Invalid);
+                return;
+            }
             bool truncated = false;
             std::string value_text;
             bool has_value         = false;
@@ -508,15 +546,16 @@ namespace {
                 const SafeTextStatus s
                     = decode_text_to_utf8_safe(raw, value.text_encoding,
                                                item.name, item.name,
-                                               &value_text, error_);
+                                               &value_text, nullptr);
                 if (s == SafeTextStatus::Error) {
+                    if (out_.typed) {
+                        omit(detail::ProjectionOutcome::Invalid);
+                        return;
+                    }
                     truncated = max_value_bytes_
                                 && raw.size() > max_value_bytes_;
                     format_safe_bytes_hex_for_projection(raw, max_value_bytes_,
                                                          &value_text);
-                    if (error_) {
-                        *error_ = InteropSafetyError {};
-                    }
                     has_value = !value_text.empty();
                 } else {
                     has_value = (s == SafeTextStatus::Ok);
@@ -556,15 +595,16 @@ namespace {
                 && item.name != "Exif:MakerNote") {
                 return;
             }
-            if (!exr_projected_attribute_name_is_safe(item.name)) {
-                status_ = InteropSafetyStatus::UnsafeData;
-                if (error_) {
-                    error_->reason     = InteropSafetyReason::UnsafeBytes;
-                    error_->field_name = "EXR attribute name";
-                    error_->key_path   = "EXR attribute name";
-                    error_->message    = "EXR attribute name is empty, exceeds "
-                                         "255 bytes, or contains a control byte";
-                }
+            const auto bytes = std::as_bytes(
+                std::span(value_text.data(), value_text.size()));
+            std::string name
+                = make_unique_exr_attribute_name(out_.names,
+                                                 std::string(item.name));
+            if (!exr_projected_attribute_name_is_safe(name)
+                || (out_.typed
+                    && !detail::exr_metadata_payload_allowed(name, "string",
+                                                             bytes, false))) {
+                omit(detail::ProjectionOutcome::Invalid);
                 return;
             }
 
@@ -573,15 +613,9 @@ namespace {
                     = truncated ? detail::ProjectionOutcome::Unrepresentable
                                 : detail::ProjectionOutcome::Emitted;
             }
-            ExrProjectedTextAttribute attribute;
-            attribute.name.assign(item.name.data(), item.name.size());
-            attribute.value = std::move(value_text);
-            out_->push_back(std::move(attribute));
+            out_.attributes.push_back(
+                { std::move(name), std::move(value_text) });
         }
-
-        void set_error(InteropSafetyError* error) noexcept { error_ = error; }
-
-        InteropSafetyStatus status() const noexcept { return status_; }
 
     private:
         uint32_t version_   = 0U;
@@ -589,29 +623,15 @@ namespace {
         const ByteArena& arena_;
         std::span<const Entry> entries_;
         std::span<detail::ProjectionOutcome> outcomes_;
-        std::vector<ExrProjectedTextAttribute>* out_;
+        ExrTextProjection& out_;
         uint32_t max_value_bytes_;
-        InteropSafetyError* error_  = nullptr;
-        InteropSafetyStatus status_ = InteropSafetyStatus::Ok;
     };
 
-    static InteropSafetyStatus collect_exr_projected_string_attributes_safe(
-        const MetaStore& store, std::vector<ExrProjectedTextAttribute>* out,
-        uint32_t max_value_bytes, InteropSafetyError* error,
+    static void collect_exr_projected_string_attributes_safe(
+        const MetaStore& store, ExrTextProjection& out,
+        uint32_t max_value_bytes,
         std::span<detail::ProjectionOutcome> outcomes) noexcept
     {
-        if (!out) {
-            if (error) {
-                *error = InteropSafetyError {};
-            }
-            return InteropSafetyStatus::InvalidArgument;
-        }
-
-        out->clear();
-        if (error) {
-            *error = InteropSafetyError {};
-        }
-
         ExportOptions options;
         options.style              = ExportNameStyle::FlatHost;
         options.name_policy        = ExportNamePolicy::ExifToolAlias;
@@ -619,9 +639,7 @@ namespace {
 
         ExrStringAttributeCollectSafeSink sink(store.arena(), store.entries(),
                                                out, max_value_bytes, outcomes);
-        sink.set_error(error);
         visit_metadata(store, options, sink);
-        return sink.status();
     }
 
     static constexpr std::array<std::byte, 8> kPngSignature = {
@@ -1272,24 +1290,6 @@ namespace {
         if (out)
             *out = attr;
         return true;
-    }
-
-    // Remember each base name's next suffix to keep duplicate-heavy input
-    // bounded by the number of emitted names, including literal "#2" keys.
-    using ExrNameMap = std::map<std::string, uint32_t, std::less<>>;
-    static std::string
-    make_unique_exr_attribute_name(ExrNameMap& names,
-                                   const std::string& base) noexcept
-    {
-        auto [it, inserted] = names.try_emplace(base, 2U);
-        if (inserted)
-            return base;
-        while (it->second != 0U) {
-            std::string name = base + "#" + std::to_string(it->second++);
-            if (names.try_emplace(name, 2U).second)
-                return name;
-        }
-        return {};
     }
 
     static bool transfer_target_is_bmff(TransferTargetFormat target) noexcept
@@ -4474,14 +4474,16 @@ namespace {
     static AuditedMakerNoteLayout
     classify_nikon_makernote_layout(std::span<const std::byte> payload) noexcept
     {
-        if (!has_nikon_signature(payload) || payload.size() < 8U
-            || payload[7] != std::byte { 0 }) {
+        if (!has_nikon_signature(payload) || payload.size() < 8U) {
             return AuditedMakerNoteLayout::Unknown;
         }
-        if (payload[6] == std::byte { 1 }) {
+        if (payload[6] == std::byte { 1 } && payload[7] == std::byte { 0 }) {
             return AuditedMakerNoteLayout::NikonType1OuterTiff;
         }
         if (payload[6] != std::byte { 2 } || payload.size() < 18U
+            || (payload[7] != std::byte { 0 }
+                && payload[7] != std::byte { 0x10 }
+                && payload[7] != std::byte { 0x11 })
             || payload[8] != std::byte { 0 } || payload[9] != std::byte { 0 }) {
             return AuditedMakerNoteLayout::Unknown;
         }
@@ -5508,7 +5510,9 @@ namespace {
         out.target_format   = target_format;
         out.source_kind     = source_kind;
         out.matched_entries = c2pa_count;
-        if (c2pa_count == 0U) {
+        // An explicit signing request can create the first manifest. There
+        // need not be a credential in the donor or in the destination.
+        if (c2pa_count == 0U && requested != TransferPolicyAction::Rewrite) {
             out.state   = TransferC2paRewriteState::NotApplicable;
             out.message = "no c2pa entries in source metadata";
             return out;
@@ -9315,6 +9319,24 @@ namespace {
         out.unresolved_makernote_directories = layout.unresolved_directories;
         out.preceding_makernote_values = layout.preceding_values;
         out.unreadable_makernote_values      = layout.unreadable_values;
+        const TiffEndian endian              = layout.endian;
+        uint32_t version                     = 0U;
+        const bool version_valid
+            = endian == TiffEndian::Little
+              || detail::exif_store_version(store.arena(), store.entries(),
+                                            &version);
+        // An Epson note can share its last bytes with UserComment. Compare
+        // the actual output bytes with the note before reserving that range.
+        if (endian != TiffEndian::Little) {
+            for (auto& e : exififd.entries) {
+                if (e.tag == 0x9286U
+                    && !convert_ifd_value_endian(e.value, e.tag, e.type,
+                                                 e.count, true, version,
+                                                 version_valid,
+                                                 TiffEndian::Little, endian))
+                    return out;
+            }
+        }
         layout.place_epson_comment(store, exififd);
         if (!layout.start_layout())
             return out;
@@ -9368,18 +9390,13 @@ namespace {
             }
         }
 
-        const TiffEndian endian = layout.endian;
-        uint32_t version        = 0U;
-        const bool version_valid
-            = endian == TiffEndian::Little
-              || detail::exif_store_version(store.arena(), store.entries(),
-                                            &version);
         for (SerializedIfd* ifd : order) {
             if (!ifd->present) {
                 continue;
             }
             for (SerializedIfdEntry& e : ifd->entries) {
                 if (endian != TiffEndian::Little
+                    && !(ifd == &exififd && e.tag == 0x9286U)
                     && !convert_ifd_value_endian(e.value, e.tag, e.type,
                                                  e.count, ifd == &exififd,
                                                  version, version_valid,
@@ -11422,16 +11439,21 @@ namespace {
     };
 
 
-    static TransferStatus select_dng_raw_ifds(std::span<const std::byte> input,
-                                              TiffEndian endian,
-                                              const TiffLayout& layout,
-                                              uint64_t ifd0, DngRawIfds* out,
-                                              std::string* message) noexcept
+    enum class TiffDirectoryPurpose : uint8_t { DngSelection, GpsEdit };
+
+    // A TIFF-based camera file can start with an ordinary rendered preview.
+    // Use the same bounded page and SubIFD walk for both raw selection and
+    // the rendered-image edit gate. The GPS gate also checks non-DNG files.
+    static TransferStatus inspect_tiff_image_directories(
+        std::span<const std::byte> input, TiffEndian endian,
+        const TiffLayout& layout, uint64_t ifd0, DngRawIfds* out,
+        std::string* message, TiffDirectoryPurpose purpose) noexcept
     {
+        const bool gps = purpose == TiffDirectoryPurpose::GpsEdit;
         DngIfdQueue queue;
         if (ifd0 == 0U || !queue.append(ifd0)) {
             if (message)
-                *message = "invalid DNG root directory";
+                *message = "invalid TIFF root directory";
             return TransferStatus::Malformed;
         }
         TiffReadBudget budget;
@@ -11448,7 +11470,7 @@ namespace {
             if (!budget.take_entries(count, message))
                 return TransferStatus::LimitExceeded;
             bool saw_subifds = false;
-            if (i == 0U) {
+            if (!gps && i == 0U) {
                 for (uint64_t entry = 0U; entry < count; ++entry) {
                     const size_t pos = static_cast<size_t>(
                         entries + entry * layout.ifd_entry_size);
@@ -11471,6 +11493,14 @@ namespace {
                     entries + entry * layout.ifd_entry_size);
                 const uint16_t tag = read_u16_tiff(input, pos, endian);
                 const size_t slot  = pos + (layout.bigtiff ? 12U : 8U);
+                if (gps
+                    && (tag == 0xC612U || tag == 0xC613U || tag == 0x828DU
+                        || tag == 0x828EU || tag == 0xCD41U)) {
+                    if (message)
+                        *message
+                            = "GPS edits do not support RAW or JUMBF-bearing TIFF targets";
+                    return TransferStatus::Unsupported;
+                }
                 if (tag == 0x0106U) {  // PhotometricInterpretation
                     EncodedTiffFactEntry photo;
                     if (saw_photo
@@ -11478,13 +11508,13 @@ namespace {
                                                           endian, layout,
                                                           &photo)) {
                         if (message) {
-                            *message = "invalid DNG PhotometricInterpretation";
+                            *message = "invalid TIFF PhotometricInterpretation";
                         }
                         return TransferStatus::Malformed;
                     }
                     saw_photo = true;
                     raw_photo = is_dng_raw_photometric(photo.values[0U]);
-                } else if (tag == 0x00FEU) {  // NewSubfileType
+                } else if (!gps && tag == 0x00FEU) {  // NewSubfileType
                     const uint64_t n
                         = layout.bigtiff
                               ? read_u64_tiff(input, pos + 4U, endian)
@@ -11501,7 +11531,7 @@ namespace {
                 } else if (tag == 0x014AU) {  // SubIFDs
                     if (saw_subifds) {
                         if (message)
-                            *message = "duplicate DNG SubIFDs entry";
+                            *message = "duplicate TIFF SubIFDs entry";
                         return TransferStatus::Malformed;
                     }
                     saw_subifds         = true;
@@ -11516,12 +11546,12 @@ namespace {
                     if (n > queue.offsets.size()) {
                         if (message)
                             *message
-                                = "too many tiff SubIFD offsets for DNG RAW selection";
+                                = "too many tiff SubIFD offsets for image selection";
                         return TransferStatus::LimitExceeded;
                     }
                     if (width == 4U && type != 4U && type != 13U) {
                         if (message) {
-                            *message = "unsupported DNG SubIFD table";
+                            *message = "unsupported TIFF SubIFD table";
                         }
                         return TransferStatus::Unsupported;
                     }
@@ -11533,7 +11563,7 @@ namespace {
                     if (address > input.size()
                         || bytes > input.size() - address) {
                         if (message) {
-                            *message = "DNG SubIFD offsets are out of range";
+                            *message = "TIFF SubIFD offsets are out of range";
                         }
                         return TransferStatus::Malformed;
                     }
@@ -11546,7 +11576,7 @@ namespace {
                         if (!queue.append(child)) {
                             if (message) {
                                 *message
-                                    = "too many tiff directories for DNG RAW selection";
+                                    = "too many tiff directories for image selection";
                             }
                             return TransferStatus::LimitExceeded;
                         }
@@ -11554,6 +11584,12 @@ namespace {
                 }
             }
             if (raw_photo) {
+                if (gps) {
+                    if (message)
+                        *message
+                            = "GPS edits do not support RAW image directories";
+                    return TransferStatus::Unsupported;
+                }
                 out->has_raw_storage = true;
                 if (subfile_type == 0U) {
                     if (out->count == 0U) {
@@ -11570,12 +11606,23 @@ namespace {
                                  : read_u32_tiff(input, next_field, endian);
             if (!queue.append(next)) {
                 if (message) {
-                    *message = "too many tiff directories for DNG RAW selection";
+                    *message = "too many tiff directories for image selection";
                 }
                 return TransferStatus::LimitExceeded;
             }
         }
         return TransferStatus::Ok;
+    }
+
+    static TransferStatus select_dng_raw_ifds(std::span<const std::byte> input,
+                                              TiffEndian endian,
+                                              const TiffLayout& layout,
+                                              uint64_t ifd0, DngRawIfds* out,
+                                              std::string* message) noexcept
+    {
+        return inspect_tiff_image_directories(
+            input, endian, layout, ifd0, out, message,
+            TiffDirectoryPurpose::DngSelection);
     }
 
     static TransferStatus
@@ -17781,8 +17828,9 @@ namespace {
         }
 
         std::vector<uint64_t> existing_page_offsets;
-        if ((!parsed_exif.page_ifds.empty() || inspect_children)
-            && next_ifd_off != 0U) {
+        // A signed multi-page image can end with a credentials-only IFD.
+        // Always inspect the bounded page chain, even for an EXIF-only edit.
+        if (next_ifd_off != 0U) {
             uint64_t page_ifd_off = next_ifd_off;
             while (page_ifd_off != 0U) {
                 bool seen_before = false;
@@ -17868,7 +17916,7 @@ namespace {
                     preserved_existing_page_ifds.push_back(std::move(page_ifd));
                 }
             }
-        } else if (inspect_children && !existing_page_offsets.empty()) {
+        } else if (!existing_page_offsets.empty()) {
             std::vector<ParsedTiffIfd> stripped_existing_page_ifds;
             stripped_existing_page_ifds.reserve(existing_page_offsets.size());
             bool retain_pages = false;
@@ -17880,6 +17928,7 @@ namespace {
                     return false;
                 }
                 if (filter_child(page_ifd)
+                    || has_ifd_entry_tag(page_ifd, 0xCD41U)
                     || (inspect_child_exif
                         && has_ifd_entry_tag(page_ifd, 0x8769U)))
                     retain_pages = true;
@@ -17993,6 +18042,17 @@ namespace {
                                        budget)) {
                 return false;
             }
+            // A retained link could make the unfiltered source directory
+            // reachable again, including through a self-reference. Apply
+            // the same topology rule as for page and SubIFD ExifIFDs.
+            if (privacy.active()
+                && (existing_exif_ifd.next_ifd_off
+                    || has_ifd_entry_tag(existing_exif_ifd, 0x8769U))) {
+                if (err)
+                    *err
+                        = "nested TIFF ExifIFD graph is unsupported for privacy edits";
+                return false;
+            }
             if (inspect_child_exif && !existing_interop_ifd_off) {
                 for (const auto& entry : existing_exif_ifd.entries) {
                     if (entry.tag == 0xA005U) {
@@ -18096,6 +18156,31 @@ namespace {
             return true;
         }
 
+        // Keep the original credentials on an exact no-op. Once bytes change,
+        // neither the target's signature nor a copied one describes the result.
+        // A final manifest-only directory carries no page to preserve.
+        std::erase_if(final_entries, [](const TiffIfdEntry& entry) noexcept {
+            return entry.tag == 0xCD41U;
+        });
+        const bool rewrite_pages = !parsed_exif.page_ifds.empty()
+                                   || !preserved_existing_page_ifds.empty();
+        const auto strip_credentials =
+            [](std::vector<ParsedTiffIfd>& pages) noexcept {
+                for (auto& page : pages) {
+                    if (std::erase_if(
+                            page.entries,
+                            [](const ParsedTiffIfdEntry& entry) noexcept {
+                                return entry.tag == 0xCD41U;
+                            })
+                        && page.entries.empty())
+                        page.present = false;
+                }
+                std::erase_if(pages, [](const ParsedTiffIfd& page) noexcept {
+                    return !page.present;
+                });
+            };
+        strip_credentials(parsed_exif.page_ifds);
+        strip_credentials(preserved_existing_page_ifds);
         const uint64_t base_offset   = static_cast<uint64_t>(input.size());
         std::vector<std::byte>& tail = out->tail_bytes;
         if (!align_tiff_tail(&tail, base_offset, layout, err)) {
@@ -18368,7 +18453,7 @@ namespace {
             }
             w += static_cast<size_t>(layout.ifd_entry_size);
         }
-        const uint64_t rewritten_next_ifd_off = first_page_ifd_off != 0U
+        const uint64_t rewritten_next_ifd_off = rewrite_pages
                                                     ? first_page_ifd_off
                                                     : next_ifd_off;
         if (!write_tiff_offset_field(&tail, w, rewritten_next_ifd_off, layout,
@@ -18708,6 +18793,59 @@ namespace gps_edit_internal {
         std::vector<std::byte> xmp;
     };
 
+    static std::span<const std::byte> ifd_bytes(const ParsedTiffIfd& ifd,
+                                                uint16_t tag) noexcept
+    {
+        for (const auto& entry : ifd.entries)
+            if (entry.tag == tag)
+                return entry.value();
+        return {};
+    }
+
+    // Legacy RAW layouts use ordinary RGB/grayscale preview directories.
+    // Require format-specific evidence. A make or filename alone is not a
+    // reliable indication of the storage used for the image.
+    static bool has_private_raw_layout(const ParsedTiffIfd& root,
+                                       const ParsedTiffIfd& exif,
+                                       TiffEndian endian) noexcept
+    {
+        const auto make_bytes = ifd_bytes(root, 0x010FU);
+        if (make_bytes.empty())
+            return false;
+        const auto make
+            = std::string_view(reinterpret_cast<const char*>(make_bytes.data()),
+                               make_bytes.size());
+        const auto note = ifd_bytes(exif, 0x927CU);
+        if (note.size() < 14U)
+            return false;
+        if (ascii_starts_with_case_insensitive(make, "Canon")) {
+            // The classic Canon directory records the external RAW stream
+            // in a single LONG at 0x0081.
+            const auto count = read_u16_tiff(note, 0U, endian);
+            if (count > (note.size() - 2U) / 12U)
+                return false;
+            for (size_t i = 0; i < count; ++i) {
+                const auto row = note.subspan(2U + i * 12U, 12U);
+                if (read_u16_tiff(row, 0U, endian) == 0x0081U
+                    && read_u16_tiff(row, 2U, endian) == 4U
+                    && read_u32_tiff(row, 4U, endian) == 1U
+                    && read_u32_tiff(row, 8U, endian) != 0U)
+                    return true;
+            }
+        }
+        if (ascii_starts_with_case_insensitive(make, "Sony")) {
+            const auto bits = ifd_bytes(root, 0x0102U);
+            return bits.size() == 6U && read_u16_tiff(bits, 0U, endian) == 14U
+                   && read_u16_tiff(bits, 2U, endian) == 14U
+                   && read_u16_tiff(bits, 4U, endian) == 14U
+                   && read_u16_tiff(note, 0U, endian) == 1U
+                   && read_u16_tiff(note, 2U, endian) == 3U
+                   && read_u16_tiff(note, 4U, endian) == 4U
+                   && read_u32_tiff(note, 6U, endian) == 1U;
+        }
+        return false;
+    }
+
     static bool inspect_target(std::span<const std::byte> tiff,
                                ContainerFormat format, Target* target,
                                GpsPositionEditResult* result)
@@ -18730,6 +18868,32 @@ namespace gps_edit_internal {
                                       &root, &error, edit_budget)) {
             return tiff_failure(result,
                                 error.empty() ? "invalid TIFF root" : error);
+        }
+        if (format == ContainerFormat::Tiff) {
+            const auto leaf = ifd_bytes(root, 0x8606U);
+            const bool kodak_preview
+                = has_ifd_entry_tag(root, 0x014AU)
+                  && ((has_ifd_entry_tag(root, 0x827DU)
+                       && has_ifd_entry_tag(root, 0xFFFFU))
+                      || (has_ifd_entry_tag(root, 0xFE00U)
+                          && has_ifd_entry_tag(root, 0xFE01U)
+                          && has_ifd_entry_tag(root, 0xFE02U)));
+            if (kodak_preview
+                || (leaf.size() >= 4U
+                    && std::memcmp(leaf.data(), "PKTS", 4U) == 0))
+                return fail(result, GpsEditStatus::Unsupported,
+                            "GPS edits do not support private RAW storage");
+            DngRawIfds raw;
+            const auto inspected
+                = inspect_tiff_image_directories(tiff, target->endian, layout,
+                                                 root_offset, &raw, &error,
+                                                 TiffDirectoryPurpose::GpsEdit);
+            if (inspected == TransferStatus::Unsupported)
+                return fail(result, GpsEditStatus::Unsupported, error);
+            if (inspected == TransferStatus::LimitExceeded)
+                return fail(result, GpsEditStatus::LimitExceeded, error);
+            if (inspected != TransferStatus::Ok)
+                return tiff_failure(result, error);
         }
         uint64_t gps_offset  = 0U;
         uint64_t exif_offset = 0U;
@@ -18789,6 +18953,10 @@ namespace gps_edit_internal {
                                        layout, &exif, &error, edit_budget)) {
                 return tiff_failure(result, error);
             }
+            if (format == ContainerFormat::Tiff
+                && has_private_raw_layout(root, exif, target->endian))
+                return fail(result, GpsEditStatus::Unsupported,
+                            "GPS edits do not support private RAW storage");
             if (has_ifd_entry_tag(exif, 700U)
                 || has_ifd_entry_tag(exif, 0xCD41U)) {
                 return fail(result, GpsEditStatus::Unsupported,
@@ -19706,11 +19874,17 @@ prepare_metadata_for_target_impl(
                                        &bundle.tiff_ifd0_removals);
     collect_tiff_exif_profile_removals(store, native_tiff_exif_enabled,
                                        &bundle.tiff_exif_removals);
+    // A requested version supplies a live replacement for a tombstone.
+    if (add_version)
+        std::erase(bundle.tiff_exif_removals, uint16_t { 0x9000U });
+    const bool version_only = add_version && !has_transfer_exif_value(store)
+                              && !request.omit_personal && !request.omit_gps;
+    bundle.overlay_existing_exif = version_only && !native_tiff_exif_enabled;
     collect_tiff_gps_profile_removals(store, native_tiff_exif_enabled,
                                       &bundle.tiff_gps_removals);
     bundle.tiff_merge_existing_exif
         = native_tiff_exif_enabled
-          && (has_dirty_tiff_native_edit(store)
+          && (version_only || has_dirty_tiff_native_edit(store)
               || request.target_image_spec.has_exif_color_space);
     bundle.tiff_merge_existing_gps = native_tiff_exif_enabled
                                      && has_dirty_tiff_native_gps_edit(store);
@@ -20487,38 +20661,42 @@ prepare_metadata_for_target_impl(
                                 ? "typed EXR attribute projection failed"
                                 : result.message);
         }
-        std::vector<ExrProjectedTextAttribute> attrs;
+        ExrTextProjection text;
         if (request.exr_mode != TransferExrMode::Standard) {
-            InteropSafetyError safety_error;
-            if (collect_exr_projected_string_attributes_safe(
-                    prepared_store, &attrs, 4096U, &safety_error, trace.exr)
-                != InteropSafetyStatus::Ok)
-                return fail(safety_error.message.empty()
-                                ? "exr attribute projection failed"
-                                : safety_error.message);
-        }
-        if (typed
-            && (native.attributes.size() > detail::kMaximumExrBatchAttributes
-                || attrs.size() > detail::kMaximumExrBatchAttributes
-                                      - native.attributes.size()))
-            return fail("typed EXR attribute count exceeds 4096");
-        ExrNameMap names;
-        for (const auto& item : native.attributes) {
-            if (item.part_index == request.exr_target_part)
-                names.try_emplace(item.name, 2U);
+            text.typed = typed;
+            if (typed) {
+                if (native.attributes.size()
+                    > detail::kMaximumExrBatchAttributes)
+                    return fail("typed EXR attribute count exceeds 4096");
+                text.capacity = detail::kMaximumExrBatchAttributes
+                                - native.attributes.size();
+            }
+            for (const auto& item : native.attributes) {
+                if (item.part_index == request.exr_target_part)
+                    text.names.try_emplace(item.name, 2U);
+            }
+            collect_exr_projected_string_attributes_safe(prepared_store, text,
+                                                         4096U, trace.exr);
+            if (text.omitted) {
+                if (native.attributes.empty() && text.attributes.empty())
+                    return fail("no representable EXR attributes");
+                if (!typed)
+                    return fail("invalid projected EXR text attribute name");
+                if (!tracking) {
+                    ++r.warnings;
+                    append_message(
+                        &r.message,
+                        "omitted " + std::to_string(text.omitted)
+                            + " EXR text attributes with invalid names, values or no available slot");
+                }
+            }
         }
         uint32_t order = next_prepared_block_order(bundle, 100U);
-        for (const auto& attr : attrs) {
-            std::string name = make_unique_exr_attribute_name(names, attr.name);
-            if (!exr_projected_attribute_name_is_safe(name))
-                return fail(
-                    "exr attribute name exceeds the 255-byte limit after duplicate suffixing");
+        for (auto& attr : text.attributes) {
+            auto& name = attr.name;
             if (typed) {
                 const auto bytes = std::as_bytes(
                     std::span(attr.value.data(), attr.value.size()));
-                if (!detail::exr_metadata_payload_allowed(name, "string", bytes,
-                                                          false))
-                    return fail("invalid EXR text fallback attribute");
                 native.attributes.push_back({ request.exr_target_part,
                                               std::move(name),
                                               "string",
@@ -20534,7 +20712,7 @@ prepare_metadata_for_target_impl(
                                                    &block.payload);
             bundle.blocks.push_back(std::move(block));
         }
-        if (!attrs.empty() && typed) {
+        if (!text.attributes.empty() && typed) {
             std::stable_sort(native.attributes.begin(), native.attributes.end(),
                              [](const auto& a, const auto& b) noexcept {
                                  return a.part_index < b.part_index;
@@ -21460,6 +21638,33 @@ prepare_metadata_for_target_impl(
     return r;
 }
 
+static void
+mark_descriptive_exif_overlay(const PrepareTransferRequest& request,
+                              const MetaStore& store,
+                              PreparedTransferBundle* bundle) noexcept
+{
+    if (!bundle || !request.xmp_sync_descriptive_to_native
+        || !request.include_exif_app1 || request.omit_personal
+        || request.omit_gps
+        || transfer_target_is_tiff_family(request.target_format)
+        || request.target_format == TransferTargetFormat::Exr
+        || uses_portable_image_sidecar(request.target_format))
+        return;
+    for (const auto& entry : store.entries()) {
+        if (entry.key.kind != MetaKeyKind::ExifTag
+            || !any(entry.flags, EntryFlags::Dirty)
+            || any(entry.flags, EntryFlags::Deleted)
+            || arena_string(store.arena(), entry.key.data.exif_tag.ifd)
+                   != "ifd0")
+            continue;
+        const auto tag = entry.key.data.exif_tag.tag;
+        if (tag == 0x010EU || tag == 0x8298U || tag == 0x013BU) {
+            bundle->overlay_existing_exif = true;
+            return;
+        }
+    }
+}
+
 PrepareTransferResult
 prepare_metadata_for_target(const MetaStore& store,
                             const PrepareTransferRequest& request,
@@ -21498,6 +21703,7 @@ prepare_metadata_for_target(const MetaStore& store,
                                            effective_request, caps, out_bundle);
     if (result.errors)
         return result;
+    mark_descriptive_exif_overlay(request, synchronized_store, out_bundle);
     (void)validate_descriptive_sync_exif_replacement(request.target_format,
                                                      exif_replacement_required,
                                                      out_bundle, &result);
@@ -21805,6 +22011,7 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
                                            out_bundle);
     if (result.errors)
         return result;
+    mark_descriptive_exif_overlay(request, store, out_bundle);
     if (!validate_descriptive_sync_exif_replacement(request.target_format,
                                                     exif_replacement_required,
                                                     out_bundle, &result)) {
@@ -23313,6 +23520,9 @@ namespace {
                 return "webp:chunk-c2pa";
             }
             if (source_block_is_bmff_family(block.format)) {
+                if (block.id == fourcc('u', 'u', 'i', 'd')
+                    && block.chunking == BlockChunking::Jp2UuidPayload)
+                    return "bmff:uuid-c2pa";
                 return is_c2pa_jumbf_payload(payload) ? "bmff:item-c2pa"
                                                       : "bmff:item-jumb";
             }
@@ -33126,9 +33336,11 @@ finish_descriptive_sync_exif(bool destination_authority,
         }
         // Descriptive synchronization removes selected target tags only.
         bundle->remove_existing_exif = false;
+        bundle->overlay_existing_exif = false;
         return prepare_descriptive_sync_jpeg_exif_overlay(destination, store,
                                                           bundle, result);
     }
+    mark_descriptive_exif_overlay(request, store, bundle);
     return validate_descriptive_sync_exif_replacement(request.target_format,
                                                       replacement_required,
                                                       bundle, result);
@@ -33545,9 +33757,14 @@ prepare_metadata_for_target_file_impl(
                        *existing_destination_embedded->out_message);
     }
 
+    // The donor determines the prepared properties. All source ranges in
+    // the signer request are positions in the image that will be edited.
+    const auto binding_target = destination_target_bytes.empty()
+                                    ? mapped.bytes()
+                                    : destination_target_bytes;
     if (options.prepare.target_format == TransferTargetFormat::Jpeg) {
         const JpegScanResult jpeg_scan
-            = scan_leading_jpeg_segments(mapped.bytes(), true);
+            = scan_leading_jpeg_segments(binding_target, true);
         if (jpeg_scan.status == TransferStatus::Ok) {
             out.bundle.c2pa_rewrite.existing_carrier_segments
                 = count_existing_jpeg_segments_by_route(jpeg_scan,
@@ -33770,7 +33987,7 @@ prepare_metadata_for_target_file_impl(
         && out.bundle.c2pa_rewrite.state
                == TransferC2paRewriteState::SigningMaterialRequired) {
         std::string rewrite_error;
-        if (!build_jpeg_c2pa_rewrite_chunks(mapped.bytes(), out.bundle,
+        if (!build_jpeg_c2pa_rewrite_chunks(binding_target, out.bundle,
                                             &out.bundle.c2pa_rewrite,
                                             &rewrite_error)) {
             if (!rewrite_error.empty()) {
@@ -33784,7 +34001,7 @@ prepare_metadata_for_target_file_impl(
                && out.bundle.c2pa_rewrite.state
                       == TransferC2paRewriteState::SigningMaterialRequired) {
         std::string rewrite_error;
-        if (!build_jxl_c2pa_rewrite_chunks(mapped.bytes(), out.bundle,
+        if (!build_jxl_c2pa_rewrite_chunks(binding_target, out.bundle,
                                            &out.bundle.c2pa_rewrite,
                                            &rewrite_error)) {
             if (!rewrite_error.empty()) {
@@ -33798,7 +34015,7 @@ prepare_metadata_for_target_file_impl(
                && out.bundle.c2pa_rewrite.state
                       == TransferC2paRewriteState::SigningMaterialRequired) {
         std::string rewrite_error;
-        if (!build_bmff_c2pa_rewrite_chunks(mapped.bytes(), out.bundle,
+        if (!build_bmff_c2pa_rewrite_chunks(binding_target, out.bundle,
                                             &out.bundle.c2pa_rewrite,
                                             &rewrite_error)) {
             if (!rewrite_error.empty()) {
@@ -44729,16 +44946,7 @@ namespace {
     static bool bmff_top_level_credential(std::span<const std::byte> bytes,
                                           const TransferBmffBox& box) noexcept
     {
-        // ContentProvenanceBox, C2PA specification section "BMFF embedding".
-        static constexpr std::array<std::byte, 16> provenance = {
-            std::byte { 0xd8 }, std::byte { 0xfe }, std::byte { 0xc3 },
-            std::byte { 0xd6 }, std::byte { 0x1b }, std::byte { 0x0e },
-            std::byte { 0x48 }, std::byte { 0x3c }, std::byte { 0x92 },
-            std::byte { 0x97 }, std::byte { 0x58 }, std::byte { 0x28 },
-            std::byte { 0x87 }, std::byte { 0x7e }, std::byte { 0xc4 },
-            std::byte { 0x81 },
-        };
-        return (box.has_uuid && box.uuid == provenance)
+        return (box.has_uuid && box.uuid == detail::kBmffC2paUuid)
                || box.type == fourcc('c', '2', 'p', 'a')
                || (box.type == fourcc('j', 'u', 'm', 'b')
                    && is_c2pa_jumbf_payload(
@@ -48004,6 +48212,17 @@ namespace {
                                  const ExecutePreparedTransferOptions& options,
                                  ExecutePreparedTransferResult* out) noexcept
     {
+        if (bundle.overlay_existing_exif) {
+            PreparedTransferBundle resolved;
+            const auto bound = bind_partial_exif(input, bundle, &resolved);
+            if (bound.status != TransferStatus::Ok) {
+                out->edit_plan_status  = bound.status;
+                out->edit_plan_message = bound.message;
+                out->edit_apply        = bound;
+                return;
+            }
+            return execute_psd_edit(input, resolved, options, out);
+        }
         psd_edit_internal::Edits edits;
         out->edit_plan_status
             = collect_psd_edits(bundle, options.strip_existing_xmp, &edits,
@@ -49149,6 +49368,16 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
                                    PreparedTransferPackagePlan* out_plan,
                                    uint32_t* out_removed_chunks) noexcept
 {
+    if (bundle.overlay_existing_exif && out_plan)
+        return build_partial_exif_package(
+            input_webp, bundle, out_plan,
+            [&](const PreparedTransferBundle& resolved,
+                PreparedTransferPackagePlan* staged) {
+                return build_prepared_bundle_webp_package(input_webp, resolved,
+                                                          strip_existing_xmp,
+                                                          staged,
+                                                          out_removed_chunks);
+            });
     EmitTransferResult out;
     if (!out_plan) {
         out.status  = TransferStatus::InvalidArgument;
@@ -49466,6 +49695,15 @@ build_prepared_bundle_png_package(std::span<const std::byte> input_png,
                                   PreparedTransferPackagePlan* out_plan,
                                   PngEditCounts* counts) noexcept
 {
+    if (bundle.overlay_existing_exif && out_plan)
+        return build_partial_exif_package(
+            input_png, bundle, out_plan,
+            [&](const PreparedTransferBundle& resolved,
+                PreparedTransferPackagePlan* staged) {
+                return build_prepared_bundle_png_package(input_png, resolved,
+                                                         strip_existing_xmp,
+                                                         staged, counts);
+            });
     EmitTransferResult out;
     if (!out_plan) {
         out.status  = TransferStatus::InvalidArgument;
@@ -49703,6 +49941,16 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
                                   PreparedTransferPackagePlan* out_plan,
                                   uint32_t* out_removed_boxes) noexcept
 {
+    if (bundle.overlay_existing_exif && out_plan)
+        return build_partial_exif_package(
+            input_jp2, bundle, out_plan,
+            [&](const PreparedTransferBundle& resolved,
+                PreparedTransferPackagePlan* staged) {
+                return build_prepared_bundle_jp2_package(input_jp2, resolved,
+                                                         strip_existing_xmp,
+                                                         staged,
+                                                         out_removed_boxes);
+            });
     EmitTransferResult out;
     if (!out_plan) {
         out.status  = TransferStatus::InvalidArgument;
@@ -50261,6 +50509,16 @@ build_prepared_bundle_jxl_package(std::span<const std::byte> input_jxl,
                                   PreparedTransferPackagePlan* out_plan,
                                   uint32_t* out_removed_boxes) noexcept
 {
+    if (bundle.overlay_existing_exif && out_plan)
+        return build_partial_exif_package(
+            input_jxl, bundle, out_plan,
+            [&](const PreparedTransferBundle& resolved,
+                PreparedTransferPackagePlan* staged) {
+                return build_prepared_bundle_jxl_package(input_jxl, resolved,
+                                                         strip_existing_xmp,
+                                                         staged,
+                                                         out_removed_boxes);
+            });
     const JxlRewritePolicy policy
         = collect_jxl_rewrite_policy(bundle, strip_existing_xmp);
     return build_prepared_bundle_jxl_package_impl(
@@ -50275,6 +50533,15 @@ build_prepared_bundle_bmff_package(std::span<const std::byte> input_bmff,
                                    PreparedTransferPackagePlan* out_plan,
                                    uint32_t* out_removed_meta_boxes) noexcept
 {
+    if (bundle.overlay_existing_exif && out_plan)
+        return build_partial_exif_package(
+            input_bmff, bundle, out_plan,
+            [&](const PreparedTransferBundle& resolved,
+                PreparedTransferPackagePlan* staged) {
+                return build_prepared_bundle_bmff_package(
+                    input_bmff, resolved, strip_existing_xmp, staged,
+                    out_removed_meta_boxes);
+            });
     return build_prepared_bundle_bmff_package_impl(input_bmff, bundle,
                                                    strip_existing_xmp, out_plan,
                                                    out_removed_meta_boxes);

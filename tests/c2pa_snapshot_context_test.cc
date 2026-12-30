@@ -562,6 +562,32 @@ TEST(C2paSnapshotContext, BindsAndReplansAllSupportedTargetFamilies)
         std::span<const std::byte>(changed_heif.data(), changed_heif.size()));
 }
 
+TEST(C2paSnapshotContext, AcceptsFirstManifestAndBindsTheActualTarget)
+{
+    auto donor = make_c2pa_jpeg_with_scan();
+    // Keep APP0 and the scan. Remove the sole manifest from this fixture.
+    donor.erase(donor.begin() + 8, donor.end() - 15);
+    const auto snapshot = openmeta::read_transfer_source_snapshot_bytes(donor);
+    ASSERT_EQ(snapshot.status, openmeta::TransferStatus::Ok);
+    auto target                = donor;
+    target[target.size() - 3U] = std::byte { 0x55 };
+    for (const auto format : { openmeta::TransferTargetFormat::Jpeg,
+                               openmeta::TransferTargetFormat::Jxl }) {
+        const auto destination = format == openmeta::TransferTargetFormat::Jpeg
+                                     ? target
+                                     : make_jxl_without_c2pa();
+        openmeta::PreparedTransferC2paSigningContext context;
+        const auto result = openmeta::prepare_c2pa_signing_context(
+            snapshot.snapshot, destination, make_request(format), &context);
+        ASSERT_EQ(result.binding.status, openmeta::TransferStatus::Ok)
+            << result.binding.message;
+        EXPECT_EQ(context.handoff.request.source_kind,
+                  openmeta::TransferC2paSourceKind::NotPresent);
+        EXPECT_EQ(context.handoff.request.existing_carrier_segments, 0U);
+        EXPECT_EQ(context.handoff.binding_bytes, destination);
+    }
+}
+
 TEST(C2paSnapshotContext, AllowsUnchangedJxlBindingButRejectsOrdinaryNoOpEdit)
 {
     const std::vector<std::byte> source = make_c2pa_jpeg_with_scan();

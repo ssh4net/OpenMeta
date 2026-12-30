@@ -261,7 +261,7 @@ namespace {
             box_size = parent_end - offset;
         }
 
-        if (box_size < header_size) {
+        if (box_size < header_size || type == 0U) {
             return false;
         }
         if (offset > parent_end || box_size > parent_end - offset) {
@@ -278,6 +278,37 @@ namespace {
         return true;
     }
 
+
+    // External signers can leave a zero-filled reservation after the
+    // last child of the C2PA store. A real size-zero box still has a
+    // nonzero type and extends to the end.
+    static bool c2pa_store_padding(std::span<const std::byte> bytes,
+                                   uint64_t begin, uint64_t offset,
+                                   uint64_t end) noexcept
+    {
+        if (offset <= begin || end > bytes.size() || offset >= end)
+            return false;
+        const auto tail = bytes.subspan(static_cast<size_t>(offset),
+                                        static_cast<size_t>(end - offset));
+        if (!std::all_of(tail.begin(), tail.end(),
+                         [](std::byte b) { return b == std::byte { 0 }; }))
+            return false;
+        BmffBox first;
+        if (!parse_bmff_box(bytes, begin, offset, &first))
+            return false;
+        if (first.type == fourcc('j', 'u', 'm', 'b')) {
+            const auto first_end = first.offset + first.size;
+            if (!parse_bmff_box(bytes, first.offset + first.header_size,
+                                first_end, &first))
+                return false;
+        }
+        if (first.type != fourcc('j', 'u', 'm', 'd'))
+            return false;
+        const auto description = bytes.subspan(
+            static_cast<size_t>(first.offset + first.header_size),
+            static_cast<size_t>(first.size - first.header_size));
+        return detail::jumd_label(description) == "c2pa";
+    }
 
     static bool looks_like_bmff_sequence(std::span<const std::byte> bytes,
                                          uint64_t begin, uint64_t end) noexcept
@@ -1002,6 +1033,18 @@ namespace {
                                                      uint32_t type) noexcept;
     static bool ascii_icase_contains_text(std::string_view haystack,
                                           std::string_view needle) noexcept;
+    // A thumbnail assertion labelled c2pa.thumbnail.claim is not a claim.
+    // Keep support for versioned and numbered claim labels.
+    static bool is_c2pa_claim_label(std::string_view label) noexcept
+    {
+        constexpr std::string_view prefix = "c2pa.claim";
+        if (label.size() < prefix.size()
+            || !ascii_icase_contains_text(label.substr(0U, prefix.size()),
+                                          prefix))
+            return false;
+        return label.size() == prefix.size() || label[prefix.size()] == '.'
+               || label[prefix.size()] == '[';
+    }
     static std::string ascii_lower(std::string_view text);
     static void append_unique_string_value(const DecodeContext* ctx,
                                            std::vector<std::string>* values,
@@ -1809,7 +1852,7 @@ namespace {
                 return;
             }
             if (box.type != jumb_type || !box.has_jumb_label
-                || !ascii_icase_contains_text(box.jumb_label, "claim")) {
+                || !is_c2pa_claim_label(box.jumb_label)) {
                 continue;
             }
             if (!ascii_icase_contains_text(box.jumb_label, label_token)
@@ -1874,7 +1917,7 @@ namespace {
                 return;
             }
             if (box.type != jumb_type || !box.has_jumb_label
-                || !ascii_icase_contains_text(box.jumb_label, "claim")
+                || !is_c2pa_claim_label(box.jumb_label)
                 || !claim_label_has_numeric_suffix(box.jumb_label,
                                                    claim_index)) {
                 continue;
@@ -2202,7 +2245,7 @@ namespace {
                 return;
             }
             if (box.type != jumb_type || !box.has_jumb_label
-                || !ascii_icase_contains_text(box.jumb_label, "claim")) {
+                || !is_c2pa_claim_label(box.jumb_label)) {
                 continue;
             }
             const int32_t claim_cbor_index = find_first_descendant_box_of_type(
@@ -2603,7 +2646,7 @@ namespace {
             if (!consume_string_search_work(&ctx, box.jumb_label.size(), 5U)) {
                 return false;
             }
-            if (!ascii_icase_contains_text(box.jumb_label, "claim")) {
+            if (!is_c2pa_claim_label(box.jumb_label)) {
                 continue;
             }
             const int32_t claim_jumb_index = static_cast<int32_t>(i);
@@ -2692,7 +2735,7 @@ namespace {
                 || !consume_string_search_work(&ctx, label.size(), 9U)) {
                 return false;
             }
-            const bool is_claim = ascii_icase_contains_text(label, "claim");
+            const bool is_claim = is_c2pa_claim_label(label);
             const bool is_sig   = ascii_icase_contains_text(label, "signature");
             if (!is_claim && !is_sig) {
                 continue;
@@ -12588,6 +12631,8 @@ namespace {
             }
             BmffBox box;
             if (!parse_bmff_box(bytes, offset, end, &box)) {
+                if (c2pa_store_padding(bytes, begin, offset, end))
+                    return true;
                 return false;
             }
 
@@ -12699,8 +12744,10 @@ namespace {
                 }
             }
 
-            if (looks_like_bmff_sequence(bytes, payload_off,
-                                         payload_off + payload_size)) {
+            if (box.type != fourcc('s', 'k', 'i', 'p')
+                && box.type != fourcc('f', 'r', 'e', 'e')
+                && looks_like_bmff_sequence(bytes, payload_off,
+                                            payload_off + payload_size)) {
                 if (!decode_jumbf_boxes(ctx, bytes, payload_off,
                                         payload_off + payload_size, depth + 1U,
                                         box_index, box_path)) {
@@ -12897,6 +12944,8 @@ namespace {
         while (offset < end) {
             BmffBox box;
             if (!parse_bmff_box(bytes, offset, end, &box)) {
+                if (c2pa_store_padding(bytes, begin, offset, end))
+                    return true;
                 ctx->result.status = JumbfDecodeStatus::Malformed;
                 return false;
             }
@@ -12924,8 +12973,10 @@ namespace {
                 }
             }
 
-            if (looks_like_bmff_sequence(bytes, payload_off,
-                                         payload_off + payload_size)) {
+            if (box.type != fourcc('s', 'k', 'i', 'p')
+                && box.type != fourcc('f', 'r', 'e', 'e')
+                && looks_like_bmff_sequence(bytes, payload_off,
+                                            payload_off + payload_size)) {
                 if (!measure_jumbf_boxes(bytes, payload_off,
                                          payload_off + payload_size, depth + 1U,
                                          ctx)) {

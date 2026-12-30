@@ -132,6 +132,11 @@ plan. Only a successful result reports the published byte count in
   EXIF, unsafe relocation of an opaque MakerNote, detected RAW layouts, MPF
   and recognized signed metadata. Supply ordinary images. This API does
   not validate compressed pixels, private offsets or signatures.
+- The TIFF check follows the image page chain and SubIFDs. A rendered
+  preview in the first directory cannot authorize a GPS edit over a CFA
+  or LinearRaw directory. Recognized DNG and private RAW layouts also
+  cause refusal. This test uses the byte layout. A filename extension
+  or a camera brand alone cannot identify every proprietary RAW format.
 - The editor limits JPEG and PNG scans to 4,096 metadata blocks and a
   selected carrier to 16 MiB. TIFF directory parsing limits each inspected
   directory to 4,096 entries and 16 MiB of payload. JPEG still has the

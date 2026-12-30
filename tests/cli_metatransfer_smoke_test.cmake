@@ -1274,6 +1274,24 @@ endif()
 if(NOT EXISTS "${_c2pa_binding_out}")
   message(FATAL_ERROR "expected c2pa binding dump was not written")
 endif()
+# No previous claim on either side. Hand off the final target edit, with
+# the donor's prepared metadata and the destination's source ranges.
+execute_process(
+  COMMAND "${METATRANSFER_BIN}" --no-build-info --c2pa-policy rewrite
+          --dump-c2pa-binding "${WORK_DIR}/first.bin"
+          --source-meta "${_jpg}" --target-jpeg "${_target_jpg}"
+          -o "${WORK_DIR}/first.jpg"
+  RESULT_VARIABLE _first_rv OUTPUT_VARIABLE _first_out ERROR_VARIABLE _first_err
+)
+if(NOT _first_rv EQUAL 0)
+  message(FATAL_ERROR "first C2PA binding failed\n${_first_out}\n${_first_err}")
+endif()
+file(READ "${WORK_DIR}/first.bin" _first_binding HEX)
+file(READ "${WORK_DIR}/first.jpg" _first_output HEX)
+if(NOT _first_binding STREQUAL _first_output OR _first_binding STREQUAL "ffd8ffd9")
+  message(FATAL_ERROR "first signing request did not bind the actual JPEG edit")
+endif()
+
 file(READ "${_c2pa_binding_out}" _c2pa_binding_hex HEX)
 if(NOT _c2pa_binding_hex STREQUAL "ffd8ffd9")
   message(FATAL_ERROR

@@ -22,6 +22,18 @@
 namespace openmeta {
 namespace {
 
+    // Some cameras declare the encoded UserComment bytes as ASCII.
+    // A BOM-less UNICODE body still follows the TIFF byte order.
+    static bool exif_value_uses_tiff_endian(uint16_t tag,
+                                            uint16_t type) noexcept
+    {
+        if (tag == 0x9286U)
+            return type == 7U || type == 2U;
+        return type == 7U
+               && (tag == 0xa462U || tag == 0x9287U
+                   || detail::structured_capture_tag(tag));
+    }
+
     static bool checked_add_u64(uint64_t a, uint64_t b, uint64_t* out) noexcept
     {
         if (!out || b > (UINT64_MAX - a)) {
@@ -5779,10 +5791,8 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                 continue;
             }
 
-            if (ifd_name == "exififd"
-                && (tag == 0xa462U || tag == 0x9286U || tag == 0x9287U
-                    || detail::structured_capture_tag(tag))
-                && type == 7U && !cfg.le)
+            if (ifd_name == "exififd" && exif_value_uses_tiff_endian(tag, type)
+                && !cfg.le)
                 entry.flags |= EntryFlags::ValueBigEndian;
             if (tag == 0x927CU)
                 record_maker_note_layout(entry, ifd_name, cfg, value_off,
@@ -6641,10 +6651,8 @@ namespace exif_internal {
                     return true;
                 }
                 if (ifd_name == "exififd"
-                    && (ifd_entry.tag == 0xa462U || ifd_entry.tag == 0x9286U
-                        || ifd_entry.tag == 0x9287U
-                        || detail::structured_capture_tag(ifd_entry.tag))
-                    && ifd_entry.type == 7U && !value_cfg.le)
+                    && exif_value_uses_tiff_endian(ifd_entry.tag, ifd_entry.type)
+                    && !value_cfg.le)
                     entry.flags |= EntryFlags::ValueBigEndian;
             }
             if (mark_contextual_names) {
@@ -8109,10 +8117,8 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                     || tag == 0x014AU)) {
                 continue;
             }
-            if (ifd_name == "exififd"
-                && (tag == 0xa462U || tag == 0x9286U || tag == 0x9287U
-                    || detail::structured_capture_tag(tag))
-                && type == 7U && !cfg.le)
+            if (ifd_name == "exififd" && exif_value_uses_tiff_endian(tag, type)
+                && !cfg.le)
                 entry.flags |= EntryFlags::ValueBigEndian;
             if (tag == 0x927CU && have_value)
                 record_maker_note_layout(entry, ifd_name, cfg, value_offset,

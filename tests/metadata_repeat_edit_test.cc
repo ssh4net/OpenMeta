@@ -2,6 +2,7 @@
 
 #include "metadata_container_test_fixture.h"
 
+#include "openmeta/container_scan.h"
 #include "openmeta/exif_tiff_decode.h"
 #include "openmeta/exif_tiff_serialize.h"
 #include "openmeta/metadata_authoring.h"
@@ -307,6 +308,78 @@ namespace {
                           != output.end(),
                       selective);
         }
+    }
+
+    TEST(MetadataRepeatEdit, VersionRequirementSupersedesRemovedVersionOnly)
+    {
+        const std::array fields = { MetadataAuthoringEntry {
+            make_exif_tag_key_view("exififd", 0xA434U),
+            make_value_view_text("Keep lens", TextEncoding::Ascii) } };
+        MetaStore target;
+        ASSERT_TRUE(create_metadata_store(fields, &target).ok());
+        const auto size = serialize_exif_tiff(target, {});
+        ASSERT_EQ(size.status, ExifTiffSerializeStatus::OutputTruncated);
+        Bytes input(static_cast<size_t>(size.needed));
+        ASSERT_EQ(serialize_exif_tiff(target, input).status,
+                  ExifTiffSerializeStatus::Ok);
+        for (const bool deleted : { false, true }) {
+            MetaStore source;
+            if (deleted) {
+                Entry tombstone;
+                tombstone.flags = EntryFlags::Deleted | EntryFlags::Dirty;
+                tombstone.key   = make_exif_tag_key(source.arena(), "exififd",
+                                                    0x9000U);
+                ASSERT_NE(source.add_entry(tombstone), kInvalidEntryId);
+            }
+            source.finalize();
+            PrepareTransferRequest request;
+            request.target_format             = TransferTargetFormat::Tiff;
+            request.exif_requirements.version = 310U;
+            PreparedTransferBundle bundle;
+            const auto prepared = prepare_metadata_for_target(source, request,
+                                                              &bundle);
+            ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+            EXPECT_TRUE(bundle.tiff_exif_removals.empty());
+            Bytes output;
+            ASSERT_NO_FATAL_FAILURE(expect_change(input, bundle, &output));
+            MetaStore reread;
+            ASSERT_EQ(decode_exif_tiff(output, reread, {}, {}).status,
+                      ExifDecodeStatus::Ok);
+            reread.finalize();
+            for (const auto tag : { 0x9000U, 0xA434U })
+                EXPECT_EQ(reread
+                              .find_all(make_exif_tag_key_view(
+                                  "exififd", static_cast<uint16_t>(tag)))
+                              .size(),
+                          1U);
+        }
+    }
+
+    TEST(MetadataRepeatEdit, PrivacyRefusesSelfReferentialExifDirectory)
+    {
+        // IFD0 at 8 points to an ExifIFD at 26. A nested 0x8769 there
+        // points back to the same ExifIFD beside CameraOwnerName.
+        constexpr uint8_t raw[] = {
+            'I',  'I',  42, 0, 8,  0, 0,   0,   1,   0, 0x69, 0x87, 4,    0,
+            1,    0,    0,  0, 26, 0, 0,   0,   0,   0, 0,    0,    2,    0,
+            0x69, 0x87, 4,  0, 1,  0, 0,   0,   26,  0, 0,    0,    0x30, 0xA4,
+            2,    0,    4,  0, 0,  0, 'A', 'n', 'n', 0, 0,    0,    0,    0,
+        };
+        const auto input = std::as_bytes(std::span(raw));
+        PreparedTransferBundle bundle;
+        bundle.target_format        = TransferTargetFormat::Tiff;
+        bundle.redact_tiff_personal = true;
+        const auto plan = plan_prepared_bundle_tiff_edit(input, bundle);
+        EXPECT_NE(plan.status, TransferStatus::Ok);
+        EXPECT_NE(plan.message.find("nested TIFF ExifIFD"), std::string::npos)
+            << plan.message;
+        Bytes untouched(5U, std::byte { 0x55 });
+        const auto before = untouched;
+        EXPECT_NE(apply_prepared_bundle_tiff_edit(input, bundle, plan,
+                                                  &untouched)
+                      .status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(untouched, before);
     }
 
     TEST(MetadataRepeatEdit, TiffPrivacyEditsCanRedactTheDestinationAlone)
@@ -842,6 +915,81 @@ namespace {
                               1U);
                     EXPECT_TRUE(std::equal(input.begin() + header, input.end(),
                                            removed.begin() + header));
+                }
+            }
+        }
+    }
+
+    TEST(MetadataRepeatEdit, CredentialsSurviveOnlyAnUnchangedTiff)
+    {
+        using namespace container_test;
+        const auto read = [](const Bytes& data, size_t pos, size_t size,
+                             bool be) {
+            uint64_t value = 0;
+            for (size_t i = 0; i < size; ++i) {
+                const auto idx = pos + (be ? i : size - i - 1U);
+                value = value * 256U + static_cast<uint8_t>(data.at(idx));
+            }
+            return static_cast<size_t>(value);
+        };
+        const auto manifests = [](const Bytes& data) {
+            std::array<ContainerBlockRef, 12> refs {};
+            const auto scan = scan_auto(data, refs);
+            EXPECT_EQ(scan.status, ScanStatus::Ok);
+            return std::count_if(refs.begin(), refs.end(), [](const auto& ref) {
+                return ref.kind == ContainerBlockKind::Jumbf;
+            });
+        };
+        for (const bool dng : { false, true }) {
+            const auto format = dng ? TransferTargetFormat::Dng
+                                    : TransferTargetFormat::Tiff;
+            PreparedTransferBundle first;
+            PreparedTransferBundle second;
+            ASSERT_NO_FATAL_FAILURE(
+                prepare_camera(format, "First", 0U, &first));
+            ASSERT_NO_FATAL_FAILURE(
+                prepare_camera(format, "Later", 0U, &second));
+            for (const bool big : { false, true }) {
+                for (const bool be : { false, true }) {
+                    const TiffFixtureVariant layout { big, be, dng };
+                    Bytes plain;
+                    ASSERT_NO_FATAL_FAILURE(
+                        expect_change(make_tiff_fixture(layout), first, &plain));
+                    const size_t ptr = big ? 8U : 4U;
+                    const size_t cw  = big ? 8U : 2U;
+                    const size_t ew  = big ? 20U : 12U;
+                    const auto root  = read(plain, ptr, ptr, be);
+                    const auto count = read(plain, root, cw, be);
+                    const auto end   = root + cw + count * ew;
+                    ASSERT_EQ(read(plain, end, ptr, be), 0U);
+                    for (const bool page : { false, true }) {
+                        auto input        = plain;
+                        const auto pos    = input.size();
+                        const auto offset = encode_tiff_uint(pos, ptr, be);
+                        std::copy_n(offset.begin(), ptr,
+                                    input.begin() + (page ? end : ptr));
+                        append_tiff_uint(&input, cw, page ? 1U : count + 1U,
+                                         be);
+                        if (!page)
+                            input.insert(input.end(), plain.begin() + root + cw,
+                                         plain.begin() + end);
+                        append_tiff_entry(&input, layout, 0xCD41U, 7U, 16U, {},
+                                          input.size() + ew + ptr);
+                        append_tiff_uint(&input, ptr, 0U, be);
+                        append_tiff_uint(&input, 4U, 16U, true);
+                        append_tiff_uint(&input, 4U, 0x6A756D62U, true);
+                        append_tiff_uint(&input, 8U, 0U, true);
+                        ASSERT_EQ(manifests(input), 1);
+                        ASSERT_NO_FATAL_FAILURE(expect_repeat(input, first));
+                        Bytes edited;
+                        ASSERT_NO_FATAL_FAILURE(
+                            expect_change(input, second, &edited));
+                        EXPECT_EQ(manifests(edited), 0);
+                        const auto updated = read(edited, ptr, ptr, be);
+                        const auto link    = updated + cw
+                                          + read(edited, updated, cw, be) * ew;
+                        EXPECT_EQ(read(edited, link, ptr, be), 0U);
+                    }
                 }
             }
         }

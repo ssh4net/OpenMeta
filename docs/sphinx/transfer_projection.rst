@@ -33,6 +33,14 @@ attributes. ``StandardWithText`` also sends unclaimed entries through the
 existing flat text mapping. Some entries have no text representation.
 Inspect ``property_report`` before passing the batch to the EXR writer.
 
+The combined batch can hold 4,096 attributes. Typed values take priority.
+A text property with an invalid name or encoding, or one that exceeds
+the remaining capacity, does not discard valid values. Inspect omissions
+or choose ``TransferLossPolicy::Strict`` to refuse an incomplete result.
+The direct EXR adapter rejects empty names, names longer than 255 bytes,
+embedded NULs and control characters. Clear ``fail_on_unencodable`` to
+skip them and inspect the skipped count.
+
 .. code-block:: cpp
 
    #include <openmeta/exr_adapter.h>

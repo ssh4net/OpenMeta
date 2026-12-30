@@ -8,6 +8,17 @@
 
 namespace openmeta::detail {
 
+// ContentProvenanceBox, C2PA specification section "BMFF embedding".
+inline constexpr std::array<std::byte, 16> kBmffC2paUuid = {
+    std::byte { 0xd8 }, std::byte { 0xfe }, std::byte { 0xc3 },
+    std::byte { 0xd6 }, std::byte { 0x1b }, std::byte { 0x0e },
+    std::byte { 0x48 }, std::byte { 0x3c }, std::byte { 0x92 },
+    std::byte { 0x97 }, std::byte { 0x58 }, std::byte { 0x28 },
+    std::byte { 0x87 }, std::byte { 0x7e }, std::byte { 0xc4 },
+    std::byte { 0x81 },
+};
+inline constexpr uint32_t kBmffC2paManifestPrefix = 4U + 9U + 8U;
+
 // Canon's metadata UUID under moov contains the CMT1..CMT4 TIFF streams.
 inline constexpr std::array<std::byte, 16> kCr3CanonUuid = {
     std::byte { 0x85 }, std::byte { 0xc0 }, std::byte { 0xb6 },

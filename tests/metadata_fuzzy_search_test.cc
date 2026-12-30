@@ -61,6 +61,42 @@ TEST(MetadataFuzzySearch, ReportsAvailabilityAndDisabledStatus)
 #endif
 }
 
+TEST(MetadataFuzzySearch, MatchesDescriptiveIptcDatasetNames)
+{
+    if (!metadata_fuzzy_search_available())
+        GTEST_SKIP() << "RapidFuzz disabled";
+    struct Field {
+        uint16_t dataset;
+        const char* name;
+    };
+    constexpr Field fields[] = {
+        { 10U, "Urgency" },
+        { 15U, "Category" },
+        { 20U, "SupplementalCategory" },
+        { 103U, "TransmissionReference" },
+        { 125U, "RasterizedCaption" },
+        { 200U, "ObjectPreviewFileFormat" },
+        { 201U, "ObjectPreviewFileVersion" },
+        { 202U, "ObjectPreviewData" },
+        { 90U, "City" },
+    };
+    MetaStore store;
+    for (const auto& field : fields) {
+        Entry entry;
+        entry.key   = make_iptc_dataset_key(2U, field.dataset);
+        entry.value = make_text(store.arena(), "value", TextEncoding::Ascii);
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    }
+    store.finalize();
+    for (const auto& field : fields) {
+        SCOPED_TRACE(field.name);
+        const auto found = search_with_score(store, field.name, 100U);
+        ASSERT_EQ(found.status, MetadataFuzzySearchStatus::Ok);
+        ASSERT_FALSE(found.matches.empty());
+        EXPECT_EQ(found.matches.front().name, field.name);
+    }
+}
+
 TEST(MetadataFuzzySearch, ValidatesBoundsAndAsciiPolicy)
 {
     MetaStore store;
