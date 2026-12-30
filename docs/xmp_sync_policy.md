@@ -46,32 +46,20 @@ The default transfer behavior is conservative:
 | `xmp_destination_embedded_mode` | `PreserveExisting` | Preserve existing embedded XMP when sidecar-only writeback suppresses generated embedded XMP. |
 | `xmp_destination_sidecar_mode` | `PreserveExisting` | Preserve an existing sibling `.xmp` when embedded-only writeback is used. |
 
-In 0.8.27, an existing language-alternative key follows the same first-merged
-winner rule as scalar keys. Later values for that exact property/language pair
-are omitted; distinct language siblings remain.
+Starting in 0.8.55, the first provider of an array, structure or language
+alternative supplies the whole property. This keeps each history record and
+contact together, even if it uses flattened paths. The chosen collection
+retains repeated values and item order. A dirty root deletion blocks fallback.
+An empty declared container also claims its root.
 
-In 0.8.28, DC creator and subject use complete collection precedence at the
-source/destination merge boundary. The first incoming provider containing the
-field owns all its items; later providers do not contribute extra indices.
-Each source file/store or destination carrier is one provider, regardless of
-its entries' provenance blocks. Sparse ordering, repeated values and mixed-origin
-items within the selected source survive. Other collection schemas keep their
-existing behavior. Active scalar promotion ignores deleted indexed candidates
-for these two DC fields. Dirty group deletion claims its field; clean tombstones
-do not. The host still chooses native projection and reconciliation separately.
+Enable `xmp_merge_standard_lang_alt` to accept missing translations for
+`dc:title`, `dc:description` and `dc:rights` from lower-priority providers.
+Enable `xmp_merge_custom_lang_alt` separately for explicit custom alternatives.
+With either option, a higher-priority language deletion blocks that language.
+A root deletion, incompatible shape or nested collection keeps whole-property
+precedence. Both options default to false.
 
-In 0.8.29, explicitly declared custom roots also use complete provider
-selection. The first active or dirty-deleted top-level property owns its whole
-namespace-scoped root, including nested containers and qualified children.
-Empty containers claim their roots; unrelated roots remain independent. Each
-provider is validated before competing scopes are discarded. See [custom XMP provider precedence](xmp_provider_precedence.md).
-
-In 0.8.34, `xmp_merge_standard_lang_alt` can opt the direct `dc:title`,
-`dc:description` and `dc:rights` language alternatives into bounded
-per-language provider selection, including dirty language tombstones. The false
-default retains the pre-0.8.34 per-property path. The standard and custom
-LangAlt controls are independent; when the standard option is enabled, root
-deletion, incompatible shapes and nested collections select the complete root.
+See [provider selection and validation](xmp_provider_precedence.md).
 
 Native EXIF and IPTC carrier emission is independent from XMP projection.
 Turning off `xmp_project_exif` or `xmp_project_iptc` suppresses only the
@@ -92,10 +80,12 @@ portable XMP output.
 | destination embedded XMP vs source embedded XMP | `xmp_existing_destination_embedded_precedence` | destination before source (`DestinationWins`) | source before destination (`SourceWins`) |
 | destination sidecar vs destination embedded XMP | `xmp_existing_destination_carrier_precedence` | sidecar before embedded (`SidecarWins`) | embedded before sidecar (`EmbeddedWins`) |
 
-The destination sidecar is loaded only when
-`xmp_existing_sidecar_mode == MergeIfPresent`. The destination embedded packet
-is loaded only when
-`xmp_existing_destination_embedded_mode == MergeIfPresent`.
+Use `xmp_existing_sidecar_mode = MergeIfPresent` to load both `photo.xmp`
+and `photo.jpg.xmp` for `photo.jpg` in that order. Use
+`xmp_existing_destination_embedded_mode = MergeIfPresent` for embedded XMP.
+Both modes allow absent inputs. An existing selected packet that cannot be
+read or decoded stops preparation before output. The default `Ignore` skips
+that provider.
 
 If both destination sidecar and destination embedded XMP are merged on the
 same side of the source entries, `xmp_existing_destination_carrier_precedence`

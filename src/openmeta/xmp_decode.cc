@@ -2550,6 +2550,7 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
         return result;
     }
 
+    const size_t packet_begin = store.entries().size();
     Ctx ctx;
     ctx.store = &store;
     ctx.block = store.add_block(BlockInfo {});
@@ -2649,9 +2650,14 @@ decode_xmp_packet_impl(std::span<const std::byte> xmp_bytes, MetaStore& store,
     if (options.preserve_custom_structures
         && ctx.result.status == XmpDecodeStatus::Ok) {
         detail::XmpStructureTree tree;
+        // The append API validates this packet. Previously decoded packets
+        // may be equivalent or competing providers. Validate their combined
+        // structure when projecting or validating the finalized store.
         const detail::XmpStructureBuildResult structure_result
-            = detail::prepare_xmp_structure_tree(store, XmpStructureLimits {},
-                                                 &tree);
+            = detail::prepare_xmp_structure_tree_range(store, packet_begin,
+                                                       store.entries().size(),
+                                                       XmpStructureLimits {},
+                                                       &tree);
         if (structure_result.status
             == detail::XmpStructureStatus::InvalidMetadata)
             merge_status(&ctx.result, XmpDecodeStatus::Malformed);

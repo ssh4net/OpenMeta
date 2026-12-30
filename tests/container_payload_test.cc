@@ -523,33 +523,33 @@ namespace {
     TEST(ContainerPayload, RejectsWrappedMultipartEndsBeforeWriting)
     {
         const std::array<std::byte, 2> input { std::byte { 'a' },
-                                              std::byte { 'b' } };
-        for (const BlockChunking chunking : {
-                 BlockChunking::None, BlockChunking::JpegXmpExtendedGuidOffset }) {
+                                               std::byte { 'b' } };
+        for (const BlockChunking chunking :
+             { BlockChunking::None, BlockChunking::JpegXmpExtendedGuidOffset }) {
             std::array<ContainerBlockRef, 2> blocks;
             for (uint32_t i = 0U; i < blocks.size(); ++i) {
-                blocks[i].kind = ContainerBlockKind::Xmp;
-                blocks[i].chunking = chunking;
-                blocks[i].part_index = i;
-                blocks[i].part_count = 2U;
+                blocks[i].kind        = ContainerBlockKind::Xmp;
+                blocks[i].chunking    = chunking;
+                blocks[i].part_index  = i;
+                blocks[i].part_count  = 2U;
                 blocks[i].data_offset = i;
-                blocks[i].data_size = 1U;
+                blocks[i].data_size   = 1U;
             }
             blocks[1].logical_offset = UINT64_MAX;
             std::array<std::byte, 4> out;
             out.fill(std::byte { 0x5a });
             std::array<uint32_t, 2> indices;
             PayloadOptions options;
-            const PayloadResult result = extract_payload(input, blocks, 0U,
-                                                           out, indices, options);
+            const PayloadResult result = extract_payload(input, blocks, 0U, out,
+                                                         indices, options);
             EXPECT_EQ(result.status, PayloadStatus::Malformed);
             EXPECT_EQ(result.written, 0U);
             for (const std::byte b : out)
                 EXPECT_EQ(b, std::byte { 0x5a });
 
-            blocks[1].logical_offset = 1U;
-            const PayloadResult valid = extract_payload(input, blocks, 0U,
-                                                          out, indices, options);
+            blocks[1].logical_offset  = 1U;
+            const PayloadResult valid = extract_payload(input, blocks, 0U, out,
+                                                        indices, options);
             ASSERT_EQ(valid.status, PayloadStatus::Ok);
             EXPECT_EQ(valid.written, 2U);
             EXPECT_EQ(out[0], input[0]);
@@ -677,6 +677,105 @@ namespace {
         EXPECT_EQ(res.status, PayloadStatus::Ok);
         ASSERT_EQ(res.written, jumb_box.size());
         EXPECT_EQ(std::memcmp(out.data(), jumb_box.data(), jumb_box.size()), 0);
+    }
+
+    TEST(ContainerPayload, JpegApp11JumbfMultipartInstancesStaySeparate)
+    {
+        std::vector<std::byte> jpeg = { std::byte { 0xFFU },
+                                        std::byte { 0xD8U } };
+        std::array<std::vector<std::byte>, 2U> boxes;
+        constexpr std::array<uint16_t, 2U> instances          = { 3U, 9U };
+        constexpr std::array<std::array<char, 4U>, 2U> bodies = {
+            std::array<char, 4U> { 'A', 'B', 'C', 'D' },
+            std::array<char, 4U> { 'W', 'X', 'Y', 'Z' },
+        };
+        for (size_t i = 0U; i < boxes.size(); ++i) {
+            append_u32be(&boxes[i], 12U);
+            append_fourcc(&boxes[i], fourcc('j', 'u', 'm', 'b'));
+            append_bytes(&boxes[i],
+                         std::string_view(bodies[i].data(), bodies[i].size()));
+        }
+        for (uint32_t part = 0U; part < 2U; ++part) {
+            for (size_t box_index = 0U; box_index < boxes.size(); ++box_index) {
+                std::vector<std::byte> segment;
+                append_bytes(&segment, "JP");
+                append_u16be(&segment, instances[box_index]);
+                append_u32be(&segment, part + 1U);
+                segment.insert(segment.end(), boxes[box_index].begin(),
+                               boxes[box_index].begin() + 8);
+                const size_t body_begin = 8U + part * 2U;
+                segment.insert(segment.end(),
+                               boxes[box_index].begin()
+                                   + static_cast<ptrdiff_t>(body_begin),
+                               boxes[box_index].begin()
+                                   + static_cast<ptrdiff_t>(body_begin + 2U));
+                append_jpeg_segment(&jpeg, 0xFFEBU, segment);
+            }
+        }
+        jpeg.push_back(std::byte { 0xFFU });
+        jpeg.push_back(std::byte { 0xD9U });
+
+        std::array<ContainerBlockRef, 8U> blocks {};
+        const ScanResult scan = scan_jpeg(jpeg, blocks);
+        ASSERT_EQ(scan.status, ScanStatus::Ok);
+        ASSERT_EQ(scan.written, 4U);
+        for (uint32_t i = 0U; i < scan.written; ++i) {
+            EXPECT_EQ(blocks[i].kind, ContainerBlockKind::Jumbf);
+            EXPECT_EQ(blocks[i].part_count, 2U)
+                << "group=" << blocks[i].group
+                << " part_index=" << blocks[i].part_index
+                << " instance_ordinal=" << i;
+        }
+
+        std::array<uint32_t, 8U> scratch {};
+        std::array<std::byte, 32U> output {};
+        PayloadOptions options;
+        bool found_first  = false;
+        bool found_second = false;
+        for (uint32_t i = 0U; i < scan.written; ++i) {
+            if (blocks[i].part_index != 0U) {
+                continue;
+            }
+            const PayloadResult extracted = extract_payload(
+                jpeg,
+                std::span<const ContainerBlockRef>(blocks.data(), scan.written),
+                i, output, scratch, options);
+            ASSERT_EQ(extracted.status, PayloadStatus::Ok);
+            ASSERT_EQ(extracted.written, boxes[0].size());
+            const bool matches_first
+                = std::memcmp(output.data(), boxes[0].data(), boxes[0].size())
+                  == 0;
+            const bool matches_second
+                = std::memcmp(output.data(), boxes[1].data(), boxes[1].size())
+                  == 0;
+            EXPECT_NE(matches_first, matches_second);
+            found_first  = found_first || matches_first;
+            found_second = found_second || matches_second;
+        }
+        EXPECT_TRUE(found_first);
+        EXPECT_TRUE(found_second);
+    }
+
+    TEST(ContainerPayload, JpegXtApp11LayerIsNotClassifiedAsJumbf)
+    {
+        std::vector<std::byte> jpeg = { std::byte { 0xFFU },
+                                        std::byte { 0xD8U } };
+        std::vector<std::byte> payload;
+        append_bytes(&payload, "JP");
+        payload.push_back(std::byte { 0U });
+        payload.push_back(std::byte { 0U });
+        append_u32be(&payload, 1U);
+        append_u32be(&payload, 12U);
+        append_fourcc(&payload, fourcc('S', 'P', 'E', 'C'));
+        append_bytes(&payload, "HDR!");
+        append_jpeg_segment(&jpeg, 0xFFEB, payload);
+        jpeg.push_back(std::byte { 0xFFU });
+        jpeg.push_back(std::byte { 0xD9U });
+
+        std::array<ContainerBlockRef, 4U> blocks {};
+        const ScanResult scan = scan_jpeg(jpeg, blocks);
+        EXPECT_EQ(scan.status, ScanStatus::Ok);
+        EXPECT_EQ(scan.written, 0U);
     }
 
     TEST(ContainerPayload, JpegApp11JumbfMultipartReassemblyViaScanAuto)

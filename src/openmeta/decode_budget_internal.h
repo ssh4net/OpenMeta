@@ -4,6 +4,7 @@
 #include "openmeta/container_payload.h"
 #include "openmeta/jumbf_decode.h"
 #include "openmeta/photoshop_irb_decode.h"
+#include "xmp_packet_read_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -109,6 +110,31 @@ struct DecodeBudget final {
 };
 
 
+// Use both the per-packet and whole-read allowance. Never forward a
+// depleted allowance to a decoder where zero restores the default.
+inline XmpPacketReadState::Match
+observe_xmp_packet(XmpPacketReadState& packets, const ByteArena& arena,
+                   std::span<const std::byte> data, bool scratch,
+                   XmpDecodeOptions& options, XmpDecodeResult& xmp,
+                   DecodeBudget& budget) noexcept
+{
+    using Match           = XmpPacketReadState::Match;
+    uint64_t& left        = options.limits.max_total_decode_work_bytes;
+    const uint64_t before = left;
+    const uint64_t cap    = options.limits.max_input_bytes;
+    const auto match      = cap && data.size() > cap
+                                ? Match::Limit
+                                : packets.observe(arena, data, left, {}, scratch);
+    xmp.decode_work_bytes += before - left;
+    if (!budget.charge(before - left) || match == Match::Limit
+        || (match == Match::First && !left)) {
+        budget.stopped = true;
+        xmp.status     = XmpDecodeStatus::LimitExceeded;
+        return Match::Limit;
+    }
+    return match;
+}
+
 // A zero limit in the standalone decoder means "use the default". Do not
 // pass a depleted reader budget to it as a fresh zero-valued allowance.
 inline JumbfDecodeResult
@@ -135,7 +161,8 @@ decode_jumbf_with_remaining(std::span<const std::byte> bytes, MetaStore& store,
 inline PhotoshopIrbDecodeResult
 decode_irb_with_remaining(std::span<const std::byte> bytes, MetaStore& store,
                           PhotoshopIrbDecodeOptions options,
-                          uint64_t remaining_xmp_work) noexcept
+                          uint64_t remaining_xmp_work,
+                          XmpPacketReadState* packets = nullptr) noexcept
 {
     if (remaining_xmp_work == 0U) {
         PhotoshopIrbDecodeResult result;
@@ -143,11 +170,17 @@ decode_irb_with_remaining(std::span<const std::byte> bytes, MetaStore& store,
         return result;
     }
     uint64_t& limit = options.xmp.limits.max_total_decode_work_bytes;
-    limit           = std::min(remaining_xmp_work,
-                     limit != 0U
-                                   ? limit
-                                   : PayloadLimits {}.max_total_decode_work_bytes);
-    return decode_photoshop_irb(bytes, store, options);
+    if (limit == 0U)
+        limit = PayloadLimits {}.max_total_decode_work_bytes;
+    const uint64_t used = packets ? packets->irb_work_used : 0U;
+    // A depleted allowance must not be interpreted as a fresh default by
+    // the standalone decoder. Non-XMP resources remain available.
+    limit = used < limit ? std::min(remaining_xmp_work, limit - used) : 0U;
+    const auto result = decode_photoshop_irb_tracked(bytes, store, options,
+                                                     packets);
+    if (packets)
+        packets->irb_work_used += result.xmp_decode_work_bytes;
+    return result;
 }
 
 

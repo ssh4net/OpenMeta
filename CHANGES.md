@@ -1,5 +1,25 @@
 # OpenMeta Changes
 
+## 0.8.55 - 2026-12-31
+
+- Preserve JPEG XT layers. Group APP11 fragments by instance and box
+  header, restore compressed JXL JUMBF roots and keep vendor metadata
+  separate from C2PA. Retire stale credentials on metadata changes.
+- Write EXIF and XMP UUIDs for JP2 image edits. Preserve other XML and
+  leave encoder and JPH framing unchanged. Check ICC channels, fragment
+  offsets and final boxes that extend to the end of the file.
+- Refuse privacy edits that leave selected carriers unhandled in PSD,
+  JP2 and JPEG XL. Honor explicit JUMBF removal without a donor.
+- Keep generated XMP and EXIF times together in fixed-width patches.
+  Rebuild C++ consumers with the updated `TimePatchSlot` on development
+  ABI 4. Use a new preparation for width changes or Extended XMP.
+- Select whole XMP properties across input providers, merge both sibling
+  sidecars and stop before writing on a damaged selected packet. Preserve
+  list multiplicity while suppressing repeated packet copies.
+- Retain contact text, marker sequences and existing portable values
+  when native projection produces no replacement. Limit descriptive
+  reconciliation checks to the selected values and shared constraints.
+
 ## 0.8.54 - 2026-12-30
 
 - Reserve a fixed C2PA carrier on a finished unsigned image and expose

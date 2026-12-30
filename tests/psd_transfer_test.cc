@@ -28,6 +28,52 @@ namespace {
         return { bytes.begin(), bytes.end() };
     }
 
+    static void append_u32be(std::vector<std::byte>* output, uint32_t value)
+    {
+        output->push_back(static_cast<std::byte>((value >> 24U) & 0xFFU));
+        output->push_back(static_cast<std::byte>((value >> 16U) & 0xFFU));
+        output->push_back(static_cast<std::byte>((value >> 8U) & 0xFFU));
+        output->push_back(static_cast<std::byte>(value & 0xFFU));
+    }
+
+    static void append_psd_resource(std::vector<std::byte>* resources,
+                                    uint16_t id,
+                                    std::span<const std::byte> payload)
+    {
+        for (const char c : std::array<char, 4U> { '8', 'B', 'I', 'M' }) {
+            resources->push_back(static_cast<std::byte>(c));
+        }
+        resources->push_back(static_cast<std::byte>((id >> 8U) & 0xFFU));
+        resources->push_back(static_cast<std::byte>(id & 0xFFU));
+        resources->push_back(std::byte { 0U });
+        resources->push_back(std::byte { 0U });
+        append_u32be(resources, static_cast<uint32_t>(payload.size()));
+        resources->insert(resources->end(), payload.begin(), payload.end());
+        if ((payload.size() & 1U) != 0U) {
+            resources->push_back(std::byte { 0U });
+        }
+    }
+
+    static std::vector<std::byte> rgb_document_with_resource(uint16_t id)
+    {
+        constexpr std::array<std::byte, 3U> payload = {
+            std::byte { 'p' },
+            std::byte { 'r' },
+            std::byte { 'v' },
+        };
+        std::vector<std::byte> resources;
+        append_psd_resource(&resources, id, payload);
+        std::vector<std::byte> document = rgb_document();
+        document.insert(document.begin() + 34, resources.begin(),
+                        resources.end());
+        const uint32_t size = static_cast<uint32_t>(resources.size());
+        document[30U]       = static_cast<std::byte>((size >> 24U) & 0xFFU);
+        document[31U]       = static_cast<std::byte>((size >> 16U) & 0xFFU);
+        document[32U]       = static_cast<std::byte>((size >> 8U) & 0xFFU);
+        document[33U]       = static_cast<std::byte>(size & 0xFFU);
+        return document;
+    }
+
     static void add_capture(TransferSourceSnapshot* source)
     {
         MetaStore& store    = source->store;
@@ -189,6 +235,46 @@ namespace {
                   TransferStatus::LimitExceeded);
         EXPECT_EQ(small.bytes_written(), 0U);
         EXPECT_EQ(bytes, original);
+    }
+
+    TEST(PsdTransfer, PrivacyRefusesDestinationOnlySelectedResources)
+    {
+        const std::array<uint16_t, 3U> resource_ids = { 0x0422U, 0x0424U,
+                                                        0x0404U };
+        const std::array<std::string_view, 3U> resource_names = {
+            "EXIF",
+            "XMP",
+            "IPTC",
+        };
+        for (size_t index = 0U; index < resource_ids.size(); ++index) {
+            SCOPED_TRACE(resource_names[index]);
+            MetaStore source;
+            source.finalize();
+            PrepareTransferRequest request;
+            request.target_format      = TransferTargetFormat::Psd;
+            request.include_exif_app1  = true;
+            request.include_xmp_app1   = true;
+            request.include_iptc_app13 = true;
+            request.omit_gps           = index == 0U;
+            request.omit_personal      = index != 0U;
+            PreparedTransferBundle bundle;
+            const PrepareTransferResult prepared
+                = prepare_metadata_for_target(source, request, &bundle);
+            ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+
+            const std::vector<std::byte> target = rgb_document_with_resource(
+                resource_ids[index]);
+            ExecutePreparedTransferOptions options;
+            options.edit_requested = true;
+            options.edit_apply     = true;
+            const ExecutePreparedTransferResult edited
+                = execute_prepared_transfer(&bundle, target, options);
+            EXPECT_EQ(edited.edit_apply.status, TransferStatus::Unsupported)
+                << edited.edit_plan_message;
+            EXPECT_NE(edited.edit_plan_message.find(resource_names[index]),
+                      std::string::npos);
+            EXPECT_TRUE(edited.edited_output.empty());
+        }
     }
 
     TEST(PsdTransfer, HonorsProviderDeletionAndIgnoresUnrelatedResources)

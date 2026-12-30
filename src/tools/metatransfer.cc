@@ -2,6 +2,7 @@
 
 #include "../openmeta/atomic_file_internal.h"
 #include "../openmeta/crt_file_compat.h"
+#include "../openmeta/time_patch_internal.h"
 #include "cli_parse.h"
 #include "cli_text_safety.h"
 #include "openmeta/build_info.h"
@@ -100,8 +101,8 @@ namespace {
             "                         Merge missing languages in compatible custom\n"
             "                         top-level LangAlt providers\n"
             "  --xmp-include-existing-sidecar\n"
-            "                         Include an existing sibling .xmp sidecar from\n"
-            "                         the output/edit target path in generated XMP\n"
+            "                         Merge <stem>.xmp then <target.ext>.xmp.\n"
+            "                         Stop if a selected packet is unreadable.\n"
             "  --xmp-existing-sidecar-precedence <sidecar_wins|source_wins>\n"
             "                         Conflict precedence between an existing output\n"
             "                         sidecar and source-embedded existing XMP\n"
@@ -268,11 +269,12 @@ namespace {
             "                         JPEG-only edit mode selection for output writer\n"
             "  --require-in-place     Fail if selected plan is not in_place\n"
             "  --emit-repeat N        Emit same prepared bundle N times (default: 1)\n"
-            "  --time-patch F=V       Apply time patch update (repeatable)\n"
+            "  --time-patch F=V       Update EXIF and linked generated XMP (repeatable)\n"
             "                         F: DateTime|DateTimeOriginal|DateTimeDigitized|\n"
             "                            SubSecTime|SubSecTimeOriginal|SubSecTimeDigitized|\n"
             "                            OffsetTime|OffsetTimeOriginal|OffsetTimeDigitized|\n"
             "                            GpsDateStamp|GpsTimeStamp\n"
+            "                         GPS time uses HH:MM:SS[.fraction][Z].\n"
             "  --time-patch-lax-width Disable strict patch width checks\n"
             "  --time-patch-require-slot\n"
             "                         Fail if requested patch field is not present\n"
@@ -858,30 +860,6 @@ namespace {
             out_b->clear();
         }
     }
-
-    static uint32_t remove_prepared_blocks_by_kind(PreparedTransferBundle* bundle,
-                                                   TransferBlockKind kind)
-    {
-        if (!bundle || bundle->blocks.empty()) {
-            return 0U;
-        }
-
-        size_t write     = 0U;
-        uint32_t removed = 0U;
-        for (size_t read = 0U; read < bundle->blocks.size(); ++read) {
-            if (bundle->blocks[read].kind == kind) {
-                removed += 1U;
-                continue;
-            }
-            if (write != read) {
-                bundle->blocks[write] = std::move(bundle->blocks[read]);
-            }
-            write += 1U;
-        }
-        bundle->blocks.resize(write);
-        return removed;
-    }
-
 
     static const char*
     transfer_policy_subject_name(TransferPolicySubject subject) noexcept
@@ -3796,6 +3774,12 @@ main(int argc, char** argv)
         return 2;
     }
     const bool portable_image = target_bmp || target_netpbm;
+    if (portable_image && !pending_time_patches.empty()) {
+        std::fprintf(
+            stderr,
+            "--time-patch requires EXIF slots. BMP and Netpbm have none.\n");
+        return 2;
+    }
     const bool portable_sidecar_strip
         = portable_image
           && xmp_destination_sidecar_mode
@@ -4424,12 +4408,13 @@ main(int argc, char** argv)
                                        &sidecar_b);
                 xmp_sidecar_path = sidecar_a;
                 if (!prepared.bundle.generated_xmp_sidecar.empty()) {
-                    xmp_sidecar_output = prepared.bundle.generated_xmp_sidecar;
+                    if (pending_time_patches.empty())
+                        xmp_sidecar_output
+                            = prepared.bundle.generated_xmp_sidecar;
                     xmp_sidecar_status = TransferStatus::Ok;
                     if (xmp_writeback_mode
                         == XmpWritebackMode::SidecarOnly) {
-                        (void)remove_prepared_blocks_by_kind(
-                            &prepared.bundle, TransferBlockKind::Xmp);
+                        (void)detail::detach_prepared_xmp(prepared.bundle);
                     } else {
                         xmp_sidecar_message
                             = "prepared xmp sidecar bytes will be written "
@@ -4463,6 +4448,33 @@ main(int argc, char** argv)
                 xmp_sidecar_cleanup_message
                     = "no existing destination xmp sidecar detected";
             }
+        }
+
+        if (prepared.file_status == TransferFileStatus::Ok
+            && xmp_sidecar_requested && xmp_sidecar_status == TransferStatus::Ok
+            && !prepared.bundle.generated_xmp_sidecar.empty() && !force) {
+            std::string sidecar_a;
+            std::string sidecar_b;
+            xmp_sidecar_candidates(output_path.c_str(), &sidecar_a, &sidecar_b);
+            const std::array<std::string_view, 2U> candidates = {
+                std::string_view(sidecar_a),
+                std::string_view(sidecar_b),
+            };
+            bool sidecar_conflict = false;
+            for (std::string_view candidate : candidates) {
+                if (candidate.empty() || !file_exists(std::string(candidate)))
+                    continue;
+                xmp_sidecar_path.assign(candidate);
+                std::fprintf(stderr,
+                             "  xmp_sidecar_write: exists: %s (use --force); "
+                             "image output was not written\n",
+                             console_path(xmp_sidecar_path).c_str());
+                any_failed       = true;
+                sidecar_conflict = true;
+                break;
+            }
+            if (sidecar_conflict)
+                continue;
         }
 
         PreparedTransferC2paSignRequest sign_request;
@@ -4730,6 +4742,14 @@ main(int argc, char** argv)
             }
             exec = execute_prepared_transfer(&prepared.bundle, edit_input,
                                              exec_options);
+            if (xmp_sidecar_requested && !pending_time_patches.empty()
+                && xmp_sidecar_status == TransferStatus::Ok) {
+                xmp_sidecar_status = exec.time_patch.status;
+                if (xmp_sidecar_status == TransferStatus::Ok)
+                    xmp_sidecar_output = prepared.bundle.generated_xmp_sidecar;
+                else
+                    xmp_sidecar_message = exec.time_patch.message;
+            }
             did_execute = true;
         }
         if (prepared.file_status == TransferFileStatus::Ok

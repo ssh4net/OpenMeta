@@ -273,6 +273,37 @@ namespace {
         return result;
     }
 
+    TEST(JpegExtendedXmpTransfer, LinkedTimePatchRequiresNewDigest)
+    {
+        const std::string large(70000U, 'x');
+        const std::array<MetadataAuthoringEntry, 2> entries { {
+            { make_exif_tag_key_view("exififd", 0x9003U),
+              make_value_view_text("2024:01:02 03:04:05", TextEncoding::Ascii) },
+            { make_xmp_property_key_view(kSchema, "Detail"),
+              make_value_view_text(large, TextEncoding::Utf8) },
+        } };
+        MetaStore store;
+        ASSERT_TRUE(create_metadata_store(entries, &store).ok());
+        auto request              = jpeg_request();
+        request.include_exif_app1 = true;
+        PreparedTransferBundle bundle;
+        const auto prepared = prepare_metadata_for_target(store, request,
+                                                          &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        ASSERT_GT(bundle.generated_xmp_sidecar.size(), 65533U);
+        const auto before = bundle;
+        const TimePatchView update {
+            TimePatchField::DateTimeOriginal,
+            bytes(std::string_view("2025:05:01 12:00:00", 20U))
+        };
+        const auto patched = apply_time_patches_view(&bundle, { &update, 1U });
+        EXPECT_EQ(patched.status, TransferStatus::InvalidArgument);
+        EXPECT_EQ(patched.patched_slots, 0U);
+        EXPECT_EQ(bundle.generated_xmp_sidecar, before.generated_xmp_sidecar);
+        for (size_t i = 0U; i < before.blocks.size(); ++i)
+            EXPECT_EQ(bundle.blocks[i].payload, before.blocks[i].payload);
+    }
+
     TEST(JpegExtendedXmpTransfer, EmitsOneLinkedTreeAndKeepsCompleteSidecar)
     {
         const std::string detail(150000U, 'x');

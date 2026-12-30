@@ -112,9 +112,9 @@ namespace {
         }
     }
 
-    static std::vector<std::byte> make_png_with_xmp(std::string_view packet)
+    static void append_png_xmp(std::vector<std::byte>* png,
+                               std::string_view packet)
     {
-        std::vector<std::byte> png = container_test::make_png_fixture();
         std::vector<std::byte> itxt;
         append_ascii(&itxt, "XML:com.adobe.xmp");
         for (uint32_t i = 0U; i < 5U; ++i)
@@ -124,9 +124,14 @@ namespace {
         std::vector<std::byte> chunk;
         container_test::append_png_chunk(&chunk, fourcc('i', 'T', 'X', 't'),
                                          itxt);
-        if (png.size() >= 12U) {
-            png.insert(png.end() - 12, chunk.begin(), chunk.end());
-        }
+        ASSERT_GE(png->size(), 12U);
+        png->insert(png->end() - 12, chunk.begin(), chunk.end());
+    }
+
+    static std::vector<std::byte> make_png_with_xmp(std::string_view packet)
+    {
+        auto png = container_test::make_png_fixture();
+        append_png_xmp(&png, packet);
         return png;
     }
 
@@ -692,6 +697,60 @@ namespace {
         return options;
     }
 
+    TEST(XmpProviderPrecedence, RepeatedDecodedTreesShareOneProvider)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for XMP packet readback.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const auto path          = directory.file("two-packets.png");
+        const std::string packet = make_packet(
+            "<a:Record rdf:parseType=\"Resource\"><a:Name>one</a:Name></a:Record>");
+        // Distinct packet bytes bypass exact-byte filtering at read time.
+        std::string second = packet;
+        second.insert(second.find("<a:Record"), "  ");
+        auto png = make_png_with_xmp(packet);
+        append_png_xmp(&png, second);
+        ASSERT_TRUE(write_bytes_file(path, png));
+        ASSERT_TRUE(write_text_file(directory.file("two-packets.xmp"),
+                                    make_packet("<a:Other>sidecar</a:Other>")));
+        const auto options
+            = file_options(path, XmpExistingSidecarPrecedence::SidecarWins);
+        const auto file
+            = prepare_metadata_for_target_file(path.string().c_str(), options);
+        ASSERT_EQ(file.prepare.status, TransferStatus::Ok)
+            << file.prepare.message;
+        ASSERT_EQ(file.file_status, TransferFileStatus::Ok);
+        MetaStore output;
+        ASSERT_TRUE(decode_bundle_xmp(file.bundle, &output));
+        expect_text(output, kSchema, "Record/Name", "one");
+        expect_text(output, kSchema, "Other", "sidecar");
+
+        ReadTransferSourceSnapshotOptions read_options;
+        read_options.preserve_custom_xmp_structures = true;
+        const auto snapshot = read_transfer_source_snapshot_bytes(png,
+                                                                  read_options);
+        ASSERT_EQ(snapshot.status, TransferStatus::Ok);
+        const auto replay = execute_prepared_transfer_snapshot(
+            snapshot.snapshot,
+            snapshot_options(path, XmpExistingSidecarPrecedence::SidecarWins));
+        ASSERT_EQ(replay.prepared.prepare.status, TransferStatus::Ok)
+            << replay.prepared.prepare.message;
+        EXPECT_EQ(replay.prepared.bundle.generated_xmp_sidecar,
+                  file.bundle.generated_xmp_sidecar);
+
+        // Conflicting declarations in the same provider stay invalid.
+        second.replace(second.find(">one<") + 1U, 3U, "two");
+        png = make_png_with_xmp(packet);
+        append_png_xmp(&png, second);
+        ASSERT_TRUE(write_bytes_file(path, png));
+        const auto conflict
+            = prepare_metadata_for_target_file(path.string().c_str(), options);
+        EXPECT_EQ(conflict.prepare.code, PrepareTransferCode::XmpPackFailed);
+        EXPECT_TRUE(conflict.bundle.blocks.empty());
+    }
+
     TEST(XmpProviderPrecedence,
          SidecarWinsWholeRootsAcrossAllKindsAndKeepsOtherUri)
     {
@@ -893,7 +952,7 @@ namespace {
                     "description[@xml:lang=x-default]", "sidecar-description");
         expect_text(file_readback, kDcSchema, "rights[@xml:lang=x-default]",
                     "sidecar-rights");
-        EXPECT_TRUE(
+        EXPECT_FALSE(
             has_text_value(file_readback,
                            make_xmp_property_key_view(kDcSchema,
                                                       "title[@xml:lang=en-US]"),
@@ -919,6 +978,11 @@ namespace {
                                          &default_readback));
         expect_text(default_readback, kDcSchema,
                     "description[@xml:lang=x-default]", "sidecar-description");
+        EXPECT_FALSE(
+            has_text_value(default_readback,
+                           make_xmp_property_key_view(kDcSchema,
+                                                      "title[@xml:lang=en-US]"),
+                           "source-title-en"));
         EXPECT_FALSE(has_text_value(default_readback,
                                     make_exif_tag_key_view("ifd0", 0x010EU),
                                     "sidecar-description"));
@@ -1773,8 +1837,12 @@ namespace {
         MetaStore default_output;
         ASSERT_TRUE(
             decode_bundle_xmp(default_result.prepared.bundle, &default_output));
-        expect_text(default_output, kDcSchema, "title[@xml:lang=fr-FR]",
-                    "sidecar-fr");
+        expect_text(default_output, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-en");
+        expect_text(default_output, kDcSchema, "title[@xml:lang=ja-JP]",
+                    "source-ja");
+        expect_missing(default_output, kDcSchema, "title[@xml:lang=fr-FR]");
+        expect_missing(default_output, kDcSchema, "title[@xml:lang=de-DE]");
 
         ExecutePreparedTransferSnapshotOptions custom_only_options
             = default_options;
@@ -1786,8 +1854,12 @@ namespace {
         MetaStore custom_only_output;
         ASSERT_TRUE(decode_bundle_xmp(custom_only_result.prepared.bundle,
                                       &custom_only_output));
-        expect_text(custom_only_output, kDcSchema, "title[@xml:lang=fr-FR]",
-                    "sidecar-fr");
+        expect_text(custom_only_output, kDcSchema, "title[@xml:lang=en-US]",
+                    "source-en");
+        expect_text(custom_only_output, kDcSchema, "title[@xml:lang=ja-JP]",
+                    "source-ja");
+        expect_missing(custom_only_output, kDcSchema, "title[@xml:lang=fr-FR]");
+        expect_missing(custom_only_output, kDcSchema, "title[@xml:lang=de-DE]");
 
         ExecutePreparedTransferSnapshotOptions standard_only_options
             = default_options;
@@ -1803,6 +1875,8 @@ namespace {
                                       &standard_only_output));
         expect_text(standard_only_output, kDcSchema, "title[@xml:lang=en-US]",
                     "source-en");
+        expect_text(standard_only_output, kDcSchema, "title[@xml:lang=ja-JP]",
+                    "source-ja");
         expect_missing(standard_only_output, kDcSchema,
                        "title[@xml:lang=fr-FR]");
         expect_text(standard_only_output, kDcSchema, "title[@xml:lang=de-DE]",
@@ -2236,7 +2310,53 @@ namespace {
         expect_missing(output, kDcSchema, "rights[@xml:lang=fr-FR]");
     }
 
-    TEST(XmpProviderPrecedence, StandardLangAltMergesThreeProviderLocalRoots)
+    TEST(XmpProviderPrecedence, DefaultProfileSelectsCompleteStandardLists)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for XMP packet readback.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const auto source  = directory.file("publishers.png");
+        const auto sidecar = directory.file("publishers.xmp");
+        ASSERT_TRUE(write_bytes_file(
+            source, make_png_with_xmp(make_packet(
+                        "<dc:publisher><rdf:Bag><rdf:li>one</rdf:li>"
+                        "<rdf:li>one</rdf:li></rdf:Bag></dc:publisher>"))));
+        ASSERT_TRUE(write_text_file(
+            sidecar,
+            make_packet(
+                "<dc:publisher><rdf:Bag><rdf:li>two</rdf:li></rdf:Bag></dc:publisher>"
+                "<dc:contributor><rdf:Bag><rdf:li>other</rdf:li></rdf:Bag></dc:contributor>")));
+        for (const bool prefer_source : { false, true }) {
+            SCOPED_TRACE(prefer_source);
+            auto options
+                = file_options(source,
+                               prefer_source
+                                   ? XmpExistingSidecarPrecedence::SourceWins
+                                   : XmpExistingSidecarPrecedence::SidecarWins);
+            options.preserve_custom_xmp_structures = false;
+            options.prepare.xmp_existing_namespace_policy
+                = XmpExistingNamespacePolicy::KnownPortableOnly;
+            const auto result
+                = prepare_metadata_for_target_file(source.string().c_str(),
+                                                   options);
+            ASSERT_EQ(result.prepare.status, TransferStatus::Ok)
+                << result.prepare.message;
+            MetaStore output;
+            ASSERT_TRUE(decode_bundle_xmp(result.bundle, &output));
+            expect_text(output, kDcSchema, "publisher[1]",
+                        prefer_source ? "one" : "two");
+            if (prefer_source)
+                expect_text(output, kDcSchema, "publisher[2]", "one");
+            else
+                expect_missing(output, kDcSchema, "publisher[2]");
+            expect_missing(output, kDcSchema, "publisher[3]");
+            expect_text(output, kDcSchema, "contributor[1]", "other");
+        }
+    }
+
+    TEST(XmpProviderPrecedence, StandardLangAltMergesFourProviderLocalRoots)
     {
 #if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
         GTEST_SKIP() << "Expat is required for structured XMP providers.";
@@ -2247,6 +2367,8 @@ namespace {
             "dc-three-provider.jpg");
         const std::filesystem::path sidecar_path = directory.file(
             "dc-three-provider.xmp");
+        const std::filesystem::path second_sidecar_path = directory.file(
+            "dc-three-provider.jpg.xmp");
         const std::filesystem::path embedded_path = directory.file(
             "dc-three-provider.png");
         ASSERT_TRUE(
@@ -2255,6 +2377,12 @@ namespace {
                                 "<dc:title><rdf:Alt>"
                                 "<rdf:li xml:lang=\"fr-FR\">sidecar-fr</rdf:li>"
                                 "</rdf:Alt></dc:title>")));
+        ASSERT_TRUE(write_text_file(
+            second_sidecar_path,
+            make_packet("<dc:title><rdf:Alt>"
+                        "<rdf:li xml:lang=\"fr-FR\">second-sidecar-fr</rdf:li>"
+                        "<rdf:li xml:lang=\"es-ES\">sidecar-es</rdf:li>"
+                        "</rdf:Alt></dc:title>")));
         ASSERT_TRUE(write_bytes_file(
             embedded_path, make_png_with_xmp(make_packet(
                                "<dc:title><rdf:Alt>"
@@ -2284,7 +2412,166 @@ namespace {
         ASSERT_TRUE(decode_bundle_xmp(result.prepared.bundle, &output));
         expect_text(output, kDcSchema, "title[@xml:lang=en-US]", "source-en");
         expect_text(output, kDcSchema, "title[@xml:lang=fr-FR]", "sidecar-fr");
+        EXPECT_FALSE(
+            has_text_value(output,
+                           make_xmp_property_key_view(kDcSchema,
+                                                      "title[@xml:lang=fr-FR]"),
+                           "second-sidecar-fr"));
+        EXPECT_EQ(output
+                      .find_all(
+                          make_xmp_property_key_view(kDcSchema,
+                                                     "title[@xml:lang=fr-FR]"))
+                      .size(),
+                  1U);
+        expect_text(output, kDcSchema, "title[@xml:lang=es-ES]", "sidecar-es");
         expect_text(output, kDcSchema, "title[@xml:lang=de-DE]", "embedded-de");
+    }
+
+    TEST(XmpProviderPrecedence, ReadsBothSidecarsAndRejectsMalformedSecond)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::filesystem::path base_path   = directory.file("both.jpg");
+        const std::filesystem::path first_path  = directory.file("both.xmp");
+        const std::filesystem::path second_path = directory.file(
+            "both.jpg.xmp");
+        ASSERT_TRUE(
+            write_text_file(first_path,
+                            make_packet(
+                                "<dc:title><rdf:Alt>"
+                                "<rdf:li xml:lang=\"fr-FR\">first-fr</rdf:li>"
+                                "</rdf:Alt></dc:title>")));
+        ASSERT_TRUE(
+            write_text_file(second_path,
+                            make_packet(
+                                "<dc:title><rdf:Alt>"
+                                "<rdf:li xml:lang=\"de-DE\">second-de</rdf:li>"
+                                "</rdf:Alt></dc:title>")));
+
+        TransferSourceSnapshot snapshot;
+        ASSERT_TRUE(make_standard_dc_language_snapshot(&snapshot));
+        ExecutePreparedTransferSnapshotOptions options
+            = snapshot_options(base_path,
+                               XmpExistingSidecarPrecedence::SourceWins);
+        options.prepare.xmp_merge_standard_lang_alt = true;
+        const auto valid = execute_prepared_transfer_snapshot(snapshot,
+                                                              options);
+        ASSERT_EQ(valid.prepared.prepare.status, TransferStatus::Ok)
+            << valid.prepared.prepare.message;
+        MetaStore merged;
+        ASSERT_TRUE(decode_bundle_xmp(valid.prepared.bundle, &merged));
+        expect_text(merged, kDcSchema, "title[@xml:lang=fr-FR]", "first-fr");
+        expect_text(merged, kDcSchema, "title[@xml:lang=de-DE]", "second-de");
+
+        ASSERT_TRUE(write_text_file(second_path, "<x:xmpmeta><broken"));
+        const auto malformed = execute_prepared_transfer_snapshot(snapshot,
+                                                                  options);
+        EXPECT_EQ(malformed.prepared.prepare.status, TransferStatus::Malformed)
+            << malformed.prepared.prepare.message;
+        EXPECT_EQ(malformed.prepared.prepare.errors, 1U);
+        EXPECT_TRUE(malformed.prepared.bundle.blocks.empty());
+        EXPECT_TRUE(malformed.prepared.bundle.generated_xmp_sidecar.empty());
+        EXPECT_NE(malformed.prepared.xmp_existing_sidecar_message.find(
+                      "decode failed"),
+                  std::string::npos);
+    }
+
+    TEST(XmpProviderPrecedence,
+         ExtensionlessSidecarBaseDoesNotDuplicateSameCandidatePath)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::filesystem::path source_path = directory.file(
+            "extensionless-source.png");
+        const std::filesystem::path base_path = directory.file(
+            "extensionless-base");
+        const std::filesystem::path sidecar_path = directory.file(
+            "extensionless-base.xmp");
+        const std::string sidecar_packet = make_packet(
+            "<dc:subject><rdf:Bag><rdf:li>same</rdf:li>"
+            "<rdf:li>same</rdf:li></rdf:Bag></dc:subject>");
+        ASSERT_TRUE(
+            write_bytes_file(source_path, make_png_with_xmp(make_packet(""))));
+        ASSERT_TRUE(write_text_file(sidecar_path, sidecar_packet));
+
+        PrepareTransferFileOptions options
+            = file_options(base_path, XmpExistingSidecarPrecedence::SourceWins);
+        const PrepareTransferFileResult result
+            = prepare_metadata_for_target_file(source_path.string().c_str(),
+                                               options);
+        ASSERT_EQ(result.file_status, TransferFileStatus::Ok)
+            << result.prepare.message;
+        ASSERT_EQ(result.prepare.status, TransferStatus::Ok)
+            << result.prepare.message;
+        EXPECT_TRUE(result.xmp_existing_sidecar_loaded);
+        EXPECT_EQ(result.xmp_existing_sidecar_path, sidecar_path.string());
+
+        MetaStore output;
+        ASSERT_TRUE(decode_bundle_xmp(result.bundle, &output));
+        expect_text(output, kDcSchema, "subject[1]", "same");
+        expect_text(output, kDcSchema, "subject[2]", "same");
+
+        const std::filesystem::path control_base_path = directory.file(
+            "single-candidate.jpg");
+        const std::filesystem::path control_sidecar_path = directory.file(
+            "single-candidate.xmp");
+        ASSERT_TRUE(write_text_file(control_sidecar_path, sidecar_packet));
+        PrepareTransferFileOptions control_options
+            = file_options(control_base_path,
+                           XmpExistingSidecarPrecedence::SourceWins);
+        const PrepareTransferFileResult control
+            = prepare_metadata_for_target_file(source_path.string().c_str(),
+                                               control_options);
+        ASSERT_EQ(control.file_status, TransferFileStatus::Ok)
+            << control.prepare.message;
+        ASSERT_EQ(control.prepare.status, TransferStatus::Ok)
+            << control.prepare.message;
+        EXPECT_EQ(result.entry_count, control.entry_count);
+    }
+
+    TEST(XmpProviderPrecedence, MalformedDestinationEmbeddedXmpFailsClosed)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "Expat is required for structured XMP providers.";
+#endif
+        TestDirectory directory;
+        ASSERT_TRUE(directory.valid());
+        const std::filesystem::path target_path = directory.file(
+            "damaged-target.png");
+        ASSERT_TRUE(write_bytes_file(target_path, make_png_with_xmp(make_packet(
+                                                      "<dc:title><rdf:Alt>"))));
+
+        TransferSourceSnapshot snapshot;
+        ASSERT_TRUE(make_standard_dc_language_snapshot(&snapshot));
+        ExecutePreparedTransferSnapshotOptions options;
+        options.prepare.target_format        = TransferTargetFormat::Jpeg;
+        options.prepare.include_exif_app1    = false;
+        options.prepare.include_icc_app2     = false;
+        options.prepare.include_iptc_app13   = false;
+        options.prepare.xmp_include_existing = true;
+        options.prepare.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        options.preserve_custom_xmp_structures = true;
+        options.edit_target_path               = target_path.string();
+        options.xmp_existing_destination_embedded_mode
+            = XmpExistingDestinationEmbeddedMode::MergeIfPresent;
+        options.xmp_existing_destination_embedded_path = target_path.string();
+
+        const auto result = execute_prepared_transfer_snapshot(snapshot,
+                                                               options);
+        EXPECT_EQ(result.xmp_existing_destination_embedded_status,
+                  TransferStatus::Malformed);
+        EXPECT_EQ(result.prepared.prepare.status, TransferStatus::Malformed)
+            << result.prepared.prepare.message;
+        EXPECT_EQ(result.prepared.prepare.errors, 1U);
+        EXPECT_TRUE(result.prepared.bundle.blocks.empty());
+        EXPECT_TRUE(result.prepared.bundle.generated_xmp_sidecar.empty());
     }
 
     TEST(XmpProviderPrecedence, ProviderStoreResourceCapsRemainCumulative)
@@ -2342,18 +2629,16 @@ namespace {
         const PrepareTransferFileResult entry_limited_result
             = prepare_metadata_for_target_file(source_path.string().c_str(),
                                                entry_limited_options);
-        EXPECT_EQ(entry_limited_result.file_status, TransferFileStatus::Ok);
+        EXPECT_EQ(entry_limited_result.file_status,
+                  TransferFileStatus::ReadFailed);
         EXPECT_EQ(entry_limited_result.xmp_existing_sidecar_status,
                   TransferStatus::LimitExceeded);
         EXPECT_FALSE(entry_limited_result.xmp_existing_sidecar_loaded);
-        EXPECT_EQ(entry_limited_result.prepare.status, TransferStatus::Ok)
+        EXPECT_EQ(entry_limited_result.prepare.status,
+                  TransferStatus::LimitExceeded)
             << entry_limited_result.prepare.message;
-        MetaStore entry_limited_output;
-        ASSERT_TRUE(decode_bundle_xmp(entry_limited_result.bundle,
-                                      &entry_limited_output));
-        expect_text(entry_limited_output, kSchema, "SourceRoot[1]",
-                    "source-item");
-        expect_missing(entry_limited_output, kSchema, "SidecarRoot");
+        EXPECT_TRUE(entry_limited_result.bundle.blocks.empty());
+        EXPECT_TRUE(entry_limited_result.bundle.generated_xmp_sidecar.empty());
 
         PrepareTransferFileOptions arena_limited_options
             = file_options(source_path,
@@ -2363,18 +2648,16 @@ namespace {
         const PrepareTransferFileResult arena_limited_result
             = prepare_metadata_for_target_file(source_path.string().c_str(),
                                                arena_limited_options);
-        EXPECT_EQ(arena_limited_result.file_status, TransferFileStatus::Ok);
+        EXPECT_EQ(arena_limited_result.file_status,
+                  TransferFileStatus::ReadFailed);
         EXPECT_EQ(arena_limited_result.xmp_existing_sidecar_status,
                   TransferStatus::LimitExceeded);
         EXPECT_FALSE(arena_limited_result.xmp_existing_sidecar_loaded);
-        EXPECT_EQ(arena_limited_result.prepare.status, TransferStatus::Ok)
+        EXPECT_EQ(arena_limited_result.prepare.status,
+                  TransferStatus::LimitExceeded)
             << arena_limited_result.prepare.message;
-        MetaStore arena_limited_output;
-        ASSERT_TRUE(decode_bundle_xmp(arena_limited_result.bundle,
-                                      &arena_limited_output));
-        expect_text(arena_limited_output, kSchema, "SourceRoot[1]",
-                    "source-item");
-        expect_missing(arena_limited_output, kSchema, "SidecarRoot");
+        EXPECT_TRUE(arena_limited_result.bundle.blocks.empty());
+        EXPECT_TRUE(arena_limited_result.bundle.generated_xmp_sidecar.empty());
     }
 
 }  // namespace

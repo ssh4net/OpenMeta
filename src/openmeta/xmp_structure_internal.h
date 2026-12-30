@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -179,12 +180,22 @@ prepare_xmp_structure_tree(const MetaStore& store,
                            const XmpStructureLimits& limits,
                            XmpStructureTree* output,
                            XmpStructureRootFilter omit = nullptr) noexcept;
+/// Fast preflight that works before building the source provider index.
+bool
+has_multiple_xmp_blocks(const MetaStore& store) noexcept;
+
+/// Map repeated, unchanged decoder blocks to the first complete packet.
+/// Empty if no repeated block is present. Lossless output keeps all entries.
+std::vector<EntryId>
+equivalent_xmp_packet_entries(const MetaStore& store) noexcept;
+
 /// Builds the same tree for one provider's entry interval. Node EntryIds stay
 /// global so callers can validate merge inputs without copying stores.
 XmpStructureBuildResult
 prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
                                  size_t end, const XmpStructureLimits& limits,
                                  XmpStructureTree* output,
-                                 XmpStructureRootFilter omit = nullptr) noexcept;
+                                 XmpStructureRootFilter omit = nullptr,
+                                 std::span<const EntryId> aliases = {}) noexcept;
 
 }  // namespace openmeta::detail

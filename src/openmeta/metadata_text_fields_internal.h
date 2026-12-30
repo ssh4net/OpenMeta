@@ -76,7 +76,8 @@ padded_camera_identity_value(const ByteArena& arena, const Entry& entry,
         return {};
     }
     const uint16_t tag = entry.key.data.exif_tag.tag;
-    if (tag != 0x010FU && tag != 0x0110U)
+    if (tag != 0x010EU && tag != 0x010FU && tag != 0x0110U && tag != 0x0131U
+        && tag != 0x013BU && tag != 0x8298U)
         return {};
     const auto ifd = arena.span(entry.key.data.exif_tag.ifd);
     if (ifd.size() != 4U || std::memcmp(ifd.data(), "ifd0", 4U) != 0)
@@ -97,9 +98,9 @@ padded_camera_identity_value(const ByteArena& arena, const Entry& entry,
         return {};
     }
 
-    // Rendered output uses the first camera name. When matching the
-    // original identity, only a run of NULs is unambiguous padding.
-    if (zero_padding_only) {
+    // Only rendered Make and Model may discard nonzero padding after a
+    // camera name. In particular TIFF Copyright can contain a second name.
+    if (zero_padding_only || (tag != 0x010FU && tag != 0x0110U)) {
         if (raw.size() != entry.value.count
             || raw.size() != entry.origin.wire_count
             || any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable))

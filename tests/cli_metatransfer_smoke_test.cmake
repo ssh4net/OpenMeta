@@ -909,6 +909,19 @@ else:
     expect_optional(exififd, 0xA001, color_space, "exififd")
 ]=])
 
+foreach(_target bmp netpbm)
+  execute_process(
+    COMMAND "${METATRANSFER_BIN}" --no-build-info --target-${_target}
+            --source-meta "${_jpg}" --time-patch "DateTime=2024:12:31 23:59:59"
+            "${_jpg}.${_target}"
+    RESULT_VARIABLE _rv_no_slot
+    ERROR_VARIABLE _err_no_slot
+  )
+  if(NOT _rv_no_slot EQUAL 2 OR NOT _err_no_slot MATCHES "requires EXIF slots")
+    message(FATAL_ERROR "Time patch accepted for ${_target} without EXIF slots")
+  endif()
+endforeach()
+
 execute_process(
   COMMAND "${METATRANSFER_BIN}" --no-build-info
           --xmp-merge-standard-lang-alt
@@ -2168,6 +2181,7 @@ execute_process(
           --source-meta "${_jpg}"
           --target-jpeg "${_target_jpg}"
           --xmp-writeback embedded_and_sidecar
+          --time-patch "DateTime=2028:02:29 16:17:18"
           --output "${_dual_jpg}" --force
   RESULT_VARIABLE _rv_dual
   OUTPUT_VARIABLE _out_dual
@@ -2191,7 +2205,7 @@ if(NOT _out_dual MATCHES "xmp_sidecar_output=.*dual_write\\.xmp")
 endif()
 execute_process(
   COMMAND "${_openmeta_test_python}" -c
-    "from pathlib import Path; b=Path(r'''${_dual_jpg_sidecar}''').read_bytes(); import sys; sys.exit(0 if (b.find(b'<x:xmpmeta')!=-1 or b.find(b'<rdf:RDF')!=-1) else 1)"
+    "from pathlib import Path; image=Path(r'''${_dual_jpg}''').read_bytes(); xmp=Path(r'''${_dual_jpg_sidecar}''').read_bytes(); import sys; sys.exit(0 if xmp in image and b'2028-02-29T16:17:18' in xmp and b'2000-01-02T03:04:05' not in xmp and b'2028:02:29 16:17:18' in image else 1)"
   RESULT_VARIABLE _rv_dual_check
   OUTPUT_VARIABLE _out_dual_check
   ERROR_VARIABLE _err_dual_check
@@ -2200,6 +2214,26 @@ if(NOT _rv_dual_check EQUAL 0)
   message(FATAL_ERROR
     "metatransfer dual-write sidecar content check failed (${_rv_dual_check})\nstdout:\n${_out_dual_check}\nstderr:\n${_err_dual_check}")
 endif()
+
+# Both supported sidecar spellings are checked before the image is written.
+foreach(_suffix IN ITEMS ".xmp" ".jpg.xmp")
+  set(_base "${WORK_DIR}/blocked${_suffix}")
+  file(WRITE "${_base}${_suffix}" "keep this sidecar")
+  execute_process(
+    COMMAND "${METATRANSFER_BIN}" --no-build-info
+            --source-meta "${_jpg}" --target-jpeg "${_target_jpg}"
+            --xmp-writeback embedded_and_sidecar --output "${_base}.jpg"
+    RESULT_VARIABLE _blocked_result
+    OUTPUT_VARIABLE _blocked_output
+    ERROR_VARIABLE _blocked_error
+  )
+  file(READ "${_base}${_suffix}" _existing)
+  if(_blocked_result EQUAL 0 OR EXISTS "${_base}.jpg"
+     OR NOT _existing STREQUAL "keep this sidecar"
+     OR NOT _blocked_error MATCHES "image output was not written")
+    message(FATAL_ERROR "Output conflict failed: ${_blocked_output} ${_blocked_error}")
+  endif()
+endforeach()
 
 file(WRITE "${_embed_only_strip_sidecar}" "stale sidecar\n")
 execute_process(
@@ -2235,6 +2269,7 @@ execute_process(
           --target-jpeg "${_target_jpg_xmp}"
           --xmp-writeback sidecar
           --xmp-destination-embedded strip_existing
+          --time-patch "DateTime=2028:02:29 16:17:18"
           --output "${_sidecar_only_strip_jpg}" --force
   RESULT_VARIABLE _rv_sidecar_strip
   OUTPUT_VARIABLE _out_sidecar_strip
@@ -2251,6 +2286,11 @@ endif()
 if(NOT EXISTS "${_sidecar_only_strip_sidecar}")
   message(FATAL_ERROR
     "metatransfer sidecar-only embedded-strip did not write xmp sidecar\nstdout:\n${_out_sidecar_strip}\nstderr:\n${_err_sidecar_strip}")
+endif()
+file(READ "${_sidecar_only_strip_sidecar}" _patched_sidecar)
+if(NOT _patched_sidecar MATCHES "2028-02-29T16:17:18" OR
+   _patched_sidecar MATCHES "2000-01-02T03:04:05")
+  message(FATAL_ERROR "Sidecar-only output did not follow the EXIF time patch")
 endif()
 if(NOT _out_sidecar_strip MATCHES "xmp_sidecar_output=.*sidecar_only_strip\\.xmp")
   message(FATAL_ERROR

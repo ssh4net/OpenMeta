@@ -22,6 +22,9 @@ struct Edits {
     ResourceEdit xmp;
     ResourceEdit iptc;
     ResourceEdit icc;
+    bool require_exif_action = false;
+    bool require_xmp_action  = false;
+    bool require_iptc_action = false;
 };
 
 TransferStatus

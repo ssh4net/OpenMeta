@@ -14,6 +14,7 @@
 #include "jumbf_description_internal.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_learning_fields_internal.h"
+#include "metadata_logical_field_internal.h"
 #include "metadata_raster_tags_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "netpbm_transfer_internal.h"
@@ -54,6 +55,7 @@
 #include "openmeta/validate.h"
 #include "openmeta/vendor_raw_processing.h"
 #include "openmeta/xmp_dump.h"
+#include "time_patch_internal.h"
 
 #include "crw_ciff_decode_internal.h"
 #include "exif_tiff_decode_internal.h"
@@ -122,18 +124,13 @@ validate_descriptive_sync_exif_replacement(
     TransferTargetFormat target, bool exif_replacement_required,
     PreparedTransferBundle* bundle, PrepareTransferResult* result) noexcept;
 
-enum class JxlRewriteFamily : uint8_t {
+enum class BoxMetadataFamily : uint8_t {
     Unknown,
     Exif,
     Xmp,
     Jumbf,
     C2pa,
-};
-
-enum class Jp2RewriteFamily : uint8_t {
-    Unknown,
-    Exif,
-    Xmp,
+    UnresolvedJumbf,
 };
 
 enum class PngRewriteFamily : uint8_t {
@@ -154,17 +151,46 @@ enum class WebpRewriteFamily : uint8_t {
     C2pa,
 };
 
-struct JxlRewritePolicy final {
+struct BoxMetadataPolicy final {
     bool exif  = false;
     bool xmp   = false;
+    bool icc          = false;
     bool jumbf = false;
     bool c2pa  = false;
+    bool removal_only = false;
 };
 
-struct Jp2RewritePolicy final {
-    bool exif = false;
-    bool xmp  = false;
-    bool icc  = false;
+// JP2 and JPEG XL have distinct box formats but the same rules for
+// target-only metadata, stale credentials and removal-only no-ops.
+struct BoxMetadataEdit final {
+    bool retained_exif           = false;
+    bool retained_xmp            = false;
+    bool retained_jumbf          = false;
+    bool changed_jpeg_metadata   = false;
+    uint32_t removed_credentials = 0U;
+
+    bool remove(BoxMetadataFamily family,
+                const BoxMetadataPolicy& policy) noexcept
+    {
+        switch (family) {
+        case BoxMetadataFamily::Exif:
+            retained_exif |= !policy.exif;
+            changed_jpeg_metadata |= policy.exif;
+            return policy.exif;
+        case BoxMetadataFamily::Xmp:
+            retained_xmp |= !policy.xmp;
+            changed_jpeg_metadata |= policy.xmp;
+            return policy.xmp;
+        case BoxMetadataFamily::Jumbf:
+            retained_jumbf |= !policy.jumbf;
+            return policy.jumbf;
+        case BoxMetadataFamily::C2pa:
+            if (policy.c2pa)
+                ++removed_credentials;
+            return policy.c2pa;
+        default: return false;
+        }
+    }
 };
 
 struct PngRewritePolicy final {
@@ -190,7 +216,7 @@ build_prepared_bundle_jxl_package(std::span<const std::byte> input_jxl,
 static EmitTransferResult
 build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
                                        const PreparedTransferBundle& bundle,
-                                       const JxlRewritePolicy& policy,
+                                       const BoxMetadataPolicy& policy,
                                        PreparedTransferPackagePlan* out_plan,
                                        uint32_t* out_removed_boxes,
                                        bool allow_unchanged = false) noexcept;
@@ -1024,14 +1050,9 @@ namespace {
     static bool
     is_c2pa_jumbf_payload(std::span<const std::byte> logical_payload) noexcept;
 
-    static JxlRewritePolicy
+    static BoxMetadataPolicy
     collect_jxl_rewrite_policy(const PreparedTransferBundle& bundle,
                                bool strip_existing_xmp) noexcept;
-
-    static bool jxl_source_box_matches_rewrite_policy(
-        std::span<const std::byte> bytes, const TransferBmffBox& box,
-        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata,
-        detail::DecodeBudget& budget) noexcept;
 
     static bool marker_from_jpeg_route(std::string_view route,
                                        uint8_t* out_marker) noexcept
@@ -1352,6 +1373,7 @@ namespace {
 
     struct PlannedJpegSegment final {
         uint8_t marker = 0;
+        bool remapped_instance = false;
         std::string route;
         std::span<const std::byte> payload;
     };
@@ -1393,6 +1415,8 @@ namespace {
         std::vector<detail::JpegFlirRedaction> flir_redactions;
         std::vector<ExistingJpegSegment> leading_segments;
         std::vector<ExistingJpegSegment> later_segments;
+        // The edit owns any payloads whose APP11 instance had to be changed.
+        std::vector<std::vector<std::byte>> remapped_app11;
         std::string message;
     };
 
@@ -1493,6 +1517,10 @@ namespace {
         uint32_t type        = 0U;
         if (!parse_bmff_box_header(box, &header_size, &type))
             return false;
+        if (type != fourcc('j', 'u', 'm', 'b')
+            && type != fourcc('c', '2', 'p', 'a')) {
+            return false;
+        }
         segment->jumbf_box_number  = read_u16be(payload, 2U);
         segment->jumbf_header_size = static_cast<uint8_t>(header_size);
         std::memcpy(segment->jumbf_header.data(), box.data(), header_size);
@@ -2064,9 +2092,101 @@ namespace {
         return false;
     }
 
+    static const PreparedTransferPolicyDecision*
+    find_policy_decision(const PreparedTransferBundle& bundle,
+                         TransferPolicySubject subject) noexcept
+    {
+        for (size_t i = 0; i < bundle.policy_decisions.size(); ++i) {
+            if (bundle.policy_decisions[i].subject == subject) {
+                return &bundle.policy_decisions[i];
+            }
+        }
+        return nullptr;
+    }
+
+    static bool
+    bundle_requests_jumbf_drop(const PreparedTransferBundle& bundle) noexcept
+    {
+        const auto* decision
+            = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
+        return decision && decision->effective == TransferPolicyAction::Drop
+               && (decision->matched_entries > 0U
+                   || decision->reason == TransferPolicyReason::ExplicitDrop);
+    }
+
+    // Keep generic APP11 instance numbers stable. Prepared C2PA contracts
+    // contain one validated chain, so a single number covers all its parts.
+    static bool
+    free_jpeg_manifest_instance(const JpegScanResult& scan,
+                                bool preserve_target_jumbf,
+                                std::span<const PlannedJpegSegment> desired,
+                                uint16_t preferred, uint16_t* instance) noexcept
+    {
+        std::bitset<65536U> used;
+        if (preserve_target_jumbf) {
+            for (const auto* group :
+                 { &scan.leading_segments, &scan.later_segments }) {
+                for (const auto& segment : *group) {
+                    if (segment.route == "jpeg:app11-jumbf")
+                        used.set(segment.jumbf_box_number);
+                }
+            }
+        }
+        for (const auto& segment : desired) {
+            if (segment.route == "jpeg:app11-jumbf"
+                && segment.payload.size() >= 4U)
+                used.set(read_u16be(segment.payload, 2U));
+        }
+        for (uint32_t i = 0U; i < used.size(); ++i) {
+            const auto id = static_cast<uint16_t>(preferred + i);
+            if (!used[id]) {
+                *instance = id;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // A target vendor superbox can have the same instance and root header
+    // as an incoming manifest. Only the incoming chain may be renumbered.
+    static bool
+    assign_jpeg_c2pa_instance(std::vector<PlannedJpegSegment>& desired,
+                              const PreparedTransferBundle& bundle,
+                              JpegScanResult* scan) noexcept
+    {
+        bool assigned        = false;
+        uint16_t replacement = 0U;
+        for (auto& segment : desired) {
+            if (segment.route != "jpeg:app11-c2pa")
+                continue;
+            if (!assigned) {
+                const uint16_t original = read_u16be(segment.payload, 2U);
+                const bool preserve     = !route_in_desired("jpeg:app11-jumbf",
+                                                            desired)
+                                      && !bundle_requests_jumbf_drop(bundle);
+                if (!free_jpeg_manifest_instance(*scan, preserve, desired,
+                                                 original, &replacement))
+                    return false;
+                if (replacement == original)
+                    return true;
+                assigned = true;
+            }
+            if (segment.payload.size() < 4U)
+                return false;
+            auto& payload
+                = scan->remapped_app11.emplace_back(segment.payload.begin(),
+                                                    segment.payload.end());
+            payload[2U]     = static_cast<std::byte>(replacement >> 8U);
+            payload[3U]     = static_cast<std::byte>(replacement & 0xFFU);
+            segment.payload = payload;
+            segment.remapped_instance = true;
+        }
+        return true;
+    }
+
     static TransferStatus prepare_jpeg_existing_resources(
         std::span<const std::byte> input,
-        const std::vector<PlannedJpegSegment>& desired,
+        std::vector<PlannedJpegSegment>& desired,
         const PreparedTransferBundle& bundle, bool strip_existing_xmp,
         JpegScanResult* scan, std::string* message) noexcept
     {
@@ -2088,6 +2208,22 @@ namespace {
             *message
                 = "JPEG privacy edit requires replacement or explicit removal of destination XMP";
             return TransferStatus::Unsupported;
+        }
+        if (bundle.require_jumbf_action
+            && jpeg_scan_has_route(*scan, "jpeg:app11-jumbf")) {
+            uint32_t matched_entries = 0U;
+            for (const PreparedTransferPolicyDecision& decision :
+                 bundle.policy_decisions) {
+                if (decision.subject == TransferPolicySubject::Jumbf) {
+                    matched_entries = decision.matched_entries;
+                    break;
+                }
+            }
+            if (matched_entries == 0U) {
+                *message
+                    = "JPEG privacy edit requires replacement or explicit removal of destination JUMBF";
+                return TransferStatus::Unsupported;
+            }
         }
         if (bundle.redact_jpeg_flir_gps || bundle.redact_jpeg_flir_serials) {
             std::vector<detail::JpegFlirPart> parts;
@@ -2117,6 +2253,10 @@ namespace {
                     return status;
                 }
             }
+        }
+        if (!assign_jpeg_c2pa_instance(desired, bundle, scan)) {
+            *message = "no free JPEG APP11 instance for C2PA";
+            return TransferStatus::LimitExceeded;
         }
         const bool desired_iptc = route_in_desired("jpeg:app13-iptc", desired);
         const bool keep_iptc    = !desired_iptc && !bundle.remove_existing_iptc;
@@ -2160,18 +2300,6 @@ namespace {
         return TransferStatus::Ok;
     }
 
-    static const PreparedTransferPolicyDecision*
-    find_policy_decision(const PreparedTransferBundle& bundle,
-                         TransferPolicySubject subject) noexcept
-    {
-        for (size_t i = 0; i < bundle.policy_decisions.size(); ++i) {
-            if (bundle.policy_decisions[i].subject == subject) {
-                return &bundle.policy_decisions[i];
-            }
-        }
-        return nullptr;
-    }
-
     static bool jpeg_later_metadata_management_requested(
         const PreparedTransferBundle& bundle,
         const std::vector<PlannedJpegSegment>& desired,
@@ -2179,17 +2307,14 @@ namespace {
     {
         if (!desired.empty() || strip_existing_xmp
             || bundle.require_jpeg_exif_action || bundle.require_jpeg_xmp_action
-            || bundle.require_jpeg_iptc_action || bundle.redact_jpeg_flir_gps
-            || bundle.redact_jpeg_flir_serials || has_carrier_removal(bundle)) {
+            || bundle.require_jpeg_iptc_action || bundle.require_jumbf_action
+            || bundle.redact_jpeg_flir_gps || bundle.redact_jpeg_flir_serials
+            || has_carrier_removal(bundle)) {
             return true;
         }
-        const PreparedTransferPolicyDecision* jumbf_decision
-            = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
         const PreparedTransferPolicyDecision* c2pa_decision
             = find_policy_decision(bundle, TransferPolicySubject::C2pa);
-        return (jumbf_decision
-                && jumbf_decision->effective == TransferPolicyAction::Drop
-                && jumbf_decision->matched_entries > 0U)
+        return bundle_requests_jumbf_drop(bundle)
                || (c2pa_decision
                    && c2pa_decision->effective == TransferPolicyAction::Drop
                    && c2pa_decision->matched_entries > 0U);
@@ -2211,11 +2336,7 @@ namespace {
             || (bundle.remove_existing_icc
                 && jpeg_scan_has_route(scan, "jpeg:app2-icc")))
             return true;
-        const PreparedTransferPolicyDecision* jumbf_decision
-            = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
-        return jumbf_decision
-               && jumbf_decision->effective == TransferPolicyAction::Drop
-               && jumbf_decision->matched_entries > 0U
+        return bundle_requests_jumbf_drop(bundle)
                && jpeg_scan_has_route(scan, "jpeg:app11-jumbf");
     }
 
@@ -2246,10 +2367,7 @@ namespace {
             return true;
         }
         if (existing.route == "jpeg:app11-jumbf") {
-            const PreparedTransferPolicyDecision* decision
-                = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
-            return decision && decision->effective == TransferPolicyAction::Drop
-                   && decision->matched_entries > 0U;
+            return bundle_requests_jumbf_drop(bundle);
         }
         if (existing.route == "jpeg:app11-c2pa") {
             if (invalidate_existing_c2pa) {
@@ -3029,12 +3147,13 @@ namespace {
 
         PreparedTransferBundle binding_bundle = bundle;
         (void)remove_prepared_jxl_c2pa_blocks(&binding_bundle);
-        JxlRewritePolicy policy = collect_jxl_rewrite_policy(binding_bundle,
-                                                             false);
+        BoxMetadataPolicy policy = collect_jxl_rewrite_policy(binding_bundle,
+                                                              false);
         // A pending signed rewrite always removes source C2PA. The generic
         // snapshot planner can report zero existing carriers even when the
         // target stream contains a C2PA box.
         policy.c2pa = true;
+        policy.removal_only = false;
 
         PreparedTransferPackagePlan plan;
         uint32_t removed_boxes = 0U;
@@ -3167,10 +3286,9 @@ namespace {
                                         uint32_t block_index,
                                         uint64_t size) noexcept;
 
-    static void
-    append_package_jpeg_segment_chunk(PreparedTransferPackagePlan* plan,
-                                      uint32_t block_index, uint8_t marker_code,
-                                      size_t payload_size) noexcept;
+    static void append_package_jpeg_segment_chunk(
+        PreparedTransferPackagePlan* plan, uint32_t block_index,
+        const PlannedJpegSegment& segment) noexcept;
 
     static EmitTransferResult validate_prepared_transfer_package_plan(
         std::span<const std::byte> input, const PreparedTransferBundle& bundle,
@@ -3719,14 +3837,14 @@ namespace {
 
     static bool load_existing_xmp_sidecar_bytes(
         const char* base_path, uint64_t max_file_bytes, std::string* out_path,
-        std::vector<std::byte>* out_bytes, TransferStatus* out_status,
-        std::string* out_message) noexcept
+        std::vector<std::vector<std::byte>>* out_packets,
+        TransferStatus* out_status, std::string* out_message) noexcept
     {
         if (out_path) {
             out_path->clear();
         }
-        if (out_bytes) {
-            out_bytes->clear();
+        if (out_packets) {
+            out_packets->clear();
         }
         if (out_status) {
             *out_status = TransferStatus::Unsupported;
@@ -3734,8 +3852,8 @@ namespace {
         if (out_message) {
             out_message->clear();
         }
-        if (!base_path || !*base_path || !out_path || !out_bytes || !out_status
-            || !out_message) {
+        if (!base_path || !*base_path || !out_path || !out_packets
+            || !out_status || !out_message) {
             return false;
         }
 
@@ -3748,6 +3866,7 @@ namespace {
         };
 
         bool saw_candidate_file = false;
+        bool saw_load_error     = false;
         for (size_t i = 0; i < candidates.size(); ++i) {
             if (candidates[i].empty()) {
                 continue;
@@ -3758,10 +3877,29 @@ namespace {
                 = mapped.open(std::string(candidates[i]).c_str(),
                               max_file_bytes);
             if (status == MappedFileStatus::Ok) {
-                *out_path = std::string(candidates[i]);
-                out_bytes->assign(mapped.bytes().begin(), mapped.bytes().end());
-                *out_status = TransferStatus::Ok;
-                return true;
+                saw_candidate_file = true;
+                if (out_path->empty())
+                    *out_path = std::string(candidates[i]);
+                if (mapped.bytes().empty()) {
+                    *out_status  = TransferStatus::Malformed;
+                    *out_message = "existing xmp sidecar is empty";
+                    return false;
+                }
+                bool duplicate_packet = false;
+                for (const std::vector<std::byte>& prior : *out_packets) {
+                    if (prior.size() != mapped.bytes().size())
+                        continue;
+                    if (std::equal(prior.begin(), prior.end(),
+                                   mapped.bytes().begin())) {
+                        duplicate_packet = true;
+                        break;
+                    }
+                }
+                if (!duplicate_packet) {
+                    out_packets->emplace_back(mapped.bytes().begin(),
+                                              mapped.bytes().end());
+                }
+                continue;
             }
 
             if (status == MappedFileStatus::OpenFailed) {
@@ -3769,30 +3907,36 @@ namespace {
             }
 
             saw_candidate_file = true;
-            *out_path          = std::string(candidates[i]);
-            *out_status        = status == MappedFileStatus::TooLarge
-                                     ? TransferStatus::LimitExceeded
-                                     : TransferStatus::Unsupported;
+            if (out_path->empty())
+                *out_path = std::string(candidates[i]);
+            *out_status    = status == MappedFileStatus::TooLarge
+                                 ? TransferStatus::LimitExceeded
+                                 : TransferStatus::Unsupported;
+            saw_load_error = true;
             if (status == MappedFileStatus::TooLarge) {
-                *out_message = "existing xmp sidecar exceeds size limit";
+                append_message(out_message,
+                               "existing xmp sidecar exceeds size limit");
             } else if (status == MappedFileStatus::StatFailed) {
-                *out_message = "failed to stat existing xmp sidecar";
+                append_message(out_message,
+                               "failed to stat existing xmp sidecar");
             } else {
-                *out_message = "failed to map existing xmp sidecar";
+                append_message(out_message,
+                               "failed to map existing xmp sidecar");
             }
-            return false;
         }
 
+        if (saw_load_error)
+            return false;
         *out_status = TransferStatus::Ok;
-        if (!saw_candidate_file) {
+        if (!saw_candidate_file && out_packets->empty()) {
             *out_message = "no existing xmp sidecar found";
         }
-        return false;
+        return !out_packets->empty();
     }
 
     static bool append_entries_from_store(const MetaStore& src,
                                           MetaStore* dst,
-                                          uint32_t* out_appended) noexcept;
+                                          bool coalesce_packets) noexcept;
 
     static void decode_existing_xmp_sidecar_into_store(
         std::span<const std::byte> sidecar_bytes,
@@ -3815,7 +3959,7 @@ namespace {
                 MetaStoreResourceAccess::inherit(provider_store, merged_store);
                 if (merged_store.resource_limit_exceeded()
                     || !append_entries_from_store(provider_store, &merged_store,
-                                                  nullptr)
+                                                  false)
                     || merged_store.resource_limit_exceeded()) {
                     *out_loaded = false;
                     *out_status = TransferStatus::LimitExceeded;
@@ -3977,13 +4121,10 @@ namespace {
     }
 
     static bool append_entries_from_store(const MetaStore& src, MetaStore* dst,
-                                          uint32_t* out_appended) noexcept
+                                          bool coalesce_packets) noexcept
     {
         if (!dst) {
             return false;
-        }
-        if (out_appended) {
-            *out_appended = 0U;
         }
 
         std::vector<BlockId> block_map(src.block_count(), kInvalidBlockId);
@@ -3995,8 +4136,14 @@ namespace {
             block_map[i] = id;
         }
 
-        uint32_t appended = 0U;
-        for (const Entry& entry : src.entries()) {
+        // Compare only inside this provider. Whole-packet duplicates must
+        // disappear before validating its declarations or applying priority.
+        const auto aliases = coalesce_packets
+            ? detail::equivalent_xmp_packet_entries(src) : std::vector<EntryId> {};
+        for (size_t i = 0; i < src.entries().size(); ++i) {
+            if (!aliases.empty() && aliases[i] != kInvalidEntryId)
+                continue;
+            const Entry& entry = src.entries()[i];
             // Transfer preparation needs tombstones to distinguish explicit
             // deletion from omission, including removal of an entire IFD.
             Entry copied;
@@ -4020,11 +4167,6 @@ namespace {
             if (dst->add_entry(copied) == kInvalidEntryId) {
                 return false;
             }
-            appended += 1U;
-        }
-
-        if (out_appended) {
-            *out_appended = appended;
         }
         return true;
     }
@@ -4046,10 +4188,13 @@ namespace {
             return false;
         }
 
+        const auto aliases = detail::equivalent_xmp_packet_entries(src);
         uint32_t order    = 0U;
         uint32_t appended = 0U;
-        for (const Entry& entry : src.entries()) {
-            if (any(entry.flags, EntryFlags::Deleted)
+        for (size_t i = 0; i < src.entries().size(); ++i) {
+            const Entry& entry = src.entries()[i];
+            if ((!aliases.empty() && aliases[i] != kInvalidEntryId)
+                || any(entry.flags, EntryFlags::Deleted)
                 || entry.key.kind != MetaKeyKind::XmpProperty) {
                 continue;
             }
@@ -4277,30 +4422,6 @@ namespace {
         uint32_t removed = 0U;
         for (size_t read = 0U; read < bundle->blocks.size(); ++read) {
             if (bundle->blocks[read].route == route) {
-                removed += 1U;
-                continue;
-            }
-            if (write != read) {
-                bundle->blocks[write] = std::move(bundle->blocks[read]);
-            }
-            write += 1U;
-        }
-        bundle->blocks.resize(write);
-        return removed;
-    }
-
-    static uint32_t
-    remove_prepared_blocks_by_kind(PreparedTransferBundle* bundle,
-                                   TransferBlockKind kind) noexcept
-    {
-        if (!bundle || bundle->blocks.empty()) {
-            return 0U;
-        }
-
-        size_t write     = 0U;
-        uint32_t removed = 0U;
-        for (size_t read = 0U; read < bundle->blocks.size(); ++read) {
-            if (bundle->blocks[read].kind == kind) {
                 removed += 1U;
                 continue;
             }
@@ -4730,29 +4851,69 @@ namespace {
         return count;
     }
 
+    static bool is_c2pa_entry(const MetaStore& store, const Entry& e) noexcept;
+
+    static bool block_contains_c2pa_entries(const MetaStore& store,
+                                            BlockId block) noexcept
+    {
+        const std::span<const EntryId> ids = store.entries_in_block(block);
+        for (const EntryId id : ids) {
+            const Entry& entry = store.entry(id);
+            if (any(entry.flags, EntryFlags::Deleted)
+                || entry.key.kind != MetaKeyKind::JumbfField) {
+                continue;
+            }
+            // Generic CBOR JUMBF also receives derived c2pa summary fields.
+            // The explicit marker is the discriminator for an actual C2PA
+            // root; it lets unrelated JUMBF fields in the same store count.
+            if (arena_string(store.arena(), entry.key.data.jumbf_field.field)
+                == "c2pa.detected") {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static uint32_t count_jumbf_entries(const MetaStore& store) noexcept
     {
         uint32_t count = 0U;
+        if (!store.is_finalized()) {
+            for (const Entry& e : store.entries()) {
+                if (!any(e.flags, EntryFlags::Deleted)
+                    && (e.key.kind == MetaKeyKind::JumbfField
+                        || e.key.kind == MetaKeyKind::JumbfCborKey)
+                    && !is_c2pa_entry(store, e)) {
+                    count += 1U;
+                }
+            }
+            return count;
+        }
+        for (BlockId block = 0U; block < store.block_count(); ++block) {
+            if (block_contains_c2pa_entries(store, block)) {
+                continue;
+            }
+            const std::span<const EntryId> ids = store.entries_in_block(block);
+            for (const EntryId id : ids) {
+                const Entry& e = store.entry(id);
+                if (any(e.flags, EntryFlags::Deleted)) {
+                    continue;
+                }
+                if ((e.key.kind == MetaKeyKind::JumbfField
+                     || e.key.kind == MetaKeyKind::JumbfCborKey)
+                    && !is_c2pa_entry(store, e)) {
+                    count += 1U;
+                }
+            }
+        }
         for (const Entry& e : store.entries()) {
-            if (any(e.flags, EntryFlags::Deleted)) {
+            if (e.origin.block < store.block_count()
+                || any(e.flags, EntryFlags::Deleted)
+                || (e.key.kind != MetaKeyKind::JumbfField
+                    && e.key.kind != MetaKeyKind::JumbfCborKey)) {
                 continue;
             }
-            if (e.key.kind == MetaKeyKind::JumbfField) {
-                if (!contains_path_segment(
-                        arena_string(store.arena(),
-                                     e.key.data.jumbf_field.field),
-                        "c2pa")) {
-                    count += 1U;
-                }
-                continue;
-            }
-            if (e.key.kind == MetaKeyKind::JumbfCborKey) {
-                if (!contains_path_segment(
-                        arena_string(store.arena(),
-                                     e.key.data.jumbf_cbor_key.key),
-                        "c2pa")) {
-                    count += 1U;
-                }
+            if (!is_c2pa_entry(store, e)) {
+                count += 1U;
             }
         }
         return count;
@@ -4762,14 +4923,34 @@ namespace {
     count_non_c2pa_jumbf_cbor_entries(const MetaStore& store) noexcept
     {
         uint32_t count = 0U;
-        for (const Entry& e : store.entries()) {
-            if (any(e.flags, EntryFlags::Deleted)
-                || e.key.kind != MetaKeyKind::JumbfCborKey) {
+        if (!store.is_finalized()) {
+            for (const Entry& e : store.entries()) {
+                if (!any(e.flags, EntryFlags::Deleted)
+                    && e.key.kind == MetaKeyKind::JumbfCborKey
+                    && !is_c2pa_entry(store, e)) {
+                    count += 1U;
+                }
+            }
+            return count;
+        }
+        for (BlockId block = 0U; block < store.block_count(); ++block) {
+            if (block_contains_c2pa_entries(store, block)) {
                 continue;
             }
-            if (!contains_path_segment(
-                    arena_string(store.arena(), e.key.data.jumbf_cbor_key.key),
-                    "c2pa")) {
+            const std::span<const EntryId> ids = store.entries_in_block(block);
+            for (const EntryId id : ids) {
+                const Entry& e = store.entry(id);
+                if (!any(e.flags, EntryFlags::Deleted)
+                    && e.key.kind == MetaKeyKind::JumbfCborKey) {
+                    count += 1U;
+                }
+            }
+        }
+        for (const Entry& e : store.entries()) {
+            if (e.origin.block >= store.block_count()
+                && !any(e.flags, EntryFlags::Deleted)
+                && e.key.kind == MetaKeyKind::JumbfCborKey
+                && !is_c2pa_entry(store, e)) {
                 count += 1U;
             }
         }
@@ -6153,6 +6334,38 @@ namespace {
         return false;
     }
 
+    static bool
+    jumbf_body_has_c2pa_description(std::span<const std::byte> payload) noexcept
+    {
+        size_t offset = 0U;
+        while (offset < payload.size()) {
+            uint32_t header_len                        = 0U;
+            uint32_t child_type                        = 0U;
+            uint64_t child_size                        = 0U;
+            const std::span<const std::byte> remaining = payload.subspan(
+                offset);
+            if (!parse_bmff_box_header(remaining, &header_len, &child_type)
+                || !read_bmff_box_size(remaining, &child_size)
+                || child_size < header_len || child_size > remaining.size()) {
+                return false;
+            }
+            if (child_type == fourcc('j', 'u', 'm', 'd')) {
+                const auto description = remaining.subspan(
+                    static_cast<size_t>(header_len),
+                    static_cast<size_t>(child_size - header_len));
+                // Legacy packets may have only the NUL-terminated label.
+                // Treat those as content-bound without accepting the
+                // description as a valid JUMBF decode.
+                const bool legacy
+                    = description.size() == 5U
+                      && std::memcmp(description.data(), "c2pa\0", 5U) == 0;
+                return legacy || detail::jumd_label(description) == "c2pa";
+            }
+            offset += static_cast<size_t>(child_size);
+        }
+        return false;
+    }
+
     static C2paPayloadClass classify_c2pa_jumbf_payload(
         std::span<const std::byte> logical_payload) noexcept
     {
@@ -6170,55 +6383,12 @@ namespace {
             return C2paPayloadClass::NotC2pa;
         }
 
-        size_t off = header_len;
-        while (off < logical_payload.size()) {
-            uint32_t child_header_len = 0U;
-            uint32_t child_type       = 0U;
-            if (!parse_bmff_box_header(logical_payload.subspan(off),
-                                       &child_header_len, &child_type)) {
-                return C2paPayloadClass::NotC2pa;
-            }
-            uint32_t child_size32 = 0U;
-            if (!read_u32be(logical_payload, off + 0U, &child_size32)) {
-                return C2paPayloadClass::NotC2pa;
-            }
-            uint64_t child_size = child_size32;
-            if (child_size32 == 1U) {
-                if (!read_u64be(logical_payload, off + 8U, &child_size)) {
-                    return C2paPayloadClass::NotC2pa;
-                }
-            } else if (child_size32 == 0U) {
-                child_size = logical_payload.size() - off;
-            }
-            if (child_size < child_header_len
-                || child_size > logical_payload.size() - off) {
-                return C2paPayloadClass::NotC2pa;
-            }
-
-            if (child_type == fourcc('j', 'u', 'm', 'd')) {
-                const size_t payload_off = off + child_header_len;
-                const size_t payload_len = static_cast<size_t>(
-                    child_size - child_header_len);
-                const auto description = logical_payload.subspan(payload_off,
-                                                                 payload_len);
-                // Older OpenMeta versions wrote only the NUL-terminated
-                // label. Keep that exact carrier content-bound during transfer,
-                // without treating it as a valid description when decoding.
-                const bool legacy
-                    = description.size() == 5U
-                      && std::memcmp(description.data(), "c2pa\0", 5U) == 0;
-                if (!legacy && detail::jumd_label(description) != "c2pa") {
-                    return C2paPayloadClass::NotC2pa;
-                }
-                return is_openmeta_draft_c2pa_invalidation_payload(
-                           logical_payload)
-                           ? C2paPayloadClass::DraftUnsignedInvalidation
-                           : C2paPayloadClass::ContentBound;
-            }
-
-            off += static_cast<size_t>(child_size);
-        }
-        return C2paPayloadClass::NotC2pa;
+        if (!jumbf_body_has_c2pa_description(
+                logical_payload.subspan(header_len)))
+            return C2paPayloadClass::NotC2pa;
+        return is_openmeta_draft_c2pa_invalidation_payload(logical_payload)
+                   ? C2paPayloadClass::DraftUnsignedInvalidation
+                   : C2paPayloadClass::ContentBound;
     }
 
     static bool
@@ -6228,15 +6398,47 @@ namespace {
                != C2paPayloadClass::NotC2pa;
     }
 
+    static uint32_t source_jxl_box_type(const ContainerBlockRef& block) noexcept
+    {
+        if (block.format != ContainerFormat::Jxl) {
+            return 0U;
+        }
+        if (block.kind == ContainerBlockKind::CompressedMetadata
+            && block.chunking == BlockChunking::BrobU32BeRealTypePrefix) {
+            return block.aux_u32;
+        }
+        return block.id;
+    }
+
+    static bool
+    source_jxl_box_is_c2pa(const ContainerBlockRef& block,
+                           std::span<const std::byte> payload) noexcept
+    {
+        const uint32_t box_type = source_jxl_box_type(block);
+        if (box_type == fourcc('c', '2', 'p', 'a')) {
+            return true;
+        }
+        if (block.kind == ContainerBlockKind::CompressedMetadata) {
+            return false;
+        }
+        // A JXL snapshot retains only the outer box's body. A nested
+        // child is not the root description.
+        return box_type == fourcc('j', 'u', 'm', 'b')
+               && jumbf_body_has_c2pa_description(payload);
+    }
+
     static bool is_source_jumbf_block(const ContainerBlockRef& block) noexcept
     {
         if (block.kind == ContainerBlockKind::Jumbf) {
             return true;
         }
+        const uint32_t compressed_type = block.format == ContainerFormat::Jxl
+                                             ? source_jxl_box_type(block)
+                                             : block.aux_u32;
         return block.kind == ContainerBlockKind::CompressedMetadata
                && block.compression == BlockCompression::Brotli
-               && (block.aux_u32 == fourcc('j', 'u', 'm', 'b')
-                   || block.aux_u32 == fourcc('c', '2', 'p', 'a'));
+               && (compressed_type == fourcc('j', 'u', 'm', 'b')
+                   || compressed_type == fourcc('c', '2', 'p', 'a'));
     }
 
     static void append_cbor_major_u64(std::vector<std::byte>* out,
@@ -7118,6 +7320,13 @@ namespace {
             }
             return false;
         }
+        if (*io_order > std::numeric_limits<uint16_t>::max()) {
+            if (out_error) {
+                *out_error = "jpeg app11 box instance exceeds 16-bit range";
+            }
+            return false;
+        }
+        const uint16_t box_number = static_cast<uint16_t>(*io_order);
 
         const uint32_t fixed_overhead = 8U + header_len;
         if (fixed_overhead > kMaxJpegSegmentPayload) {
@@ -7152,8 +7361,7 @@ namespace {
                 static_cast<char>((box_type >> 0U) & 0xFFU),
             };
             append_ascii_bytes(&block.payload, "JP");
-            block.payload.push_back(std::byte { 0x00 });
-            block.payload.push_back(std::byte { 0x00 });
+            append_u16be(&block.payload, box_number);
             append_u32be(&block.payload, seq);
             block.payload.insert(block.payload.end(), header.begin(),
                                  header.end());
@@ -7416,7 +7624,34 @@ namespace {
                     return false;
                 const auto part = std::span<const std::byte>(payload).first(
                     static_cast<size_t>(extracted.written));
-                item.assembled.assign(part.begin(), part.end());
+                const uint32_t jxl_box_type = source_jxl_box_type(block);
+                const bool unboxed_jxl_jumbf
+                    = block.format == ContainerFormat::Jxl
+                      && block.kind == ContainerBlockKind::CompressedMetadata
+                      && block.chunking
+                             == BlockChunking::BrobU32BeRealTypePrefix
+                      && (jxl_box_type == fourcc('j', 'u', 'm', 'b')
+                          || jxl_box_type == fourcc('c', '2', 'p', 'a'));
+                if (unboxed_jxl_jumbf) {
+                    if (output_limit < 8U
+                        || extracted.written > output_limit - 8U
+                        || extracted.written > static_cast<uint64_t>(
+                               std::numeric_limits<uint32_t>::max() - 8U)
+                        || extracted.written
+                               > static_cast<uint64_t>(SIZE_MAX - 8U)
+                        || !budget.charge(8U)) {
+                        return false;
+                    }
+                    item.assembled.reserve(
+                        static_cast<size_t>(extracted.written) + 8U);
+                    append_u32be(&item.assembled,
+                                 static_cast<uint32_t>(extracted.written + 8U));
+                    append_u32be(&item.assembled, jxl_box_type);
+                    item.assembled.insert(item.assembled.end(), part.begin(),
+                                          part.end());
+                } else {
+                    item.assembled.assign(part.begin(), part.end());
+                }
             }
             read.decode_work_bytes = budget.work_bytes;
             if (item.logical(true).empty())
@@ -7547,7 +7782,7 @@ namespace {
                            "failed to extract source jumbf payload");
         }
         for (const auto& carrier : carriers.items) {
-            const auto logical = carrier.logical(false);
+            const auto logical = carrier.logical(true);
             if (logical.empty())
                 continue;
             const auto payload_class = carrier.classification;
@@ -9651,6 +9886,9 @@ namespace {
                         slot_desc.block_index = 0U;
                         slot_desc.byte_offset = patch_offset;
                         slot_desc.width = static_cast<uint16_t>(patch_width);
+                        slot_desc.xmp.gps_time_big_endian
+                            = patch_field == TimePatchField::GpsTimeStamp
+                              && endian == TiffEndian::Big;
                         out.time_patch_map.push_back(slot_desc);
                     }
                 }
@@ -15697,6 +15935,154 @@ namespace {
         return true;
     }
 
+    // Only scalars generated from primary camera tags participate. A stored
+    // XMP value, an IPTC fallback or a same-named custom field has its own
+    // provenance and is never patched as a side effect of an EXIF update.
+    static auto portable_time_slots() noexcept
+    {
+        constexpr std::string_view tiff = "http://ns.adobe.com/tiff/1.0/";
+        constexpr std::string_view exif = "http://ns.adobe.com/exif/1.0/";
+        constexpr std::string_view xmp  = "http://ns.adobe.com/xap/1.0/";
+        const auto from_tag = [](std::string_view schema, std::string_view path,
+                                 uint16_t tag) noexcept {
+            detail::XmpScalarPatchSlot slot { schema, path };
+            slot.required_exif_tag = tag;
+            return slot;
+        };
+        return std::array {
+            from_tag(tiff, "DateTime", 0x0132U),
+            from_tag(xmp, "ModifyDate", 0x0132U),
+            from_tag(exif, "DateTimeOriginal", 0x9003U),
+            from_tag(exif, "DateTimeDigitized", 0x9004U),
+            from_tag(xmp, "CreateDate", 0x9004U),
+            from_tag(exif, "SubSecTime", 0x9290U),
+            from_tag(exif, "SubSecTimeOriginal", 0x9291U),
+            from_tag(exif, "SubSecTimeDigitized", 0x9292U),
+            from_tag(exif, "OffsetTime", 0x9010U),
+            from_tag(exif, "OffsetTimeOriginal", 0x9011U),
+            from_tag(exif, "OffsetTimeDigitized", 0x9012U),
+            from_tag(exif, "GPSDateStamp", 0x001dU),
+            from_tag(exif, "GPSTimeStamp", 0x0007U),
+            from_tag(exif, "GPSDateTime", 0x0007U),
+        };
+    }
+
+    static void
+    link_xmp_time_ranges(PreparedTransferBundle* bundle,
+                         std::span<const detail::XmpScalarPatchSlot> ranges,
+                         bool partitioned) noexcept
+    {
+        const auto& packet = bundle->generated_xmp_sidecar;
+        if (ranges.empty() || packet.empty() || bundle->blocks.empty())
+            return;
+        const size_t index = bundle->blocks.size() - 1U;
+        const auto& block  = bundle->blocks[index];
+        const auto link    = [&](uint16_t tag, uint64_t offset, uint64_t width,
+                              bool ambiguous,
+                              bool native_gps_date = false) noexcept {
+            TimePatchField field {};
+            const auto family = tag == 0x0132U ? ExifIfdSlot::Ifd0
+                                   : (tag == 0x0007U || tag == 0x001dU)
+                                       ? ExifIfdSlot::GpsIfd
+                                       : ExifIfdSlot::ExifIfd;
+            if (!time_patch_field_for_exif_tag(family, tag, &field))
+                return;
+            for (TimePatchSlot& slot : bundle->time_patch_map) {
+                if (slot.field != field)
+                    continue;
+                auto& xmp        = slot.xmp;
+                const auto& exif = bundle->blocks[slot.block_index].payload;
+                if (slot.byte_offset > exif.size()
+                    || slot.width > exif.size() - slot.byte_offset) {
+                    xmp.requires_rebuild = true;
+                    continue;
+                }
+                const auto native
+                    = std::span<const std::byte>(exif).subspan(slot.byte_offset,
+                                                                  slot.width);
+                const size_t projection
+                    = field == TimePatchField::GpsDateStamp
+                             ? (native_gps_date ? 1U : 0U)
+                             : (xmp.offsets[0] == UINT32_MAX ? 0U : 1U);
+                detail::PortableTimeText text;
+                const bool valid = detail::portable_time_text(slot, native,
+                                                                 &text);
+                detail::select_time_projection(field, projection, &text);
+                if (partitioned || ambiguous || index >= UINT32_MAX
+                    || block.kind != TransferBlockKind::Xmp
+                    || block.payload.size() < packet.size()
+                    || block.payload.size() - packet.size() > UINT32_MAX
+                    || offset >= UINT32_MAX || offset > packet.size()
+                    || width > packet.size() - offset || !valid
+                    || text.size != width
+                    || std::memcmp(packet.data() + offset, text.bytes.data(),
+                                      text.size)
+                           != 0
+                    || xmp.offsets[projection] != UINT32_MAX) {
+                    xmp.requires_rebuild = true;
+                    continue;
+                }
+                xmp.block_index  = static_cast<uint32_t>(index);
+                xmp.packet_start = static_cast<uint32_t>(block.payload.size()
+                                                            - packet.size());
+                xmp.width        = static_cast<uint16_t>(text.size);
+                xmp.offsets[projection] = static_cast<uint32_t>(offset);
+            }
+        };
+
+        for (const auto& range : ranges) {
+            if (!range.matches)
+                continue;
+            const uint16_t tag = range.required_exif_tag;
+            const bool date    = tag == 0x0132U || tag == 0x9003U
+                              || tag == 0x9004U;
+            const bool ambiguous = range.matches != 1U || range.invalid_utf8;
+            if (tag == 0x0007U) {
+                // EXIF stores the date and time separately. XMP combines
+                // both values with a T separator and the UTC designator Z.
+                const bool invalid
+                    = ambiguous || range.byte_width < 20U
+                      || range.byte_offset > packet.size()
+                      || range.byte_width > packet.size() - range.byte_offset
+                      || packet[range.byte_offset + 10U] != std::byte { 'T' }
+                      || packet[range.byte_offset + range.byte_width - 1U]
+                             != std::byte { 'Z' };
+                link(0x001dU, range.byte_offset, 10U, invalid);
+                link(tag, invalid ? 0U : range.byte_offset + 11U,
+                     invalid ? 0U : range.byte_width - 12U, invalid);
+                continue;
+            }
+            link(tag, range.byte_offset, date ? 19U : range.byte_width,
+                 ambiguous || (date && range.byte_width < 19U), tag == 0x001dU);
+            if (!date || range.byte_width <= 19U
+                || range.byte_offset > packet.size()
+                || range.byte_width > packet.size() - range.byte_offset)
+                continue;
+
+            // The Standard profile combines the native subsecond and offset
+            // fields with the date. Link only exact, fixed-width components.
+            const std::string_view value(reinterpret_cast<const char*>(
+                                             packet.data() + range.byte_offset),
+                                         static_cast<size_t>(range.byte_width));
+            const uint16_t suffix = tag == 0x0132U   ? 0U
+                                    : tag == 0x9003U ? 1U
+                                                     : 2U;
+            size_t pos            = 19U;
+            if (value[pos] == '.') {
+                ++pos;
+                const size_t first = pos;
+                while (pos < value.size()
+                       && detail::xmp_datetime::ascii_digit(value[pos]))
+                    ++pos;
+                link(static_cast<uint16_t>(0x9290U + suffix),
+                     range.byte_offset + first, pos - first, ambiguous);
+            }
+            if (pos < value.size())
+                link(static_cast<uint16_t>(0x9010U + suffix),
+                     range.byte_offset + pos, value.size() - pos, ambiguous);
+        }
+    }
+
     static bool
     build_png_xmp_itxt_payload(std::span<const std::byte> xmp_packet,
                                std::vector<std::byte>* out_payload) noexcept
@@ -19910,9 +20296,9 @@ prepare_metadata_for_target_impl(
         && request.target_format != TransferTargetFormat::Jxl
         && request.target_format != TransferTargetFormat::Webp
         && !transfer_target_is_bmff(request.target_format)) {
-        r.status = TransferStatus::Unsupported;
-        r.code   = PrepareTransferCode::UnsupportedTargetFormat;
-        r.errors = 1U;
+        r.status    = TransferStatus::Unsupported;
+        r.code      = PrepareTransferCode::UnsupportedTargetFormat;
+        r.errors    = 1U;
         r.message   = "unsupported metadata transfer target";
         *out_bundle = std::move(bundle);
         return r;
@@ -19934,16 +20320,31 @@ prepare_metadata_for_target_impl(
                               && (request.target_format
                                       != TransferTargetFormat::Cr3
                                   || request.include_exif_app1);
-    const bool jpeg = request.target_format == TransferTargetFormat::Jpeg;
+    const bool jpeg    = request.target_format == TransferTargetFormat::Jpeg;
     const bool png     = request.target_format == TransferTargetFormat::Png;
     const bool managed = target_supports_exif_xmp_removal(
         request.target_format);
-    const bool privacy = managed && (request.omit_gps || request.omit_personal);
+    const bool privacy_managed
+        = managed || request.target_format == TransferTargetFormat::Psd
+          || request.target_format == TransferTargetFormat::Jp2
+          || request.target_format == TransferTargetFormat::Jxl;
+    const bool privacy = privacy_managed
+                         && (request.omit_gps || request.omit_personal);
     const bool jpeg_privacy          = privacy && jpeg;
     bundle.require_chunk_exif_action = privacy && !jpeg
                                        && request.include_exif_app1;
     bundle.require_chunk_xmp_action = privacy && !jpeg
                                       && request.include_xmp_app1;
+    bundle.require_chunk_iptc_action = privacy
+                                       && request.target_format
+                                              == TransferTargetFormat::Psd
+                                       && request.include_iptc_app13;
+    bundle.require_jumbf_action
+        = privacy
+          && (jpeg || request.target_format == TransferTargetFormat::Jxl
+              || request.target_format == TransferTargetFormat::Jp2
+              || transfer_target_is_bmff(request.target_format))
+          && requested_profile.jumbf != TransferPolicyAction::Drop;
     bundle.redact_png_gps      = png && request.omit_gps;
     bundle.redact_png_personal = png && request.omit_personal;
     bundle.redact_png_iptc     = png && request.include_iptc_app13
@@ -19995,7 +20396,7 @@ prepare_metadata_for_target_impl(
     }
 
     detail::XmpStructureTree custom_structures;
-    const detail::XmpStructureBuildResult custom_check
+    detail::XmpStructureBuildResult custom_check
         = detail::prepare_xmp_structure_tree(store, request.xmp_structures,
                                              &custom_structures,
                                              omitted_image_roots(request));
@@ -20006,6 +20407,17 @@ prepare_metadata_for_target_impl(
         = portable_xmp_requested && request.xmp_include_existing
           && request.xmp_existing_namespace_policy
                  == XmpExistingNamespacePolicy::PreserveCustom;
+    if (custom_xmp_selected
+        && (custom_check.status == detail::XmpStructureStatus::InvalidMetadata
+            || custom_check.status == detail::XmpStructureStatus::LimitExceeded)) {
+        // A low-level store may retain two complete copies of the same
+        // packet. Ignore only equivalent decoder blocks for this projection.
+        const auto aliases = detail::equivalent_xmp_packet_entries(store);
+        if (!aliases.empty())
+            custom_check = detail::prepare_xmp_structure_tree_range(
+                store, 0U, store.entries().size(), request.xmp_structures,
+                &custom_structures, omitted_image_roots(request), aliases);
+    }
     if (!custom_check.ok()
         && (custom_xmp_selected
             || (portable_xmp_requested
@@ -20498,7 +20910,15 @@ prepare_metadata_for_target_impl(
 
     TransferPolicyAction effective_jumbf = effective_profile.jumbf;
     TransferPolicyReason jumbf_reason    = TransferPolicyReason::NotPresent;
-    if (jumbf_count == 0U) {
+    if (jumbf_count == 0U
+        && requested_profile.jumbf == TransferPolicyAction::Drop) {
+        effective_jumbf = TransferPolicyAction::Drop;
+        jumbf_reason    = TransferPolicyReason::ExplicitDrop;
+        append_policy_decision(&bundle, TransferPolicySubject::Jumbf,
+                               requested_profile.jumbf, effective_jumbf,
+                               jumbf_reason, 0U,
+                               "jumbf transfer disabled by profile");
+    } else if (jumbf_count == 0U) {
         append_policy_decision(&bundle, TransferPolicySubject::Jumbf,
                                requested_profile.jumbf, effective_profile.jumbf,
                                TransferPolicyReason::NotPresent, 0U,
@@ -21162,13 +21582,14 @@ prepare_metadata_for_target_impl(
             trace.portable.resize(prepared_store.entries().size());
             trace.indices.limit = tracking ? request.max_omission_details : 0U;
         }
-        const XmpDumpResult xr
-            = trace.portable.empty()
-                  ? dump_xmp_sidecar(prepared_store, &xmp_packet, xmp_req)
-                  : detail::dump_xmp_sidecar_tracked(prepared_store,
-                                                     &xmp_packet, xmp_req,
-                                                     trace.portable,
-                                                     &trace.indices);
+        auto time_ranges = portable_time_slots();
+        std::span<detail::XmpScalarPatchSlot> tracked_times;
+        if (project_exif && request.xmp_portable
+            && !bundle.time_patch_map.empty())
+            tracked_times = time_ranges;
+        const XmpDumpResult xr = detail::dump_xmp_sidecar_tracked(
+            prepared_store, &xmp_packet, xmp_req, trace.portable,
+            trace.portable.empty() ? nullptr : &trace.indices, tracked_times);
         if (xr.status == XmpDumpStatus::Ok && !request.emit_empty_xmp) {
             bool no_properties = xr.entries == 0U;
             if (check_facts && !no_properties) {
@@ -21276,6 +21697,8 @@ prepare_metadata_for_target_impl(
                 }
                 bundle.blocks.push_back(std::move(b));
             }
+            if (!portable_image)
+                link_xmp_time_ranges(&bundle, tracked_times, partition);
         } else if (jpeg_limit && xr.status != XmpDumpStatus::Ok) {
             const bool limited = xr.status == XmpDumpStatus::LimitExceeded
                                  || xr.status == XmpDumpStatus::OutputTruncated;
@@ -21943,6 +22366,77 @@ snapshot_raw_passthrough_mode_enabled(
            == TransferRawCarrierPassthroughMode::WhenSafe;
 }
 
+namespace {
+    static bool
+    raw_carrier_is_filtered_by_safety(const MetaStore& store,
+                                      const TransferSourceRawCarrier& carrier,
+                                      TransferSafetyMode safety) noexcept;
+
+    static bool raw_carrier_target_route(TransferBlockKind kind,
+                                         TransferTargetFormat target,
+                                         std::string* out_route) noexcept;
+}  // namespace
+
+static bool
+assemble_snapshot_raw_jumbf_parts(const TransferSourceSnapshot& snapshot,
+                                  size_t first_index,
+                                  std::vector<std::byte>* assembled,
+                                  std::string* error)
+{
+    if (!assembled || first_index >= snapshot.raw_carriers.size()) {
+        if (error) {
+            *error = "snapshot JUMBF part group is invalid";
+        }
+        return false;
+    }
+    const ContainerBlockRef& first = snapshot.raw_carriers[first_index].block;
+    if (first.part_count <= 1U || first.part_index != 0U || first.group == 0U
+        || first.part_count > snapshot.raw_carriers.size()) {
+        if (error) {
+            *error = "snapshot JUMBF part group has invalid indices";
+        }
+        return false;
+    }
+
+    std::vector<const TransferSourceRawCarrier*> parts(first.part_count,
+                                                       nullptr);
+    for (size_t i = 0U; i < snapshot.raw_carriers.size(); ++i) {
+        const TransferSourceRawCarrier& carrier = snapshot.raw_carriers[i];
+        const ContainerBlockRef& block          = carrier.block;
+        if (block.format != first.format || block.kind != first.kind
+            || block.id != first.id || block.group != first.group
+            || block.part_count != first.part_count) {
+            continue;
+        }
+        if (block.part_index >= parts.size() || parts[block.part_index]) {
+            if (error) {
+                *error = "snapshot JUMBF part group is ambiguous";
+            }
+            return false;
+        }
+        parts[block.part_index] = &carrier;
+    }
+
+    size_t total = 0U;
+    for (const TransferSourceRawCarrier* part : parts) {
+        if (!part || !part->payload_preserved
+            || part->payload.size() > SIZE_MAX - total) {
+            if (error) {
+                *error = "snapshot JUMBF part group is incomplete";
+            }
+            return false;
+        }
+        total += part->payload.size();
+    }
+    assembled->clear();
+    assembled->reserve(total);
+    for (const TransferSourceRawCarrier* part : parts) {
+        assembled->insert(assembled->end(), part->payload.begin(),
+                          part->payload.end());
+    }
+    return !assembled->empty();
+}
+
 static TransferRawCarrierPassthroughAudit
 build_snapshot_raw_passthrough_audit(
     const TransferSourceSnapshot& snapshot,
@@ -21953,6 +22447,178 @@ build_snapshot_raw_passthrough_audit(
     audit_options.profile                     = request.profile;
     audit_options.require_decoded_entry_links = false;
     return raw_carrier_passthrough_audit_from_snapshot(snapshot, audit_options);
+}
+
+static bool
+materialize_snapshot_jxl_jumbf_payload(const TransferSourceRawCarrier& carrier,
+                                       uint64_t* io_decode_work_left,
+                                       uint64_t* io_decompressed_left,
+                                       std::vector<std::byte>* out_logical,
+                                       std::string* out_error) noexcept
+{
+    if (!io_decode_work_left || !io_decompressed_left || !out_logical
+        || carrier.block.format != ContainerFormat::Jxl) {
+        if (out_error) {
+            *out_error = "snapshot JXL JUMBF carrier is invalid";
+        }
+        return false;
+    }
+
+    const uint32_t root_type = source_jxl_box_type(carrier.block);
+    if (root_type != fourcc('j', 'u', 'm', 'b')
+        && root_type != fourcc('c', '2', 'p', 'a')) {
+        if (out_error) {
+            *out_error = "snapshot JXL JUMBF root type is invalid";
+        }
+        return false;
+    }
+
+    const PayloadLimits defaults;
+    std::vector<std::byte> decompressed;
+    std::span<const std::byte> body(carrier.payload.data(),
+                                    carrier.payload.size());
+    if (carrier.block.kind == ContainerBlockKind::CompressedMetadata) {
+        if (carrier.block.compression != BlockCompression::Brotli
+            || carrier.block.chunking != BlockChunking::BrobU32BeRealTypePrefix
+            || carrier.payload.empty()) {
+            if (out_error) {
+                *out_error = "snapshot JXL brob JUMBF payload is invalid";
+            }
+            return false;
+        }
+
+        ContainerBlockRef compressed = carrier.block;
+        compressed.data_offset       = 0U;
+        compressed.data_size = static_cast<uint64_t>(carrier.payload.size());
+        detail::DecodeBudget budget(defaults);
+        budget.work_left               = std::min(*io_decode_work_left,
+                                                  defaults.max_total_decode_work_bytes);
+        budget.inflate_left            = std::min(*io_decompressed_left,
+                                                  defaults.max_total_decompressed_bytes);
+        const uint64_t compressed_size = static_cast<uint64_t>(
+            carrier.payload.size());
+        std::array<uint32_t, 1U> scratch {};
+        const std::span<const ContainerBlockRef> one_block(&compressed, 1U);
+        bool decoded = false;
+        for (unsigned pass = 0U; pass < 2U; ++pass) {
+            PayloadOptions options;
+            if (!budget.prepare(compressed, one_block.size(), &options)) {
+                *io_decode_work_left  = 0U;
+                *io_decompressed_left = 0U;
+                if (out_error) {
+                    *out_error = "snapshot JXL brob JUMBF decode limit exceeded";
+                }
+                return false;
+            }
+
+            const uint64_t output_cap
+                = std::min(defaults.max_decompressed_bytes,
+                           std::min(budget.work_left, budget.inflate_left));
+            if (output_cap == 0U
+                || output_cap > static_cast<uint64_t>(SIZE_MAX)) {
+                *io_decode_work_left  = budget.work_left;
+                *io_decompressed_left = budget.inflate_left;
+                if (out_error) {
+                    *out_error = "snapshot JXL brob JUMBF decode limit exceeded";
+                }
+                return false;
+            }
+            if (pass != 0U
+                && static_cast<uint64_t>(decompressed.size()) > output_cap) {
+                *io_decode_work_left  = budget.work_left;
+                *io_decompressed_left = budget.inflate_left;
+                if (out_error) {
+                    *out_error = "snapshot JXL brob JUMBF decode limit exceeded";
+                }
+                return false;
+            }
+            options.limits.max_output_bytes       = output_cap;
+            options.limits.max_decompressed_bytes = output_cap;
+
+            if (pass == 0U) {
+                const uint64_t initial_capacity
+                    = std::min(output_cap,
+                               compressed_size <= output_cap / 2U
+                                   ? std::max<uint64_t>(compressed_size * 2U, 1U)
+                                   : output_cap);
+                decompressed.resize(static_cast<size_t>(initial_capacity));
+            }
+
+            const PayloadResult extracted = extract_payload(
+                std::span<const std::byte>(carrier.payload.data(),
+                                           carrier.payload.size()),
+                one_block, 0U, decompressed, scratch, options);
+            const bool budget_ok  = budget.finish(compressed, options,
+                                                  extracted);
+            *io_decode_work_left  = budget.work_left;
+            *io_decompressed_left = budget.inflate_left;
+            if (!budget_ok) {
+                *io_decode_work_left  = 0U;
+                *io_decompressed_left = 0U;
+                if (out_error) {
+                    *out_error = "snapshot JXL brob JUMBF decode limit exceeded";
+                }
+                return false;
+            }
+            if (extracted.status == PayloadStatus::OutputTruncated && pass == 0U
+                && extracted.needed > decompressed.size()
+                && extracted.needed <= budget.work_left
+                && extracted.needed <= budget.inflate_left
+                && extracted.needed <= defaults.max_decompressed_bytes
+                && extracted.needed <= static_cast<uint64_t>(SIZE_MAX)) {
+                decompressed.resize(static_cast<size_t>(extracted.needed));
+                continue;
+            }
+            if (extracted.status != PayloadStatus::Ok
+                || extracted.written != extracted.needed) {
+                if (out_error) {
+                    *out_error = "snapshot JXL brob JUMBF decompression failed";
+                }
+                return false;
+            }
+            decompressed.resize(static_cast<size_t>(extracted.written));
+            body    = std::span<const std::byte>(decompressed.data(),
+                                                 decompressed.size());
+            decoded = true;
+            break;
+        }
+        if (!decoded) {
+            if (out_error) {
+                *out_error = "snapshot JXL brob JUMBF decompression failed";
+            }
+            return false;
+        }
+    } else if (carrier.block.kind != ContainerBlockKind::Jumbf) {
+        if (out_error) {
+            *out_error = "snapshot JXL JUMBF carrier kind is invalid";
+        }
+        return false;
+    } else {
+        if (body.size() > *io_decode_work_left) {
+            if (out_error) {
+                *out_error = "snapshot JXL JUMBF work limit exceeded";
+            }
+            return false;
+        }
+        *io_decode_work_left -= static_cast<uint64_t>(body.size());
+    }
+
+    if (defaults.max_output_bytes < 8U
+        || body.size()
+               > static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 8U)
+        || body.size() > SIZE_MAX - 8U
+        || static_cast<uint64_t>(body.size()) > defaults.max_output_bytes - 8U
+        || *io_decode_work_left < 8U) {
+        if (out_error) {
+            *out_error = "snapshot JXL JUMBF box size exceeds limits";
+        }
+        return false;
+    }
+    *io_decode_work_left -= 8U;
+    out_logical->clear();
+    out_logical->reserve(body.size() + 8U);
+    append_bmff_box_bytes(out_logical, root_type, body);
+    return true;
 }
 
 static SourceJumbfAppendResult
@@ -21981,41 +22647,114 @@ append_snapshot_raw_jumbf_blocks(const TransferSourceSnapshot& snapshot,
     }
 
     uint32_t order = next_prepared_block_order(*bundle, 140U);
+    uint64_t jxl_decode_work_left = PayloadLimits {}.max_total_decode_work_bytes;
+    uint64_t jxl_decompressed_left
+        = PayloadLimits {}.max_total_decompressed_bytes;
     for (size_t i = 0; i < audit.decisions.size(); ++i) {
         const TransferRawCarrierPassthroughDecision& decision
             = audit.decisions[i];
-        if (decision.semantic_kind == TransferBlockKind::Jumbf)
-            out.saw_jumbf = true;
-        if (!decision.eligible
-            || decision.carrier_index >= snapshot.raw_carriers.size()) {
+        if (decision.carrier_index >= snapshot.raw_carriers.size()) {
             continue;
         }
 
         const TransferSourceRawCarrier& carrier
             = snapshot.raw_carriers[decision.carrier_index];
-        if (!carrier.payload_preserved || carrier.payload.empty()) {
+        const bool multipart = carrier.block.part_count > 1U;
+        if (multipart && carrier.block.part_index != 0U) {
             continue;
         }
-        const std::span<const std::byte> logical(carrier.payload.data(),
+        if (!multipart && !decision.eligible) {
+            continue;
+        }
+
+        std::vector<std::byte> assembled;
+        std::span<const std::byte> logical;
+        if (multipart) {
+            std::string error;
+            if (!assemble_snapshot_raw_jumbf_parts(snapshot,
+                                                   decision.carrier_index,
+                                                   &assembled, &error)) {
+                out.errors += 1U;
+                append_message(&out.message,
+                               error.empty()
+                                   ? "failed to assemble snapshot JUMBF parts"
+                                   : std::string_view(error));
+                continue;
+            }
+            logical = assembled;
+        } else {
+            if (!carrier.payload_preserved || carrier.payload.empty()) {
+                continue;
+            }
+            logical = std::span<const std::byte>(carrier.payload.data(),
                                                  carrier.payload.size());
+        }
+        std::vector<std::byte> materialized_jxl;
+        if (carrier.block.format == ContainerFormat::Jxl) {
+            std::string materialize_error;
+            if (!materialize_snapshot_jxl_jumbf_payload(
+                    carrier, &jxl_decode_work_left, &jxl_decompressed_left,
+                    &materialized_jxl, &materialize_error)) {
+                out.errors += 1U;
+                append_message(&out.message,
+                               materialize_error.empty()
+                                   ? "failed to materialize snapshot JXL JUMBF"
+                                   : std::string_view(materialize_error));
+                continue;
+            }
+            logical = materialized_jxl;
+        }
         const C2paPayloadClass payload_class = classify_c2pa_jumbf_payload(
             logical);
+        if (payload_class == C2paPayloadClass::ContentBound) {
+            continue;
+        }
 
         TransferBlockKind kind = TransferBlockKind::Other;
-        if (carrier.semantic_kind == TransferBlockKind::C2pa) {
+        if (payload_class == C2paPayloadClass::DraftUnsignedInvalidation) {
             if (!keep_c2pa
-                || payload_class
-                       != C2paPayloadClass::DraftUnsignedInvalidation) {
+                || (!multipart
+                    && carrier.semantic_kind != TransferBlockKind::C2pa)) {
                 continue;
             }
             kind = TransferBlockKind::C2pa;
-        } else if (carrier.semantic_kind == TransferBlockKind::Jumbf) {
-            if (!keep_jumbf || payload_class != C2paPayloadClass::NotC2pa) {
+        } else if (payload_class == C2paPayloadClass::NotC2pa) {
+            if (!keep_jumbf
+                || (!multipart
+                    && carrier.semantic_kind != TransferBlockKind::Jumbf)) {
                 continue;
             }
             kind = TransferBlockKind::Jumbf;
         } else {
             continue;
+        }
+        out.saw_jumbf = out.saw_jumbf || kind == TransferBlockKind::Jumbf;
+        if (multipart) {
+            bool safety_filtered = false;
+            for (const TransferSourceRawCarrier& part : snapshot.raw_carriers) {
+                if (part.block.format == carrier.block.format
+                    && part.block.kind == carrier.block.kind
+                    && part.block.id == carrier.block.id
+                    && part.block.group == carrier.block.group
+                    && part.block.part_count == carrier.block.part_count
+                    && raw_carrier_is_filtered_by_safety(snapshot.store, part,
+                                                         audit.safety)) {
+                    safety_filtered = true;
+                    break;
+                }
+            }
+            if (safety_filtered) {
+                continue;
+            }
+            std::string target_route;
+            if (!raw_carrier_target_route(kind, bundle->target_format,
+                                          &target_route)) {
+                out.errors += 1U;
+                append_message(
+                    &out.message,
+                    "snapshot JUMBF part group is incompatible with target");
+                continue;
+            }
         }
 
         std::string error;
@@ -23252,17 +23991,31 @@ namespace {
         case ContainerBlockKind::PhotoshopIrB:
             return TransferBlockKind::PhotoshopIrb;
         case ContainerBlockKind::Icc: return TransferBlockKind::Icc;
-        case ContainerBlockKind::Jumbf:
-            return is_c2pa_jumbf_payload(payload) ? TransferBlockKind::C2pa
-                                                  : TransferBlockKind::Jumbf;
-        case ContainerBlockKind::CompressedMetadata:
-            if (block.aux_u32 == fourcc('c', '2', 'p', 'a')) {
+        case ContainerBlockKind::Jumbf: {
+            const bool c2pa = block.format == ContainerFormat::Jxl
+                                  ? source_jxl_box_is_c2pa(block, payload)
+                                  : is_c2pa_jumbf_payload(payload);
+            return c2pa ? TransferBlockKind::C2pa : TransferBlockKind::Jumbf;
+        }
+        case ContainerBlockKind::CompressedMetadata: {
+            const uint32_t compressed_type = block.format
+                                                     == ContainerFormat::Jxl
+                                                 ? source_jxl_box_type(block)
+                                                 : block.aux_u32;
+            if (compressed_type == fourcc('E', 'x', 'i', 'f')) {
+                return TransferBlockKind::Exif;
+            }
+            if (compressed_type == fourcc('x', 'm', 'l', ' ')) {
+                return TransferBlockKind::Xmp;
+            }
+            if (compressed_type == fourcc('c', '2', 'p', 'a')) {
                 return TransferBlockKind::C2pa;
             }
-            if (block.aux_u32 == fourcc('j', 'u', 'm', 'b')) {
+            if (compressed_type == fourcc('j', 'u', 'm', 'b')) {
                 return TransferBlockKind::Jumbf;
             }
             return TransferBlockKind::Other;
+        }
         case ContainerBlockKind::Unknown:
         case ContainerBlockKind::MakerNote:
         case ContainerBlockKind::Mpf:
@@ -23657,13 +24410,21 @@ namespace {
             break;
         case ContainerBlockKind::Jumbf:
         case ContainerBlockKind::CompressedMetadata:
+            if (block.format == ContainerFormat::Jxl) {
+                const uint32_t box_type = source_jxl_box_type(block);
+                if (box_type == fourcc('E', 'x', 'i', 'f')) {
+                    return "jxl:box-exif";
+                }
+                if (box_type == fourcc('x', 'm', 'l', ' ')) {
+                    return "jxl:box-xml";
+                }
+                return source_jxl_box_is_c2pa(block, payload) ? "jxl:box-c2pa"
+                                                              : "jxl:box-jumb";
+            }
             if (block.kind == ContainerBlockKind::CompressedMetadata
                 && block.aux_u32 == fourcc('c', '2', 'p', 'a')) {
                 if (block.format == ContainerFormat::Jpeg) {
                     return "jpeg:app11-c2pa";
-                }
-                if (block.format == ContainerFormat::Jxl) {
-                    return "jxl:box-c2pa";
                 }
                 if (source_block_is_bmff_family(block.format)) {
                     return "bmff:item-c2pa";
@@ -23672,10 +24433,6 @@ namespace {
             if (block.format == ContainerFormat::Jpeg) {
                 return is_c2pa_jumbf_payload(payload) ? "jpeg:app11-c2pa"
                                                       : "jpeg:app11-jumbf";
-            }
-            if (block.format == ContainerFormat::Jxl) {
-                return is_c2pa_jumbf_payload(payload) ? "jxl:box-c2pa"
-                                                      : "jxl:box-jumb";
             }
             if (block.format == ContainerFormat::Webp) {
                 return "webp:chunk-c2pa";
@@ -24377,6 +25134,7 @@ namespace {
         std::span<ExifIfdRef> ifds, uint32_t* io_ifd_write_pos,
         const SimpleMetaDecodeOptions& options, SimpleMetaResult* read,
         ReadTransferSourceSnapshotRandomAccessResult* result,
+        detail::XmpPacketReadState& xmp_packets,
         const RandomAccessSourceRange* source     = nullptr,
         const RandomAccessReadLimits& read_limits = {},
         exif_internal::CanonAfInfo2ModelClass cr3_model
@@ -24504,16 +25262,24 @@ namespace {
             return true;
         }
         if (block.kind == ContainerBlockKind::PhotoshopIrB) {
+            auto irb_options = options.photoshop_irb;
+            irb_options.xmp.preserve_custom_structures
+                |= options.xmp.preserve_custom_structures;
             const auto irb = detail::decode_irb_with_remaining(
-                payload, *store, options.photoshop_irb,
-                options.xmp.limits.max_total_decode_work_bytes);
+                payload, *store, irb_options,
+                options.xmp.limits.max_total_decode_work_bytes, &xmp_packets);
             read->xmp.decode_work_bytes += irb.xmp_decode_work_bytes;
+            read->xmp.entries_decoded += irb.xmp_entries_decoded;
+            detail::merge_xmp_status(&read->xmp.status, xmp_packets.irb_status);
             if (irb.status == PhotoshopIrbDecodeStatus::LimitExceeded) {
                 read->payload.status = PayloadStatus::LimitExceeded;
                 result->status       = TransferStatus::LimitExceeded;
                 return false;
             }
-            return true;
+            return !irb_options.xmp.preserve_custom_structures
+                   || (xmp_packets.irb_status != XmpDecodeStatus::Malformed
+                       && xmp_packets.irb_status
+                              != XmpDecodeStatus::OutputTruncated);
         }
         if (block.kind == ContainerBlockKind::Comment) {
             return append_comment_entry(payload, store);
@@ -24557,7 +25323,8 @@ namespace {
             return detail::unpack_brob(&decoded, &data)
                    && decode_snapshot_payload_block(decoded, data, {}, store,
                                                     ifds, io_ifd_write_pos,
-                                                    options, read, result);
+                                                    options, read, result,
+                                                    xmp_packets);
         }
         add_snapshot_residual(result, SnapshotResidualReason::Unclassified);
         return true;
@@ -24828,6 +25595,9 @@ namespace {
             return true;
         };
         detail::JpegXmpLink link;
+        detail::XmpPacketReadState xmp_packets;
+        const bool multiple_xmp
+            = detail::XmpPacketReadState::multiple_providers(blocks);
         for (uint32_t i = 0U; i < blocks.size(); ++i) {
             const ContainerBlockRef& block = blocks[i];
             if (repeated.contains(i))
@@ -24843,7 +25613,7 @@ namespace {
                 continue;
             }
             const uint64_t before_exif = out->read.exif.decode_work_bytes;
-            const uint64_t before_xmp  = out->read.xmp.decode_work_bytes;
+            uint64_t before_xmp        = out->read.xmp.decode_work_bytes;
             if (block.format == ContainerFormat::Raf
                 && block.kind == ContainerBlockKind::Exif && block.id == 0U) {
                 if (budget.work_left == 0U)
@@ -24871,7 +25641,7 @@ namespace {
             if (!read_payload(i, &bytes))
                 return false;
             if (block.kind != ContainerBlockKind::Exif
-                && block.kind != ContainerBlockKind::Xmp
+                && !detail::XmpPacketReadState::is_xmp(block)
                 && block.kind != ContainerBlockKind::Mpf
                 && !budget.charge(bytes.size())) {
                 return fail_snapshot_budget(out);
@@ -24885,6 +25655,18 @@ namespace {
             block_options.xmp.limits.max_total_decode_work_bytes
                 = budget.allowance(
                     decode_options.xmp.limits.max_total_decode_work_bytes);
+            if (multiple_xmp && !link.present
+                && detail::XmpPacketReadState::is_xmp(block)) {
+                const auto match = detail::observe_xmp_packet(
+                    xmp_packets, out->snapshot.store.arena(), bytes, true,
+                    block_options.xmp, out->read.xmp, budget);
+                if (match == detail::XmpPacketReadState::Match::Limit)
+                    return fail_snapshot_budget(out);
+                before_xmp                  = out->read.xmp.decode_work_bytes;
+                out->read.decode_work_bytes = budget.work_bytes;
+                if (match == detail::XmpPacketReadState::Match::Duplicate)
+                    continue;
+            }
             if (block.format == ContainerFormat::Jpeg
                 && block.kind == ContainerBlockKind::Xmp) {
                 detail::JpegXmpLink current;
@@ -24979,7 +25761,7 @@ namespace {
             if (!decode_snapshot_payload_block(
                     block, bytes, outer_prefix, &out->snapshot.store,
                     scratch.ifds, &ifd_write_pos, block_options, &out->read,
-                    out, &source, read_limits, cr3_model)) {
+                    out, xmp_packets, &source, read_limits, cr3_model)) {
                 if (!out->input.ok()) {
                     out->status = map_random_access_failure_status(out->input);
                     out->code   = map_random_access_failure_code(
@@ -26271,6 +27053,7 @@ namespace {
         uint32_t expected_seq     = 1U;
         uint32_t first_header_len = 0U;
         uint32_t first_box_type   = 0U;
+        uint16_t first_box_number = 0U;
         uint64_t declared_size    = 0U;
         uint64_t logical_size     = 0U;
         std::span<const std::byte> first_header;
@@ -26300,9 +27083,7 @@ namespace {
             }
             if (block.payload.size() < 16U
                 || block.payload[0] != std::byte { 'J' }
-                || block.payload[1] != std::byte { 'P' }
-                || block.payload[2] != std::byte { 0x00 }
-                || block.payload[3] != std::byte { 0x00 }) {
+                || block.payload[1] != std::byte { 'P' }) {
                 out.status             = TransferStatus::Malformed;
                 out.code               = EmitTransferCode::InvalidPayload;
                 out.errors             = 1U;
@@ -26324,6 +27105,7 @@ namespace {
 
             const std::span<const std::byte> payload_span(block.payload.data(),
                                                           block.payload.size());
+            const uint16_t box_number = read_u16be(payload_span, 2U);
             const std::span<const std::byte> logical = payload_span.subspan(8U);
             uint32_t header_len                      = 0U;
             uint32_t box_type                        = 0U;
@@ -26346,6 +27128,7 @@ namespace {
                 first_c2pa_index = i;
                 first_header_len = header_len;
                 first_box_type   = box_type;
+                first_box_number = box_number;
                 first_header     = header;
                 if (first_box_type != fourcc('j', 'u', 'm', 'b')
                     && first_box_type != fourcc('c', '2', 'p', 'a')) {
@@ -26359,6 +27142,14 @@ namespace {
                 }
                 reconstructed.insert(reconstructed.end(), header.begin(),
                                      header.end());
+            } else if (box_number != first_box_number) {
+                out.status             = TransferStatus::Malformed;
+                out.code               = EmitTransferCode::InvalidPayload;
+                out.errors             = 1U;
+                out.failed_block_index = i;
+                out.message
+                    = "prepared jpeg c2pa carrier instance is inconsistent";
+                return out;
             } else if (header_len != first_header_len
                        || box_type != first_box_type
                        || header.size() != first_header.size()
@@ -29823,9 +30614,7 @@ build_prepared_bundle_jpeg_package(
             if (!inserted) {
                 for (size_t si = 0; si < desired.size(); ++si) {
                     append_package_jpeg_segment_chunk(
-                        destination, desired_ops[si].block_index,
-                        desired_ops[si].marker_code,
-                        desired[si].payload.size());
+                        destination, desired_ops[si].block_index, desired[si]);
                 }
                 inserted = true;
             }
@@ -29851,8 +30640,7 @@ build_prepared_bundle_jpeg_package(
         for (size_t si = 0; si < desired.size(); ++si) {
             append_package_jpeg_segment_chunk(destination,
                                               desired_ops[si].block_index,
-                                              desired_ops[si].marker_code,
-                                              desired[si].payload.size());
+                                              desired[si]);
         }
     }
     if (scan.scan_end > input_jpeg.size()) {
@@ -31051,7 +31839,7 @@ replay_prepared_transfer_package_batch(
 
 static bool
 record_dc_collection_scope(size_t begin, size_t end,
-                           std::array<DcCollectionMergeScope, 3U>* scopes,
+                           std::array<DcCollectionMergeScope, 4U>* scopes,
                            size_t* count) noexcept
 {
     if (begin > end || !scopes || !count)
@@ -31106,9 +31894,9 @@ static bool
 select_first_dc_collections(MetaStore* store,
                             std::span<const DcCollectionMergeScope> scopes)
 {
-    if (!store || scopes.size() > 3U)
+    if (!store || scopes.size() > 4U)
         return false;
-    std::array<uint8_t, 3U> skip_fields {};
+    std::array<uint8_t, 4U> skip_fields {};
     uint8_t owned_fields = 0U;
     size_t operations    = 0U;
     for (size_t i = 0U; i < scopes.size(); ++i) {
@@ -31147,15 +31935,15 @@ select_first_dc_collections(MetaStore* store,
     return true;
 }
 
-struct CustomXmpRootMergeRef final {
+struct XmpRootMergeRef final {
     std::string_view schema_ns;
     std::string_view root;
-    size_t first_declaration_scope = 0U;
+    size_t first_provider_scope    = 0U;
     size_t owner_scope             = 0U;
     bool merge_lang_alt            = false;
     bool lang_alt_conflict         = false;
-    std::array<bool, 3U> active_root_markers {};
-    std::array<bool, 3U> active_root_members {};
+    std::array<bool, 4U> active_root_markers {};
+    std::array<bool, 4U> active_root_members {};
 };
 
 struct CustomXmpLangAltMergeRef final {
@@ -31168,19 +31956,17 @@ struct CustomXmpLangAltMergeRef final {
 };
 
 static bool
-custom_xmp_root_ref_less(const CustomXmpRootMergeRef& a,
-                         const CustomXmpRootMergeRef& b) noexcept
+xmp_root_ref_less(const XmpRootMergeRef& a, const XmpRootMergeRef& b) noexcept
 {
     if (a.schema_ns != b.schema_ns)
         return a.schema_ns < b.schema_ns;
     if (a.root != b.root)
         return a.root < b.root;
-    return a.first_declaration_scope < b.first_declaration_scope;
+    return a.first_provider_scope < b.first_provider_scope;
 }
 
 static bool
-custom_xmp_root_ref_equal(const CustomXmpRootMergeRef& a,
-                          const CustomXmpRootMergeRef& b) noexcept
+xmp_root_ref_equal(const XmpRootMergeRef& a, const XmpRootMergeRef& b) noexcept
 {
     return a.schema_ns == b.schema_ns && a.root == b.root;
 }
@@ -31243,14 +32029,14 @@ standard_dc_entry_root_index(std::string_view schema_ns,
 }
 
 static uint32_t
-find_custom_xmp_root(const std::vector<CustomXmpRootMergeRef>& roots,
-                     std::string_view schema_ns, std::string_view root) noexcept
+find_xmp_root(const std::vector<XmpRootMergeRef>& roots,
+              std::string_view schema_ns, std::string_view root) noexcept
 {
     size_t low  = 0U;
     size_t high = roots.size();
     while (low < high) {
         const size_t middle = low + (high - low) / 2U;
-        const CustomXmpRootMergeRef& current = roots[middle];
+        const XmpRootMergeRef& current = roots[middle];
         if (current.schema_ns < schema_ns
             || (current.schema_ns == schema_ns && current.root < root)) {
             low = middle + 1U;
@@ -31266,7 +32052,7 @@ find_custom_xmp_root(const std::vector<CustomXmpRootMergeRef>& roots,
 }
 
 static std::string_view
-custom_xmp_root_prefix(std::string_view path) noexcept
+unqualified_xmp_root(std::string_view path) noexcept
 {
     const size_t end = path.find_first_of("/[");
     const std::string_view root = path.substr(0U, end);
@@ -31371,17 +32157,16 @@ find_custom_xmp_lang_alt_entry(
 }
 
 static detail::XmpStructureBuildResult
-select_first_custom_xmp_roots(MetaStore* store,
-                              std::span<const DcCollectionMergeScope> scopes,
-                              const XmpStructureLimits& limits,
-                              bool merge_custom_lang_alt,
-                              bool exclude_standard_dc_roots,
-                              detail::XmpStructureRootFilter omit)
+select_first_xmp_roots(MetaStore* store,
+                       std::span<const DcCollectionMergeScope> scopes,
+                       const XmpStructureLimits& limits,
+                       bool merge_custom_lang_alt, bool preserve_custom,
+                       detail::XmpStructureRootFilter omit)
 {
     using detail::XmpStructureBuildResult;
     using detail::XmpStructureStatus;
     const size_t invalid_scope = std::numeric_limits<size_t>::max();
-    if (!store || scopes.size() > 3U) {
+    if (!store || scopes.size() > 4U) {
         XmpStructureBuildResult invalid;
         invalid.status = XmpStructureStatus::InvalidOptions;
         return invalid;
@@ -31396,77 +32181,116 @@ select_first_custom_xmp_roots(MetaStore* store,
         }
     }
 
+    // Standard packets may expose only flat indexed paths, with no
+    // explicit custom declarations. Select the entire top-level property
+    // even when retaining custom namespaces is disabled.
+    if (!preserve_custom && scopes.size() < 2U)
+        return {};
     detail::XmpStructureTree provider_tree;
-    size_t declaration_total = 0U;
+    size_t root_candidate_total = 0U;
     for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
-        const XmpStructureBuildResult checked
-            = detail::prepare_xmp_structure_tree_range(
+        if (preserve_custom) {
+            const auto checked = detail::prepare_xmp_structure_tree_range(
                 *store, scopes[scope_index].begin, scopes[scope_index].end,
                 limits, &provider_tree, omit);
-        if (!checked.ok())
-            return checked;
+            if (!checked.ok())
+                return checked;
+        }
         for (size_t id = scopes[scope_index].begin;
              id < scopes[scope_index].end; ++id) {
-            if (!detail::xmp_structure_is_declaration(entries[id]))
+            const Entry& entry = entries[id];
+            std::string_view schema_ns;
+            std::string_view path;
+            const bool declaration = detail::xmp_structure_is_declaration(
+                entry);
+            const bool structured_member
+                = entry.key.kind == MetaKeyKind::XmpProperty
+                  && xmp_property_key_views(*store, entry, &schema_ns, &path)
+                  && path.find_first_of("/[") != std::string_view::npos
+                  && (!any(entry.flags, EntryFlags::Deleted)
+                      || any(entry.flags, EntryFlags::Dirty));
+            if (!declaration && !structured_member)
                 continue;
-            if (declaration_total == std::numeric_limits<size_t>::max()) {
+            if (root_candidate_total == std::numeric_limits<size_t>::max()) {
                 XmpStructureBuildResult limited;
                 limited.status = XmpStructureStatus::LimitExceeded;
                 return limited;
             }
-            ++declaration_total;
+            ++root_candidate_total;
         }
     }
 
-    std::vector<CustomXmpRootMergeRef> roots;
-    roots.reserve(declaration_total);
+    std::vector<XmpRootMergeRef> roots;
+    roots.reserve(root_candidate_total);
     for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
         for (size_t id = scopes[scope_index].begin;
              id < scopes[scope_index].end; ++id) {
             const Entry& entry = entries[id];
-            if (!detail::xmp_structure_is_declaration(entry))
-                continue;
             std::string_view schema_ns;
             std::string_view path;
-            detail::XmpStructurePath parsed;
+            const bool declaration = detail::xmp_structure_is_declaration(
+                entry);
             const bool valid_key = xmp_property_key_views(*store, entry,
                                                           &schema_ns, &path);
+            if (!preserve_custom
+                && (!valid_key
+                    || !detail::xmp_structure_is_standard_namespace(schema_ns)))
+                continue;
             if (valid_key && omit && omit(schema_ns, path))
                 continue;
-            if (!valid_key
-                || !detail::xmp_structure_parse_path(
-                    path, static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
-                    65535U, &parsed)) {
+            if (!valid_key) {
+                if (!declaration)
+                    continue;
                 XmpStructureBuildResult invalid;
-                invalid.status = XmpStructureStatus::InvalidMetadata;
+                invalid.status       = XmpStructureStatus::InvalidMetadata;
                 invalid.failed_entry = static_cast<EntryId>(id);
                 return invalid;
             }
-            if (exclude_standard_dc_roots
-                && standard_dc_lang_alt_root_index(schema_ns, parsed.root)
-                       != UINT8_MAX) {
+            detail::XmpStructurePath parsed;
+            if (declaration
+                && !detail::xmp_structure_parse_path(
+                    path, static_cast<uint8_t>(detail::kXmpStructureMaxDepth),
+                    65535U, &parsed)) {
+                XmpStructureBuildResult invalid;
+                invalid.status       = XmpStructureStatus::InvalidMetadata;
+                invalid.failed_entry = static_cast<EntryId>(id);
+                return invalid;
+            }
+            std::string_view root;
+            if (declaration) {
+                root = parsed.root;
+            } else if (path.find_first_of("/[") != std::string_view::npos
+                       && (!any(entry.flags, EntryFlags::Deleted)
+                           || any(entry.flags, EntryFlags::Dirty))) {
+                root = unqualified_xmp_root(path);
+                if (root.empty())
+                    continue;
+            } else {
                 continue;
             }
-            roots.push_back(CustomXmpRootMergeRef { schema_ns,
-                                                    parsed.root,
-                                                    scope_index,
-                                                    invalid_scope,
-                                                    false,
-                                                    false,
-                                                    {},
-                                                    {} });
+            if (standard_dc_lang_alt_root_index(schema_ns, root) != UINT8_MAX) {
+                continue;
+            }
+            roots.push_back(XmpRootMergeRef { schema_ns,
+                                              root,
+                                              scope_index,
+                                              invalid_scope,
+                                              false,
+                                              false,
+                                              {},
+                                              {} });
         }
     }
 
-    std::sort(roots.begin(), roots.end(), custom_xmp_root_ref_less);
+    std::sort(roots.begin(), roots.end(), xmp_root_ref_less);
     size_t root_count = 0U;
     for (size_t i = 0U; i < roots.size(); ++i) {
         if (root_count != 0U
-            && custom_xmp_root_ref_equal(roots[root_count - 1U], roots[i])) {
-            if (roots[i].first_declaration_scope
-                < roots[root_count - 1U].first_declaration_scope) {
-                roots[root_count - 1U].first_declaration_scope
-                    = roots[i].first_declaration_scope;
+            && xmp_root_ref_equal(roots[root_count - 1U], roots[i])) {
+            if (roots[i].first_provider_scope
+                < roots[root_count - 1U].first_provider_scope) {
+                roots[root_count - 1U].first_provider_scope
+                    = roots[i].first_provider_scope;
             }
             continue;
         }
@@ -31487,12 +32311,11 @@ select_first_custom_xmp_roots(MetaStore* store,
             std::string_view path;
             if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                 continue;
-            if (exclude_standard_dc_roots
-                && standard_dc_entry_root_index(schema_ns, path) != UINT8_MAX) {
+            if (standard_dc_entry_root_index(schema_ns, path) != UINT8_MAX) {
                 continue;
             }
-            const uint32_t root_index = find_custom_xmp_root(roots, schema_ns,
-                                                             path);
+            const uint32_t root_index
+                = find_xmp_root(roots, schema_ns, unqualified_xmp_root(path));
             if (root_index == detail::kInvalidXmpStructureNode
                 || roots[root_index].owner_scope != invalid_scope) {
                 continue;
@@ -31502,7 +32325,7 @@ select_first_custom_xmp_roots(MetaStore* store,
     }
 
     std::vector<CustomXmpLangAltMergeRef> language_refs;
-    if (merge_custom_lang_alt) {
+    if (preserve_custom && merge_custom_lang_alt) {
         const size_t max_language_refs
             = std::min(entries.size(),
                        static_cast<size_t>(limits.max_nodes) * scopes.size());
@@ -31516,17 +32339,16 @@ select_first_custom_xmp_roots(MetaStore* store,
                 std::string_view path;
                 if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                     continue;
-                const std::string_view root = custom_xmp_root_prefix(path);
-                if (exclude_standard_dc_roots
-                    && standard_dc_lang_alt_root_index(schema_ns, root)
-                           != UINT8_MAX) {
+                const std::string_view root = unqualified_xmp_root(path);
+                if (standard_dc_lang_alt_root_index(schema_ns, root)
+                    != UINT8_MAX) {
                     continue;
                 }
-                const uint32_t root_index
-                    = find_custom_xmp_root(roots, schema_ns, root);
+                const uint32_t root_index = find_xmp_root(roots, schema_ns,
+                                                          root);
                 if (root_index == detail::kInvalidXmpStructureNode)
                     continue;
-                CustomXmpRootMergeRef& ref = roots[root_index];
+                XmpRootMergeRef& ref   = roots[root_index];
                 const bool deleted     = any(entry.flags, EntryFlags::Deleted);
                 const bool dirty       = any(entry.flags, EntryFlags::Dirty);
                 const bool declaration = detail::xmp_structure_is_declaration(
@@ -31565,7 +32387,7 @@ select_first_custom_xmp_roots(MetaStore* store,
                     !deleted, false });
             }
         }
-        for (CustomXmpRootMergeRef& ref : roots) {
+        for (XmpRootMergeRef& ref : roots) {
             if (ref.owner_scope == invalid_scope || ref.lang_alt_conflict
                 || !ref.active_root_markers[ref.owner_scope]) {
                 continue;
@@ -31619,26 +32441,23 @@ select_first_custom_xmp_roots(MetaStore* store,
             std::string_view path;
             if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                 continue;
-            if (exclude_standard_dc_roots
-                && standard_dc_entry_root_index(schema_ns, path) != UINT8_MAX) {
+            if (standard_dc_entry_root_index(schema_ns, path) != UINT8_MAX) {
                 continue;
             }
-            const std::string_view root = custom_xmp_root_prefix(path);
+            const std::string_view root = unqualified_xmp_root(path);
             if (root.empty())
                 continue;
-            const uint32_t root_index
-                = find_custom_xmp_root(roots, schema_ns, root);
+            const uint32_t root_index = find_xmp_root(roots, schema_ns, root);
             if (root_index == detail::kInvalidXmpStructureNode)
                 continue;
-            const CustomXmpRootMergeRef& ref = roots[root_index];
-            const size_t selected_scope
-                = ref.owner_scope == invalid_scope
-                      ? ref.first_declaration_scope
-                      : ref.owner_scope;
+            const XmpRootMergeRef& ref  = roots[root_index];
+            const size_t selected_scope = ref.owner_scope == invalid_scope
+                                              ? ref.first_provider_scope
+                                              : ref.owner_scope;
             if (scope_index == selected_scope)
                 continue;
-            const bool declaration
-                = detail::xmp_structure_is_declaration(entry);
+            const bool declaration = detail::xmp_structure_is_declaration(
+                entry);
             const bool active = !any(entry.flags, EntryFlags::Deleted);
             if (ref.merge_lang_alt && active) {
                 const CustomXmpLangAltMergeRef* language_ref
@@ -31670,23 +32489,21 @@ select_first_custom_xmp_roots(MetaStore* store,
                 std::string_view path;
                 if (!xmp_property_key_views(*store, entry, &schema_ns, &path))
                     continue;
-                if (exclude_standard_dc_roots
-                    && standard_dc_entry_root_index(schema_ns, path)
-                           != UINT8_MAX) {
+                if (standard_dc_entry_root_index(schema_ns, path)
+                    != UINT8_MAX) {
                     continue;
                 }
-                const std::string_view root = custom_xmp_root_prefix(path);
+                const std::string_view root = unqualified_xmp_root(path);
                 if (root.empty())
                     continue;
-                const uint32_t root_index
-                    = find_custom_xmp_root(roots, schema_ns, root);
+                const uint32_t root_index = find_xmp_root(roots, schema_ns,
+                                                          root);
                 if (root_index == detail::kInvalidXmpStructureNode)
                     continue;
-                const CustomXmpRootMergeRef& ref = roots[root_index];
-                const size_t selected_scope
-                    = ref.owner_scope == invalid_scope
-                          ? ref.first_declaration_scope
-                          : ref.owner_scope;
+                const XmpRootMergeRef& ref  = roots[root_index];
+                const size_t selected_scope = ref.owner_scope == invalid_scope
+                                                  ? ref.first_provider_scope
+                                                  : ref.owner_scope;
                 if (scope_index == selected_scope)
                     continue;
                 const bool active = !any(entry.flags, EntryFlags::Deleted);
@@ -31708,22 +32525,27 @@ select_first_custom_xmp_roots(MetaStore* store,
             }
         }
         store->finalize();
-        MetaStore selected = commit(*store, std::span<const MetaEdit>(&edit, 1U));
+        MetaStore selected = commit(*store,
+                                    std::span<const MetaEdit>(&edit, 1U));
         if (selected.resource_limit_exceeded()) {
             XmpStructureBuildResult limited;
             limited.status = XmpStructureStatus::LimitExceeded;
             return limited;
         }
-        detail::XmpStructureTree selected_tree;
-        const XmpStructureBuildResult selected_check
-            = detail::prepare_xmp_structure_tree(selected, limits,
-                                                 &selected_tree, omit);
-        if (!selected_check.ok())
-            return selected_check;
+        if (preserve_custom) {
+            detail::XmpStructureTree selected_tree;
+            const auto selected_check
+                = detail::prepare_xmp_structure_tree(selected, limits,
+                                                     &selected_tree, omit);
+            if (!selected_check.ok())
+                return selected_check;
+        }
         *store = std::move(selected);
         return XmpStructureBuildResult {};
     }
 
+    if (!preserve_custom)
+        return {};
     detail::XmpStructureTree selected_tree;
     return detail::prepare_xmp_structure_tree(*store, limits, &selected_tree,
                                               omit);
@@ -32066,12 +32888,12 @@ find_standard_dc_lang_alt_entry(
 static detail::XmpStructureBuildResult
 select_first_standard_dc_lang_alt_roots(
     MetaStore* store, std::span<const DcCollectionMergeScope> scopes,
-    const XmpStructureLimits& limits)
+    const XmpStructureLimits& limits, bool merge_languages)
 {
     using detail::XmpStructureBuildResult;
     using detail::XmpStructureStatus;
     const size_t invalid_scope = std::numeric_limits<size_t>::max();
-    if (!store || scopes.size() > 3U
+    if (!store || scopes.size() > 4U
         || !detail::xmp_structure_limits_valid(limits)) {
         XmpStructureBuildResult invalid;
         invalid.status = XmpStructureStatus::InvalidOptions;
@@ -32102,8 +32924,8 @@ select_first_standard_dc_lang_alt_roots(
     std::array<StandardDcRootMergeRef, 3U> roots {};
     std::vector<StandardDcLangAltMergeRef> language_refs;
     language_refs.reserve(max_language_refs);
-    std::array<StandardDcLimitAccounting, 3U> provider_accounting {};
-    std::array<uint32_t, 3U> provider_ref_counts {};
+    std::array<StandardDcLimitAccounting, 4U> provider_accounting {};
+    std::array<uint32_t, 4U> provider_ref_counts {};
     size_t targeted_entry_count = 0U;
 
     for (size_t scope_index = 0U; scope_index < scopes.size(); ++scope_index) {
@@ -32202,7 +33024,8 @@ select_first_standard_dc_lang_alt_roots(
     }
 
     for (StandardDcRootMergeRef& root : roots) {
-        root.merge_lang_alt = root.owner_scope != invalid_scope
+        root.merge_lang_alt = merge_languages
+                              && root.owner_scope != invalid_scope
                               && !root.shape_conflict;
     }
     std::sort(language_refs.begin(), language_refs.end(),
@@ -32331,21 +33154,10 @@ select_first_standard_dc_lang_alt_roots(
 }
 
 static bool
-custom_xmp_provider_selection_requested(
-    const PrepareTransferRequest& request) noexcept
+xmp_provider_selection_requested(const PrepareTransferRequest& request,
+                                 bool existing_xmp_enabled) noexcept
 {
-    return transfer_target_supports_xmp_blocks(request.target_format)
-           && request.include_xmp_app1 && request.xmp_portable
-           && request.xmp_include_existing
-           && request.xmp_existing_namespace_policy
-                  == XmpExistingNamespacePolicy::PreserveCustom;
-}
-
-static bool
-standard_xmp_provider_selection_requested(const PrepareTransferRequest& request,
-                                          bool existing_xmp_enabled) noexcept
-{
-    return request.xmp_merge_standard_lang_alt && existing_xmp_enabled
+    return existing_xmp_enabled
            && transfer_target_supports_xmp_blocks(request.target_format)
            && request.include_xmp_app1 && request.xmp_portable;
 }
@@ -32423,7 +33235,7 @@ namespace {
         const MetaStore& source, std::span<const DcCollectionMergeScope> scopes,
         std::array<DescriptiveXmpAuthority, 3U>* authorities) noexcept
     {
-        if (!authorities || scopes.size() > 3U) {
+        if (!authorities || scopes.size() > 4U) {
             return false;
         }
         for (size_t scope_index = 0U; scope_index < scopes.size();
@@ -33141,6 +33953,8 @@ remap_jpeg_exif_time_patches(std::span<const std::byte> tiff,
             return false;
         }
         slot.byte_offset = match->byte_offset;
+        if (slot.field == TimePatchField::GpsTimeStamp)
+            slot.xmp.gps_time_big_endian = endian == TiffEndian::Big;
     }
     return true;
 }
@@ -33291,7 +34105,7 @@ prepare_descriptive_sync_store(
         invalid.status = MetadataReconcileStatus::NullOutput;
         return invalid;
     }
-    if (scopes.size() > 3U) {
+    if (scopes.size() > 4U) {
         MetadataReconcileResult invalid;
         invalid.status = MetadataReconcileStatus::InvalidOptions;
         return invalid;
@@ -33574,9 +34388,9 @@ prepare_metadata_for_target_file_impl(
     std::vector<ExifIfdRef> ifds(512U);
     std::vector<std::byte> payload(1024U * 1024U);
     std::vector<uint32_t> payload_parts(16384U);
-    std::vector<std::byte> existing_xmp_sidecar_bytes;
+    std::vector<std::vector<std::byte>> existing_xmp_sidecar_packets;
     MetaStore store;
-    std::array<DcCollectionMergeScope, 3U> collection_scopes {};
+    std::array<DcCollectionMergeScope, 4U> collection_scopes {};
     size_t collection_scope_count = 0U;
     bool collection_scopes_valid  = true;
     const bool sidecar_source_precedence
@@ -33606,32 +34420,35 @@ prepare_metadata_for_target_file_impl(
         }
         (void)load_existing_xmp_sidecar_bytes(
             sidecar_base_path, policy.max_file_bytes,
-            &out.xmp_existing_sidecar_path, &existing_xmp_sidecar_bytes,
+            &out.xmp_existing_sidecar_path, &existing_xmp_sidecar_packets,
             &out.xmp_existing_sidecar_status,
             &out.xmp_existing_sidecar_message);
     }
 
     auto merge_existing_sidecar_into_store =
         [&](bool preserve_store_on_failure) noexcept {
-            if (existing_xmp_sidecar_bytes.empty()) {
+            if (existing_xmp_sidecar_packets.empty()
+                || out.xmp_existing_sidecar_status != TransferStatus::Ok) {
                 return;
             }
-            const size_t collection_begin = store.entries().size();
-            decode_existing_xmp_sidecar_into_store(
-                std::span<const std::byte>(existing_xmp_sidecar_bytes.data(),
-                                           existing_xmp_sidecar_bytes.size()),
-                decode_options.xmp, preserve_store_on_failure, &store,
-                &out.xmp_existing_sidecar_loaded,
-                &out.xmp_existing_sidecar_status,
-                &out.xmp_existing_sidecar_message);
-            collection_scopes_valid
-                = record_dc_collection_scope(collection_begin,
-                                             store.entries().size(),
-                                             &collection_scopes,
-                                             &collection_scope_count)
-                  && collection_scopes_valid;
-            if (!out.xmp_existing_sidecar_loaded) {
-                existing_xmp_sidecar_bytes.clear();
+            for (const std::vector<std::byte>& packet :
+                 existing_xmp_sidecar_packets) {
+                const size_t collection_begin = store.entries().size();
+                bool packet_loaded            = false;
+                decode_existing_xmp_sidecar_into_store(
+                    packet, decode_options.xmp, preserve_store_on_failure,
+                    &store, &packet_loaded, &out.xmp_existing_sidecar_status,
+                    &out.xmp_existing_sidecar_message);
+                out.xmp_existing_sidecar_loaded
+                    = out.xmp_existing_sidecar_loaded || packet_loaded;
+                collection_scopes_valid
+                    = record_dc_collection_scope(collection_begin,
+                                                 store.entries().size(),
+                                                 &collection_scopes,
+                                                 &collection_scope_count)
+                      && collection_scopes_valid;
+                if (!packet_loaded)
+                    break;
             }
         };
 
@@ -33657,7 +34474,7 @@ prepare_metadata_for_target_file_impl(
 
     auto apply_existing_xmp_merge_stage =
         [&](bool after_source, bool preserve_store_on_failure) noexcept {
-            const bool merge_sidecar = !existing_xmp_sidecar_bytes.empty()
+            const bool merge_sidecar = !existing_xmp_sidecar_packets.empty()
                                        && sidecar_source_precedence
                                               == after_source;
             const bool merge_destination_embedded
@@ -33707,11 +34524,15 @@ prepare_metadata_for_target_file_impl(
                 out.read.xmp.status = XmpDecodeStatus::LimitExceeded;
             }
             if (!has_read_failure(out.read, true)) {
+                const bool compare_packets = options.prepare.xmp_portable
+                    && detail::has_multiple_xmp_blocks(source_provider);
+                if (compare_packets)
+                    source_provider.finalize();
                 MetaStore merged_store = store;
                 MetaStoreResourceAccess::inherit(source_provider, merged_store);
                 if (merged_store.resource_limit_exceeded()
                     || !append_entries_from_store(source_provider,
-                                                  &merged_store, nullptr)
+                                                  &merged_store, compare_packets)
                     || merged_store.resource_limit_exceeded()) {
                     out.read.xmp.status = XmpDecodeStatus::LimitExceeded;
                 } else {
@@ -33780,43 +34601,40 @@ prepare_metadata_for_target_file_impl(
         }
         store = std::move(synchronized_store);
     }
-    const bool standard_lang_alt_requested
-        = standard_xmp_provider_selection_requested(
-            options.prepare,
-            options.prepare.xmp_include_existing
-                || options.xmp_existing_sidecar_mode
-                       == XmpExistingSidecarMode::MergeIfPresent
-                || destination_embedded_merge_requested);
-    if (custom_xmp_provider_selection_requested(options.prepare)) {
-        const detail::XmpStructureBuildResult selected_custom_roots
-            = select_first_custom_xmp_roots(
+    const bool select_xmp_providers = xmp_provider_selection_requested(
+        options.prepare, options.prepare.xmp_include_existing
+                             || options.xmp_existing_sidecar_mode
+                                    == XmpExistingSidecarMode::MergeIfPresent
+                             || destination_embedded_merge_requested);
+    if (select_xmp_providers) {
+        const detail::XmpStructureBuildResult selected_roots
+            = select_first_xmp_roots(
                 &store,
                 std::span<const DcCollectionMergeScope>(collection_scopes.data(),
                                                         collection_scope_count),
                 options.prepare.xmp_structures,
                 options.prepare.xmp_merge_custom_lang_alt,
-                standard_lang_alt_requested
-                    || options.prepare.xmp_sync_descriptive_to_native,
+                options.prepare.xmp_existing_namespace_policy
+                    == XmpExistingNamespacePolicy::PreserveCustom,
                 omitted_image_roots(options.prepare));
-        if (!selected_custom_roots.ok()) {
+        if (!selected_roots.ok()) {
             out.prepare.status
-                = selected_custom_roots.status
+                = selected_roots.status
                           == detail::XmpStructureStatus::LimitExceeded
                       ? TransferStatus::LimitExceeded
                       : TransferStatus::InvalidArgument;
             out.prepare.code    = PrepareTransferCode::XmpPackFailed;
             out.prepare.errors  = 1U;
-            out.prepare.message = "custom XMP structure preflight failed";
+            out.prepare.message = "XMP property preflight failed";
             return out;
         }
-    }
-    if (standard_lang_alt_requested) {
         const detail::XmpStructureBuildResult selected_standard_roots
             = select_first_standard_dc_lang_alt_roots(
                 &store,
                 std::span<const DcCollectionMergeScope>(collection_scopes.data(),
                                                         collection_scope_count),
-                options.prepare.xmp_structures);
+                options.prepare.xmp_structures,
+                options.prepare.xmp_merge_standard_lang_alt);
         if (!selected_standard_roots.ok()) {
             out.prepare.status
                 = selected_standard_roots.status
@@ -33903,19 +34721,32 @@ prepare_metadata_for_target_file_impl(
     }
     if (options.xmp_existing_sidecar_mode
             == XmpExistingSidecarMode::MergeIfPresent
-        && !out.xmp_existing_sidecar_message.empty()
         && out.xmp_existing_sidecar_status != TransferStatus::Ok) {
-        out.prepare.warnings += 1U;
+        out.file_status     = TransferFileStatus::ReadFailed;
+        out.code            = PrepareTransferFileCode::DecodeFailed;
+        out.prepare.status  = out.xmp_existing_sidecar_status;
+        out.prepare.code    = PrepareTransferCode::XmpPackFailed;
+        out.prepare.errors  = 1U;
+        out.prepare.message = "existing XMP sidecar could not be preserved";
         append_message(&out.prepare.message, out.xmp_existing_sidecar_message);
+        out.bundle = {};
+        return out;
     }
     if (destination_embedded_merge_requested
-        && existing_destination_embedded->out_message != nullptr
-        && !existing_destination_embedded->out_message->empty()
         && existing_destination_embedded->out_status != nullptr
         && *existing_destination_embedded->out_status != TransferStatus::Ok) {
-        out.prepare.warnings += 1U;
-        append_message(&out.prepare.message,
-                       *existing_destination_embedded->out_message);
+        out.file_status    = TransferFileStatus::ReadFailed;
+        out.code           = PrepareTransferFileCode::DecodeFailed;
+        out.prepare.status = *existing_destination_embedded->out_status;
+        out.prepare.code   = PrepareTransferCode::XmpPackFailed;
+        out.prepare.errors = 1U;
+        out.prepare.message
+            = "existing destination embedded XMP could not be preserved";
+        if (existing_destination_embedded->out_message)
+            append_message(&out.prepare.message,
+                           *existing_destination_embedded->out_message);
+        out.bundle = {};
+        return out;
     }
 
     // The donor determines the prepared properties. All source ranges in
@@ -35917,16 +36748,15 @@ namespace {
 
         std::vector<std::byte> reconstructed;
         reconstructed.reserve(logical_payload.size());
-        uint32_t expected_seq = 1U;
+        uint32_t expected_seq     = 1U;
+        uint16_t first_box_number = 0U;
         for (size_t i = 0; i < blocks.size(); ++i) {
             const PreparedTransferBlock& block = blocks[i];
             if (block.kind != TransferBlockKind::C2pa
                 || block.route != "jpeg:app11-c2pa"
                 || block.payload.size() < static_cast<size_t>(8U + header_len)
                 || block.payload[0] != std::byte { 'J' }
-                || block.payload[1] != std::byte { 'P' }
-                || block.payload[2] != std::byte { 0x00 }
-                || block.payload[3] != std::byte { 0x00 }) {
+                || block.payload[1] != std::byte { 'P' }) {
                 out->status = TransferStatus::Malformed;
                 out->code   = EmitTransferCode::InvalidPayload;
                 out->errors = 1U;
@@ -35948,6 +36778,17 @@ namespace {
 
             const std::span<const std::byte> payload_span(block.payload.data(),
                                                           block.payload.size());
+            const uint16_t box_number = read_u16be(payload_span, 2U);
+            if (i == 0U) {
+                first_box_number = box_number;
+            } else if (box_number != first_box_number) {
+                out->status = TransferStatus::Malformed;
+                out->code   = EmitTransferCode::InvalidPayload;
+                out->errors = 1U;
+                out->message
+                    = "validated signed c2pa carrier instance is inconsistent";
+                return false;
+            }
             const std::span<const std::byte> header
                 = payload_span.subspan(8U, header_len);
             if (!std::equal(header.begin(), header.end(),
@@ -36453,25 +37294,21 @@ apply_prepared_c2pa_signed_package(
 
 namespace {
 
-    static void apply_one_time_patch(PreparedTransferBundle* bundle,
-                                     TimePatchField field,
-                                     std::span<const std::byte> value,
-                                     const ApplyTimePatchOptions& options,
-                                     ApplyTimePatchResult* out) noexcept
+    static void validate_one_time_patch(const PreparedTransferBundle& bundle,
+                                        TimePatchField field,
+                                        std::span<const std::byte> value,
+                                        const ApplyTimePatchOptions& options,
+                                        ApplyTimePatchResult* out) noexcept
     {
-        if (!bundle || !out) {
-            return;
-        }
-
         bool matched_any = false;
-        for (size_t si = 0; si < bundle->time_patch_map.size(); ++si) {
-            const TimePatchSlot& slot = bundle->time_patch_map[si];
+        for (size_t si = 0; si < bundle.time_patch_map.size(); ++si) {
+            const TimePatchSlot& slot = bundle.time_patch_map[si];
             if (slot.field != field) {
                 continue;
             }
             matched_any = true;
 
-            if (slot.block_index >= bundle->blocks.size()) {
+            if (slot.block_index >= bundle.blocks.size()) {
                 out->errors += 1U;
                 append_message(&out->message,
                                std::string(
@@ -36479,7 +37316,7 @@ namespace {
                                    + time_patch_field_name(slot.field));
                 continue;
             }
-            PreparedTransferBlock& block = bundle->blocks[slot.block_index];
+            const PreparedTransferBlock& block = bundle.blocks[slot.block_index];
             const uint32_t width         = static_cast<uint32_t>(slot.width);
             if (width == 0U) {
                 out->errors += 1U;
@@ -36507,17 +37344,28 @@ namespace {
                 continue;
             }
 
-            const uint32_t copy_n = static_cast<uint32_t>(
-                std::min(value.size(), static_cast<size_t>(width)));
-            if (copy_n > 0U) {
-                std::memcpy(block.payload.data() + slot.byte_offset,
-                            value.data(), copy_n);
+            const auto& xmp     = slot.xmp;
+            const bool detached = xmp.block_index == UINT32_MAX;
+            if (detached && !xmp.requires_rebuild && xmp.width == 0U)
+                continue;
+            if ((!detached
+                 && (xmp.block_index >= bundle.blocks.size()
+                     || bundle.blocks[xmp.block_index].kind
+                            != TransferBlockKind::Xmp))
+                || !detail::check_time_patch_xmp(
+                    slot,
+                    std::span<const std::byte>(block.payload)
+                        .subspan(payload_offset, payload_width),
+                    detached ? bundle.generated_xmp_sidecar
+                             : bundle.blocks[xmp.block_index].payload,
+                    value.first(std::min(value.size(), payload_width)),
+                    detached ? nullptr : &bundle.generated_xmp_sidecar)) {
+                out->errors += 1U;
+                append_message(&out->message,
+                               std::string(
+                                   "linked XMP time requires re-preparation: ")
+                                   + time_patch_field_name(slot.field));
             }
-            if (copy_n < width) {
-                std::memset(block.payload.data() + slot.byte_offset + copy_n, 0,
-                            width - copy_n);
-            }
-            out->patched_slots += 1U;
         }
 
         if (!matched_any) {
@@ -36532,13 +37380,71 @@ namespace {
         }
     }
 
-    static void finalize_time_patch_result(ApplyTimePatchResult* out) noexcept
+    template<typename Update>
+    static ApplyTimePatchResult
+    patch_time_batch(PreparedTransferBundle* bundle,
+                     std::span<const Update> updates,
+                     const ApplyTimePatchOptions& options) noexcept
     {
-        if (!out) {
-            return;
+        ApplyTimePatchResult out;
+        if (!bundle || updates.empty()) {
+            out.status  = TransferStatus::InvalidArgument;
+            out.errors  = 1U;
+            out.message = bundle ? "updates are empty" : "bundle is null";
+            return out;
         }
-        out->status = out->errors == 0U ? TransferStatus::Ok
-                                        : TransferStatus::InvalidArgument;
+        for (const auto& update : updates) {
+            const auto overlaps = [&](const auto& payload) noexcept {
+                return detail::time_patch_ranges_overlap(update.value.data(),
+                                                         update.value.size(),
+                                                         payload.data(),
+                                                         payload.size());
+            };
+            if (overlaps(bundle->generated_xmp_sidecar)
+                || std::any_of(bundle->blocks.begin(), bundle->blocks.end(),
+                               [&](const PreparedTransferBlock& block) {
+                                   return overlaps(block.payload);
+                               })) {
+                out.errors += 1U;
+                append_message(&out.message,
+                               "time patch value aliases prepared storage");
+                continue;
+            }
+            validate_one_time_patch(*bundle, update.field, update.value,
+                                    options, &out);
+        }
+        if (out.errors != 0U) {
+            out.status = TransferStatus::InvalidArgument;
+            return out;
+        }
+        for (const auto& update : updates) {
+            for (const auto& slot : bundle->time_patch_map) {
+                if (slot.field != update.field)
+                    continue;
+                const auto value
+                    = std::span<const std::byte>(update.value)
+                          .first(std::min(update.value.size(),
+                                          static_cast<size_t>(slot.width)));
+                if (slot.xmp.block_index != UINT32_MAX) {
+                    detail::write_time_patch_xmp(
+                        slot, value,
+                        bundle->blocks[slot.xmp.block_index].payload.data(),
+                        bundle->generated_xmp_sidecar.data());
+                } else if (slot.xmp.width != 0U) {
+                    detail::write_time_patch_xmp(
+                        slot, value, bundle->generated_xmp_sidecar.data());
+                }
+                auto* dest = bundle->blocks[slot.block_index].payload.data()
+                             + slot.byte_offset;
+                if (!value.empty())
+                    std::memcpy(dest, value.data(), value.size());
+                if (value.size() < slot.width)
+                    std::memset(dest + value.size(), 0,
+                                slot.width - value.size());
+                out.patched_slots += 1U;
+            }
+        }
+        return out;
     }
 
 }  // namespace
@@ -36548,26 +37454,7 @@ apply_time_patches(PreparedTransferBundle* bundle,
                    std::span<const TimePatchUpdate> updates,
                    const ApplyTimePatchOptions& options) noexcept
 {
-    ApplyTimePatchResult out;
-    if (!bundle) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "bundle is null";
-        return out;
-    }
-    if (updates.empty()) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "updates are empty";
-        return out;
-    }
-
-    for (size_t ui = 0; ui < updates.size(); ++ui) {
-        apply_one_time_patch(bundle, updates[ui].field, updates[ui].value,
-                             options, &out);
-    }
-    finalize_time_patch_result(&out);
-    return out;
+    return patch_time_batch(bundle, updates, options);
 }
 
 ApplyTimePatchResult
@@ -36575,26 +37462,7 @@ apply_time_patches_view(PreparedTransferBundle* bundle,
                         std::span<const TimePatchView> updates,
                         const ApplyTimePatchOptions& options) noexcept
 {
-    ApplyTimePatchResult out;
-    if (!bundle) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "bundle is null";
-        return out;
-    }
-    if (updates.empty()) {
-        out.status  = TransferStatus::InvalidArgument;
-        out.errors  = 1U;
-        out.message = "updates are empty";
-        return out;
-    }
-
-    for (size_t ui = 0; ui < updates.size(); ++ui) {
-        apply_one_time_patch(bundle, updates[ui].field, updates[ui].value,
-                             options, &out);
-    }
-    finalize_time_patch_result(&out);
-    return out;
+    return patch_time_batch(bundle, updates, options);
 }
 
 namespace {
@@ -37707,20 +38575,25 @@ namespace {
         plan->chunks.push_back(std::move(one));
     }
 
-    static void
-    append_package_jpeg_segment_chunk(PreparedTransferPackagePlan* plan,
-                                      uint32_t block_index, uint8_t marker_code,
-                                      size_t payload_size) noexcept
+    static void append_package_jpeg_segment_chunk(
+        PreparedTransferPackagePlan* plan, uint32_t block_index,
+        const PlannedJpegSegment& segment) noexcept
     {
         if (!plan) {
             return;
         }
         PreparedTransferPackageChunk one;
+        if (segment.remapped_instance) {
+            std::vector<std::byte> bytes;
+            append_jpeg_segment(&bytes, segment.marker, segment.payload);
+            append_package_inline_chunk(plan, bytes);
+            return;
+        }
         one.kind             = TransferPackageChunkKind::PreparedJpegSegment;
         one.output_offset    = package_plan_next_output_offset(*plan);
         one.block_index      = block_index;
-        one.jpeg_marker_code = marker_code;
-        one.size             = 4U + static_cast<uint64_t>(payload_size);
+        one.jpeg_marker_code = segment.marker;
+        one.size = 4U + static_cast<uint64_t>(segment.payload.size());
         plan->chunks.push_back(std::move(one));
     }
 
@@ -37784,11 +38657,11 @@ namespace {
         return policy;
     }
 
-    static Jp2RewritePolicy
+    static BoxMetadataPolicy
     collect_jp2_rewrite_policy(const PreparedTransferBundle& bundle,
                                bool strip_existing_xmp) noexcept
     {
-        Jp2RewritePolicy policy;
+        BoxMetadataPolicy policy;
         policy.icc = bundle.remove_existing_icc;
         for (size_t i = 0; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
@@ -37810,6 +38683,16 @@ namespace {
         if (strip_existing_xmp) {
             policy.xmp = true;
         }
+        // JP2 has no generic vendor-box transfer route. An unavailable
+        // source route must never erase unrelated destination boxes.
+        const auto* decision
+            = find_policy_decision(bundle, TransferPolicySubject::Jumbf);
+        policy.jumbf = decision
+                       && decision->requested == TransferPolicyAction::Drop
+                       && bundle_requests_jumbf_drop(bundle);
+        policy.c2pa = policy.exif || policy.xmp || policy.icc || policy.jumbf;
+        policy.removal_only = policy.c2pa && bundle.blocks.empty()
+                              && !policy.icc;
         return policy;
     }
 
@@ -37967,27 +38850,40 @@ namespace {
     // input. Absence in a donor does not authorize dropping a target carrier.
     static bool validate_chunk_edit(const PreparedTransferBundle& bundle,
                                     bool retained_exif, bool retained_xmp,
-                                    EmitTransferResult* result) noexcept
+                                    EmitTransferResult* result,
+                                    bool retained_iptc  = false,
+                                    bool retained_jumbf = false) noexcept
     {
         if (!prepared_carrier_removal_intents_are_valid(bundle)) {
             result->status  = TransferStatus::InvalidArgument;
             result->message = prepared_carrier_removal_conflict_message(bundle);
         } else if ((retained_exif && bundle.require_chunk_exif_action)
-                   || (retained_xmp && bundle.require_chunk_xmp_action)) {
-            result->status  = TransferStatus::Unsupported;
+                   || (retained_xmp && bundle.require_chunk_xmp_action)
+                   || (retained_iptc && bundle.require_chunk_iptc_action)
+                   || (retained_jumbf && bundle.require_jumbf_action)) {
+            result->status = TransferStatus::Unsupported;
             switch (bundle.target_format) {
             case TransferTargetFormat::Png: result->message = "PNG"; break;
             case TransferTargetFormat::Webp: result->message = "WebP"; break;
             case TransferTargetFormat::Heif: result->message = "HEIF"; break;
             case TransferTargetFormat::Avif: result->message = "AVIF"; break;
             case TransferTargetFormat::Cr3: result->message = "CR3"; break;
+            case TransferTargetFormat::Jxl: result->message = "JPEG XL"; break;
+            case TransferTargetFormat::Jp2: result->message = "JP2"; break;
+            case TransferTargetFormat::Psd: result->message = "PSD"; break;
             default: result->message = "metadata"; break;
             }
             result->message
                 += " privacy edit requires replacement or explicit removal of destination ";
-            result->message += retained_exif && bundle.require_chunk_exif_action
-                                   ? "EXIF"
-                                   : "XMP";
+            if (retained_exif && bundle.require_chunk_exif_action) {
+                result->message += "EXIF";
+            } else if (retained_xmp && bundle.require_chunk_xmp_action) {
+                result->message += "XMP";
+            } else if (retained_iptc && bundle.require_chunk_iptc_action) {
+                result->message += "IPTC";
+            } else {
+                result->message += "JUMBF";
+            }
         } else {
             return true;
         }
@@ -38584,29 +39480,36 @@ namespace {
         return TransferStatus::Ok;
     }
 
-    static Jp2RewriteFamily
-    classify_source_jp2_rewrite_family(const TransferBmffBox& box) noexcept
+    static BoxMetadataFamily
+    classify_source_jp2_rewrite_family(std::span<const std::byte> bytes,
+                                       const TransferBmffBox& box) noexcept
     {
         if (box.type == fourcc('E', 'x', 'i', 'f')
             || (box.has_uuid && box.uuid == detail::kJp2UuidExif)) {
-            return Jp2RewriteFamily::Exif;
+            return BoxMetadataFamily::Exif;
         }
-        if (box.type == fourcc('x', 'm', 'l', ' ')
-            || (box.has_uuid && box.uuid == detail::kJp2UuidXmp)) {
-            return Jp2RewriteFamily::Xmp;
+        if (box.has_uuid && box.uuid == detail::kJp2UuidXmp) {
+            return BoxMetadataFamily::Xmp;
         }
-        return Jp2RewriteFamily::Unknown;
-    }
-
-    static bool jp2_source_box_matches_rewrite_policy(
-        const TransferBmffBox& box, const Jp2RewritePolicy& policy) noexcept
-    {
-        switch (classify_source_jp2_rewrite_family(box)) {
-        case Jp2RewriteFamily::Exif: return policy.exif;
-        case Jp2RewriteFamily::Xmp: return policy.xmp;
-        case Jp2RewriteFamily::Unknown: break;
+        if ((box.has_uuid && box.uuid == detail::kBmffC2paUuid)
+            || box.type == fourcc('c', '2', 'p', 'a'))
+            return BoxMetadataFamily::C2pa;
+        if (box.type == fourcc('j', 'u', 'm', 'b') && box.offset <= bytes.size()
+            && box.size <= bytes.size() - box.offset) {
+            const auto logical = bytes.subspan(static_cast<size_t>(box.offset),
+                                               static_cast<size_t>(box.size));
+            return is_c2pa_jumbf_payload(logical) ? BoxMetadataFamily::C2pa
+                                                  : BoxMetadataFamily::Jumbf;
         }
-        return false;
+        if (box.type == fourcc('x', 'm', 'l', ' ') && box.offset <= bytes.size()
+            && box.size <= bytes.size() - box.offset
+            && box.header_size <= box.size
+            && detail::jp2_xml_has_xmp_root(bytes.subspan(
+                static_cast<size_t>(box.offset + box.header_size),
+                static_cast<size_t>(box.size - box.header_size)))) {
+            return BoxMetadataFamily::Xmp;
+        }
+        return BoxMetadataFamily::Unknown;
     }
 
     static bool bmff_uuid_equals(const std::array<std::byte, 16>& a,
@@ -38868,8 +39771,8 @@ namespace {
                 }
                 codestream_complete = true;
             }
-            const size_t copy_size = std::min(
-                static_cast<size_t>(data_size), prefix.size() - prefix_size);
+            const size_t copy_size = std::min(static_cast<size_t>(data_size),
+                                              prefix.size() - prefix_size);
             if (copy_size != 0U) {
                 std::memcpy(prefix.data() + prefix_size,
                             input.data() + static_cast<size_t>(data_offset),
@@ -38884,11 +39787,11 @@ namespace {
             std::span<const std::byte>(prefix.data(), prefix_size), actual);
     }
 
-    static JxlRewritePolicy
+    static BoxMetadataPolicy
     collect_jxl_rewrite_policy(const PreparedTransferBundle& bundle,
                                bool strip_existing_xmp) noexcept
     {
-        JxlRewritePolicy policy;
+        BoxMetadataPolicy policy;
         for (size_t i = 0; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
             if (block.payload.empty()) {
@@ -38917,58 +39820,61 @@ namespace {
         if (strip_existing_xmp) {
             policy.xmp = true;
         }
+        policy.jumbf |= bundle_requests_jumbf_drop(bundle);
+        policy.c2pa |= policy.exif || policy.xmp || policy.jumbf;
+        policy.removal_only = policy.c2pa && bundle.blocks.empty();
         return policy;
     }
 
-    static JxlRewriteFamily classify_source_jxl_rewrite_family(
+    static BoxMetadataFamily classify_source_jxl_rewrite_family(
         std::span<const std::byte> bytes, const TransferBmffBox& box,
         bool distinguish_c2pa, detail::DecodeBudget& budget) noexcept
     {
         if (box.type == fourcc('E', 'x', 'i', 'f')) {
-            return JxlRewriteFamily::Exif;
+            return BoxMetadataFamily::Exif;
         }
         if (box.type == fourcc('x', 'm', 'l', ' ')) {
-            return JxlRewriteFamily::Xmp;
+            return BoxMetadataFamily::Xmp;
         }
         if (box.type == fourcc('c', '2', 'p', 'a')) {
-            return JxlRewriteFamily::C2pa;
+            return BoxMetadataFamily::C2pa;
         }
         if (box.type == fourcc('j', 'u', 'm', 'b')) {
             // Identical retain/remove decisions need no manifest classification.
             if (!distinguish_c2pa)
-                return JxlRewriteFamily::Jumbf;
+                return BoxMetadataFamily::Jumbf;
             if (box.offset + box.size > bytes.size()) {
-                return JxlRewriteFamily::Unknown;
+                return BoxMetadataFamily::Unknown;
             }
             const std::span<const std::byte> logical
                 = bytes.subspan(static_cast<size_t>(box.offset),
                                 static_cast<size_t>(box.size));
-            return is_c2pa_jumbf_payload(logical) ? JxlRewriteFamily::C2pa
-                                                  : JxlRewriteFamily::Jumbf;
+            return is_c2pa_jumbf_payload(logical) ? BoxMetadataFamily::C2pa
+                                                  : BoxMetadataFamily::Jumbf;
         }
         if (box.type != fourcc('b', 'r', 'o', 'b')
             || box.size < box.header_size + 4U
             || box.offset + box.header_size + 4U > bytes.size()) {
-            return JxlRewriteFamily::Unknown;
+            return BoxMetadataFamily::Unknown;
         }
 
         uint32_t real_type = 0U;
         if (!read_u32be(bytes, box.offset + box.header_size, &real_type)) {
-            return JxlRewriteFamily::Unknown;
+            return BoxMetadataFamily::Unknown;
         }
         if (real_type == fourcc('E', 'x', 'i', 'f')) {
-            return JxlRewriteFamily::Exif;
+            return BoxMetadataFamily::Exif;
         }
         if (real_type == fourcc('x', 'm', 'l', ' ')) {
-            return JxlRewriteFamily::Xmp;
+            return BoxMetadataFamily::Xmp;
         }
         if (real_type == fourcc('c', '2', 'p', 'a')) {
-            return JxlRewriteFamily::C2pa;
+            return BoxMetadataFamily::C2pa;
         }
         if (real_type == fourcc('j', 'u', 'm', 'b')) {
             // Identical retain/remove decisions need no manifest classification.
             if (!distinguish_c2pa)
-                return JxlRewriteFamily::Jumbf;
+                return BoxMetadataFamily::Jumbf;
             ContainerBlockRef block;
             block.format       = ContainerFormat::Jxl;
             block.kind         = ContainerBlockKind::CompressedMetadata;
@@ -38989,26 +39895,26 @@ namespace {
             const std::span<const ContainerBlockRef> block_span(blocks.data(),
                                                                 blocks.size());
             if (!budget.prepare(block, 1U, &options))
-                return JxlRewriteFamily::Unknown;
+                return BoxMetadataFamily::UnresolvedJumbf;
             PayloadResult extracted
                 = extract_payload(bytes, block_span, 0U,
                                   std::span<std::byte>(payload.data(),
                                                        payload.size()),
                                   std::span<uint32_t> {}, options);
             if (!budget.finish(block, options, extracted))
-                return JxlRewriteFamily::Unknown;
+                return BoxMetadataFamily::UnresolvedJumbf;
             if (extracted.status == PayloadStatus::OutputTruncated) {
                 if (extracted.needed > static_cast<uint64_t>(
                         std::numeric_limits<size_t>::max())
                     || extracted.needed
                            > static_cast<uint64_t>(0xFFFFFFFFU - 8U)) {
-                    return JxlRewriteFamily::Unknown;
+                    return BoxMetadataFamily::UnresolvedJumbf;
                 }
                 if (!budget.prepare(block, 1U, &options)
                     || extracted.needed > budget.inflate_left
                     || extracted.needed > budget.work_left) {
                     budget.stopped = true;
-                    return JxlRewriteFamily::Unknown;
+                    return BoxMetadataFamily::UnresolvedJumbf;
                 }
                 payload.resize(static_cast<size_t>(extracted.needed));
                 extracted = extract_payload(bytes, block_span, 0U,
@@ -39016,14 +39922,14 @@ namespace {
                                                                  payload.size()),
                                             std::span<uint32_t> {}, options);
                 if (!budget.finish(block, options, extracted))
-                    return JxlRewriteFamily::Unknown;
+                    return BoxMetadataFamily::UnresolvedJumbf;
             }
             if (extracted.status != PayloadStatus::Ok
                 || extracted.written > static_cast<uint64_t>(
                        std::numeric_limits<size_t>::max())
                 || extracted.written
                        > static_cast<uint64_t>(0xFFFFFFFFU - 8U)) {
-                return JxlRewriteFamily::Unknown;
+                return BoxMetadataFamily::UnresolvedJumbf;
             }
             payload.resize(static_cast<size_t>(extracted.written));
 
@@ -39034,30 +39940,10 @@ namespace {
             return is_c2pa_jumbf_payload(
                        std::span<const std::byte>(logical.data(),
                                                   logical.size()))
-                       ? JxlRewriteFamily::C2pa
-                       : JxlRewriteFamily::Jumbf;
+                       ? BoxMetadataFamily::C2pa
+                       : BoxMetadataFamily::Jumbf;
         }
-        return JxlRewriteFamily::Unknown;
-    }
-
-    static bool jxl_source_box_matches_rewrite_policy(
-        std::span<const std::byte> bytes, const TransferBmffBox& box,
-        const JxlRewritePolicy& policy, bool* changed_jpeg_metadata,
-        detail::DecodeBudget& budget) noexcept
-    {
-        switch (classify_source_jxl_rewrite_family(bytes, box,
-                                                   policy.c2pa != policy.jumbf,
-                                                   budget)) {
-        case JxlRewriteFamily::Exif:
-            *changed_jpeg_metadata |= policy.exif;
-            return policy.exif;
-        case JxlRewriteFamily::Xmp:
-            *changed_jpeg_metadata |= policy.xmp;
-            return policy.xmp;
-        case JxlRewriteFamily::Jumbf: return policy.jumbf;
-        case JxlRewriteFamily::C2pa: return policy.c2pa;
-        default: return false;
-        }
+        return BoxMetadataFamily::Unknown;
     }
 
     static bool collect_bmff_rewrite_sources(
@@ -39159,6 +40045,7 @@ namespace {
         const PreparedTransferBundle& bundle) noexcept
     {
         BmffMetadataRewritePolicy policy;
+        policy.jumbf = bundle_requests_jumbf_drop(bundle);
         policy.exif = bundle.remove_existing_exif;
         policy.xmp  = bundle.remove_existing_xmp;
         for (size_t i = 0; i < bundle.blocks.size(); ++i) {
@@ -40027,9 +40914,13 @@ namespace {
                                     static_cast<size_t>(extent.length));
                 payload.insert(payload.end(), part.begin(), part.end());
             }
-            if (family == BmffManagedItemFamily::Jumbf
-                && is_c2pa_jumbf_payload(payload))
-                preserved->blocks.pop_back();
+            if (family == BmffManagedItemFamily::Jumbf) {
+                if (is_c2pa_jumbf_payload(payload))
+                    preserved->blocks.pop_back();
+                else if (!validate_chunk_edit(bundle, false, false, out, false,
+                                              true))
+                    return false;
+            }
         }
         return true;
     }
@@ -43589,8 +44480,8 @@ namespace {
         std::span<const std::byte> bytes, const TransferBmffBox& meta,
         const PreparedTransferBundle& bundle, bool strip_existing_xmp,
         std::span<const TransferBmffBox> top, uint64_t output_meta_offset,
-        BmffRetiredStorage* retired, std::vector<std::byte>* out_meta,
-        EmitTransferResult* out) noexcept
+        bool removing_top_jumbf, BmffRetiredStorage* retired,
+        std::vector<std::byte>* out_meta, EmitTransferResult* out) noexcept
     {
         if (!out_meta) {
             return false;
@@ -43602,7 +44493,9 @@ namespace {
                 bundle, &items, &props, out,
                 strip_existing_xmp || has_carrier_removal(bundle)
                     || bundle.require_chunk_exif_action
-                    || bundle.require_chunk_xmp_action)) {
+                    || bundle.require_chunk_xmp_action
+                    || bundle.require_jumbf_action
+                    || bundle_requests_jumbf_drop(bundle))) {
             return false;
         }
 
@@ -43670,6 +44563,13 @@ namespace {
             }
         }
 
+        // A jumb item may carry a credential. Resolve its family before
+        // applying a vendor-only drop or a destination privacy check.
+        const bool inspect_jumbf = policy.jumbf || bundle.require_jumbf_action;
+        if (inspect_jumbf
+            && !bmff_classify_credentials(bytes, ctx, records, entries, out))
+            return false;
+        bool retained_jumbf = false;
         bool retained_exif = false;
         bool retained_xmp  = false;
         bool changes       = !items.empty() || !props.empty()
@@ -43693,9 +44593,13 @@ namespace {
                                                              entry.mime_xmp);
                 retained_exif |= family == BmffManagedItemFamily::Exif;
                 retained_xmp |= family == BmffManagedItemFamily::Xmp;
+                retained_jumbf |= family == BmffManagedItemFamily::Jumbf;
+                changes |= removing_top_jumbf
+                           && family == BmffManagedItemFamily::C2pa;
             }
         }
-        if (!validate_chunk_edit(bundle, retained_exif, retained_xmp, out))
+        if (!validate_chunk_edit(bundle, retained_exif, retained_xmp, out,
+                                 false, retained_jumbf))
             return false;
         if (!changes) {
             out_meta->clear();
@@ -43703,7 +44607,8 @@ namespace {
         }
         // Credentials describe the old file even if the caller did not
         // supply credentials of its own. Keep unrelated JUMBF items.
-        if (!bmff_classify_credentials(bytes, ctx, records, entries, out))
+        if (!inspect_jumbf
+            && !bmff_classify_credentials(bytes, ctx, records, entries, out))
             return false;
         for (const auto& entry : entries) {
             if (entry.item_type == fourcc('c', '2', 'p', 'a')) {
@@ -45117,6 +46022,19 @@ namespace {
                                      static_cast<size_t>(box.size))));
     }
 
+    static bool
+    bmff_has_generic_top_level_jumbf(std::span<const std::byte> bytes,
+                                     const BmffEditLayout& layout) noexcept
+    {
+        for (const TransferBmffBox& box : layout.top) {
+            if (box.type == fourcc('j', 'u', 'm', 'b')
+                && !bmff_top_level_credential(bytes, box)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     static bool bmff_collect_edit_layout(std::span<const std::byte> bytes,
                                          BmffEditLayout* layout,
                                          EmitTransferResult* out) noexcept
@@ -45632,14 +46550,22 @@ namespace {
         if (!bmff_collect_edit_layout(input_bmff, &layout, &out))
             return out;
         const bool privacy = bundle.require_chunk_exif_action
-                             || bundle.require_chunk_xmp_action;
-        if (!allow_empty_metadata && !privacy
-            && preserve_empty_edit(bundle, strip_existing_xmp))
-            return unchanged_edit_package(input_bmff.size(), bundle, out_plan);
-
+                             || bundle.require_chunk_xmp_action
+                             || bundle.require_jumbf_action;
         BmffMetadataRewritePolicy policy = collect_bmff_metadata_rewrite_policy(
             bundle);
         policy.xmp |= strip_existing_xmp;
+        const bool has_generic_top_level_jumbf
+            = bmff_has_generic_top_level_jumbf(input_bmff, layout);
+        const bool drop_top_level_jumbf = policy.jumbf
+                                          && has_generic_top_level_jumbf;
+        if (!validate_chunk_edit(bundle, false, false, &out, false,
+                                 has_generic_top_level_jumbf && !policy.jumbf))
+            return out;
+        if (!allow_empty_metadata && !privacy && !policy.jumbf
+            && preserve_empty_edit(bundle, strip_existing_xmp))
+            return unchanged_edit_package(input_bmff.size(), bundle, out_plan);
+
         if (layout.cr3
             && (layout.movie || layout.packet || layout.canon_uuid)) {
             bool camera      = false;
@@ -45647,6 +46573,12 @@ namespace {
             if (!bmff_inspect_cr3(input_bmff, &camera, &packets, &out))
                 return out;
             if (camera || layout.packet) {
+                if (drop_top_level_jumbf) {
+                    bmff_edit_unsupported(
+                        &out,
+                        "CR3 camera edits only replace a reserved XMP packet");
+                    return out;
+                }
                 if (!bmff_plan_camera_edit(layout, packets, bundle, policy,
                                            &plan, &out))
                     return out;
@@ -45697,14 +46629,16 @@ namespace {
             if (!build_bmff_foreign_meta_merged_box(input_bmff, meta, bundle,
                                                     strip_existing_xmp,
                                                     layout.top, meta.offset,
+                                                    drop_top_level_jumbf,
                                                     &retired, &meta_box, &out))
                 return out;
-            if (meta_box.empty())
+            if (meta_box.empty() && !drop_top_level_jumbf)
                 return unchanged_edit_package(input_bmff.size(), bundle,
                                               out_plan);
-            if (!bmff_prepare_movie_edit(input_bmff, layout, meta,
-                                         meta_box.size(), retired, &movie,
-                                         &out))
+            if (!meta_box.empty()
+                && !bmff_prepare_movie_edit(input_bmff, layout, meta,
+                                            meta_box.size(), retired, &movie,
+                                            &out))
                 return out;
         } else {
             PreservedBmffItems preserved;
@@ -45716,8 +46650,9 @@ namespace {
             }
             if (!preserved.removed && bundle.blocks.empty()
                 && !allow_empty_metadata
-                && (privacy || has_carrier_removal(bundle)
-                    || strip_existing_xmp))
+                && (privacy || has_carrier_removal(bundle) || strip_existing_xmp
+                    || policy.jumbf)
+                && !drop_top_level_jumbf)
                 return unchanged_edit_package(input_bmff.size(), bundle,
                                               out_plan);
             PreparedTransferBundle meta_bundle = bundle;
@@ -45727,22 +46662,27 @@ namespace {
             }
             uint64_t append_at = input_bmff.size();
             for (const auto& box : layout.top) {
-                if (box.type == fourcc('m', 'e', 't', 'a'))
+                if (box.type == fourcc('m', 'e', 't', 'a')) {
                     append_at -= box.size;
+                }
             }
             if ((!meta_bundle.blocks.empty()
-                 || (!preserved.removed && !allow_empty_metadata))
+                 || (!preserved.removed && !allow_empty_metadata
+                     && !drop_top_level_jumbf))
                 && !build_bmff_metadata_only_meta_box(meta_bundle, append_at,
                                                       &meta_box, &out))
                 return out;
         }
 
         size_t next_range     = 0U;
+        uint32_t removed_jumbf_boxes = 0U;
         uint64_t clear_budget = 64U * 1024U * 1024U;
         for (const auto& box : layout.top) {
             if (box.type == fourcc('m', 'e', 't', 'a')) {
-                if (layout.foreign)
+                if (layout.foreign && !meta_box.empty())
                     append_package_inline_chunk(&plan, meta_box);
+                else if (layout.foreign)
+                    append_package_source_chunk(&plan, box.offset, box.size);
                 continue;
             }
             if (package_plan_next_output_offset(plan) != box.offset) {
@@ -45762,14 +46702,19 @@ namespace {
                                          &plan);
             } else if (&box == layout.movie && !movie.empty()) {
                 append_package_inline_chunk(&plan, movie);
-            } else if (layout.credentials
-                       && bmff_top_level_credential(input_bmff, box)) {
-                // The credential describes the old file. Leave the media
-                // positions intact, including when the manifest preceded meta.
+            } else if ((drop_top_level_jumbf
+                        && box.type == fourcc('j', 'u', 'm', 'b'))
+                       || (layout.credentials
+                           && bmff_top_level_credential(input_bmff, box))) {
+                // Keep media offsets stable when an old manifest or a vendor
+                // box precedes meta or mdat. Wipe the entire old payload.
+                if (!bmff_top_level_credential(input_bmff, box))
+                    ++removed_jumbf_boxes;
                 if (box.size > clear_budget) {
-                    fail_bmff_edit(&out, TransferStatus::LimitExceeded,
-                                   EmitTransferCode::InvalidPayload,
-                                   "BMFF credential removal exceeds edit limit");
+                    fail_bmff_edit(
+                        &out, TransferStatus::LimitExceeded,
+                        EmitTransferCode::InvalidPayload,
+                        "BMFF JUMBF or credential removal exceeds edit limit");
                     return out;
                 }
                 clear_budget -= box.size;
@@ -45800,10 +46745,12 @@ namespace {
         }
         out.status  = TransferStatus::Ok;
         out.code    = EmitTransferCode::None;
-        out.emitted = meta_box.empty() ? 0U : 1U;
+        out.emitted = meta_box.empty() ? removed_jumbf_boxes : 1U;
         if (meta_box.empty()) {
             if (removed_metas != 0U) {
                 out.message = "removed prior OpenMeta bmff metadata meta box";
+            } else if (removed_jumbf_boxes != 0U) {
+                out.message = "removed destination BMFF JUMBF boxes";
             } else {
                 out.message = "bmff rewrite preserved existing top-level boxes";
             }
@@ -48102,24 +49049,57 @@ namespace {
         }
     }
 
-    static void build_execute_time_patch_updates(
+    static bool build_execute_time_patch_updates(
         const PreparedTransferBundle& bundle,
         const ExecutePreparedTransferOptions& options,
-        std::vector<TimePatchUpdate>* out) noexcept
+        std::vector<TimePatchUpdate>& out) noexcept
     {
-        if (!out) {
-            return;
-        }
-        out->clear();
-        out->reserve(options.time_patches.size());
-        for (size_t i = 0; i < options.time_patches.size(); ++i) {
+        out.clear();
+        out.reserve(options.time_patches.size());
+        for (const auto& input : options.time_patches) {
             TimePatchUpdate one;
-            one.field = options.time_patches[i].field;
-            one.value = options.time_patches[i].value;
-            maybe_append_auto_nul(bundle, options.time_patches[i],
-                                  options.time_patch_auto_nul, &one);
-            out->push_back(std::move(one));
+            one.field = input.field;
+            if (input.text_value
+                && input.field == TimePatchField::GpsTimeStamp) {
+                const TimePatchSlot* target = nullptr;
+                for (const auto& slot : bundle.time_patch_map) {
+                    if (slot.field != input.field)
+                        continue;
+                    if (slot.width != 24U
+                        || (target
+                            && target->xmp.gps_time_big_endian
+                                   != slot.xmp.gps_time_big_endian))
+                        return false;
+                    target = &slot;
+                }
+                // A missing field follows the ordinary require_slot policy.
+                if (target) {
+                    std::array<URational, 3> parts {};
+                    if (input.value.empty()
+                        || !detail::metadata_gps_utc_clock(
+                            { reinterpret_cast<const char*>(input.value.data()),
+                              input.value.size() },
+                            &parts))
+                        return false;
+                    const auto endian = target->xmp.gps_time_big_endian
+                                            ? TiffEndian::Big
+                                            : TiffEndian::Little;
+                    one.value.resize(24U);
+                    for (size_t i = 0; i < parts.size(); ++i) {
+                        write_u32_tiff(&one.value, 8U * i, parts[i].numer,
+                                       endian);
+                        write_u32_tiff(&one.value, 8U * i + 4U, parts[i].denom,
+                                       endian);
+                    }
+                }
+            } else {
+                one.value = input.value;
+                maybe_append_auto_nul(bundle, input,
+                                      options.time_patch_auto_nul, &one);
+            }
+            out.push_back(std::move(one));
         }
+        return true;
     }
 
     static TransferStatus
@@ -48286,8 +49266,8 @@ namespace {
             break;
         case TransferTargetFormat::Exr:
             if (plan.exr_emit.contract_version != bundle.contract_version) {
-                out.status = TransferStatus::InvalidArgument;
-                out.code   = EmitTransferCode::PlanMismatch;
+                out.status  = TransferStatus::InvalidArgument;
+                out.code    = EmitTransferCode::PlanMismatch;
                 out.errors = 1U;
                 out.message = "compiled exr emit plan contract_version mismatch";
                 return out;
@@ -48327,9 +49307,12 @@ namespace {
             *message = "unsupported PSD transfer contract version";
             return TransferStatus::Unsupported;
         }
-        edits->xmp.remove  = strip_xmp;
-        edits->icc.remove  = bundle.remove_existing_icc;
-        edits->iptc.remove = bundle.remove_existing_iptc;
+        edits->xmp.remove          = strip_xmp;
+        edits->icc.remove          = bundle.remove_existing_icc;
+        edits->iptc.remove         = bundle.remove_existing_iptc;
+        edits->require_exif_action = bundle.require_chunk_exif_action;
+        edits->require_xmp_action  = bundle.require_chunk_xmp_action;
+        edits->require_iptc_action = bundle.require_chunk_iptc_action;
         for (const PreparedTransferBlock& block : bundle.blocks) {
             psd_edit_internal::ResourceEdit* edit = nullptr;
             bool remove                           = false;
@@ -48610,9 +49593,15 @@ namespace {
 
         if (!options.time_patches.empty()) {
             std::vector<TimePatchUpdate> updates;
-            build_execute_time_patch_updates(*bundle, options, &updates);
-            out.time_patch = apply_time_patches(bundle, updates,
-                                                options.time_patch);
+            if (build_execute_time_patch_updates(*bundle, options, updates)) {
+                out.time_patch = apply_time_patches(bundle, updates,
+                                                    options.time_patch);
+            } else {
+                out.time_patch.status = TransferStatus::InvalidArgument;
+                out.time_patch.errors = 1U;
+                out.time_patch.message
+                    = "GpsTimeStamp requires a UTC clock and three TIFF rationals";
+            }
         }
 
         if (out.time_patch.status != TransferStatus::Ok) {
@@ -50097,6 +51086,61 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
                                std::vector<std::byte>* out_box_bytes,
                                EmitTransferResult* out) noexcept;
 
+// Prepared JP2 blocks are also used by JPH encoders. Keep that handoff
+// intact and select the interoperable UUID framing only for a JP2 image
+// edit. A host-supplied untyped box is an explicit request for its 4CC.
+static bool
+append_jp2_metadata_uuid(const PreparedTransferBlock& block,
+                         PreparedTransferPackagePlan* plan,
+                         EmitTransferResult* out) noexcept
+{
+    const bool exif = block.kind == TransferBlockKind::Exif;
+    auto bytes      = std::span<const std::byte>(block.payload);
+    if (exif) {
+        // The offset is measured from the end of the four-byte field.
+        // The UUID payload starts directly at the TIFF header.
+        uint32_t skip = 0U;
+        TiffEndian endian {};
+        TiffLayout layout;
+        uint64_t first = 0U;
+        if (!read_u32be(bytes, 0U, &skip) || skip > bytes.size() - 4U
+            || (skip != 0U
+                && (skip != 6U
+                    || std::memcmp(bytes.data() + 4U, "Exif\0\0", 6U) != 0))
+            || !parse_tiff_layout(bytes.subspan(4U + skip), &endian, &layout,
+                                  &first, nullptr)
+            || layout.bigtiff || first == 0U
+            || first >= bytes.size() - 4U - skip) {
+            out->status  = TransferStatus::Malformed;
+            out->code    = EmitTransferCode::InvalidPayload;
+            out->message = "invalid JP2 EXIF offset, prefix or TIFF header";
+            return false;
+        }
+        bytes = bytes.subspan(4U + skip);
+    }
+
+    PreparedTransferPackageChunk chunk;
+    chunk.kind          = TransferPackageChunkKind::InlineBytes;
+    chunk.output_offset = package_plan_next_output_offset(*plan);
+    const auto& uuid    = exif ? detail::kJp2UuidExif : detail::kJp2UuidXmp;
+    if (bytes.size() > UINT32_MAX - 24U) {
+        out->status  = TransferStatus::LimitExceeded;
+        out->code    = EmitTransferCode::InvalidPayload;
+        out->message = "JP2 metadata UUID exceeds 32-bit box size";
+        return false;
+    }
+    chunk.inline_bytes.reserve(24U + bytes.size());
+    if (!append_bmff_uuid_box_bytes_checked(&chunk.inline_bytes, uuid, bytes)) {
+        out->status  = TransferStatus::InternalError;
+        out->code    = EmitTransferCode::InvalidPayload;
+        out->message = "failed to frame JP2 metadata UUID";
+        return false;
+    }
+    chunk.size = chunk.inline_bytes.size();
+    plan->chunks.push_back(std::move(chunk));
+    return true;
+}
+
 static EmitTransferResult
 build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
                                   const PreparedTransferBundle& bundle,
@@ -50137,7 +51181,7 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
         return out;
     }
 
-    const Jp2RewritePolicy policy
+    const BoxMetadataPolicy policy
         = collect_jp2_rewrite_policy(bundle, strip_existing_xmp);
     uint32_t icc_block_index = 0xFFFFFFFFU;
     if (policy.icc && !bundle.remove_existing_icc
@@ -50152,13 +51196,16 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
 
     bool found_signature = false;
     bool found_ftyp      = false;
+    bool jp2_brand          = false;
     bool found_jp2h      = false;
     bool rewrote_jp2h    = false;
+    bool has_fragment_table = false;
     TransferBmffBox terminal_source_box;
     bool has_terminal_source_box = false;
     uint32_t removed_boxes       = 0U;
     uint32_t emitted_updates     = 0U;
     uint64_t offset              = 0U;
+    BoxMetadataEdit edit;
     while (offset < input_jp2.size()) {
         TransferBmffBox box;
         if (!parse_transfer_bmff_box(input_jp2, offset, input_jp2.size(),
@@ -50173,7 +51220,22 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
         if (box.type == fourcc('j', 'P', ' ', ' ')) {
             found_signature = true;
         } else if (box.type == fourcc('f', 't', 'y', 'p')) {
+            uint32_t major = 0U;
+            if (found_ftyp || box.size - box.header_size < 8U
+                || !read_u32be(input_jp2,
+                               static_cast<size_t>(box.offset + box.header_size),
+                               &major)) {
+                out.status  = TransferStatus::Malformed;
+                out.code    = EmitTransferCode::InvalidPayload;
+                out.errors  = 1U;
+                out.message = "missing or ambiguous JP2 file type";
+                return out;
+            }
             found_ftyp = true;
+            jp2_brand  = major == fourcc('j', 'p', '2', ' ');
+        } else if (box.type == fourcc('f', 't', 'b', 'l')
+                   || box.type == fourcc('f', 'l', 's', 't')) {
+            has_fragment_table = true;
         } else if (box.type == fourcc('j', 'p', '2', 'h')) {
             if (policy.icc) {
                 if (found_jp2h) {
@@ -50204,7 +51266,8 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
             }
         }
 
-        if (jp2_source_box_matches_rewrite_policy(box, policy)) {
+        if (edit.remove(classify_source_jp2_rewrite_family(input_jp2, box),
+                        policy)) {
             removed_boxes += 1U;
         } else {
             uint32_t encoded_size = 0U;
@@ -50229,6 +51292,24 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
         out.code    = EmitTransferCode::InvalidArgument;
         out.errors  = 1U;
         out.message = "input is not a supported jp2 file";
+        return out;
+    }
+    if (!validate_chunk_edit(bundle, edit.retained_exif, edit.retained_xmp,
+                             &out, false, edit.retained_jumbf)) {
+        return out;
+    }
+    if (policy.removal_only && removed_boxes == edit.removed_credentials) {
+        if (out_removed_boxes)
+            *out_removed_boxes = 0U;
+        return unchanged_edit_package(input_jp2.size(), bundle, out_plan);
+    }
+    if (has_fragment_table
+        && (removed_boxes != 0U || policy.icc || !bundle.blocks.empty())) {
+        out.status = TransferStatus::Unsupported;
+        out.code   = EmitTransferCode::UnsupportedRoute;
+        out.errors = 1U;
+        out.message
+            = "jp2 metadata edit cannot preserve fragment-table codestream offsets";
         return out;
     }
     if (policy.icc && !found_jp2h) {
@@ -50269,8 +51350,20 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
             return out;
         }
 
-        append_package_prepared_block_chunk(
-            &plan, i, 8U + static_cast<uint64_t>(block.payload.size()));
+        if (jp2_brand
+            && ((block.kind == TransferBlockKind::Exif
+                 && block.route == "jp2:box-exif")
+                || (block.kind == TransferBlockKind::Xmp
+                    && block.route == "jp2:box-xml"))) {
+            if (!append_jp2_metadata_uuid(block, &plan, &out)) {
+                out.errors             = 1U;
+                out.failed_block_index = i;
+                return out;
+            }
+        } else {
+            append_package_prepared_block_chunk(
+                &plan, i, 8U + static_cast<uint64_t>(block.payload.size()));
+        }
         appended_boxes += 1U;
     }
     emitted_updates += appended_boxes;
@@ -50280,7 +51373,8 @@ build_prepared_bundle_jp2_package(std::span<const std::byte> input_jp2,
                                     terminal_source_box.size);
     }
 
-    if (preserve_empty_edit(bundle, strip_existing_xmp)) {
+    if (removed_boxes == 0U
+        && preserve_empty_edit(bundle, strip_existing_xmp)) {
         if (out_removed_boxes)
             *out_removed_boxes = 0U;
         return unchanged_edit_package(input_jp2.size(), bundle, out_plan);
@@ -50388,6 +51482,65 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
         return false;
     }
 
+    bool has_enumerated_gray        = false;
+    const uint64_t color_scan_begin = jp2h_box.offset + jp2h_box.header_size;
+    const uint64_t color_scan_end   = jp2h_box.offset + jp2h_box.size;
+    for (uint64_t child_off = color_scan_begin; child_off < color_scan_end;) {
+        TransferBmffBox child;
+        if (!parse_transfer_bmff_box(input_jp2, child_off, color_scan_end,
+                                     &child)) {
+            out->status  = TransferStatus::Malformed;
+            out->code    = EmitTransferCode::InvalidPayload;
+            out->errors  = 1U;
+            out->message = "failed to inspect jp2 colour specification";
+            return false;
+        }
+        if (child.type == fourcc('c', 'o', 'l', 'r')
+            && child.size >= child.header_size + 7U) {
+            const size_t child_payload_off = static_cast<size_t>(
+                child.offset + child.header_size);
+            uint32_t enumerated_space = 0U;
+            if (input_jp2[child_payload_off] == std::byte { 1U }
+                && read_u32be(input_jp2, child_payload_off + 3U,
+                              &enumerated_space)
+                && enumerated_space == 17U) {
+                has_enumerated_gray = true;
+            }
+        }
+        if (child.size == 0U) {
+            break;
+        }
+        child_off += child.size;
+    }
+    if (has_enumerated_gray && icc_block) {
+        const std::span<const std::byte> icc_payload(icc_block->payload.data(),
+                                                     icc_block->payload.size());
+        TransferBmffBox new_colr;
+        if (!parse_transfer_bmff_box(icc_payload, 0U, icc_payload.size(),
+                                     &new_colr)
+            || new_colr.type != fourcc('c', 'o', 'l', 'r')
+            || new_colr.size < new_colr.header_size + 23U) {
+            out->status = TransferStatus::Unsupported;
+            out->code   = EmitTransferCode::UnsupportedRoute;
+            out->errors = 1U;
+            out->message
+                = "cannot verify ICC colour space for enumerated-gray JP2";
+            return false;
+        }
+        const size_t profile_off = static_cast<size_t>(
+            new_colr.offset + new_colr.header_size + 3U);
+        uint32_t profile_space = 0U;
+        if (!read_u32be(icc_payload, profile_off + 16U, &profile_space)
+            || profile_space != fourcc('G', 'R', 'A', 'Y')) {
+            out->status = TransferStatus::Unsupported;
+            out->code   = EmitTransferCode::UnsupportedRoute;
+            out->errors = 1U;
+            out->message
+                = "ICC profile colour space conflicts with enumerated-gray JP2";
+            return false;
+        }
+    }
+
     const uint64_t payload_begin = jp2h_box.offset + jp2h_box.header_size;
     const uint64_t payload_end   = jp2h_box.offset + jp2h_box.size;
     std::vector<std::byte> rebuilt_payload;
@@ -50483,7 +51636,7 @@ build_rewritten_jp2_header_box(std::span<const std::byte> input_jp2,
 static EmitTransferResult
 build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
                                        const PreparedTransferBundle& bundle,
-                                       const JxlRewritePolicy& policy,
+                                       const BoxMetadataPolicy& policy,
                                        PreparedTransferPackagePlan* out_plan,
                                        uint32_t* out_removed_boxes,
                                        bool allow_unchanged) noexcept
@@ -50525,10 +51678,15 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
 
     uint32_t removed_boxes = 0U;
     uint64_t offset        = 0U;
-    bool changed_jpeg_metadata = false;
+    BoxMetadataEdit edit;
+    const bool distinguish_c2pa = policy.c2pa != policy.jumbf
+                                  || policy.removal_only
+                                  || bundle.require_jumbf_action;
     detail::DecodeBudget budget(PayloadLimits {});
     uint32_t box_count          = 0U;
     size_t reconstruction_chunk = SIZE_MAX;
+    TransferBmffBox terminal_source_box;
+    bool has_terminal_source_box = false;
     while (offset < input_jxl.size()) {
         TransferBmffBox box;
         if (!parse_transfer_bmff_box(input_jxl, offset, input_jxl.size(),
@@ -50540,11 +51698,19 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
             return out;
         }
 
-        const bool remove
+        uint32_t encoded_size = 0U;
+        if (!read_u32be(input_jxl, box.offset, &encoded_size)) {
+            out.status  = TransferStatus::Malformed;
+            out.code    = EmitTransferCode::InvalidPayload;
+            out.errors  = 1U;
+            out.message = "failed to read top-level jxl box size";
+            return out;
+        }
+        const auto family
             = ++box_count <= kMaxContainerBlocks
-              && jxl_source_box_matches_rewrite_policy(input_jxl, box, policy,
-                                                       &changed_jpeg_metadata,
-                                                       budget);
+                  ? classify_source_jxl_rewrite_family(input_jxl, box,
+                                                       distinguish_c2pa, budget)
+                  : BoxMetadataFamily::Unknown;
         if (box_count > kMaxContainerBlocks || budget.stopped) {
             out.status  = TransferStatus::LimitExceeded;
             out.code    = EmitTransferCode::InvalidPayload;
@@ -50552,26 +51718,49 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
             out.message = "JPEG XL box or decompression budget exceeded";
             return out;
         }
-        if (remove) {
+        if (family == BoxMetadataFamily::UnresolvedJumbf) {
+            out.status = TransferStatus::Unsupported;
+            out.code   = EmitTransferCode::UnsupportedRoute;
+            out.errors = 1U;
+            out.message
+                = "cannot distinguish compressed JPEG XL JUMBF from a credential";
+            return out;
+        }
+        if (edit.remove(family, policy)) {
             removed_boxes += 1U;
         } else {
-            if (box.type == fourcc('j', 'b', 'r', 'd')) {
-                if (reconstruction_chunk != SIZE_MAX) {
-                    out.status  = TransferStatus::Malformed;
-                    out.code    = EmitTransferCode::InvalidPayload;
-                    out.errors  = 1U;
-                    out.message = "multiple JPEG reconstruction boxes";
-                    return out;
+            if (encoded_size == 0U) {
+                terminal_source_box     = box;
+                has_terminal_source_box = true;
+            } else {
+                if (box.type == fourcc('j', 'b', 'r', 'd')) {
+                    if (reconstruction_chunk != SIZE_MAX) {
+                        out.status  = TransferStatus::Malformed;
+                        out.code    = EmitTransferCode::InvalidPayload;
+                        out.errors  = 1U;
+                        out.message = "multiple JPEG reconstruction boxes";
+                        return out;
+                    }
+                    reconstruction_chunk = plan.chunks.size();
                 }
-                reconstruction_chunk = plan.chunks.size();
+                append_package_source_chunk(&plan, box.offset, box.size);
             }
-            append_package_source_chunk(&plan, box.offset, box.size);
         }
 
-        if (box.size == 0U) {
+        if (encoded_size == 0U) {
             break;
         }
         offset += box.size;
+    }
+
+    if (!validate_chunk_edit(bundle, edit.retained_exif, edit.retained_xmp,
+                             &out, false, edit.retained_jumbf)) {
+        return out;
+    }
+    if (policy.removal_only && removed_boxes == edit.removed_credentials) {
+        if (out_removed_boxes)
+            *out_removed_boxes = 0U;
+        return unchanged_edit_package(input_jxl.size(), bundle, out_plan);
     }
 
     uint32_t appended_boxes = 0U;
@@ -50615,9 +51804,14 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
 
         append_package_prepared_block_chunk(
             &plan, i, 8U + static_cast<uint64_t>(block.payload.size()));
-        changed_jpeg_metadata |= block.route == "jxl:box-exif"
-                                 || block.route == "jxl:box-xml";
+        edit.changed_jpeg_metadata |= block.route == "jxl:box-exif"
+                                      || block.route == "jxl:box-xml";
         appended_boxes += 1U;
+    }
+
+    if (has_terminal_source_box) {
+        append_package_source_chunk(&plan, terminal_source_box.offset,
+                                    terminal_source_box.size);
     }
 
     if (!allow_unchanged && appended_boxes == 0U && removed_boxes == 0U) {
@@ -50628,8 +51822,8 @@ build_prepared_bundle_jxl_package_impl(std::span<const std::byte> input_jxl,
         return out;
     }
 
-    const bool dropped_reconstruction
-        = changed_jpeg_metadata && reconstruction_chunk != SIZE_MAX;
+    const bool dropped_reconstruction = edit.changed_jpeg_metadata
+                                        && reconstruction_chunk != SIZE_MAX;
     if (dropped_reconstruction) {
         // JPEG reconstruction can depend on the original EXIF or XMP bytes.
         const uint64_t removed_size = plan.chunks[reconstruction_chunk].size;
@@ -50682,7 +51876,7 @@ build_prepared_bundle_jxl_package(std::span<const std::byte> input_jxl,
                                                          staged,
                                                          out_removed_boxes);
             });
-    const JxlRewritePolicy policy
+    const BoxMetadataPolicy policy
         = collect_jxl_rewrite_policy(bundle, strip_existing_xmp);
     return build_prepared_bundle_jxl_package_impl(
         input_jxl, bundle, policy, out_plan, out_removed_boxes,
@@ -51906,13 +53100,14 @@ namespace {
                 out.xmp_sidecar_path = sidecar_a;
             }
             if (!out.prepared.bundle.generated_xmp_sidecar.empty()) {
-                out.xmp_sidecar_output
-                    = out.prepared.bundle.generated_xmp_sidecar;
+                if (options.execute.time_patches.empty())
+                    out.xmp_sidecar_output
+                        = out.prepared.bundle.generated_xmp_sidecar;
                 out.xmp_sidecar_status = TransferStatus::Ok;
                 if (options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly
                     && allow_sidecar_block_mutation) {
-                    const uint32_t removed_xmp = remove_prepared_blocks_by_kind(
-                        &out.prepared.bundle, TransferBlockKind::Xmp);
+                    const uint32_t removed_xmp = detail::detach_prepared_xmp(
+                        out.prepared.bundle);
                     if (removed_xmp == 0U) {
                         out.xmp_sidecar_message
                             = out.xmp_sidecar_path.empty()
@@ -51964,7 +53159,7 @@ namespace {
             }
             if (out.xmp_sidecar_requested
                 && out.xmp_sidecar_status == TransferStatus::Ok
-                && out.xmp_sidecar_output.empty()) {
+                && out.prepared.bundle.generated_xmp_sidecar.empty()) {
                 out.xmp_sidecar_status = TransferStatus::Unsupported;
                 out.xmp_sidecar_message
                     = "skipped xmp sidecar writeback due to read/prepare failure";
@@ -52101,10 +53296,9 @@ namespace {
                 return out;
             }
             if (options.xmp_writeback_mode == XmpWritebackMode::SidecarOnly
-                && !out.xmp_sidecar_output.empty()) {
-                const uint32_t removed_xmp
-                    = remove_prepared_blocks_by_kind(&out.prepared.bundle,
-                                                     TransferBlockKind::Xmp);
+                && !out.prepared.bundle.generated_xmp_sidecar.empty()) {
+                const uint32_t removed_xmp = detail::detach_prepared_xmp(
+                    out.prepared.bundle);
                 if (removed_xmp == 0U && out.xmp_sidecar_message.empty()) {
                     out.xmp_sidecar_message
                         = "prepared xmp sidecar bytes available without "
@@ -52183,6 +53377,27 @@ namespace {
             }
         }
 
+        const auto publish_execution =
+            [&](ExecutePreparedTransferResult&& execution) {
+                execution.c2pa_stage_requested
+                    = out.execute.c2pa_stage_requested;
+                execution.c2pa_stage = std::move(out.execute.c2pa_stage);
+                execution.c2pa_stage_validation = std::move(
+                    out.execute.c2pa_stage_validation);
+                if (out.xmp_sidecar_requested
+                    && !options.execute.time_patches.empty()) {
+                    out.xmp_sidecar_status = execution.time_patch.status;
+                    if (execution.time_patch.status == TransferStatus::Ok)
+                        out.xmp_sidecar_output
+                            = out.prepared.bundle.generated_xmp_sidecar;
+                    else {
+                        out.xmp_sidecar_output.clear();
+                        out.xmp_sidecar_message = execution.time_patch.message;
+                    }
+                }
+                out.execute = std::move(execution);
+            };
+
         if (has_edit_target_bytes) {
             ExecutePreparedTransferOptions execute_options = options.execute;
             execute_options.edit_requested                 = true;
@@ -52203,10 +53418,7 @@ namespace {
                 = execute_prepared_transfer(&out.prepared.bundle,
                                             options.edit_target_bytes,
                                             execute_options);
-            execute.c2pa_stage_requested  = out.execute.c2pa_stage_requested;
-            execute.c2pa_stage            = out.execute.c2pa_stage;
-            execute.c2pa_stage_validation = out.execute.c2pa_stage_validation;
-            out.execute                   = std::move(execute);
+            publish_execution(std::move(execute));
             return out;
         }
 
@@ -52223,11 +53435,7 @@ namespace {
                 ExecutePreparedTransferResult execute
                     = execute_prepared_transfer(&out.prepared.bundle, {},
                                                 execute_options);
-                execute.c2pa_stage_requested = out.execute.c2pa_stage_requested;
-                execute.c2pa_stage           = out.execute.c2pa_stage;
-                execute.c2pa_stage_validation
-                    = out.execute.c2pa_stage_validation;
-                out.execute                = std::move(execute);
+                publish_execution(std::move(execute));
                 out.execute.edit_requested = true;
                 out.execute.edit_plan_status
                     = map_mapped_file_status_to_transfer(
@@ -52260,20 +53468,14 @@ namespace {
                 = execute_prepared_transfer(&out.prepared.bundle,
                                             edit_target_file.bytes(),
                                             execute_options);
-            execute.c2pa_stage_requested  = out.execute.c2pa_stage_requested;
-            execute.c2pa_stage            = out.execute.c2pa_stage;
-            execute.c2pa_stage_validation = out.execute.c2pa_stage_validation;
-            out.execute                   = std::move(execute);
+            publish_execution(std::move(execute));
             return out;
         }
 
         ExecutePreparedTransferResult execute
             = execute_prepared_transfer(&out.prepared.bundle, {},
                                         options.execute);
-        execute.c2pa_stage_requested  = out.execute.c2pa_stage_requested;
-        execute.c2pa_stage            = out.execute.c2pa_stage;
-        execute.c2pa_stage_validation = out.execute.c2pa_stage_validation;
-        out.execute                   = std::move(execute);
+        publish_execution(std::move(execute));
         return out;
     }
 
@@ -52479,11 +53681,11 @@ namespace {
                   ? XmpDecodeMalformedMode::Malformed
                   : XmpDecodeMalformedMode::OutputTruncated;
 
-        std::vector<std::byte> existing_xmp_sidecar_bytes;
+        std::vector<std::vector<std::byte>> existing_xmp_sidecar_packets;
         MetaStore store;
         bool descriptive_exif_replacement_required = false;
         bool descriptive_destination_authority     = false;
-        std::array<DcCollectionMergeScope, 3U> collection_scopes {};
+        std::array<DcCollectionMergeScope, 4U> collection_scopes {};
         size_t collection_scope_count = 0U;
         bool collection_scopes_valid  = true;
         const bool merge_existing_sidecar
@@ -52516,7 +53718,7 @@ namespace {
             (void)load_existing_xmp_sidecar_bytes(
                 existing_sidecar_base_path.c_str(), policy.max_file_bytes,
                 &out.prepared.xmp_existing_sidecar_path,
-                &existing_xmp_sidecar_bytes,
+                &existing_xmp_sidecar_packets,
                 &out.prepared.xmp_existing_sidecar_status,
                 &out.prepared.xmp_existing_sidecar_message);
         } else if (merge_existing_sidecar) {
@@ -52545,26 +53747,31 @@ namespace {
 
         auto merge_existing_sidecar_into_store =
             [&](bool preserve_store_on_failure) noexcept {
-                if (existing_xmp_sidecar_bytes.empty()) {
+                if (existing_xmp_sidecar_packets.empty()
+                    || out.prepared.xmp_existing_sidecar_status
+                           != TransferStatus::Ok) {
                     return;
                 }
-                const size_t collection_begin = store.entries().size();
-                decode_existing_xmp_sidecar_into_store(
-                    std::span<const std::byte>(
-                        existing_xmp_sidecar_bytes.data(),
-                        existing_xmp_sidecar_bytes.size()),
-                    decode_options.xmp, preserve_store_on_failure, &store,
-                    &out.prepared.xmp_existing_sidecar_loaded,
-                    &out.prepared.xmp_existing_sidecar_status,
-                    &out.prepared.xmp_existing_sidecar_message);
-                collection_scopes_valid
-                    = record_dc_collection_scope(collection_begin,
-                                                 store.entries().size(),
-                                                 &collection_scopes,
-                                                 &collection_scope_count)
-                      && collection_scopes_valid;
-                if (!out.prepared.xmp_existing_sidecar_loaded) {
-                    existing_xmp_sidecar_bytes.clear();
+                for (const std::vector<std::byte>& packet :
+                     existing_xmp_sidecar_packets) {
+                    const size_t collection_begin = store.entries().size();
+                    bool packet_loaded            = false;
+                    decode_existing_xmp_sidecar_into_store(
+                        packet, decode_options.xmp, preserve_store_on_failure,
+                        &store, &packet_loaded,
+                        &out.prepared.xmp_existing_sidecar_status,
+                        &out.prepared.xmp_existing_sidecar_message);
+                    out.prepared.xmp_existing_sidecar_loaded
+                        = out.prepared.xmp_existing_sidecar_loaded
+                          || packet_loaded;
+                    collection_scopes_valid
+                        = record_dc_collection_scope(collection_begin,
+                                                     store.entries().size(),
+                                                     &collection_scopes,
+                                                     &collection_scope_count)
+                          && collection_scopes_valid;
+                    if (!packet_loaded)
+                        break;
                 }
             };
 
@@ -52611,7 +53818,7 @@ namespace {
         auto apply_existing_xmp_merge_stage =
             [&](bool after_source, bool preserve_store_on_failure) noexcept {
                 const bool merge_sidecar_now
-                    = !existing_xmp_sidecar_bytes.empty()
+                    = !existing_xmp_sidecar_packets.empty()
                       && sidecar_source_precedence == after_source;
                 const bool merge_destination_embedded_now
                     = merge_destination_embedded
@@ -52651,8 +53858,8 @@ namespace {
             MetaStoreResourceAccess::inherit(snapshot.store,
                                              merged_source_store);
             if (!merged_source_store.resource_limit_exceeded()
-                && append_entries_from_store(snapshot.store,
-                                             &merged_source_store, nullptr)
+                && append_entries_from_store(snapshot.store, &merged_source_store,
+                                             options.prepare.xmp_portable)
                 && !merged_source_store.resource_limit_exceeded()) {
                 store                    = std::move(merged_source_store);
                 source_snapshot_appended = true;
@@ -52662,7 +53869,8 @@ namespace {
             }
         } else {
             source_snapshot_appended
-                = append_entries_from_store(snapshot.store, &store, nullptr);
+                = append_entries_from_store(snapshot.store, &store,
+                                            options.prepare.xmp_portable);
         }
         if (!source_snapshot_appended) {
             out.prepared.file_status    = TransferFileStatus::ReadFailed;
@@ -52720,25 +53928,24 @@ namespace {
                 }
                 store = std::move(synchronized_store);
             }
-            const bool standard_lang_alt_requested
-                = standard_xmp_provider_selection_requested(
-                    options.prepare, options.prepare.xmp_include_existing
-                                         || merge_existing_sidecar
-                                         || merge_destination_embedded);
-            if (custom_xmp_provider_selection_requested(options.prepare)) {
-                const detail::XmpStructureBuildResult selected_custom_roots
-                    = select_first_custom_xmp_roots(
+            const bool select_xmp_providers = xmp_provider_selection_requested(
+                options.prepare, options.prepare.xmp_include_existing
+                                     || merge_existing_sidecar
+                                     || merge_destination_embedded);
+            if (select_xmp_providers) {
+                const detail::XmpStructureBuildResult selected_roots
+                    = select_first_xmp_roots(
                         &store,
                         std::span<const DcCollectionMergeScope>(
                             collection_scopes.data(), collection_scope_count),
                         options.prepare.xmp_structures,
                         options.prepare.xmp_merge_custom_lang_alt,
-                        standard_lang_alt_requested
-                            || options.prepare.xmp_sync_descriptive_to_native,
+                        options.prepare.xmp_existing_namespace_policy
+                            == XmpExistingNamespacePolicy::PreserveCustom,
                         omitted_image_roots(options.prepare));
-                if (!selected_custom_roots.ok()) {
+                if (!selected_roots.ok()) {
                     out.prepared.prepare.status
-                        = selected_custom_roots.status
+                        = selected_roots.status
                                   == detail::XmpStructureStatus::LimitExceeded
                               ? TransferStatus::LimitExceeded
                               : TransferStatus::InvalidArgument;
@@ -52746,17 +53953,16 @@ namespace {
                         = PrepareTransferCode::XmpPackFailed;
                     out.prepared.prepare.errors = 1U;
                     out.prepared.prepare.message
-                        = "custom XMP structure preflight failed";
+                        = "XMP property preflight failed";
                     return out;
                 }
-            }
-            if (standard_lang_alt_requested) {
                 const detail::XmpStructureBuildResult selected_standard_roots
                     = select_first_standard_dc_lang_alt_roots(
                         &store,
                         std::span<const DcCollectionMergeScope>(
                             collection_scopes.data(), collection_scope_count),
-                        options.prepare.xmp_structures);
+                        options.prepare.xmp_structures,
+                        options.prepare.xmp_merge_standard_lang_alt);
                 if (!selected_standard_roots.ok()) {
                     out.prepared.prepare.status
                         = selected_standard_roots.status
@@ -52803,20 +54009,36 @@ namespace {
                 return out;
             }
             if (merge_existing_sidecar
-                && !out.prepared.xmp_existing_sidecar_message.empty()
                 && out.prepared.xmp_existing_sidecar_status
                        != TransferStatus::Ok) {
-                out.prepared.prepare.warnings += 1U;
+                out.prepared.file_status = TransferFileStatus::ReadFailed;
+                out.prepared.code = PrepareTransferFileCode::DecodeFailed;
+                out.prepared.prepare.status
+                    = out.prepared.xmp_existing_sidecar_status;
+                out.prepared.prepare.code = PrepareTransferCode::XmpPackFailed;
+                out.prepared.prepare.errors = 1U;
+                out.prepared.prepare.message
+                    = "existing XMP sidecar could not be preserved";
                 append_message(&out.prepared.prepare.message,
                                out.prepared.xmp_existing_sidecar_message);
+                out.prepared.bundle = {};
+                return out;
             }
             if (merge_destination_embedded
-                && !out.xmp_existing_destination_embedded_message.empty()
                 && out.xmp_existing_destination_embedded_status
                        != TransferStatus::Ok) {
-                out.prepared.prepare.warnings += 1U;
+                out.prepared.file_status = TransferFileStatus::ReadFailed;
+                out.prepared.code = PrepareTransferFileCode::DecodeFailed;
+                out.prepared.prepare.status
+                    = out.xmp_existing_destination_embedded_status;
+                out.prepared.prepare.code = PrepareTransferCode::XmpPackFailed;
+                out.prepared.prepare.errors = 1U;
+                out.prepared.prepare.message
+                    = "existing destination embedded XMP could not be preserved";
                 append_message(&out.prepared.prepare.message,
                                out.xmp_existing_destination_embedded_message);
+                out.prepared.bundle = {};
+                return out;
             }
         }
 
@@ -53151,6 +54373,56 @@ persist_prepared_transfer_file_result(
         }
     }
 
+    if (prepared.xmp_sidecar_requested) {
+        if (prepared.xmp_sidecar_status != TransferStatus::Ok) {
+            out.status              = prepared.xmp_sidecar_status;
+            out.output_status       = prepared.xmp_sidecar_status;
+            out.xmp_sidecar_status  = prepared.xmp_sidecar_status;
+            out.xmp_sidecar_message = prepared.xmp_sidecar_message;
+            out.output_message
+                = "xmp sidecar preflight failed before output persistence";
+            if (!prepared.xmp_sidecar_message.empty()) {
+                append_message(&out.output_message,
+                               prepared.xmp_sidecar_message);
+            }
+            out.message = out.output_message;
+            return out;
+        }
+        if (!prepared.xmp_sidecar_output.empty()
+            && !options.overwrite_xmp_sidecar) {
+            std::string sidecar_a;
+            std::string sidecar_b;
+            xmp_sidecar_candidates(options.output_path.c_str(), &sidecar_a,
+                                   &sidecar_b);
+            const std::string& sidecar_path = prepared.xmp_sidecar_path.empty()
+                                                  ? sidecar_a
+                                                  : prepared.xmp_sidecar_path;
+            std::string existing_sidecar_path;
+            const std::array<std::string_view, 3U> sidecar_candidates = {
+                std::string_view(sidecar_a),
+                std::string_view(sidecar_b),
+                std::string_view(sidecar_path),
+            };
+            for (std::string_view candidate : sidecar_candidates) {
+                if (!candidate.empty() && path_exists(candidate.data())) {
+                    existing_sidecar_path.assign(candidate);
+                    break;
+                }
+            }
+            if (!existing_sidecar_path.empty()) {
+                out.status        = TransferStatus::Unsupported;
+                out.output_status = TransferStatus::Unsupported;
+                out.output_message
+                    = "xmp sidecar path exists; image output was not written";
+                out.xmp_sidecar_status  = TransferStatus::Unsupported;
+                out.xmp_sidecar_message = "xmp sidecar path exists";
+                out.xmp_sidecar_path    = std::move(existing_sidecar_path);
+                out.message             = out.output_message;
+                return out;
+            }
+        }
+    }
+
     if (portable_sidecar) {
         out.output_status  = TransferStatus::Ok;
         out.output_message = "destination image retained";
@@ -53319,16 +54591,6 @@ namespace detail {
             != 0U)
             return { TransferStatus::Unsupported,
                      "JPEG already contains C2PA" };
-        std::array<uint64_t, 1024> used {};
-        for (const auto* group :
-             { &scan.leading_segments, &scan.later_segments }) {
-            for (const auto& segment : *group) {
-                if (segment.jumbf_header_size == 0U)
-                    continue;
-                const auto id = segment.jumbf_box_number;
-                used[id / 64U] |= uint64_t { 1U } << (id % 64U);
-            }
-        }
         // Leave JFIF and EXIF in their conventional leading positions.
         plan->carrier_.offset = 2U;
         for (const auto& segment : scan.leading_segments) {
@@ -53336,13 +54598,9 @@ namespace detail {
                 break;
             plan->carrier_.offset = segment.payload_off + segment.payload_len;
         }
-        for (uint32_t i = 0; i < 65536U; ++i) {
-            const auto id = static_cast<uint16_t>(0x0211U + i);
-            if ((used[id / 64U] & (uint64_t { 1U } << (id % 64U))) == 0U) {
-                plan->jpeg_instance_ = id;
-                return { TransferStatus::Ok, {} };
-            }
-        }
+        if (free_jpeg_manifest_instance(scan, true, {}, 0x0211U,
+                                        &plan->jpeg_instance_))
+            return { TransferStatus::Ok, {} };
         return { TransferStatus::LimitExceeded, "no free JPEG APP11 instance" };
     }
 

@@ -893,21 +893,17 @@ This is deliberately narrower than a full sync engine. It does not yet define:
 
 ## Time Patch Plan
 
-Time patching is intentionally narrow and fixed-width.
+As of 0.8.55, preparation records the fixed-width EXIF locations and the
+portable XMP values generated from them. This covers `DateTime`,
+`DateTimeOriginal`, `DateTimeDigitized`, `SubSecTime*`, `OffsetTime*`,
+`GpsDateStamp` and `GpsTimeStamp`. A batch updates the linked locations
+together. Existing independent XMP values keep their own precedence.
 
-Current model:
-- build EXIF payloads once
-- record patch slots in the bundle
-- patch only the affected bytes during execution
-
-Primary fields:
-- `DateTime`
-- `DateTimeOriginal`
-- `DateTimeDigitized`
-- `SubSecTime*`
-- `OffsetTime*`
-
-This is meant for fast repeated transfer, not general metadata editing.
+Use high-level text input for GPS time in `HH:MM:SS` form with an optional
+decimal fraction and `Z`. Byte-oriented APIs take three TIFF RATIONALs in
+payload byte order. A change that requires different formatting, a new
+width or an Extended XMP digest needs preparation again. See the
+[prepared handoff contract](prepared_transfer_handoff.md) for replay.
 
 ## Main Blockers
 

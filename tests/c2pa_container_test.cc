@@ -216,6 +216,27 @@ namespace {
     }
 
 
+    TEST(C2paContainers, TransferAuditCountsUnfinalizedAndUnassignedJumbf)
+    {
+        MetaStore store;
+        Entry entry;
+        entry.key          = make_jumbf_cbor_key(store.arena(), "vendor.value");
+        entry.value        = make_u8(1U);
+        entry.origin.block = kInvalidBlockId;
+        entry.origin.wire_type  = WireType { WireFamily::Other, 0U };
+        entry.origin.wire_count = 1U;
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+
+        const TransferSafetyAudit unfinalized = transfer_safety_audit_from_store(
+            store, TransferSafetyMode::CompatibleFile);
+        EXPECT_EQ(unfinalized.source_non_c2pa_jumbf, 1U);
+
+        store.finalize();
+        const TransferSafetyAudit finalized = transfer_safety_audit_from_store(
+            store, TransferSafetyMode::CompatibleFile);
+        EXPECT_EQ(finalized.source_non_c2pa_jumbf, 1U);
+    }
+
     TEST(C2paContainers, JpegApp11MultiPartJumbfIntegrated)
     {
         std::vector<std::byte> jpeg;
@@ -268,6 +289,96 @@ namespace {
         store.finalize();
         EXPECT_TRUE(store_has_jumbf_field(store, "c2pa.detected"));
         EXPECT_TRUE(store_has_jumbf_cbor_key(store, "box.0.1.cbor.a"));
+    }
+
+    TEST(C2paContainers, JpegApp11C2paAndGenericJumbfGroupsStayDistinct)
+    {
+        std::vector<std::byte> jpeg           = { std::byte { 0xFF },
+                                                  std::byte { 0xD8 } };
+        const std::vector<std::byte> c2pa_box = make_sample_jumbf_payload();
+
+        const std::vector<std::byte> vendor_description
+            = jumbf_test::cbor_description("vendor");
+        const std::array<std::byte, 4U> vendor_cbor = {
+            std::byte { 0xA1 },
+            std::byte { 0x61 },
+            std::byte { 0x78 },
+            std::byte { 0x01 },
+        };
+        std::vector<std::byte> vendor_children;
+        append_bmff_box(&vendor_children, fourcc('j', 'u', 'm', 'd'),
+                        vendor_description);
+        append_bmff_box(&vendor_children, fourcc('c', 'b', 'o', 'r'),
+                        vendor_cbor);
+        std::vector<std::byte> vendor_box;
+        append_bmff_box(&vendor_box, fourcc('j', 'u', 'm', 'b'),
+                        vendor_children);
+
+        const std::array<uint16_t, 2U> instances               = { 2U, 7U };
+        const std::array<std::span<const std::byte>, 2U> roots = {
+            std::span<const std::byte>(c2pa_box.data(), c2pa_box.size()),
+            std::span<const std::byte>(vendor_box.data(), vendor_box.size()),
+        };
+        for (size_t i = 0U; i < roots.size(); ++i) {
+            std::vector<std::byte> segment;
+            append_bytes(&segment, "JP");
+            append_u16be(&segment, instances[i]);
+            append_u32be(&segment, 1U);
+            segment.insert(segment.end(), roots[i].begin(), roots[i].end());
+            append_jpeg_segment(&jpeg, 0xFFEBU, segment);
+        }
+        jpeg.push_back(std::byte { 0xFF });
+        jpeg.push_back(std::byte { 0xD9 });
+
+        std::array<ContainerBlockRef, 8U> scanned_blocks {};
+        const ScanResult scan = scan_jpeg(jpeg, scanned_blocks);
+        ASSERT_EQ(scan.status, ScanStatus::Ok);
+        ASSERT_EQ(scan.written, 2U);
+        EXPECT_EQ(scanned_blocks[0].part_count, 1U);
+        EXPECT_EQ(scanned_blocks[1].part_count, 1U);
+        EXPECT_NE(scanned_blocks[0].group, scanned_blocks[1].group);
+
+        MetaStore store;
+        std::array<ContainerBlockRef, 16U> blocks {};
+        std::array<ExifIfdRef, 8U> ifds {};
+        std::array<std::byte, 8192U> payload {};
+        std::array<uint32_t, 128U> payload_parts {};
+        SimpleMetaDecodeOptions options;
+        const SimpleMetaResult read = simple_meta_read(jpeg, store, blocks,
+                                                       ifds, payload,
+                                                       payload_parts, options);
+        ASSERT_EQ(read.scan.status, ScanStatus::Ok);
+        ASSERT_EQ(read.jumbf.status, JumbfDecodeStatus::Ok);
+        store.finalize();
+
+        const TransferSafetyAudit audit = transfer_safety_audit_from_store(
+            store, TransferSafetyMode::CompatibleFile);
+        uint32_t jumbf_fields     = 0U;
+        uint32_t jumbf_cbor_keys  = 0U;
+        uint32_t unassigned_jumbf = 0U;
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind == MetaKeyKind::JumbfField) {
+                ++jumbf_fields;
+                unassigned_jumbf += entry.origin.block >= store.block_count();
+            } else if (entry.key.kind == MetaKeyKind::JumbfCborKey) {
+                ++jumbf_cbor_keys;
+                unassigned_jumbf += entry.origin.block >= store.block_count();
+            }
+        }
+        EXPECT_GT(audit.source_c2pa, 0U);
+        EXPECT_TRUE(store_has_jumbf_field(store, "c2pa.detected"));
+        EXPECT_TRUE(store_has_jumbf_cbor_key(store, "box.0.1.cbor.a"));
+        EXPECT_TRUE(store_has_jumbf_cbor_key(store, "box.0.1.cbor.x"));
+        EXPECT_GT(audit.source_non_c2pa_jumbf, 0U)
+            << "decoded=" << read.jumbf.entries_decoded
+            << " blocks=" << store.block_count() << " fields=" << jumbf_fields
+            << " cbor_keys=" << jumbf_cbor_keys
+            << " unassigned=" << unassigned_jumbf << " block0_entries="
+            << (store.block_count() > 0U ? store.entries_in_block(0U).size()
+                                         : 0U)
+            << " block1_entries="
+            << (store.block_count() > 1U ? store.entries_in_block(1U).size()
+                                         : 0U);
     }
 
     TEST(C2paContainers, JpegApp11HeaderOnlyFirstSegmentIntegrated)

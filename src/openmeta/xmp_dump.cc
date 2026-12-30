@@ -21,6 +21,7 @@
 
 #include "metadata_projection_internal.h"
 #include "metadata_xmp_editing_internal.h"
+#include "xmp_datetime_internal.h"
 #include "xmp_patch_internal.h"
 #include "xmp_prefix_internal.h"
 #include "xmp_projection_internal.h"
@@ -255,6 +256,7 @@ namespace {
         bool text_sanitized      = false;
         bool invalid_scalar_utf8 = false;
         std::span<detail::XmpScalarPatchSlot> patch_slots;
+        uint16_t patch_exif_tag = 0U;
         std::span<const XmpNsDecl> patch_namespaces;
         std::span<const EntryId> declared_structure_entries;
         std::span<const PortablePathOverride> path_overrides;
@@ -296,7 +298,9 @@ namespace {
                 }
             }
             for (detail::XmpScalarPatchSlot& slot : patch_slots) {
-                if (slot.ns_uri == uri && slot.property_path == name) {
+                if (slot.ns_uri == uri && slot.property_path == name
+                    && (slot.required_exif_tag == 0U
+                        || slot.required_exif_tag == patch_exif_tag)) {
                     slot.byte_offset  = begin;
                     slot.byte_width   = needed - begin;
                     slot.invalid_utf8 = invalid_scalar_utf8;
@@ -412,11 +416,10 @@ namespace {
                                       : a_address - b_address < b_length;
     }
 
-    static XmpDumpStatus
-    prepare_portable_structures(const MetaStore& store,
-                                std::span<std::byte> out,
-                                const XmpPortableOptions& options,
-                                detail::XmpStructureTree* tree) noexcept
+    static XmpDumpStatus prepare_portable_structures(
+        const MetaStore& store, std::span<std::byte> out,
+        const XmpPortableOptions& options, std::span<const EntryId> aliases,
+        detail::XmpStructureTree* tree) noexcept
     {
         if (!tree || !detail::xmp_structure_limits_valid(options.structures))
             return XmpDumpStatus::InvalidOptions;
@@ -436,8 +439,10 @@ namespace {
         }
 
         const detail::XmpStructureBuildResult result
-            = detail::prepare_xmp_structure_tree(store, options.structures,
-                                                 tree);
+            = detail::prepare_xmp_structure_tree_range(store, 0U,
+                                                       store.entries().size(),
+                                                       options.structures, tree,
+                                                       nullptr, aliases);
         switch (result.status) {
         case detail::XmpStructureStatus::Ok: return XmpDumpStatus::Ok;
         case detail::XmpStructureStatus::InvalidOptions:
@@ -5307,21 +5312,12 @@ namespace {
                                           &seconds)) {
             return false;
         }
-        if (!std::isfinite(hours) || !std::isfinite(minutes)
-            || !std::isfinite(seconds)) {
+        std::array<char, 15> clock {};
+        const size_t size
+            = detail::xmp_datetime::format_gps_clock(hours, minutes, seconds,
+                                                     clock);
+        if (size == 0U)
             return false;
-        }
-
-        const double hr_rounded = std::round(hours);
-        const double mn_rounded = std::round(minutes);
-        if (std::fabs(hours - hr_rounded) > 1e-6
-            || std::fabs(minutes - mn_rounded) > 1e-6) {
-            return false;
-        }
-        if (hr_rounded < 0.0 || hr_rounded >= 24.0 || mn_rounded < 0.0
-            || mn_rounded >= 60.0 || seconds < 0.0 || seconds >= 61.0) {
-            return false;
-        }
 
         uint32_t year  = 0U;
         uint32_t month = 0U;
@@ -5331,39 +5327,11 @@ namespace {
             return false;
         }
 
-        std::string sec_text;
-        if (std::fabs(seconds - std::round(seconds)) <= 1e-6) {
-            const uint32_t sec_int = static_cast<uint32_t>(
-                std::llround(seconds));
-            char buf[8];
-            std::snprintf(buf, sizeof(buf), "%02u", sec_int);
-            sec_text.assign(buf);
-        } else {
-            char buf[32];
-            std::snprintf(buf, sizeof(buf), "%.6f", seconds);
-            sec_text.assign(buf);
-            while (!sec_text.empty() && sec_text.back() == '0') {
-                sec_text.pop_back();
-            }
-            if (!sec_text.empty() && sec_text.back() == '.') {
-                sec_text.pop_back();
-            }
-            if (sec_text.size() < 2U
-                || (sec_text.size() >= 2U && sec_text[1] == '.')) {
-                sec_text.insert(sec_text.begin(), '0');
-            }
-        }
-        if (sec_text.empty()) {
-            return false;
-        }
-
-        char dt_prefix[48];
-        std::snprintf(dt_prefix, sizeof(dt_prefix),
-                      "%04u-%02u-%02uT%02u:%02u:", year, month, day,
-                      static_cast<unsigned>(static_cast<uint32_t>(hr_rounded)),
-                      static_cast<unsigned>(static_cast<uint32_t>(mn_rounded)));
+        char dt_prefix[32];
+        std::snprintf(dt_prefix, sizeof(dt_prefix), "%04u-%02u-%02uT", year,
+                      month, day);
         out_text->assign(dt_prefix);
-        out_text->append(sec_text);
+        out_text->append(clock.data(), size);
         out_text->append("Z");
         return true;
     }
@@ -5459,6 +5427,15 @@ namespace {
     {
         if (ifd == "gpsifd")
             return detail::gps_field_value_valid(arena, tag, value);
+        // RW2 reuses the TIFF resolution tag numbers for camera data. An
+        // integer or an opaque field must not hide a later photo resolution.
+        if (ifd == "ifd0" && (tag == 0x011aU || tag == 0x011bU)) {
+            URational resolution {};
+            return !any(flags, EntryFlags::Truncated | EntryFlags::Unreadable)
+                   && value.count == 1U
+                   && first_valid_urational_value(arena, value, &resolution)
+                   && resolution.numer > 0U;
+        }
         if (ifd != "exififd")
             return true;
         if (!detail::standard_capture_value_valid(arena, tag, value, flags))
@@ -6598,6 +6575,12 @@ namespace {
                                                        &expected)) {
             return true;
         }
+        // The historical flattened representation uses a single structure,
+        // while standard XMP uses an rdf:Seq of marker structures.
+        if (prefix == "xmpDM" && name == "markers"
+            && shape == PortablePropertyShape::StructuredIndexed) {
+            return true;
+        }
         return expected == shape;
     }
 
@@ -6611,7 +6594,8 @@ namespace {
     static bool standard_existing_xmp_required_structured_child_shape(
         std::string_view prefix, std::string_view base,
         std::string_view child_prefix, std::string_view child,
-        PortableStructuredChildShape* out_shape) noexcept
+        PortableStructuredChildShape* out_shape,
+        bool apply_portable_core_scalar_schema = true) noexcept
     {
         if (!out_shape) {
             return false;
@@ -6647,27 +6631,6 @@ namespace {
         }
 
 
-        if ((child_prefix.empty() || child_prefix == prefix)
-            && prefix == "Iptc4xmpCore" && base == "CreatorContactInfo"
-            && child == "CiAdrRegion") {
-            *out_shape = PortableStructuredChildShape::Resource;
-            return true;
-        }
-
-        if ((child_prefix.empty() || child_prefix == prefix)
-            && prefix == "Iptc4xmpCore" && base == "CreatorContactInfo"
-            && child == "CiAdrExtadr") {
-            *out_shape = PortableStructuredChildShape::Indexed;
-            return true;
-        }
-
-        if ((child_prefix.empty() || child_prefix == prefix)
-            && prefix == "Iptc4xmpCore" && base == "CreatorContactInfo"
-            && child == "CiAdrCity") {
-            *out_shape = PortableStructuredChildShape::LangAlt;
-            return true;
-        }
-
         if (prefix == "xmpTPg" && base == "Fonts" && child_prefix == "stFnt"
             && child == "childFontFiles") {
             *out_shape = PortableStructuredChildShape::Indexed;
@@ -6685,6 +6648,19 @@ namespace {
             && prefix == "Iptc4xmpExt" && base == "LocationShown"
             && child == "Address") {
             *out_shape = PortableStructuredChildShape::Resource;
+            return true;
+        }
+
+        // IPTC Core CreatorContactInfo address/contact members are scalar
+        // properties. Similar-looking child paths are not nested resources.
+        if (apply_portable_core_scalar_schema
+            && (child_prefix.empty() || child_prefix == prefix)
+            && prefix == "Iptc4xmpCore" && base == "CreatorContactInfo"
+            && (child == "CiAdrExtadr" || child == "CiAdrCity"
+                || child == "CiAdrRegion" || child == "CiAdrPcode"
+                || child == "CiAdrCtry" || child == "CiTelWork"
+                || child == "CiEmailWork" || child == "CiUrlWork")) {
+            *out_shape = PortableStructuredChildShape::Scalar;
             return true;
         }
 
@@ -6843,12 +6819,14 @@ namespace {
     static bool standard_existing_xmp_structured_child_accepts_shape(
         std::string_view prefix, std::string_view base,
         std::string_view child_prefix, std::string_view child,
-        PortableStructuredChildShape shape) noexcept
+        PortableStructuredChildShape shape,
+        bool apply_portable_core_scalar_schema = true) noexcept
     {
         PortableStructuredChildShape expected
             = PortableStructuredChildShape::Scalar;
         if (!standard_existing_xmp_required_structured_child_shape(
-                prefix, base, child_prefix, child, &expected)) {
+                prefix, base, child_prefix, child, &expected,
+                apply_portable_core_scalar_schema)) {
             return true;
         }
         return expected == shape;
@@ -6891,18 +6869,6 @@ namespace {
             return false;
         }
         *out_shape = PortableStructuredChildShape::Scalar;
-
-        if (prefix == "Iptc4xmpCore" && base == "CreatorContactInfo"
-            && child == "CiAdrRegion") {
-            if (grandchild == "ProvinceName") {
-                *out_shape = PortableStructuredChildShape::LangAlt;
-                return true;
-            }
-            if (grandchild == "ProvinceCode") {
-                *out_shape = PortableStructuredChildShape::Indexed;
-                return true;
-            }
-        }
 
         if (prefix == "xmpDM" && base == "Tracks" && child == "markers"
             && grandchild == "cuePointParams") {
@@ -12077,15 +12043,23 @@ namespace {
         return emit_portable_property(w, prefix, emitted_name, arena, v);
     }
 
-    // TIFF ASCII camera names may be decoded as Bytes when they contain
-    // several terminators. A binary value must not claim an unwritten scalar
-    // and suppress a usable property from the existing XMP packet.
+    static bool portable_exif_property_would_emit(
+        std::string_view prefix, std::string_view ifd, uint16_t tag,
+        std::string_view name, const ByteArena& arena,
+        std::span<const Entry> entries, const MetaValue& value,
+        EntryFlags flags, XmpPortableProfile profile) noexcept;
+
+    // TIFF ASCII fields can be decoded as Bytes when they contain multiple
+    // NUL terminators. Normalize only unambiguous all-NUL padding; malformed
+    // or opaque values must not claim a property they cannot emit.
     static MetaValue portable_exif_source_value(const ByteArena& arena,
                                                 const Entry& entry) noexcept
     {
         const auto& key = entry.key.data.exif_tag;
         if (entry.value.kind != MetaValueKind::Bytes
-            || (key.tag != 0x010fU && key.tag != 0x0110U)
+            || (key.tag != 0x010eU && key.tag != 0x010fU && key.tag != 0x0110U
+                && key.tag != 0x0131U && key.tag != 0x013bU
+                && key.tag != 0x8298U)
             || arena_string(arena, key.ifd) != "ifd0")
             return entry.value;
         if (any(entry.flags, EntryFlags::Truncated | EntryFlags::Unreadable))
@@ -12152,6 +12126,12 @@ namespace {
         if (value.kind == MetaValueKind::Empty
             && e.value.kind == MetaValueKind::Bytes)
             return false;
+        if (!portable_exif_property_would_emit(prefix, ifd, tag,
+                                               portable_tag_name, arena,
+                                               entries, value, e.flags,
+                                               profile)) {
+            return false;
+        }
         return process_portable_exif_property(arena, entries, prefix, ifd, tag,
                                               portable_tag_name,
                                               exiftool_gpsdatetime_alias, value,
@@ -12591,6 +12571,11 @@ namespace {
         }
     }
 
+    static bool portable_property_would_emit(std::string_view prefix,
+                                             std::string_view name,
+                                             const ByteArena& arena,
+                                             const MetaValue& value) noexcept;
+
     static bool process_portable_iptc_entry(
         const ByteArena& arena, const Entry& e, uint32_t order, SpanWriter* w,
         PortablePropertyClaimMap* claims,
@@ -12654,6 +12639,9 @@ namespace {
         }
 
         if (indexed_property) {
+            if (!portable_scalar_like_value_supported(arena, value)) {
+                return false;
+            }
             bool new_claim = false;
             if (!claim_portable_property_key(claims, prefix, name,
                                              PortablePropertyOwner::Iptc,
@@ -12673,6 +12661,9 @@ namespace {
         }
 
         if (portable_property_prefers_lang_alt(prefix, name)) {
+            if (!portable_property_would_emit(prefix, name, arena, value)) {
+                return false;
+            }
             bool new_claim = false;
             if (!claim_portable_lang_alt_property_key(
                     claims, lang_alt_claims, prefix, name, "x-default",
@@ -12689,6 +12680,9 @@ namespace {
             return false;
         }
 
+        if (!portable_property_would_emit(prefix, name, arena, value)) {
+            return false;
+        }
         bool new_claim = false;
         if (!claim_portable_property_key(claims, prefix, name,
                                          PortablePropertyOwner::Iptc,
@@ -12891,7 +12885,7 @@ namespace {
             }
 
             if (indexed_property) {
-                if (portable_scalar_like_value_supported(arena, value)) {
+                if (portable_property_would_emit(prefix, name, arena, value)) {
                     (void)out->insert(PortablePropertyGeneratedShape {
                         PortablePropertyKey { prefix, name },
                         PortablePropertyShape::Indexed });
@@ -12917,7 +12911,7 @@ namespace {
             }
 
             if (portable_property_prefers_lang_alt(prefix, name)) {
-                if (portable_scalar_like_value_supported(arena, value)) {
+                if (portable_property_would_emit(prefix, name, arena, value)) {
                     (void)out_lang_alt->insert(PortableGeneratedLangAltKey {
                         PortablePropertyKey { prefix, name }, "x-default" });
                 }
@@ -12943,6 +12937,12 @@ namespace {
             return a.base < b.base;
         }
         if (a.lang != b.lang) {
+            if (a.lang == "x-default") {
+                return true;
+            }
+            if (b.lang == "x-default") {
+                return false;
+            }
             return a.lang < b.lang;
         }
         return a.order < b.order;
@@ -16055,6 +16055,21 @@ namespace {
                 continue;
             }
 
+            // A stored XMP alias can win over a generated value, even when
+            // both spellings happen to have identical bytes. Keep provenance
+            // attached to the scalar while emitting the native entry.
+            const auto track_exif_source = [&]() noexcept {
+                if (!w->patch_slots.empty()) {
+                    const auto& key = e.key.data.exif_tag;
+                    const auto ifd  = arena_string(arena, key.ifd);
+                    if ((key.tag == 0x0132U && ifd == "ifd0")
+                        || ((key.tag == 0x0007U || key.tag == 0x001dU)
+                            && ifd == "gpsifd")
+                        || (key.tag != 0x0132U && key.tag != 0x0007U
+                            && key.tag != 0x001dU && ifd == "exififd"))
+                        w->patch_exif_tag = key.tag;
+                }
+            };
             const uint64_t writer_before    = tracking ? w->needed : 0U;
             const auto record_if_serialized = [&]() noexcept {
                 if (tracking && w->needed > writer_before)
@@ -16095,6 +16110,7 @@ namespace {
                 }
                 claims->current_source = tracking ? static_cast<EntryId>(i)
                                                   : kInvalidEntryId;
+                track_exif_source();
                 if (process_portable_exif_entry(
                         arena, entries, e, options.exiftool_gpsdatetime_alias,
                         options.profile, w, claims,
@@ -16103,6 +16119,7 @@ namespace {
                                    == XmpConflictPolicy::CurrentBehavior)) {
                     *emitted += 1U;
                 }
+                w->patch_exif_tag = 0U;
                 record_if_serialized();
                 if (tracking) {
                     const std::string_view ifd
@@ -16164,6 +16181,7 @@ namespace {
                 }
                 claims->current_source = tracking ? static_cast<EntryId>(i)
                                                   : kInvalidEntryId;
+                track_exif_source();
                 if (process_portable_exif_xmp_alias_entry(
                         arena, entries, e, w, claims,
                         options.include_existing_xmp
@@ -16171,6 +16189,7 @@ namespace {
                                    == XmpConflictPolicy::CurrentBehavior)) {
                     *emitted += 1U;
                 }
+                w->patch_exif_tag = 0U;
                 record_if_serialized();
                 claims->current_source = kInvalidEntryId;
                 continue;
@@ -16887,8 +16906,11 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
         std::fill(outcomes.begin(), outcomes.end(),
                   detail::ProjectionOutcome::Unmapped);
     }
+    const auto aliases = options.include_existing_xmp
+                             ? detail::equivalent_xmp_packet_entries(store)
+                             : std::vector<EntryId> {};
     detail::XmpStructureTree structure_tree;
-    r.status = prepare_portable_structures(store, out, options,
+    r.status = prepare_portable_structures(store, out, options, aliases,
                                            &structure_tree);
     if (r.status != XmpDumpStatus::Ok)
         return r;
@@ -16902,6 +16924,11 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     structure_entry_ids.reserve(structure_tree.nodes.size());
     for (const detail::XmpStructureNode& node : structure_tree.nodes)
         structure_entry_ids.push_back(node.entry);
+    // The flat writer skips both declaration-owned entries and equivalent
+    // copies of a complete packet. Neither affects the source store.
+    for (size_t id = 0U; id < aliases.size(); ++id)
+        if (aliases[id] != kInvalidEntryId)
+            structure_entry_ids.push_back(static_cast<EntryId>(id));
     std::sort(structure_entry_ids.begin(), structure_entry_ids.end());
     w.declared_structure_entries = structure_entry_ids;
 
@@ -17516,6 +17543,16 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
         }
     }
 
+    if (!outcomes.empty()) {
+        for (size_t id = 0U; id < aliases.size(); ++id) {
+            if (aliases[id] == kInvalidEntryId)
+                continue;
+            const auto source = outcomes[aliases[id]];
+            outcomes[id]      = source == detail::ProjectionOutcome::Emitted
+                                    ? detail::ProjectionOutcome::Equivalent
+                                    : source;
+        }
+    }
     emit_xmp_packet_end(&w);
 
     r.entries        = emitted;
@@ -17658,14 +17695,15 @@ namespace {
                   ? PortableStructuredChildShape::Indexed
                   : PortableStructuredChildShape::LangAlt;
         if (!standard_existing_xmp_structured_child_accepts_shape(
-                prefix, base, portable_prefix, portable_name, child_shape))
+                prefix, base, portable_prefix, portable_name, child_shape,
+                false))
             return false;
         PortableStructuredChildShape declared_shape
             = PortableStructuredChildShape::Scalar;
         const bool declared
             = standard_existing_xmp_required_structured_child_shape(
-                prefix, base, portable_prefix, portable_name,
-                &declared_shape);
+                prefix, base, portable_prefix, portable_name, &declared_shape,
+                false);
         if ((!raw_prefix.empty() && !declared)
             || (normalized && raw_prefix.empty()))
             return false;
@@ -17699,12 +17737,12 @@ namespace {
             = PortableStructuredChildShape::Scalar;
         const bool has_required_child_shape
             = standard_existing_xmp_required_structured_child_shape(
-                prefix, base, child_prefix, child_name, &child_shape);
+                prefix, base, child_prefix, child_name, &child_shape, false);
         if ((has_required_child_shape
              && child_shape != PortableStructuredChildShape::Resource)
             || !standard_existing_xmp_structured_child_accepts_shape(
                 prefix, base, child_prefix, child_name,
-                PortableStructuredChildShape::Resource))
+                PortableStructuredChildShape::Resource, false))
             return false;
         std::string_view grandchild_prefix;
         std::string_view grandchild_name;
@@ -17984,7 +18022,8 @@ static XmpDumpResult
 dump_xmp_sidecar_impl(const MetaStore& store, std::vector<std::byte>* out,
                       const XmpSidecarOptions& options,
                       std::span<detail::ProjectionOutcome> outcomes,
-                      detail::XmpIndexChanges* indices = nullptr) noexcept
+                      detail::XmpIndexChanges* indices            = nullptr,
+                      std::span<detail::XmpScalarPatchSlot> slots = {}) noexcept
 {
     XmpDumpResult r;
     if (!out) {
@@ -18039,7 +18078,7 @@ dump_xmp_sidecar_impl(const MetaStore& store, std::vector<std::byte>* out,
             changes.total = 0U;
             changes.details.clear();
             r = dump_xmp_portable_impl(
-                store, span, options.portable, {},
+                store, span, options.portable, slots,
                 std::span<detail::ProjectionOutcome>(staged_outcomes.data(),
                                                      staged_outcomes.size()),
                 indices ? &changes : nullptr);
@@ -18161,7 +18200,8 @@ detail::dump_xmp_sidecar_tracked(const MetaStore& store,
                                  std::vector<std::byte>* out,
                                  const XmpSidecarRequest& request,
                                  std::span<detail::ProjectionOutcome> outcomes,
-                                 XmpIndexChanges* indices) noexcept
+                                 XmpIndexChanges* indices,
+                                 std::span<XmpScalarPatchSlot> slots) noexcept
 {
     if (!out) {
         XmpDumpResult r;
@@ -18181,7 +18221,7 @@ detail::dump_xmp_sidecar_tracked(const MetaStore& store,
         return r;
     }
     const XmpSidecarOptions options = make_xmp_sidecar_options(request);
-    return dump_xmp_sidecar_impl(store, out, options, outcomes, indices);
+    return dump_xmp_sidecar_impl(store, out, options, outcomes, indices, slots);
 }
 
 }  // namespace openmeta

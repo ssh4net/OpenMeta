@@ -4723,10 +4723,10 @@ make_test_bmff_exif_item_payload_with_fields()
 }
 
 static std::vector<std::byte>
-make_semantic_c2pa_logical_payload(uint64_t manifest_count,
-                                   bool include_claim_generator,
-                                   bool include_signature_algorithm,
-                                   bool include_content_binding_assertion);
+make_semantic_c2pa_logical_payload(
+    uint64_t manifest_count = 1U, bool include_claim_generator = true,
+    bool include_signature_algorithm       = true,
+    bool include_content_binding_assertion = true, size_t signature_bytes = 4U);
 
 static std::vector<std::byte>
 make_test_bmff_with_c2pa(bool include_exif)
@@ -4893,7 +4893,8 @@ make_jpeg_with_segments(std::span<const TestJpegSegment> segments)
 
 static std::vector<std::byte>
 make_app11_jumbf_payload_with_cbor(std::string_view label,
-                                   std::span<const std::byte> cbor_payload)
+                                   std::span<const std::byte> cbor_payload,
+                                   uint16_t instance = 0U)
 {
     const auto jumd_payload = openmeta::jumbf_test::cbor_description(label);
 
@@ -4917,8 +4918,7 @@ make_app11_jumbf_payload_with_cbor(std::string_view label,
 
     std::vector<std::byte> seg;
     append_bytes(&seg, "JP");
-    seg.push_back(std::byte { 0x00 });
-    seg.push_back(std::byte { 0x00 });
+    append_u16be(&seg, instance);
     append_u32be(&seg, 1U);
     seg.insert(seg.end(), jumb_box.begin(), jumb_box.end());
 
@@ -4926,7 +4926,7 @@ make_app11_jumbf_payload_with_cbor(std::string_view label,
 }
 
 static std::vector<std::byte>
-make_app11_jumbf_payload(std::string_view label)
+make_app11_jumbf_payload(std::string_view label, uint16_t instance = 0U)
 {
     const std::vector<std::byte> cbor_payload = {
         std::byte { 0xA1 },
@@ -4936,7 +4936,8 @@ make_app11_jumbf_payload(std::string_view label)
     };
     return make_app11_jumbf_payload_with_cbor(
         label,
-        std::span<const std::byte>(cbor_payload.data(), cbor_payload.size()));
+        std::span<const std::byte>(cbor_payload.data(), cbor_payload.size()),
+        instance);
 }
 
 static std::vector<std::byte>
@@ -4967,21 +4968,16 @@ make_logical_jumbf_payload(std::string_view label)
 }
 
 static std::vector<std::byte>
-make_semantic_c2pa_cbor_payload(uint64_t manifest_count          = 1U,
-                                bool include_claim_generator     = true,
-                                bool include_signature_algorithm = true,
-                                bool include_assertions          = true)
+make_semantic_c2pa_cbor_payload(uint64_t manifest_count,
+                                bool include_claim_generator,
+                                bool include_signature_algorithm,
+                                bool include_assertions, size_t signature_bytes)
 {
     std::vector<std::byte> out;
     append_cbor_major_u64(&out, 5U, 1U);
     append_cbor_text(&out, "manifest");
     append_cbor_major_u64(&out, 4U, manifest_count);
-    static const std::array<std::byte, 4> kSignature = {
-        std::byte { 0x01 },
-        std::byte { 0x02 },
-        std::byte { 0x03 },
-        std::byte { 0x04 },
-    };
+    const std::vector<std::byte> signature(signature_bytes, std::byte { 0x03 });
     for (uint64_t i = 0U; i < manifest_count; ++i) {
         append_cbor_major_u64(&out, 5U, include_claim_generator ? 2U : 1U);
         if (include_claim_generator) {
@@ -5006,21 +5002,22 @@ make_semantic_c2pa_cbor_payload(uint64_t manifest_count          = 1U,
             append_cbor_text(&out, "ES256");
         }
         append_cbor_text(&out, "signature");
-        append_cbor_bytes(&out, std::span<const std::byte>(kSignature.data(),
-                                                           kSignature.size()));
+        append_cbor_bytes(&out, std::span<const std::byte>(signature.data(),
+                                                           signature.size()));
     }
     return out;
 }
 
 static std::vector<std::byte>
-make_semantic_c2pa_logical_payload(uint64_t manifest_count          = 1U,
-                                   bool include_claim_generator     = true,
-                                   bool include_signature_algorithm = true,
-                                   bool include_assertions          = true)
+make_semantic_c2pa_logical_payload(uint64_t manifest_count,
+                                   bool include_claim_generator,
+                                   bool include_signature_algorithm,
+                                   bool include_assertions,
+                                   size_t signature_bytes)
 {
     const std::vector<std::byte> cbor_payload = make_semantic_c2pa_cbor_payload(
         manifest_count, include_claim_generator, include_signature_algorithm,
-        include_assertions);
+        include_assertions, signature_bytes);
     return make_logical_jumbf_payload_with_cbor(
         "c2pa",
         std::span<const std::byte>(cbor_payload.data(), cbor_payload.size()));
@@ -18162,6 +18159,79 @@ TEST(MetadataTransferApi, RawCarrierPassthroughSnapshotMatchesFileJpegJumbf)
     EXPECT_EQ(decision->effective, openmeta::TransferPolicyAction::Keep);
 }
 
+TEST(MetadataTransferApi,
+     RawCarrierPassthroughSnapshotReassemblesMultipartJumbf)
+{
+    using namespace openmeta;
+    std::vector<std::byte> cbor;
+    append_cbor_major_u64(&cbor, 5U, 1U);
+    append_cbor_text(&cbor, "blob");
+    append_cbor_text(&cbor, std::string(70000U, 'a'));
+    const std::vector<std::byte> description = jumbf_test::cbor_description(
+        "vendor");
+    std::vector<std::byte> children;
+    append_bmff_box(&children, fourcc('j', 'u', 'm', 'd'), description);
+    append_bmff_box(&children, fourcc('c', 'b', 'o', 'r'), cbor);
+    std::vector<std::byte> root;
+    append_bmff_box(&root, fourcc('j', 'u', 'm', 'b'), children);
+
+    const size_t split          = root.size() / 2U;
+    std::vector<std::byte> jpeg = { std::byte { 0xFF }, std::byte { 0xD8 } };
+    for (uint32_t part = 0U; part < 2U; ++part) {
+        std::vector<std::byte> segment;
+        append_bytes(&segment, "JP");
+        append_u16be(&segment, 4U);
+        append_u32be(&segment, part + 1U);
+        segment.insert(segment.end(), root.begin(), root.begin() + 8U);
+        const size_t begin = part == 0U ? 8U : split;
+        const size_t end   = part == 0U ? split : root.size();
+        segment.insert(segment.end(),
+                       root.begin() + static_cast<ptrdiff_t>(begin),
+                       root.begin() + static_cast<ptrdiff_t>(end));
+        append_test_jpeg_segment(&jpeg, 0xEBU, segment);
+    }
+    jpeg.push_back(std::byte { 0xFF });
+    jpeg.push_back(std::byte { 0xD9 });
+
+    ReadTransferSourceSnapshotOptions read_options;
+    read_options.preserve_raw_carriers = true;
+    const ReadTransferSourceSnapshotBytesResult snapshot
+        = read_transfer_source_snapshot_bytes(jpeg, read_options);
+    ASSERT_EQ(snapshot.status, TransferStatus::Ok)
+        << "read=" << static_cast<unsigned>(snapshot.read.jumbf.status);
+    ASSERT_EQ(snapshot.snapshot.raw_carriers.size(), 2U);
+
+    PrepareTransferRequest request;
+    request.target_format      = TransferTargetFormat::Jpeg;
+    request.include_exif_app1  = false;
+    request.include_xmp_app1   = false;
+    request.include_icc_app2   = false;
+    request.include_iptc_app13 = false;
+    request.profile.jumbf      = TransferPolicyAction::Keep;
+    request.raw_carrier_passthrough_mode
+        = TransferRawCarrierPassthroughMode::WhenSafe;
+    PreparedTransferBundle bundle;
+    const PrepareTransferResult prepared
+        = prepare_metadata_for_target_snapshot(snapshot.snapshot, request,
+                                               &bundle);
+    ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+    ASSERT_EQ(bundle.blocks.size(), 2U);
+    EXPECT_EQ(bundle.blocks[0].route, "jpeg:app11-jumbf");
+    EXPECT_EQ(bundle.blocks[1].route, "jpeg:app11-jumbf");
+
+    std::vector<std::byte> recovered;
+    for (const PreparedTransferBlock& block : bundle.blocks) {
+        ASSERT_GE(block.payload.size(), 16U);
+        if (recovered.empty()) {
+            recovered.insert(recovered.end(), block.payload.begin() + 8U,
+                             block.payload.begin() + 16U);
+        }
+        recovered.insert(recovered.end(), block.payload.begin() + 16U,
+                         block.payload.end());
+    }
+    EXPECT_EQ(recovered, root);
+}
+
 TEST(MetadataTransferApi, RawCarrierPassthroughSnapshotMatchesFileJxlJumbf)
 {
     const std::vector<std::byte> jpeg = make_jpeg_with_app11_jumbf("acme");
@@ -18213,6 +18283,37 @@ TEST(MetadataTransferApi, RawCarrierPassthroughSnapshotMatchesFileJxlJumbf)
     EXPECT_EQ(from_snapshot.blocks[0].route, from_file.bundle.blocks[0].route);
     EXPECT_EQ(from_snapshot.blocks[0].payload,
               from_file.bundle.blocks[0].payload);
+}
+
+TEST(MetadataTransferApi, PrepareJxlJumbfFromJxlSourceKeepsRootBox)
+{
+    std::vector<std::byte> jxl           = make_minimal_jxl_file();
+    const std::vector<std::byte> logical = make_logical_jumbf_payload("acme");
+    jxl.insert(jxl.end(), logical.begin(), logical.end());
+    const std::string path = unique_temp_path(".jxl");
+    ASSERT_TRUE(write_bytes_file(path, jxl));
+
+    openmeta::PrepareTransferFileOptions options;
+    options.prepare.target_format      = openmeta::TransferTargetFormat::Jxl;
+    options.prepare.include_exif_app1  = false;
+    options.prepare.include_xmp_app1   = false;
+    options.prepare.include_icc_app2   = false;
+    options.prepare.include_iptc_app13 = false;
+    options.prepare.profile.jumbf      = openmeta::TransferPolicyAction::Keep;
+    const openmeta::PrepareTransferFileResult prepared
+        = openmeta::prepare_metadata_for_target_file(path.c_str(), options);
+    std::remove(path.c_str());
+
+    ASSERT_EQ(prepared.file_status, openmeta::TransferFileStatus::Ok);
+    ASSERT_EQ(prepared.prepare.status, openmeta::TransferStatus::Ok)
+        << prepared.prepare.message;
+    ASSERT_EQ(prepared.bundle.blocks.size(), 1U);
+    EXPECT_EQ(prepared.bundle.blocks[0].route, "jxl:box-jumb");
+    ASSERT_GT(logical.size(), 8U);
+    EXPECT_EQ(prepared.bundle.blocks[0].box_type,
+              (std::array<char, 4> { 'j', 'u', 'm', 'b' }));
+    EXPECT_EQ(prepared.bundle.blocks[0].payload,
+              (std::vector<std::byte>(logical.begin() + 8U, logical.end())));
 }
 
 TEST(MetadataTransferApi, RawCarrierPassthroughSnapshotMatchesFileDraftC2pa)
@@ -20755,7 +20856,7 @@ TEST(MetadataTransferApi, AppendPreparedBundleJpegJumbfCanReplaceExisting)
     EXPECT_EQ(result.skipped, 1U);
     EXPECT_EQ(count_blocks_with_route(bundle, "jpeg:app11-jumbf"), 1U);
     ASSERT_EQ(bundle.blocks.size(), 1U);
-    EXPECT_EQ(bundle.blocks[0].payload, make_app11_jumbf_payload("new"));
+    EXPECT_EQ(bundle.blocks[0].payload, make_app11_jumbf_payload("new", 140U));
 }
 
 TEST(MetadataTransferApi, AppendPreparedBundleJpegJumbfRejectsC2paPayload)
@@ -27689,7 +27790,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpCanonicalizesKnownStructuredChildShapes)
+     PreparePortableXmpKeepsCoreAddressScalarBesideValidExtensionAddress)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -27757,11 +27858,11 @@ TEST(MetadataTransferApi,
     EXPECT_TRUE(payload_contains_ascii(
         std::span<const std::byte>(bundle.blocks[0].payload.data(),
                                    bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"));
-    EXPECT_TRUE(payload_contains_ascii(
+        "<Iptc4xmpCore:CiAdrRegion>legacy-region</Iptc4xmpCore:CiAdrRegion>"));
+    EXPECT_FALSE(payload_contains_ascii(
         std::span<const std::byte>(bundle.blocks[0].payload.data(),
                                    bundle.blocks[0].payload.size()),
-        "<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"));
+        "<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"));
     EXPECT_TRUE(payload_contains_ascii(
         std::span<const std::byte>(bundle.blocks[0].payload.data(),
                                    bundle.blocks[0].payload.size()),
@@ -27773,15 +27874,11 @@ TEST(MetadataTransferApi,
     EXPECT_FALSE(payload_contains_ascii(
         std::span<const std::byte>(bundle.blocks[0].payload.data(),
                                    bundle.blocks[0].payload.size()),
-        "legacy-region"));
-    EXPECT_FALSE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
         "legacy-address"));
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpCanonicalizesKnownIndexedStructuredChildShapes)
+     PreparePortableXmpKeepsCoreExtadrScalarAndDropsIndexedVariants)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -27836,26 +27933,15 @@ TEST(MetadataTransferApi,
     EXPECT_TRUE(payload_contains_ascii(
         std::span<const std::byte>(bundle.blocks[0].payload.data(),
                                    bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CiAdrExtadr>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li>Line 1</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li>Line 2</rdf:li>"));
-    EXPECT_FALSE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "legacy-line"));
+        "<Iptc4xmpCore:CiAdrExtadr>legacy-line</Iptc4xmpCore:CiAdrExtadr>"));
+    const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
+                                             bundle.blocks[0].payload.size());
+    EXPECT_FALSE(payload_contains_ascii(payload, "<rdf:Seq>"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "Line 1"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "Line 2"));
 }
 
-TEST(MetadataTransferApi, PreparePortableXmpPreservesStructuredChildLangAlt)
+TEST(MetadataTransferApi, PreparePortableXmpScalarizesXDefaultCoreCity)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -27915,14 +28001,14 @@ TEST(MetadataTransferApi, PreparePortableXmpPreservesStructuredChildLangAlt)
         std::span<const std::byte>(bundle.blocks[0].payload.data(),
                                    bundle.blocks[0].payload.size()),
         "<Iptc4xmpCore:CiEmailWork>editor@example.test</Iptc4xmpCore:CiEmailWork>"));
+    const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
+                                             bundle.blocks[0].payload.size());
     EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li xml:lang=\"ja-JP\">東京</rdf:li>"));
+        payload, "<Iptc4xmpCore:CiAdrCity>Tokyo</Iptc4xmpCore:CiAdrCity>"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "<rdf:Alt>"));
+    EXPECT_FALSE(payload_contains_ascii(
+        payload, "<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "東京"));
 }
 
 TEST(MetadataTransferApi,
@@ -27997,7 +28083,7 @@ TEST(MetadataTransferApi,
         "<rdf:li xml:lang=\"ja-JP\">祇園</rdf:li>"));
 }
 
-TEST(MetadataTransferApi, PreparePortableXmpPreservesStructuredChildIndexed)
+TEST(MetadataTransferApi, PreparePortableXmpScalarizesFirstIndexedCoreExtadr)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -28039,22 +28125,15 @@ TEST(MetadataTransferApi, PreparePortableXmpPreservesStructuredChildIndexed)
     EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
     ASSERT_EQ(bundle.blocks.size(), 1U);
     EXPECT_EQ(bundle.blocks[0].route, "jpeg:app1-xmp");
+    const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
+                                             bundle.blocks[0].payload.size());
     EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
+        payload,
         "<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"));
     EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CiAdrExtadr>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li>Line 1</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li>Line 2</rdf:li>"));
+        payload, "<Iptc4xmpCore:CiAdrExtadr>Line 1</Iptc4xmpCore:CiAdrExtadr>"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "<rdf:Seq>"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "Line 2"));
 }
 
 TEST(MetadataTransferApi,
@@ -28118,7 +28197,7 @@ TEST(MetadataTransferApi,
         "<rdf:li>Hanamikoji</rdf:li>"));
 }
 
-TEST(MetadataTransferApi, PreparePortableXmpPreservesNestedStructured)
+TEST(MetadataTransferApi, PreparePortableXmpRejectsFictionalCoreRegionNesting)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -28158,24 +28237,7 @@ TEST(MetadataTransferApi, PreparePortableXmpPreservesNestedStructured)
         = openmeta::prepare_metadata_for_target(store, request, &bundle);
 
     EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    EXPECT_EQ(bundle.blocks[0].route, "jpeg:app1-xmp");
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li>13</rdf:li>"));
+    EXPECT_TRUE(bundle.blocks.empty());
 }
 
 TEST(MetadataTransferApi,
@@ -30208,7 +30270,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpPromotesAdditionalStandardStructuredChildScalars)
+     PreparePortableXmpKeepsCoreCityScalarAndPromotesExtensionChildScalars)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -30271,9 +30333,8 @@ TEST(MetadataTransferApi,
     ASSERT_EQ(bundle.blocks.size(), 1U);
     const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
                                              bundle.blocks[0].payload.size());
-    EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpCore:CiAdrCity>"));
     EXPECT_TRUE(payload_contains_ascii(
-        payload, "<rdf:li xml:lang=\"x-default\">Paris</rdf:li>"));
+        payload, "<Iptc4xmpCore:CiAdrCity>Paris</Iptc4xmpCore:CiAdrCity>"));
     EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpExt:CvTermName>"));
     EXPECT_TRUE(payload_contains_ascii(
         payload, "<rdf:li xml:lang=\"x-default\">Culture</rdf:li>"));
@@ -30283,7 +30344,7 @@ TEST(MetadataTransferApi,
     EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpExt:LinkQualifier>"));
     EXPECT_TRUE(payload_contains_ascii(payload, "<rdf:li>keyframe</rdf:li>"));
     EXPECT_FALSE(payload_contains_ascii(
-        payload, "<Iptc4xmpCore:CiAdrCity>Paris</Iptc4xmpCore:CiAdrCity>"));
+        payload, "<rdf:li xml:lang=\"x-default\">Paris</rdf:li>"));
     EXPECT_FALSE(payload_contains_ascii(
         payload, "<Iptc4xmpExt:CvTermName>Culture</Iptc4xmpExt:CvTermName>"));
     EXPECT_FALSE(
@@ -30295,7 +30356,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpRepairsAdditionalStructuredChildCrossShapes)
+     PreparePortableXmpPrefersCoreScalarsOverInvalidChildCrossShapes)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -30305,8 +30366,8 @@ TEST(MetadataTransferApi,
     city_indexed.key = openmeta::make_xmp_property_key(
         store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
         "CreatorContactInfo/CiAdrCity[1]");
-    city_indexed.value        = openmeta::make_text(store.arena(), "Paris",
-                                                    openmeta::TextEncoding::Utf8);
+    city_indexed.value = openmeta::make_text(store.arena(), "bad indexed city",
+                                             openmeta::TextEncoding::Utf8);
     city_indexed.origin.block = block;
     city_indexed.origin.order_in_block = 0U;
     ASSERT_NE(store.add_entry(city_indexed), openmeta::kInvalidEntryId);
@@ -30315,11 +30376,31 @@ TEST(MetadataTransferApi,
     extadr_lang.key = openmeta::make_xmp_property_key(
         store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
         "CreatorContactInfo/CiAdrExtadr[@xml:lang=x-default]");
-    extadr_lang.value        = openmeta::make_text(store.arena(), "Line 1",
-                                                   openmeta::TextEncoding::Utf8);
+    extadr_lang.value = openmeta::make_text(store.arena(), "bad alt address",
+                                            openmeta::TextEncoding::Utf8);
     extadr_lang.origin.block = block;
     extadr_lang.origin.order_in_block = 1U;
     ASSERT_NE(store.add_entry(extadr_lang), openmeta::kInvalidEntryId);
+
+    openmeta::Entry city_scalar;
+    city_scalar.key = openmeta::make_xmp_property_key(
+        store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+        "CreatorContactInfo/CiAdrCity");
+    city_scalar.value        = openmeta::make_text(store.arena(), "Paris",
+                                                   openmeta::TextEncoding::Utf8);
+    city_scalar.origin.block = block;
+    city_scalar.origin.order_in_block = 2U;
+    ASSERT_NE(store.add_entry(city_scalar), openmeta::kInvalidEntryId);
+
+    openmeta::Entry extadr_scalar;
+    extadr_scalar.key = openmeta::make_xmp_property_key(
+        store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+        "CreatorContactInfo/CiAdrExtadr");
+    extadr_scalar.value        = openmeta::make_text(store.arena(), "Street 1",
+                                                     openmeta::TextEncoding::Utf8);
+    extadr_scalar.origin.block = block;
+    extadr_scalar.origin.order_in_block = 3U;
+    ASSERT_NE(store.add_entry(extadr_scalar), openmeta::kInvalidEntryId);
 
     openmeta::Entry cv_term_name_indexed;
     cv_term_name_indexed.key = openmeta::make_xmp_property_key(
@@ -30329,7 +30410,7 @@ TEST(MetadataTransferApi,
         = openmeta::make_text(store.arena(), "Culture",
                               openmeta::TextEncoding::Utf8);
     cv_term_name_indexed.origin.block          = block;
-    cv_term_name_indexed.origin.order_in_block = 2U;
+    cv_term_name_indexed.origin.order_in_block = 4U;
     ASSERT_NE(store.add_entry(cv_term_name_indexed), openmeta::kInvalidEntryId);
 
     openmeta::Entry link_qualifier_lang;
@@ -30340,7 +30421,7 @@ TEST(MetadataTransferApi,
         = openmeta::make_text(store.arena(), "keyframe",
                               openmeta::TextEncoding::Utf8);
     link_qualifier_lang.origin.block          = block;
-    link_qualifier_lang.origin.order_in_block = 3U;
+    link_qualifier_lang.origin.order_in_block = 5U;
     ASSERT_NE(store.add_entry(link_qualifier_lang), openmeta::kInvalidEntryId);
 
     store.finalize();
@@ -30360,17 +30441,18 @@ TEST(MetadataTransferApi,
     ASSERT_EQ(bundle.blocks.size(), 1U);
     const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
                                              bundle.blocks[0].payload.size());
-    EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpCore:CiAdrCity>"));
     EXPECT_TRUE(payload_contains_ascii(
-        payload, "<rdf:li xml:lang=\"x-default\">Paris</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpCore:CiAdrExtadr>"));
-    EXPECT_TRUE(payload_contains_ascii(payload, "<rdf:li>Line 1</rdf:li>"));
+        payload, "<Iptc4xmpCore:CiAdrCity>Paris</Iptc4xmpCore:CiAdrCity>"));
+    EXPECT_TRUE(payload_contains_ascii(
+        payload,
+        "<Iptc4xmpCore:CiAdrExtadr>Street 1</Iptc4xmpCore:CiAdrExtadr>"));
     EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpExt:CvTermName>"));
     EXPECT_TRUE(payload_contains_ascii(
         payload, "<rdf:li xml:lang=\"x-default\">Culture</rdf:li>"));
     EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpExt:LinkQualifier>"));
     EXPECT_TRUE(payload_contains_ascii(payload, "<rdf:li>keyframe</rdf:li>"));
-    EXPECT_FALSE(payload_contains_ascii(payload, "<rdf:li>Paris</rdf:li>"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "bad indexed city"));
+    EXPECT_FALSE(payload_contains_ascii(payload, "bad alt address"));
     EXPECT_FALSE(payload_contains_ascii(
         payload, "<rdf:li xml:lang=\"x-default\">Line 1</rdf:li>"));
     EXPECT_FALSE(payload_contains_ascii(payload, "<rdf:li>Culture</rdf:li>"));
@@ -31274,7 +31356,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpPreservesNestedStructuredChildLangAlt)
+     PreparePortableXmpDropsNestedAlternativesUnderCoreRegionScalar)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -31314,27 +31396,11 @@ TEST(MetadataTransferApi,
         = openmeta::prepare_metadata_for_target(store, request, &bundle);
 
     EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:ProvinceName>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li xml:lang=\"ja-JP\">東京</rdf:li>"));
+    EXPECT_TRUE(bundle.blocks.empty());
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpPreservesNestedStructuredChildIndexed)
+     PreparePortableXmpDropsNestedArraysUnderCoreRegionScalar)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -31374,23 +31440,7 @@ TEST(MetadataTransferApi,
         = openmeta::prepare_metadata_for_target(store, request, &bundle);
 
     EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<Iptc4xmpCore:ProvinceCode>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li>13</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        std::span<const std::byte>(bundle.blocks[0].payload.data(),
-                                   bundle.blocks[0].payload.size()),
-        "<rdf:li>JP-13</rdf:li>"));
+    EXPECT_TRUE(bundle.blocks.empty());
 }
 
 TEST(MetadataTransferApi,
@@ -31514,7 +31564,7 @@ TEST(MetadataTransferApi,
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpPromotesFlatNestedStructuredChildScalarsToCanonicalShapes)
+     PreparePortableXmpRejectsFictionalFlatNestedCoreRegionFields)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -31554,21 +31604,11 @@ TEST(MetadataTransferApi,
         = openmeta::prepare_metadata_for_target(store, request, &bundle);
 
     EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
-                                             bundle.blocks[0].payload.size());
-    EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpCore:ProvinceName>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        payload, "<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpCore:ProvinceCode>"));
-    EXPECT_TRUE(payload_contains_ascii(payload, "<rdf:li>JP-13</rdf:li>"));
-    EXPECT_FALSE(payload_contains_ascii(
-        payload,
-        "<Iptc4xmpCore:ProvinceName>Tokyo</Iptc4xmpCore:ProvinceName>"));
+    EXPECT_TRUE(bundle.blocks.empty());
 }
 
 TEST(MetadataTransferApi,
-     PreparePortableXmpRepairsNestedStructuredChildCrossShapes)
+     PreparePortableXmpRejectsNestedCrossShapesUnderCoreRegionScalar)
 {
     openmeta::MetaStore store;
     const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
@@ -31610,19 +31650,7 @@ TEST(MetadataTransferApi,
         = openmeta::prepare_metadata_for_target(store, request, &bundle);
 
     EXPECT_EQ(result.status, openmeta::TransferStatus::Ok);
-    ASSERT_EQ(bundle.blocks.size(), 1U);
-    const std::span<const std::byte> payload(bundle.blocks[0].payload.data(),
-                                             bundle.blocks[0].payload.size());
-    EXPECT_TRUE(payload_contains_ascii(
-        payload, "<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"));
-    EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpCore:ProvinceName>"));
-    EXPECT_TRUE(payload_contains_ascii(
-        payload, "<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"));
-    EXPECT_TRUE(payload_contains_ascii(payload, "<Iptc4xmpCore:ProvinceCode>"));
-    EXPECT_TRUE(payload_contains_ascii(payload, "<rdf:li>JP-13</rdf:li>"));
-    EXPECT_FALSE(payload_contains_ascii(payload, "<rdf:li>Tokyo</rdf:li>"));
-    EXPECT_FALSE(payload_contains_ascii(
-        payload, "<rdf:li xml:lang=\"x-default\">JP-13</rdf:li>"));
+    EXPECT_TRUE(bundle.blocks.empty());
 }
 
 TEST(MetadataTransferApi,
@@ -37402,11 +37430,14 @@ TEST(MetadataTransferApi, PrepareRecordsUnserializedJumbfAndC2paPolicies)
     jumbf.origin.order_in_block = 0U;
     ASSERT_NE(store.add_entry(jumbf), openmeta::kInvalidEntryId);
 
+    const openmeta::BlockId c2pa_block = store.add_block(
+        openmeta::BlockInfo {});
+    ASSERT_NE(c2pa_block, openmeta::kInvalidBlockId);
     openmeta::Entry c2pa;
     c2pa.key   = openmeta::make_jumbf_field_key(store.arena(), "c2pa.detected");
     c2pa.value = openmeta::make_u32(1U);
-    c2pa.origin.block          = block;
-    c2pa.origin.order_in_block = 1U;
+    c2pa.origin.block          = c2pa_block;
+    c2pa.origin.order_in_block = 0U;
     ASSERT_NE(store.add_entry(c2pa), openmeta::kInvalidEntryId);
     store.finalize();
 
@@ -38284,6 +38315,272 @@ TEST(MetadataTransferApi, ApplyTimePatchesUpdatesPreparedPayload)
     EXPECT_EQ(std::memcmp(payload.data() + dt_slot.byte_offset, v.data(),
                           v.size()),
               0);
+}
+
+TEST(MetadataTransferApi, ApplyTimePatchesUpdatesGeneratedXmpDate)
+{
+    openmeta::MetaStore store;
+    const openmeta::BlockId block = store.add_block(openmeta::BlockInfo {});
+    ASSERT_NE(block, openmeta::kInvalidBlockId);
+    openmeta::Entry datetime_original;
+    datetime_original.key = openmeta::make_exif_tag_key(store.arena(),
+                                                        "exififd", 0x9003U);
+    datetime_original.value
+        = openmeta::make_text(store.arena(), "2024:01:02 03:04:05",
+                              openmeta::TextEncoding::Ascii);
+    datetime_original.origin.block = block;
+    ASSERT_NE(store.add_entry(datetime_original), openmeta::kInvalidEntryId);
+    store.finalize();
+
+    openmeta::PrepareTransferRequest request;
+    openmeta::PreparedTransferBundle bundle;
+    const auto prepared = openmeta::prepare_metadata_for_target(store, request,
+                                                                &bundle);
+    ASSERT_EQ(prepared.status, openmeta::TransferStatus::Ok)
+        << prepared.message;
+    ASSERT_FALSE(bundle.generated_xmp_sidecar.empty());
+    const std::string_view old_xml(reinterpret_cast<const char*>(
+                                       bundle.generated_xmp_sidecar.data()),
+                                   bundle.generated_xmp_sidecar.size());
+    EXPECT_NE(old_xml.find("<exif:DateTimeOriginal>2024-01-02T03:04:05"),
+              std::string_view::npos);
+
+    openmeta::TimePatchUpdate update;
+    update.field = openmeta::TimePatchField::DateTimeOriginal;
+    update.value = ascii_z("2030:12:31 23:59:59");
+    const std::array<openmeta::TimePatchUpdate, 1U> updates = { update };
+    const auto patched = openmeta::apply_time_patches(&bundle, updates);
+    ASSERT_EQ(patched.status, openmeta::TransferStatus::Ok) << patched.message;
+    const std::string_view new_xml(reinterpret_cast<const char*>(
+                                       bundle.generated_xmp_sidecar.data()),
+                                   bundle.generated_xmp_sidecar.size());
+    EXPECT_NE(new_xml.find("<exif:DateTimeOriginal>2030-12-31T23:59:59"),
+              std::string_view::npos);
+    EXPECT_EQ(new_xml.find("<exif:DateTimeOriginal>2024-01-02T03:04:05"),
+              std::string_view::npos);
+
+    request.target_format = openmeta::TransferTargetFormat::Png;
+    openmeta::PreparedTransferBundle png_bundle;
+    const auto png_prepared
+        = openmeta::prepare_metadata_for_target(store, request, &png_bundle);
+    ASSERT_EQ(png_prepared.status, openmeta::TransferStatus::Ok)
+        << png_prepared.message;
+    openmeta::PreparedTransferBlock* xmp_block = nullptr;
+    for (openmeta::PreparedTransferBlock& prepared_block : png_bundle.blocks) {
+        if (prepared_block.kind == openmeta::TransferBlockKind::Xmp) {
+            xmp_block = &prepared_block;
+            break;
+        }
+    }
+    ASSERT_NE(xmp_block, nullptr);
+    const std::string_view png_old_xml(reinterpret_cast<const char*>(
+                                           xmp_block->payload.data()),
+                                       xmp_block->payload.size());
+    EXPECT_NE(png_old_xml.find("<exif:DateTimeOriginal>2024-01-02T03:04:05"),
+              std::string_view::npos);
+    const auto png_patched = openmeta::apply_time_patches(&png_bundle, updates);
+    ASSERT_EQ(png_patched.status, openmeta::TransferStatus::Ok)
+        << png_patched.message;
+    const std::string_view png_new_xml(reinterpret_cast<const char*>(
+                                           xmp_block->payload.data()),
+                                       xmp_block->payload.size());
+    EXPECT_NE(png_new_xml.find("<exif:DateTimeOriginal>2030-12-31T23:59:59"),
+              std::string_view::npos);
+}
+
+TEST(MetadataTransferApi, PatchGeneratedDateComponentsAsOneBatch)
+{
+    using namespace openmeta;
+    const std::array<MetadataAuthoringEntry, 3> entries { {
+        { make_exif_tag_key_view("exififd", 0x9004U),
+          make_value_view_text("2024:01:02 03:04:05", TextEncoding::Ascii) },
+        { make_exif_tag_key_view("exififd", 0x9292U),
+          make_value_view_text("998", TextEncoding::Ascii) },
+        { make_exif_tag_key_view("exififd", 0x9012U),
+          make_value_view_text("+01:00", TextEncoding::Ascii) },
+    } };
+    MetaStore store;
+    ASSERT_TRUE(create_metadata_store(entries, &store).ok());
+    const auto date     = ascii_z("2030:09:01 15:01:02");
+    const auto fraction = ascii_z("001");
+    const auto offset   = ascii_z("-07:00");
+    std::array<TimePatchView, 3> updates { {
+        { TimePatchField::DateTimeDigitized, date },
+        { TimePatchField::SubSecTimeDigitized, fraction },
+        { TimePatchField::OffsetTimeDigitized, offset },
+    } };
+    auto as_text = [](const std::vector<std::byte>& bytes) {
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()),
+                                bytes.size());
+    };
+    for (const auto profile :
+         { XmpPortableProfile::Compatibility, XmpPortableProfile::Standard }) {
+        SCOPED_TRACE(static_cast<int>(profile));
+        PrepareTransferRequest request;
+        request.xmp_portable_profile = profile;
+        PreparedTransferBundle bundle;
+        const auto prepared = prepare_metadata_for_target(store, request,
+                                                          &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        ASSERT_EQ(bundle.time_patch_map.size(), 3U);
+        const auto before    = bundle;
+        auto invalid         = updates;
+        invalid.back().value = invalid.back().value.first(2U);
+        const auto failed    = apply_time_patches_view(&bundle, invalid);
+        EXPECT_EQ(failed.status, TransferStatus::InvalidArgument);
+        EXPECT_EQ(failed.patched_slots, 0U);
+        EXPECT_EQ(bundle.generated_xmp_sidecar, before.generated_xmp_sidecar);
+        for (size_t i = 0U; i < bundle.blocks.size(); ++i)
+            EXPECT_EQ(bundle.blocks[i].payload, before.blocks[i].payload);
+
+        const auto result = apply_time_patches_view(&bundle, updates);
+        ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+        EXPECT_EQ(result.patched_slots, 3U);
+        const auto xml = as_text(bundle.generated_xmp_sidecar);
+        if (profile == XmpPortableProfile::Standard) {
+            EXPECT_NE(
+                xml.find(
+                    "<exif:DateTimeDigitized>2030-09-01T15:01:02.001-07:00"),
+                std::string_view::npos)
+                << xml;
+        } else {
+            EXPECT_NE(xml.find("<exif:DateTimeDigitized>2030-09-01T15:01:02"),
+                      std::string_view::npos);
+            EXPECT_NE(xml.find("<xmp:CreateDate>2030-09-01T15:01:02"),
+                      std::string_view::npos);
+            EXPECT_NE(xml.find("<exif:SubSecTimeDigitized>001"),
+                      std::string_view::npos);
+            EXPECT_NE(xml.find("<exif:OffsetTimeDigitized>-07:00"),
+                      std::string_view::npos);
+        }
+        EXPECT_EQ(xml.find("2024-01-02T03:04:05"), std::string_view::npos);
+        ASSERT_EQ(bundle.blocks.size(), 2U);
+        EXPECT_TRUE(as_text(bundle.blocks[1].payload).ends_with(xml));
+
+        // A caller can invalidate an offset by replacing an owned packet.
+        // Reject the complete update before touching the native bytes.
+        bundle.generated_xmp_sidecar.resize(1U);
+        const auto exif = bundle.blocks[0].payload;
+        EXPECT_EQ(apply_time_patches_view(&bundle, updates).status,
+                  TransferStatus::InvalidArgument);
+        EXPECT_EQ(bundle.blocks[0].payload, exif);
+    }
+}
+
+TEST(MetadataTransferApi, PatchGeneratedGpsDateAndTimeAsOneBatch)
+{
+    using namespace openmeta;
+    constexpr std::array<URational, 3> clock { {
+        { 4U, 1U },
+        { 2U, 1U },
+        { 345U, 100U },
+    } };
+    const std::array<MetadataAuthoringEntry, 2> entries { {
+        { make_exif_tag_key_view("gpsifd", 0x001dU),
+          make_value_view_text("2024:01:02", TextEncoding::Ascii) },
+        { make_exif_tag_key_view("gpsifd", 0x0007U),
+          make_value_view_array(MetaElementType::URational,
+                                std::as_bytes(std::span(clock)), 3U) },
+    } };
+    MetaStore store;
+    ASSERT_TRUE(create_metadata_store(entries, &store).ok());
+    std::vector<std::byte> time;
+    for (const uint32_t part : { 23U, 1U, 59U, 1U, 2917U, 100U })
+        append_u32le(&time, part);
+    const auto date = ascii_z("2028:02:29");
+    const std::array<TimePatchView, 2> updates { {
+        { TimePatchField::GpsDateStamp, date },
+        { TimePatchField::GpsTimeStamp, time },
+    } };
+    const auto text = [](const std::vector<std::byte>& data) {
+        return std::string_view(reinterpret_cast<const char*>(data.data()),
+                                data.size());
+    };
+    for (const bool alias : { false, true }) {
+        PrepareTransferRequest request;
+        request.xmp_exiftool_gpsdatetime_alias = alias;
+        if (alias)
+            request.xmp_portable_profile = XmpPortableProfile::Standard;
+        PreparedTransferBundle bundle;
+        const auto prepared = prepare_metadata_for_target(store, request,
+                                                          &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        ASSERT_EQ(bundle.time_patch_map.size(), 2U);
+        ASSERT_EQ(bundle.blocks.size(), 2U);
+        const auto before = bundle;
+        for (const uint32_t denom : { 0U, 1000U }) {
+            auto wrong_time = time;
+            wrong_time.resize(20U);
+            append_u32le(&wrong_time, denom);
+            auto invalid        = updates;
+            invalid[1].value    = wrong_time;
+            const auto rejected = apply_time_patches_view(&bundle, invalid);
+            EXPECT_EQ(rejected.status, TransferStatus::InvalidArgument);
+            EXPECT_EQ(rejected.patched_slots, 0U);
+            EXPECT_EQ(bundle.generated_xmp_sidecar,
+                      before.generated_xmp_sidecar);
+            for (size_t i = 0; i < bundle.blocks.size(); ++i)
+                EXPECT_EQ(bundle.blocks[i].payload, before.blocks[i].payload);
+        }
+        auto patched = apply_time_patches_view(&bundle, updates);
+        ASSERT_EQ(patched.status, TransferStatus::Ok) << patched.message;
+        EXPECT_EQ(patched.patched_slots, 2U);
+        const auto packet = text(bundle.generated_xmp_sidecar);
+        EXPECT_NE(packet.find(
+                      alias ? "<exif:GPSDateTime>2028-02-29T23:59:29.17Z"
+                            : "<exif:GPSTimeStamp>2028-02-29T23:59:29.17Z"),
+                  std::string_view::npos)
+            << packet;
+        EXPECT_NE(packet.find("<exif:GPSDateStamp>2028:02:29"),
+                  std::string_view::npos);
+        EXPECT_EQ(packet.find("2024"), std::string_view::npos);
+        EXPECT_TRUE(text(bundle.blocks[1].payload).ends_with(packet));
+        for (const auto& slot : bundle.time_patch_map) {
+            const auto& data  = bundle.blocks[slot.block_index].payload;
+            const auto& value = slot.field == TimePatchField::GpsTimeStamp
+                                    ? time
+                                    : date;
+            ASSERT_EQ(slot.width, value.size());
+            ASSERT_LE(slot.byte_offset + slot.width, data.size());
+            EXPECT_EQ(std::memcmp(data.data() + slot.byte_offset, value.data(),
+                                  value.size()),
+                      0);
+        }
+        // A second edit checks the old bytes in both representations.
+        EXPECT_EQ(apply_time_patches_view(&bundle, updates).status,
+                  TransferStatus::Ok);
+    }
+}
+
+TEST(MetadataTransferApi, TimePatchPreservesIndependentlyAuthoredXmpAlias)
+{
+    using namespace openmeta;
+    const std::array<MetadataAuthoringEntry, 2> entries { {
+        { make_exif_tag_key_view("exififd", 0x9004U),
+          make_value_view_text("2024:01:02 03:04:05", TextEncoding::Ascii) },
+        { make_xmp_property_key_view("http://ns.adobe.com/xap/1.0/",
+                                     "CreateDate"),
+          make_value_view_text("2024-01-02T03:04:05", TextEncoding::Utf8) },
+    } };
+    MetaStore store;
+    ASSERT_TRUE(create_metadata_store(entries, &store).ok());
+    PrepareTransferRequest request;
+    request.xmp_conflict_policy = XmpConflictPolicy::ExistingWins;
+    PreparedTransferBundle bundle;
+    const auto prepared = prepare_metadata_for_target(store, request, &bundle);
+    ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+    const auto date = ascii_z("2029:12:31 18:54:20");
+    const TimePatchView update { TimePatchField::DateTimeDigitized, date };
+    const auto result = apply_time_patches_view(&bundle, { &update, 1U });
+    ASSERT_EQ(result.status, TransferStatus::Ok) << result.message;
+    const std::string_view xml(reinterpret_cast<const char*>(
+                                   bundle.generated_xmp_sidecar.data()),
+                               bundle.generated_xmp_sidecar.size());
+    EXPECT_NE(xml.find("<exif:DateTimeDigitized>2029-12-31T18:54:20"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<xmp:CreateDate>2024-01-02T03:04:05"),
+              std::string_view::npos)
+        << xml;
 }
 
 TEST(MetadataTransferApi, ApplyTimePatchesViewUpdatesPreparedPayload)
@@ -39345,6 +39642,73 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJpegEditAndEmit)
                                 result.edited_output.end(), needle.begin(),
                                 needle.end());
     EXPECT_NE(it, result.edited_output.end());
+}
+
+TEST(MetadataTransferApi, TimePatchReachesSidecarWithOrWithoutEmbeddedXmp)
+{
+    using namespace openmeta;
+    TransferSourceSnapshot snapshot;
+    const std::array<MetadataAuthoringEntry, 1> entries { {
+        { make_exif_tag_key_view("exififd", 0x9003U),
+          make_value_view_text("2024:01:02 03:04:05", TextEncoding::Ascii) },
+    } };
+    ASSERT_TRUE(create_metadata_store(entries, &snapshot.store).ok());
+    const auto input = make_jpeg_with_segments({});
+    for (auto mode : { XmpWritebackMode::SidecarOnly,
+                       XmpWritebackMode::EmbeddedAndSidecar }) {
+        ExecutePreparedTransferSnapshotOptions options;
+        options.xmp_writeback_mode = mode;
+        options.execute.edit_apply = true;
+        TransferTimePatchInput update;
+        update.field = TimePatchField::DateTimeOriginal;
+        update.value = ascii_z("2029:12:31 18:54:20");
+        options.execute.time_patches.push_back(update);
+        const auto result = execute_prepared_transfer_snapshot(snapshot, input,
+                                                               options);
+        ASSERT_EQ(result.execute.time_patch.status, TransferStatus::Ok)
+            << result.execute.time_patch.message;
+        ASSERT_EQ(result.execute.edit_apply.status, TransferStatus::Ok)
+            << result.execute.edit_apply.message;
+        ASSERT_EQ(result.xmp_sidecar_status, TransferStatus::Ok);
+        EXPECT_TRUE(payload_contains_ascii(result.xmp_sidecar_output,
+                                           "2029-12-31T18:54:20"));
+        EXPECT_FALSE(payload_contains_ascii(result.xmp_sidecar_output,
+                                            "2024-01-02T03:04:05"));
+        EXPECT_TRUE(payload_contains_ascii(result.execute.edited_output,
+                                           "2029:12:31 18:54:20"));
+        EXPECT_EQ(payload_contains_ascii(result.execute.edited_output,
+                                         "2029-12-31T18:54:20"),
+                  mode == XmpWritebackMode::EmbeddedAndSidecar);
+        EXPECT_EQ(result.xmp_sidecar_output,
+                  result.prepared.bundle.generated_xmp_sidecar);
+    }
+    // BMP and Netpbm produce only a sidecar for these values. The regular
+    // missing-slot policy applies, and no patch can be reported as written.
+    for (auto format :
+         { TransferTargetFormat::Bmp, TransferTargetFormat::Netpbm }) {
+        PrepareTransferRequest request;
+        request.target_format = format;
+        PreparedTransferBundle bundle;
+        const auto prepared = prepare_metadata_for_target(snapshot.store,
+                                                          request, &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        ASSERT_TRUE(bundle.time_patch_map.empty());
+        const auto original = bundle.generated_xmp_sidecar;
+        ASSERT_TRUE(payload_contains_ascii(original, "2024-01-02T03:04:05"));
+        const TimePatchUpdate update { TimePatchField::DateTimeOriginal,
+                                       ascii_z("2029:12:31 18:54:20") };
+        const auto skipped = apply_time_patches(&bundle,
+                                                std::span(&update, 1U));
+        EXPECT_EQ(skipped.status, TransferStatus::Ok);
+        EXPECT_EQ(skipped.patched_slots, 0U);
+        EXPECT_EQ(skipped.skipped_slots, 1U);
+        ApplyTimePatchOptions strict;
+        strict.require_slot = true;
+        EXPECT_EQ(
+            apply_time_patches(&bundle, std::span(&update, 1U), strict).status,
+            TransferStatus::InvalidArgument);
+        EXPECT_EQ(bundle.generated_xmp_sidecar, original);
+    }
 }
 
 TEST(MetadataTransferApi, WritePreparedBundleJpegEditMatchesApply)
@@ -47671,10 +48035,10 @@ TEST(MetadataTransferApi,
         std::vector<std::byte> persisted_output;
         std::vector<std::byte> persisted_sidecar;
         std::vector<std::byte> secondary_sidecar;
-        ASSERT_TRUE(read_bytes_file(output_path, &persisted_output));
         ASSERT_TRUE(read_bytes_file(override_sidecar_path, &persisted_sidecar));
         ASSERT_TRUE(
             read_bytes_file(secondary_sidecar_path, &secondary_sidecar));
+        EXPECT_FALSE(read_bytes_file(output_path, &persisted_output));
 
         std::FILE* default_sidecar_file
             = ::openmeta::detail::open_binary_file(
@@ -47692,7 +48056,8 @@ TEST(MetadataTransferApi,
         std::remove(secondary_sidecar_path.c_str());
 
         ASSERT_EQ(persisted.status, openmeta::TransferStatus::Unsupported);
-        EXPECT_EQ(persisted.output_status, openmeta::TransferStatus::Ok);
+        EXPECT_EQ(persisted.output_status,
+                  openmeta::TransferStatus::Unsupported);
         EXPECT_EQ(persisted.output_path, output_path);
         EXPECT_EQ(persisted.xmp_sidecar_status,
                   openmeta::TransferStatus::Unsupported);
@@ -47700,9 +48065,8 @@ TEST(MetadataTransferApi,
         EXPECT_NE(persisted.xmp_sidecar_message.find("exists"),
                   std::string::npos);
         EXPECT_FALSE(default_sidecar_exists);
-        EXPECT_TRUE(decoded_transfer_roundtrip_has_expected_fields(
-            std::span<const std::byte>(persisted_output.data(),
-                                       persisted_output.size())));
+        EXPECT_NE(persisted.output_message.find("image output was not written"),
+                  std::string::npos);
 
         openmeta::MetaStore sidecar_store;
         ASSERT_TRUE(decode_transfer_roundtrip_store(
@@ -47972,6 +48336,67 @@ TEST(MetadataTransferApi,
                              xmp_key_view("http://ns.adobe.com/xap/1.0/",
                                           "CreatorTool"),
                              "OpenMeta Transfer Source"));
+}
+
+TEST(MetadataTransferApi,
+     PersistPreparedTransferRejectsSecondaryOutputSidecarBeforeWritingImage)
+{
+    std::vector<std::byte> source_jpeg;
+    ASSERT_TRUE(build_test_transfer_source_jpeg_bytes(&source_jpeg));
+    const std::string source_path = unique_temp_path(".jpg");
+    ASSERT_TRUE(write_bytes_file(source_path, source_jpeg));
+
+    const std::vector<std::byte> target_jpeg = make_jpeg_with_segments({});
+    const std::string target_path            = unique_temp_path(".jpg");
+    ASSERT_TRUE(write_bytes_file(target_path, target_jpeg));
+
+    const std::string output_path            = unique_temp_path(".jpg");
+    const std::string secondary_sidecar_path = output_path + ".xmp";
+    std::vector<std::byte> existing_sidecar;
+    ASSERT_TRUE(
+        build_test_creator_tool_xmp_sidecar("Secondary Output Sidecar Existing",
+                                            &existing_sidecar));
+    ASSERT_TRUE(write_bytes_file(secondary_sidecar_path, existing_sidecar));
+
+    openmeta::ExecutePreparedTransferFileOptions options;
+    options.prepare.prepare.target_format = openmeta::TransferTargetFormat::Jpeg;
+    options.prepare.prepare.include_icc_app2   = false;
+    options.prepare.prepare.include_iptc_app13 = false;
+    options.edit_target_path                   = target_path;
+    options.xmp_sidecar_base_path              = output_path;
+    options.execute.edit_apply                 = true;
+    options.xmp_writeback_mode = openmeta::XmpWritebackMode::EmbeddedAndSidecar;
+    const auto prepared
+        = openmeta::execute_prepared_transfer_file(source_path.c_str(),
+                                                   options);
+    ASSERT_EQ(prepared.prepared.prepare.status, openmeta::TransferStatus::Ok)
+        << prepared.prepared.prepare.message;
+    ASSERT_TRUE(prepared.xmp_sidecar_requested);
+    ASSERT_EQ(prepared.xmp_sidecar_status, openmeta::TransferStatus::Ok);
+    ASSERT_FALSE(prepared.xmp_sidecar_output.empty());
+
+    openmeta::PersistPreparedTransferFileOptions persist_options;
+    persist_options.output_path = output_path;
+    const auto persisted
+        = openmeta::persist_prepared_transfer_file_result(prepared,
+                                                          persist_options);
+    std::vector<std::byte> unexpected_image;
+    std::vector<std::byte> preserved_sidecar;
+    const bool image_written = read_bytes_file(output_path, &unexpected_image);
+    ASSERT_TRUE(read_bytes_file(secondary_sidecar_path, &preserved_sidecar));
+
+    std::remove(source_path.c_str());
+    std::remove(target_path.c_str());
+    std::remove(output_path.c_str());
+    std::remove(secondary_sidecar_path.c_str());
+
+    EXPECT_EQ(persisted.status, openmeta::TransferStatus::Unsupported);
+    EXPECT_EQ(persisted.output_status, openmeta::TransferStatus::Unsupported);
+    EXPECT_FALSE(image_written);
+    EXPECT_EQ(persisted.xmp_sidecar_path, secondary_sidecar_path);
+    EXPECT_NE(persisted.output_message.find("image output was not written"),
+              std::string::npos);
+    EXPECT_EQ(preserved_sidecar, existing_sidecar);
 }
 
 
@@ -54372,6 +54797,72 @@ TEST(MetadataTransferApi, EmitJpegRejectsPreparedC2paCarrierWithInvalidSize)
 }
 
 TEST(MetadataTransferApi,
+     JpegC2paApp11InstanceAllowsNonzeroAndRejectsContinuationMismatch)
+{
+    const std::vector<std::byte> logical
+        = make_semantic_c2pa_logical_payload(1U, true, true, true, 70000U);
+    openmeta::PreparedTransferBundle bundle;
+    ASSERT_TRUE(build_staged_signed_c2pa_bundle(
+        std::span<const std::byte>(logical.data(), logical.size()), &bundle));
+
+    std::vector<size_t> c2pa_indices;
+    uint16_t staged_instance  = 0U;
+    bool have_staged_instance = false;
+    for (size_t i = 0U; i < bundle.blocks.size(); ++i) {
+        const openmeta::PreparedTransferBlock& block = bundle.blocks[i];
+        if (block.route != "jpeg:app11-c2pa") {
+            continue;
+        }
+        c2pa_indices.push_back(i);
+        uint16_t instance = 0U;
+        ASSERT_TRUE(
+            read_test_u16be(std::span<const std::byte>(block.payload.data(),
+                                                       block.payload.size()),
+                            2U, &instance));
+        if (!have_staged_instance) {
+            staged_instance      = instance;
+            have_staged_instance = true;
+        } else {
+            EXPECT_EQ(instance, staged_instance);
+        }
+    }
+    ASSERT_GE(c2pa_indices.size(), 2U);
+    ASSERT_TRUE(have_staged_instance);
+    EXPECT_NE(staged_instance, 0U);
+
+    openmeta::PreparedTransferBundle nonzero_instance_bundle = bundle;
+    for (const size_t index : c2pa_indices) {
+        ASSERT_GE(nonzero_instance_bundle.blocks[index].payload.size(), 8U);
+        nonzero_instance_bundle.blocks[index].payload[2U] = std::byte { 0x12 };
+        nonzero_instance_bundle.blocks[index].payload[3U] = std::byte { 0x34 };
+    }
+
+    FakeJpegEmitter emitter;
+    const openmeta::EmitTransferResult valid
+        = openmeta::emit_prepared_bundle_jpeg(nonzero_instance_bundle, emitter);
+    EXPECT_EQ(valid.status, openmeta::TransferStatus::Ok);
+    EXPECT_EQ(valid.errors, 0U);
+    EXPECT_EQ(emitter.calls.size(), nonzero_instance_bundle.blocks.size());
+
+    openmeta::PreparedTransferBundle inconsistent_bundle = std::move(
+        nonzero_instance_bundle);
+    const size_t continuation                            = c2pa_indices[1U];
+    inconsistent_bundle.blocks[continuation].payload[2U] = std::byte { 0x56 };
+    inconsistent_bundle.blocks[continuation].payload[3U] = std::byte { 0x78 };
+
+    FakeJpegEmitter rejecting_emitter;
+    const openmeta::EmitTransferResult invalid
+        = openmeta::emit_prepared_bundle_jpeg(inconsistent_bundle,
+                                              rejecting_emitter);
+    EXPECT_EQ(invalid.status, openmeta::TransferStatus::Malformed);
+    EXPECT_EQ(invalid.code, openmeta::EmitTransferCode::InvalidPayload);
+    EXPECT_EQ(invalid.failed_block_index, continuation);
+    EXPECT_NE(invalid.message.find("carrier instance is inconsistent"),
+              std::string::npos);
+    EXPECT_TRUE(rejecting_emitter.calls.empty());
+}
+
+TEST(MetadataTransferApi,
      EmitJpegRejectsDraftC2paCarrierForSignedRewriteContract)
 {
     openmeta::PreparedTransferBundle bundle
@@ -54660,6 +55151,197 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditAppendsBoxes)
     EXPECT_EQ(xmp_count, 1U);
 }
 
+TEST(MetadataTransferApi, JxlAndJp2MetadataStayOutsideTerminalSizeZeroBoxes)
+{
+    using namespace openmeta;
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+
+    PreparedTransferBundle jxl_bundle;
+    jxl_bundle.target_format = TransferTargetFormat::Jxl;
+    PreparedTransferBlock jxl_xmp;
+    jxl_xmp.route   = "jxl:box-xml";
+    jxl_xmp.payload = ascii_z("<x:xmpmeta/>");
+    jxl_bundle.blocks.push_back(jxl_xmp);
+    std::vector<std::byte> jxl = make_minimal_jxl_file();
+    append_u32be(&jxl, 0U);
+    append_fourcc(&jxl, fourcc('f', 'r', 'e', 'e'));
+    append_bytes(&jxl, "TAIL");
+    const ExecutePreparedTransferResult jxl_result
+        = execute_prepared_transfer(&jxl_bundle, jxl, options);
+    ASSERT_EQ(jxl_result.edit_apply.status, TransferStatus::Ok)
+        << jxl_result.edit_plan_message << jxl_result.edit_apply.message;
+    std::array<ContainerBlockRef, 8U> jxl_blocks {};
+    const ScanResult jxl_scan = scan_jxl(jxl_result.edited_output, jxl_blocks);
+    ASSERT_EQ(jxl_scan.status, ScanStatus::Ok);
+    uint32_t jxl_xmp_count = 0U;
+    for (uint32_t i = 0U; i < jxl_scan.written; ++i) {
+        jxl_xmp_count += jxl_blocks[i].kind == ContainerBlockKind::Xmp ? 1U
+                                                                       : 0U;
+    }
+    EXPECT_EQ(jxl_xmp_count, 1U);
+    ASSERT_GE(jxl_result.edited_output.size(), 4U);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(
+                                   jxl_result.edited_output.data()
+                                   + jxl_result.edited_output.size() - 4U),
+                               4U),
+              "TAIL");
+
+    PreparedTransferBundle jp2_bundle;
+    jp2_bundle.target_format = TransferTargetFormat::Jp2;
+    PreparedTransferBlock jp2_xmp;
+    jp2_xmp.route   = "jp2:box-xml";
+    jp2_xmp.payload = ascii_z("<x:xmpmeta/>");
+    jp2_bundle.blocks.push_back(jp2_xmp);
+    std::vector<std::byte> jp2 = build_minimal_jp2_file({});
+    append_u32be(&jp2, 0U);
+    append_fourcc(&jp2, fourcc('f', 'r', 'e', 'e'));
+    append_bytes(&jp2, "TAIL");
+    const ExecutePreparedTransferResult jp2_result
+        = execute_prepared_transfer(&jp2_bundle, jp2, options);
+    ASSERT_EQ(jp2_result.edit_apply.status, TransferStatus::Ok)
+        << jp2_result.edit_plan_message << jp2_result.edit_apply.message;
+    std::array<ContainerBlockRef, 8U> jp2_blocks {};
+    const ScanResult jp2_scan = scan_jp2(jp2_result.edited_output, jp2_blocks);
+    ASSERT_EQ(jp2_scan.status, ScanStatus::Ok);
+    uint32_t jp2_xmp_count = 0U;
+    for (uint32_t i = 0U; i < jp2_scan.written; ++i) {
+        jp2_xmp_count += jp2_blocks[i].kind == ContainerBlockKind::Xmp ? 1U
+                                                                       : 0U;
+    }
+    EXPECT_EQ(jp2_xmp_count, 1U);
+    ASSERT_GE(jp2_result.edited_output.size(), 4U);
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(
+                                   jp2_result.edited_output.data()
+                                   + jp2_result.edited_output.size() - 4U),
+                               4U),
+              "TAIL");
+}
+
+TEST(MetadataTransferApi, Jp2FragmentTableEditRefusesStaleCodestreamOffsets)
+{
+    using namespace openmeta;
+    std::vector<std::byte> fragment_table;
+    const std::array<std::byte, 8U> fragment_record = {
+        std::byte { 0U }, std::byte { 0U }, std::byte { 0U }, std::byte { 1U },
+        std::byte { 0U }, std::byte { 0U }, std::byte { 0U }, std::byte { 8U },
+    };
+    append_jp2_box(&fragment_table, fourcc('f', 'l', 's', 't'),
+                   fragment_record);
+    std::vector<std::byte> metadata;
+    append_jp2_box(&metadata, fourcc('f', 't', 'b', 'l'), fragment_table);
+    const std::vector<std::byte> input = build_minimal_jp2_file(metadata);
+
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Jp2;
+    PreparedTransferBlock xmp;
+    xmp.route   = "jp2:box-xml";
+    xmp.payload = ascii_z("<x:xmpmeta/>");
+    bundle.blocks.push_back(xmp);
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const ExecutePreparedTransferResult result
+        = execute_prepared_transfer(&bundle, input, options);
+    EXPECT_EQ(result.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_NE(result.edit_apply.message.find("fragment-table"),
+              std::string::npos);
+    EXPECT_TRUE(result.edited_output.empty());
+}
+
+TEST(MetadataTransferApi, Jp2GrayImageRejectsRgbIccReplacement)
+{
+    using namespace openmeta;
+    std::vector<std::byte> jp2h_payload;
+    const std::array<std::byte, 14U> ihdr = {
+        std::byte { 0U }, std::byte { 0U }, std::byte { 0U }, std::byte { 1U },
+        std::byte { 0U }, std::byte { 0U }, std::byte { 0U }, std::byte { 1U },
+        std::byte { 0U }, std::byte { 1U }, std::byte { 7U }, std::byte { 0U },
+        std::byte { 0U }, std::byte { 0U },
+    };
+    append_jp2_box(&jp2h_payload, fourcc('i', 'h', 'd', 'r'), ihdr);
+    const std::array<std::byte, 7U> gray_colr = {
+        std::byte { 1U }, std::byte { 0U }, std::byte { 0U },  std::byte { 0U },
+        std::byte { 0U }, std::byte { 0U }, std::byte { 17U },
+    };
+    append_jp2_box(&jp2h_payload, fourcc('c', 'o', 'l', 'r'), gray_colr);
+    std::vector<std::byte> jp2h;
+    append_jp2_box(&jp2h, fourcc('j', 'p', '2', 'h'), jp2h_payload);
+    const std::vector<std::byte> input = build_minimal_jp2_file(jp2h);
+
+    std::vector<std::byte> rgb_profile(128U, std::byte { 0U });
+    ASSERT_TRUE(write_test_u32be(&rgb_profile, 0U, 128U));
+    ASSERT_TRUE(
+        write_test_u32be(&rgb_profile, 16U, fourcc('R', 'G', 'B', ' ')));
+    ASSERT_TRUE(
+        write_test_u32be(&rgb_profile, 36U, fourcc('a', 'c', 's', 'p')));
+    const std::vector<std::byte> rgb_colr = build_test_jp2_colr_icc_box(
+        rgb_profile);
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Jp2;
+    PreparedTransferBlock icc;
+    icc.route   = "jp2:box-jp2h-colr";
+    icc.payload = rgb_colr;
+    bundle.blocks.push_back(icc);
+
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const ExecutePreparedTransferResult result
+        = execute_prepared_transfer(&bundle, input, options);
+    EXPECT_EQ(result.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_NE(result.edit_apply.message.find("enumerated-gray"),
+              std::string::npos);
+    EXPECT_TRUE(result.edited_output.empty());
+}
+
+TEST(MetadataTransferApi, JxlAndJp2MetadataEditsRemoveStaleC2paOnly)
+{
+    using namespace openmeta;
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+
+    PreparedTransferBundle jxl_bundle;
+    jxl_bundle.target_format = TransferTargetFormat::Jxl;
+    PreparedTransferBlock jxl_xmp;
+    jxl_xmp.route   = "jxl:box-xml";
+    jxl_xmp.payload = ascii_z("<x:xmpmeta/>");
+    jxl_bundle.blocks.push_back(jxl_xmp);
+    const std::vector<std::byte> jxl_input = make_test_jxl_with_c2pa(false);
+    const ExecutePreparedTransferResult jxl_result
+        = execute_prepared_transfer(&jxl_bundle, jxl_input, options);
+    ASSERT_EQ(jxl_result.edit_apply.status, TransferStatus::Ok)
+        << jxl_result.edit_plan_message << jxl_result.edit_apply.message;
+    EXPECT_EQ(count_top_level_bmff_boxes(jxl_result.edited_output,
+                                         fourcc('j', 'u', 'm', 'b')),
+              0U);
+
+    PreparedTransferBundle jp2_bundle;
+    jp2_bundle.target_format = TransferTargetFormat::Jp2;
+    PreparedTransferBlock jp2_xmp;
+    jp2_xmp.route   = "jp2:box-xml";
+    jp2_xmp.payload = ascii_z("<x:xmpmeta/>");
+    jp2_bundle.blocks.push_back(jp2_xmp);
+    const std::vector<std::byte> c2pa    = make_semantic_c2pa_logical_payload();
+    const std::vector<std::byte> generic = make_logical_jumbf_payload("vendor");
+    std::vector<std::byte> jp2_metadata;
+    jp2_metadata.insert(jp2_metadata.end(), c2pa.begin(), c2pa.end());
+    jp2_metadata.insert(jp2_metadata.end(), generic.begin(), generic.end());
+    const std::vector<std::byte> jp2_input = build_minimal_jp2_file(
+        jp2_metadata);
+    const ExecutePreparedTransferResult jp2_result
+        = execute_prepared_transfer(&jp2_bundle, jp2_input, options);
+    ASSERT_EQ(jp2_result.edit_apply.status, TransferStatus::Ok)
+        << jp2_result.edit_plan_message << jp2_result.edit_apply.message;
+    EXPECT_EQ(count_top_level_bmff_boxes(jp2_result.edited_output,
+                                         fourcc('j', 'u', 'm', 'b')),
+              1U);
+    EXPECT_TRUE(payload_contains_ascii(jp2_result.edited_output, "vendor"));
+    EXPECT_FALSE(payload_contains_ascii(jp2_result.edited_output, "claims"));
+}
+
 TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditPreservesUnrelatedBoxes)
 {
     openmeta::PreparedTransferBundle bundle;
@@ -54717,7 +55399,58 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditPreservesUnrelatedBoxes)
 }
 
 TEST(MetadataTransferApi,
-     ExecutePreparedTransferJxlEditPreservesSourceC2paWhenReplacingJumbf)
+     BoxedPrivacyRequiresExplicitVendorActionAndPreservesNoOp)
+{
+    using namespace openmeta;
+    const auto credential = make_semantic_c2pa_logical_payload();
+    const auto vendor     = make_logical_jumbf_payload("private-vendor");
+    ExecutePreparedTransferOptions opts;
+    opts.edit_requested = true;
+    opts.edit_apply     = true;
+    for (const auto format :
+         { TransferTargetFormat::Jp2, TransferTargetFormat::Jxl }) {
+        SCOPED_TRACE(static_cast<unsigned>(format));
+        const auto blank  = format == TransferTargetFormat::Jp2
+                                ? build_minimal_jp2_file({})
+                                : make_minimal_jxl_file();
+        auto signed_image = blank;
+        signed_image.insert(signed_image.end(), credential.begin(),
+                            credential.end());
+        auto with_vendor = signed_image;
+        with_vendor.insert(with_vendor.end(), vendor.begin(), vendor.end());
+        PrepareTransferRequest request;
+        request.target_format = format;
+        request.omit_personal = true;
+        PreparedTransferBundle privacy;
+        ASSERT_EQ(
+            prepare_metadata_for_target(MetaStore {}, request, &privacy).status,
+            TransferStatus::Ok);
+        const auto refused = execute_prepared_transfer(&privacy, with_vendor,
+                                                       opts);
+        EXPECT_EQ(refused.edit_plan_status, TransferStatus::Unsupported);
+        EXPECT_NE(refused.edit_plan_message.find("destination JUMBF"),
+                  std::string::npos);
+        EXPECT_TRUE(refused.edited_output.empty());
+        request.profile.jumbf = TransferPolicyAction::Drop;
+        PreparedTransferBundle drop;
+        ASSERT_EQ(
+            prepare_metadata_for_target(MetaStore {}, request, &drop).status,
+            TransferStatus::Ok);
+        const auto dropped = execute_prepared_transfer(&drop, with_vendor,
+                                                       opts);
+        ASSERT_EQ(dropped.edit_apply.status, TransferStatus::Ok)
+            << dropped.edit_plan_message << dropped.edit_apply.message;
+        EXPECT_EQ(dropped.edited_output, blank);
+        const auto unchanged = execute_prepared_transfer(&drop, signed_image,
+                                                         opts);
+        ASSERT_EQ(unchanged.edit_apply.status, TransferStatus::Ok)
+            << unchanged.edit_plan_message << unchanged.edit_apply.message;
+        EXPECT_EQ(unchanged.edited_output, signed_image);
+    }
+}
+
+TEST(MetadataTransferApi,
+     ExecutePreparedTransferJxlEditRetiresSourceC2paWhenReplacingJumbf)
 {
     openmeta::PreparedTransferBundle bundle;
     bundle.target_format = openmeta::TransferTargetFormat::Jxl;
@@ -54752,9 +55485,10 @@ TEST(MetadataTransferApi,
                                    result.edited_output.size()),
         std::span<openmeta::ContainerBlockRef>(blocks.data(), blocks.size()));
     ASSERT_EQ(scan.status, openmeta::ScanStatus::Ok);
-    ASSERT_EQ(scan.written, 2U);
+    ASSERT_EQ(scan.written, 1U);
     EXPECT_EQ(blocks[0].kind, openmeta::ContainerBlockKind::Jumbf);
-    EXPECT_EQ(blocks[1].kind, openmeta::ContainerBlockKind::Jumbf);
+    EXPECT_FALSE(payload_contains_ascii(result.edited_output, "c2pa"));
+    EXPECT_TRUE(payload_contains_ascii(result.edited_output, "jumd"));
 }
 
 #if defined(OPENMETA_HAS_BROTLI) && OPENMETA_HAS_BROTLI \
@@ -54801,6 +55535,351 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditReplacesCompressedJumbf)
     ASSERT_EQ(scan.written, 1U);
     EXPECT_EQ(blocks[0].kind, openmeta::ContainerBlockKind::Jumbf);
 }
+
+TEST(MetadataTransferApi, PrepareJxlBrobJumbfForJpegAndJxlTargets)
+{
+    const std::vector<std::byte> logical = make_logical_jumbf_payload("vendor");
+    std::vector<std::byte> input         = make_minimal_jxl_file();
+    append_jxl_brob_box(&input, openmeta::fourcc('j', 'u', 'm', 'b'), logical);
+
+    const std::string path = unique_temp_path(".jxl");
+    ASSERT_TRUE(write_bytes_file(path, input));
+    for (const openmeta::TransferTargetFormat target : {
+             openmeta::TransferTargetFormat::Jpeg,
+             openmeta::TransferTargetFormat::Jxl,
+         }) {
+        openmeta::PrepareTransferFileOptions options;
+        options.prepare.target_format      = target;
+        options.prepare.include_exif_app1  = false;
+        options.prepare.include_xmp_app1   = false;
+        options.prepare.include_icc_app2   = false;
+        options.prepare.include_iptc_app13 = false;
+        options.prepare.profile.jumbf = openmeta::TransferPolicyAction::Keep;
+
+        const openmeta::PrepareTransferFileResult prepared
+            = openmeta::prepare_metadata_for_target_file(path.c_str(), options);
+        ASSERT_EQ(prepared.file_status, openmeta::TransferFileStatus::Ok);
+        ASSERT_EQ(prepared.prepare.status, openmeta::TransferStatus::Ok)
+            << prepared.prepare.message;
+        ASSERT_EQ(prepared.bundle.blocks.size(), 1U);
+        const openmeta::PreparedTransferBlock& block = prepared.bundle.blocks[0];
+        ASSERT_EQ(block.kind, openmeta::TransferBlockKind::Jumbf);
+        if (target == openmeta::TransferTargetFormat::Jpeg) {
+            EXPECT_EQ(block.route, "jpeg:app11-jumbf");
+            ASSERT_EQ(block.payload.size(), logical.size() + 8U);
+            EXPECT_TRUE(std::equal(logical.begin(), logical.end(),
+                                   block.payload.begin() + 8U));
+        } else {
+            EXPECT_EQ(block.route, "jxl:box-jumb");
+            EXPECT_EQ(block.box_type,
+                      (std::array<char, 4> { 'j', 'u', 'm', 'b' }));
+            ASSERT_GE(logical.size(), 8U);
+            EXPECT_EQ(block.payload,
+                      (std::vector<std::byte>(logical.begin() + 8U,
+                                              logical.end())));
+        }
+    }
+    std::remove(path.c_str());
+}
+
+TEST(MetadataTransferApi, RawCarrierPassthroughSnapshotRewrapsJxlJumbfRoots)
+{
+    const std::vector<std::byte> logical = make_logical_jumbf_payload("vendor");
+    std::vector<std::vector<std::byte>> inputs;
+    inputs.push_back(make_minimal_jxl_file());
+    inputs.back().insert(inputs.back().end(), logical.begin(), logical.end());
+    inputs.push_back(make_minimal_jxl_file());
+    append_jxl_brob_box(&inputs.back(), openmeta::fourcc('j', 'u', 'm', 'b'),
+                        logical);
+
+    for (const std::vector<std::byte>& input : inputs) {
+        openmeta::ReadTransferSourceSnapshotOptions read_options;
+        read_options.preserve_raw_carriers = true;
+        const openmeta::ReadTransferSourceSnapshotBytesResult snapshot
+            = openmeta::read_transfer_source_snapshot_bytes(input,
+                                                            read_options);
+        ASSERT_EQ(snapshot.status, openmeta::TransferStatus::Ok)
+            << "read=" << static_cast<unsigned>(snapshot.status)
+            << " jumbf=" << static_cast<unsigned>(snapshot.read.jumbf.status);
+        ASSERT_EQ(snapshot.snapshot.raw_carriers.size(), 1U);
+        ASSERT_EQ(snapshot.snapshot.raw_carriers[0].block.format,
+                  openmeta::ContainerFormat::Jxl);
+        ASSERT_EQ(snapshot.snapshot.raw_carriers[0].semantic_kind,
+                  openmeta::TransferBlockKind::Jumbf);
+
+        for (const openmeta::TransferTargetFormat target : {
+                 openmeta::TransferTargetFormat::Jpeg,
+                 openmeta::TransferTargetFormat::Jxl,
+             }) {
+            openmeta::PrepareTransferRequest request;
+            request.target_format = target;
+            request.raw_carrier_passthrough_mode
+                = openmeta::TransferRawCarrierPassthroughMode::WhenSafe;
+            request.profile.jumbf = openmeta::TransferPolicyAction::Keep;
+
+            openmeta::PreparedTransferBundle bundle;
+            const openmeta::PrepareTransferResult prepared
+                = openmeta::prepare_metadata_for_target_snapshot(
+                    snapshot.snapshot, request, &bundle);
+            ASSERT_EQ(prepared.status, openmeta::TransferStatus::Ok)
+                << prepared.message;
+            ASSERT_EQ(bundle.blocks.size(), 1U);
+            const openmeta::PreparedTransferBlock& block = bundle.blocks[0];
+            ASSERT_EQ(block.kind, openmeta::TransferBlockKind::Jumbf);
+            if (target == openmeta::TransferTargetFormat::Jpeg) {
+                EXPECT_EQ(block.route, "jpeg:app11-jumbf");
+                ASSERT_EQ(block.payload.size(), logical.size() + 8U);
+                EXPECT_TRUE(std::equal(logical.begin(), logical.end(),
+                                       block.payload.begin() + 8U));
+            } else {
+                EXPECT_EQ(block.route, "jxl:box-jumb");
+                EXPECT_EQ(block.box_type,
+                          (std::array<char, 4> { 'j', 'u', 'm', 'b' }));
+                EXPECT_EQ(block.payload,
+                          (std::vector<std::byte>(logical.begin() + 8U,
+                                                  logical.end())));
+            }
+        }
+    }
+}
+
+TEST(MetadataTransferApi, RawCarrierPassthroughSnapshotRetriesLargeJxlBrobJumbf)
+{
+    const std::vector<std::byte> small_logical = make_logical_jumbf_payload(
+        "vendor");
+    std::vector<std::byte> large_body(small_logical.begin() + 8U,
+                                      small_logical.end());
+    const std::vector<std::byte> repeated_payload(8192U, std::byte { 0x5a });
+    append_bmff_box(&large_body, openmeta::fourcc('f', 'r', 'e', 'e'),
+                    repeated_payload);
+    std::vector<std::byte> large_logical;
+    append_bmff_box(&large_logical, openmeta::fourcc('j', 'u', 'm', 'b'),
+                    large_body);
+
+    std::vector<std::byte> input = make_minimal_jxl_file();
+    append_jxl_brob_box(&input, openmeta::fourcc('j', 'u', 'm', 'b'),
+                        large_logical);
+
+    openmeta::ReadTransferSourceSnapshotOptions read_options;
+    read_options.preserve_raw_carriers = true;
+    const openmeta::ReadTransferSourceSnapshotBytesResult snapshot
+        = openmeta::read_transfer_source_snapshot_bytes(input, read_options);
+    ASSERT_EQ(snapshot.status, openmeta::TransferStatus::Ok)
+        << "read=" << static_cast<unsigned>(snapshot.status)
+        << " jumbf=" << static_cast<unsigned>(snapshot.read.jumbf.status);
+    ASSERT_EQ(snapshot.snapshot.raw_carriers.size(), 1U);
+    const openmeta::TransferSourceRawCarrier& carrier
+        = snapshot.snapshot.raw_carriers[0];
+    ASSERT_GT(static_cast<uint64_t>(large_body.size()),
+              carrier.block.data_size * 2U);
+
+    for (const openmeta::TransferTargetFormat target : {
+             openmeta::TransferTargetFormat::Jpeg,
+             openmeta::TransferTargetFormat::Jxl,
+         }) {
+        openmeta::PrepareTransferRequest request;
+        request.target_format = target;
+        request.raw_carrier_passthrough_mode
+            = openmeta::TransferRawCarrierPassthroughMode::WhenSafe;
+        request.profile.jumbf = openmeta::TransferPolicyAction::Keep;
+
+        openmeta::PreparedTransferBundle bundle;
+        const openmeta::PrepareTransferResult prepared
+            = openmeta::prepare_metadata_for_target_snapshot(snapshot.snapshot,
+                                                             request, &bundle);
+        ASSERT_EQ(prepared.status, openmeta::TransferStatus::Ok)
+            << prepared.message;
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        if (target == openmeta::TransferTargetFormat::Jpeg) {
+            const std::vector<std::byte>& payload = bundle.blocks[0].payload;
+            ASSERT_EQ(payload.size(), large_logical.size() + 8U);
+            EXPECT_TRUE(std::equal(large_logical.begin(), large_logical.end(),
+                                   payload.begin() + 8U));
+        } else {
+            EXPECT_EQ(bundle.blocks[0].payload, large_body);
+        }
+    }
+}
+
+TEST(MetadataTransferApi, RawCarrierSnapshotUsesJxlBrobRealTypeForC2pa)
+{
+    std::vector<std::byte> c2pa_logical = make_logical_jumbf_payload("c2pa");
+    ASSERT_GE(c2pa_logical.size(), 8U);
+    c2pa_logical[4U] = std::byte { 'c' };
+    c2pa_logical[5U] = std::byte { '2' };
+    c2pa_logical[6U] = std::byte { 'p' };
+    c2pa_logical[7U] = std::byte { 'a' };
+
+    std::vector<std::vector<std::byte>> inputs;
+    inputs.push_back(make_minimal_jxl_file());
+    inputs.back().insert(inputs.back().end(), c2pa_logical.begin(),
+                         c2pa_logical.end());
+    inputs.push_back(make_minimal_jxl_file());
+    append_jxl_brob_box(&inputs.back(), openmeta::fourcc('c', '2', 'p', 'a'),
+                        c2pa_logical);
+
+    for (size_t i = 0U; i < inputs.size(); ++i) {
+        openmeta::ReadTransferSourceSnapshotOptions read_options;
+        read_options.preserve_raw_carriers = true;
+        const openmeta::ReadTransferSourceSnapshotBytesResult snapshot
+            = openmeta::read_transfer_source_snapshot_bytes(inputs[i],
+                                                            read_options);
+        ASSERT_EQ(snapshot.status, openmeta::TransferStatus::Ok)
+            << "read=" << static_cast<unsigned>(snapshot.status)
+            << " jumbf=" << static_cast<unsigned>(snapshot.read.jumbf.status);
+        ASSERT_EQ(snapshot.snapshot.raw_carriers.size(), 1U);
+        const openmeta::TransferSourceRawCarrier& carrier
+            = snapshot.snapshot.raw_carriers[0];
+        EXPECT_EQ(carrier.semantic_kind, openmeta::TransferBlockKind::C2pa);
+        EXPECT_EQ(carrier.route, "jxl:box-c2pa");
+        EXPECT_EQ(carrier.block.kind,
+                  i == 0U ? openmeta::ContainerBlockKind::Jumbf
+                          : openmeta::ContainerBlockKind::CompressedMetadata);
+        EXPECT_EQ(carrier.block.id, i == 0U
+                                        ? openmeta::fourcc('c', '2', 'p', 'a')
+                                        : openmeta::fourcc('b', 'r', 'o', 'b'));
+        if (i == 1U) {
+            EXPECT_EQ(carrier.block.aux_u32,
+                      openmeta::fourcc('c', '2', 'p', 'a'));
+        }
+    }
+}
+
+TEST(MetadataTransferApi,
+     RawCarrierSnapshotDoesNotPassCompressedC2paJumbfAsVendorJumbf)
+{
+    const std::vector<std::byte> c2pa_logical = make_logical_jumbf_payload(
+        "c2pa");
+    std::vector<std::byte> input = make_minimal_jxl_file();
+    append_jxl_brob_box(&input, openmeta::fourcc('j', 'u', 'm', 'b'),
+                        c2pa_logical);
+    const auto vendor = make_logical_jumbf_payload("vendor.test");
+    append_jxl_brob_box(&input, openmeta::fourcc('j', 'u', 'm', 'b'), vendor);
+
+    openmeta::ReadTransferSourceSnapshotOptions read_options;
+    read_options.preserve_raw_carriers = true;
+    const openmeta::ReadTransferSourceSnapshotBytesResult snapshot
+        = openmeta::read_transfer_source_snapshot_bytes(input, read_options);
+    ASSERT_EQ(snapshot.status, openmeta::TransferStatus::Ok)
+        << "read=" << static_cast<unsigned>(snapshot.status)
+        << " jumbf=" << static_cast<unsigned>(snapshot.read.jumbf.status);
+    ASSERT_EQ(snapshot.snapshot.raw_carriers.size(), 2U);
+
+    openmeta::PrepareTransferRequest request;
+    request.target_format = openmeta::TransferTargetFormat::Jxl;
+    request.raw_carrier_passthrough_mode
+        = openmeta::TransferRawCarrierPassthroughMode::WhenSafe;
+    request.profile.jumbf = openmeta::TransferPolicyAction::Keep;
+    request.profile.c2pa  = openmeta::TransferPolicyAction::Drop;
+
+    openmeta::PreparedTransferBundle bundle;
+    const openmeta::PrepareTransferResult prepared
+        = openmeta::prepare_metadata_for_target_snapshot(snapshot.snapshot,
+                                                         request, &bundle);
+    ASSERT_EQ(prepared.status, openmeta::TransferStatus::Ok)
+        << prepared.message;
+    ASSERT_EQ(bundle.blocks.size(), 1U);
+    EXPECT_EQ(bundle.blocks.front().kind, openmeta::TransferBlockKind::Jumbf);
+    EXPECT_EQ(bundle.blocks.front().payload,
+              std::vector<std::byte>(vendor.begin() + 8, vendor.end()));
+}
+
+TEST(MetadataTransferApi,
+     RawCarrierPassthroughSnapshotClassifiesJxlBrobByRealType)
+{
+    std::vector<std::byte> input = make_minimal_jxl_file();
+    const std::vector<std::byte> exif_payload = make_test_jxl_exif_box_payload();
+    std::vector<std::byte> exif_box;
+    append_bmff_box(&exif_box, openmeta::fourcc('E', 'x', 'i', 'f'),
+                    exif_payload);
+    append_jxl_brob_box(&input, openmeta::fourcc('E', 'x', 'i', 'f'), exif_box);
+
+    std::vector<std::byte> xmp;
+    append_bytes(&xmp, "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>");
+    std::vector<std::byte> xmp_box;
+    append_bmff_box(&xmp_box, openmeta::fourcc('x', 'm', 'l', ' '), xmp);
+    xmp = std::move(xmp_box);
+    append_jxl_brob_box(&input, openmeta::fourcc('x', 'm', 'l', ' '), xmp);
+
+    openmeta::ReadTransferSourceSnapshotOptions read_options;
+    read_options.preserve_raw_carriers = true;
+    const openmeta::ReadTransferSourceSnapshotBytesResult snapshot
+        = openmeta::read_transfer_source_snapshot_bytes(input, read_options);
+    ASSERT_EQ(snapshot.status, openmeta::TransferStatus::Ok)
+        << "status=" << static_cast<unsigned>(snapshot.status)
+        << " code=" << static_cast<unsigned>(snapshot.code)
+        << " scan=" << static_cast<unsigned>(snapshot.read.scan.status)
+        << " payload=" << static_cast<unsigned>(snapshot.read.payload.status)
+        << " exif=" << static_cast<unsigned>(snapshot.read.exif.status)
+        << " xmp=" << static_cast<unsigned>(snapshot.read.xmp.status)
+        << " jumbf=" << static_cast<unsigned>(snapshot.read.jumbf.status)
+        << " exr=" << static_cast<unsigned>(snapshot.read.exr.status)
+        << " work=" << snapshot.read.decode_work_bytes
+        << " decompressed=" << snapshot.read.decompressed_bytes;
+    ASSERT_EQ(snapshot.snapshot.raw_carriers.size(), 2U);
+    EXPECT_EQ(snapshot.snapshot.raw_carriers[0].semantic_kind,
+              openmeta::TransferBlockKind::Exif);
+    EXPECT_EQ(snapshot.snapshot.raw_carriers[0].route, "jxl:box-exif");
+    EXPECT_EQ(snapshot.snapshot.raw_carriers[1].semantic_kind,
+              openmeta::TransferBlockKind::Xmp);
+    EXPECT_EQ(snapshot.snapshot.raw_carriers[1].route, "jxl:box-xml");
+}
+
+#    if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+TEST(MetadataTransferApi, EqualPlainAndCompressedJxlPacketsDecodeOnce)
+{
+    using namespace openmeta;
+    std::vector<std::byte> packet;
+    append_bytes(
+        &packet,
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+        "<dc:subject><rdf:Bag><rdf:li>red</rdf:li><rdf:li>red</rdf:li>"
+        "</rdf:Bag></dc:subject></rdf:Description></rdf:RDF>");
+    const uint32_t xml = fourcc('x', 'm', 'l', ' ');
+    std::vector<std::byte> box;
+    append_bmff_box(&box, xml, packet);
+    for (const unsigned mask : { 1U, 2U, 3U }) {
+        SCOPED_TRACE(mask);
+        auto input = make_minimal_jxl_file();
+        for (unsigned i = 0U; i != 2U; ++i) {
+            if (mask & (1U << i))
+                append_jxl_brob_box(&input, xml, box);
+            else
+                append_bmff_box(&input, xml, packet);
+        }
+        const auto memory = read_transfer_source_snapshot_bytes(input);
+        ASSERT_EQ(memory.status, TransferStatus::Ok);
+        ASSERT_EQ(memory.read.scan.written, 2U);
+        EXPECT_EQ(memory.read.xmp.entries_decoded, 2U);
+        EXPECT_GE(memory.read.xmp.decode_work_bytes, 3U * packet.size());
+
+        SnapshotCallbackState callback { input };
+        const auto source
+            = make_callback_random_access_source(input.size(), &callback,
+                                                 snapshot_read_at, true);
+        std::array<ContainerBlockRef, 8> blocks {};
+        std::array<ExifIfdRef, 4> ifds {};
+        std::array<uint32_t, 8> indices {};
+        std::array<std::byte, 128> window {};
+        std::array<std::byte, 1024> payload {};
+        std::array<std::byte, 1024> compressed {};
+        ReadTransferSourceSnapshotRandomAccessScratch scratch;
+        scratch.blocks             = blocks;
+        scratch.ifds               = ifds;
+        scratch.payload_indices    = indices;
+        scratch.read_window        = window;
+        scratch.payload            = payload;
+        scratch.compressed_payload = compressed;
+        const auto random = read_transfer_source_snapshot_random_access(
+            make_random_access_source_range(source), ContainerFormat::Jxl,
+            scratch);
+        ASSERT_EQ(random.status, TransferStatus::Ok);
+        EXPECT_EQ(random.read.xmp.entries_decoded, 2U);
+        EXPECT_GE(random.read.xmp.decode_work_bytes, 4U * packet.size());
+    }
+}
+#    endif
 
 TEST(MetadataTransferApi, ExecutePreparedTransferJxlEditReplacesCompressedC2pa)
 {
@@ -55209,7 +56288,7 @@ TEST(MetadataTransferApi, ExecutePreparedTransferWebpEditRewritesMetadataChunks)
     append_webp_chunk(&webp, openmeta::fourcc('E', 'X', 'I', 'F'),
                       std::span<const std::byte>(old_exif.data(),
                                                  old_exif.size()));
-    const std::vector<std::byte> old_xmp = ascii_z("<old-xmp/>");
+    const std::vector<std::byte> old_xmp = ascii_z("<gml:FeatureCollection/>");
     append_webp_chunk(&webp, openmeta::fourcc('X', 'M', 'P', ' '),
                       std::span<const std::byte>(old_xmp.data(),
                                                  old_xmp.size()));
@@ -55848,7 +56927,7 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJp2EditRewritesMetadataBoxes)
     const std::vector<std::byte> old_exif = make_test_jxl_exif_box_payload();
     append_jp2_box(&old_metadata, openmeta::fourcc('E', 'x', 'i', 'f'),
                    std::span<const std::byte>(old_exif.data(), old_exif.size()));
-    const std::vector<std::byte> old_xmp = ascii_z("<old-xmp/>");
+    const std::vector<std::byte> old_xmp = ascii_z("<gml:FeatureCollection/>");
     append_jp2_box(&old_metadata, openmeta::fourcc('x', 'm', 'l', ' '),
                    std::span<const std::byte>(old_xmp.data(), old_xmp.size()));
     const std::array<std::byte, 3> free_payload = {
@@ -55879,6 +56958,7 @@ TEST(MetadataTransferApi, ExecutePreparedTransferJp2EditRewritesMetadataBoxes)
     ASSERT_TRUE(payload_contains_ascii(edited, "jP  "));
     ASSERT_TRUE(payload_contains_ascii(edited, "ftyp"));
     ASSERT_TRUE(payload_contains_ascii(edited, "free"));
+    ASSERT_TRUE(payload_contains_ascii(edited, "<gml:FeatureCollection/>"));
 
     std::array<openmeta::ContainerBlockRef, 16> blocks {};
     const openmeta::ScanResult scan = openmeta::scan_jp2(
@@ -59109,6 +60189,336 @@ TEST(MetadataTransferApi, ExecutePreparedTransferBmffEditAppendsMetaBox)
     EXPECT_EQ(blocks[0].kind, openmeta::ContainerBlockKind::Exif);
     EXPECT_EQ(blocks[1].kind, openmeta::ContainerBlockKind::Xmp);
     EXPECT_EQ(blocks[2].kind, openmeta::ContainerBlockKind::Icc);
+}
+
+TEST(MetadataTransferApi,
+     BmffJumbfEditsPreservePrimaryFileOffsetsAndRespectItemPrivacy)
+{
+    using namespace openmeta;
+    auto input        = make_bmff_foreign_meta_before_mdat_target();
+    const auto vendor = make_logical_jumbf_payload("private-vendor");
+    size_t mdat       = 0U;
+    size_t length     = 0U;
+    ASSERT_TRUE(find_top_level_bmff_box(input, fourcc('m', 'd', 'a', 't'),
+                                        &mdat, &length));
+    size_t iloc = 0U;
+    ASSERT_TRUE(find_top_level_bmff_meta_child_box(input,
+                                                   fourcc('i', 'l', 'o', 'c'),
+                                                   &iloc, &length));
+    input.insert(input.begin() + static_cast<ptrdiff_t>(mdat), vendor.begin(),
+                 vendor.end());
+    const auto start = static_cast<uint32_t>(mdat + vendor.size() + 8U);
+    ASSERT_TRUE(write_test_u32be(&input, iloc + 24U, start));
+    uint32_t original = 0U;
+    ASSERT_TRUE(read_test_bmff_primary_iloc_extent_offset(input, &original));
+    ASSERT_EQ(original, start);
+    ASSERT_EQ(input[start], std::byte { 0xAA });
+
+    PrepareTransferRequest request;
+    request.target_format = TransferTargetFormat::Heif;
+    request.profile.jumbf = TransferPolicyAction::Drop;
+    PreparedTransferBundle drop;
+    ASSERT_EQ(prepare_metadata_for_target(MetaStore {}, request, &drop).status,
+              TransferStatus::Ok);
+    ExecutePreparedTransferOptions opts;
+    opts.edit_requested = true;
+    opts.edit_apply     = true;
+    const auto check    = [&](const std::vector<std::byte>& output) {
+        size_t offset = 0U;
+        size_t size   = 0U;
+        ASSERT_TRUE(find_top_level_bmff_box(output, fourcc('m', 'd', 'a', 't'),
+                                               &offset, &size));
+        ASSERT_EQ(size, 12U);
+        TestBmffIlocRecordInfo primary;
+        ASSERT_TRUE(read_test_bmff_iloc_record(output, 1U, &primary));
+        ASSERT_EQ(primary.base_offset + primary.extent_offset, offset + 8U);
+        EXPECT_TRUE(
+            std::equal(input.begin() + start, input.end(),
+                          output.begin() + static_cast<ptrdiff_t>(offset + 8U)));
+        EXPECT_FALSE(payload_contains_ascii(output, "private-vendor"));
+    };
+    const auto dropped = execute_prepared_transfer(&drop, input, opts);
+    ASSERT_EQ(dropped.edit_apply.status, TransferStatus::Ok)
+        << dropped.edit_plan_message << dropped.edit_apply.message;
+    check(dropped.edited_output);
+    PreparedTransferBundle replace;
+    replace.target_format = TransferTargetFormat::Heif;
+    PreparedTransferBlock block;
+    block.route   = "bmff:item-jumb";
+    block.kind    = TransferBlockKind::Jumbf;
+    block.payload = make_logical_jumbf_payload("new-vendor");
+    replace.blocks.push_back(block);
+    const auto replaced = execute_prepared_transfer(&replace, input, opts);
+    ASSERT_EQ(replaced.edit_apply.status, TransferStatus::Ok)
+        << replaced.edit_plan_message << replaced.edit_apply.message;
+    check(replaced.edited_output);
+    EXPECT_TRUE(payload_contains_ascii(replaced.edited_output, "new-vendor"));
+
+    request.profile.jumbf = TransferPolicyAction::Keep;
+    request.omit_personal = true;
+    PreparedTransferBundle privacy;
+    ASSERT_EQ(
+        prepare_metadata_for_target(MetaStore {}, request, &privacy).status,
+        TransferStatus::Ok);
+    const auto refused
+        = execute_prepared_transfer(&privacy, replaced.edited_output, opts);
+    EXPECT_EQ(refused.edit_plan_status, TransferStatus::Unsupported);
+    EXPECT_NE(refused.edit_plan_message.find("JUMBF"), std::string::npos);
+    EXPECT_TRUE(refused.edited_output.empty());
+
+    const auto retired
+        = execute_prepared_transfer(&drop, replaced.edited_output, opts);
+    ASSERT_EQ(retired.edit_apply.status, TransferStatus::Ok)
+        << retired.edit_plan_message << retired.edit_apply.message;
+    check(retired.edited_output);
+    EXPECT_FALSE(payload_contains_ascii(retired.edited_output, "new-vendor"));
+}
+
+TEST(MetadataTransferApi,
+     AvifTopLevelJumbfRequiresPrivacyActionAndHonorsDropOrReplacement)
+{
+    using namespace openmeta;
+    const std::vector<std::byte> old_jumbf = make_logical_jumbf_payload(
+        "vendor");
+    std::vector<std::byte> input = make_minimal_avif_file();
+    size_t initial_mdat_offset   = 0U;
+    size_t initial_mdat_size     = 0U;
+    ASSERT_TRUE(find_top_level_bmff_box(input, fourcc('m', 'd', 'a', 't'),
+                                        &initial_mdat_offset,
+                                        &initial_mdat_size));
+    input.erase(input.begin() + static_cast<ptrdiff_t>(initial_mdat_offset),
+                input.begin()
+                    + static_cast<ptrdiff_t>(initial_mdat_offset
+                                             + initial_mdat_size));
+    input.insert(input.end(), old_jumbf.begin(), old_jumbf.end());
+    const std::array<std::byte, 5U> media_payload = {
+        std::byte { 'm' }, std::byte { 'e' }, std::byte { 'd' },
+        std::byte { 'i' }, std::byte { 'a' },
+    };
+    append_bmff_box(&input, fourcc('m', 'd', 'a', 't'), media_payload);
+    ASSERT_EQ(count_top_level_bmff_boxes(input, fourcc('j', 'u', 'm', 'b')),
+              1U);
+    std::array<ContainerBlockRef, 8U> source_blocks {};
+    const ScanResult source_scan = scan_bmff(input, source_blocks);
+    ASSERT_EQ(source_scan.status, ScanStatus::Ok);
+    ASSERT_EQ(source_scan.written, 1U);
+    EXPECT_EQ(source_blocks[0].kind, ContainerBlockKind::Jumbf);
+    EXPECT_EQ(source_blocks[0].id, fourcc('j', 'u', 'm', 'b'));
+
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+
+    PreparedTransferBundle privacy_bundle;
+    privacy_bundle.target_format        = TransferTargetFormat::Avif;
+    privacy_bundle.empty_source         = true;
+    privacy_bundle.require_jumbf_action = true;
+    const ExecutePreparedTransferResult refused
+        = execute_prepared_transfer(&privacy_bundle, input, options);
+    EXPECT_EQ(refused.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_NE(refused.edit_plan_message.find("destination JUMBF"),
+              std::string::npos);
+    EXPECT_TRUE(refused.edited_output.empty());
+
+    PreparedTransferBundle drop_bundle;
+    drop_bundle.target_format = TransferTargetFormat::Avif;
+    drop_bundle.empty_source  = true;
+    PreparedTransferPolicyDecision drop;
+    drop.subject         = TransferPolicySubject::Jumbf;
+    drop.requested       = TransferPolicyAction::Drop;
+    drop.effective       = TransferPolicyAction::Drop;
+    drop.reason          = TransferPolicyReason::ExplicitDrop;
+    drop.matched_entries = 0U;
+    drop_bundle.policy_decisions.push_back(drop);
+    const ExecutePreparedTransferResult dropped
+        = execute_prepared_transfer(&drop_bundle, input, options);
+    ASSERT_EQ(dropped.edit_apply.status, TransferStatus::Ok)
+        << dropped.edit_plan_message << dropped.edit_apply.message;
+    EXPECT_EQ(count_top_level_bmff_boxes(dropped.edited_output,
+                                         fourcc('j', 'u', 'm', 'b')),
+              0U);
+    EXPECT_EQ(count_top_level_bmff_boxes(dropped.edited_output,
+                                         fourcc('m', 'd', 'a', 't')),
+              1U);
+    size_t dropped_mdat_offset = 0U;
+    size_t dropped_mdat_size   = 0U;
+    ASSERT_TRUE(find_top_level_bmff_box(dropped.edited_output,
+                                        fourcc('m', 'd', 'a', 't'),
+                                        &dropped_mdat_offset,
+                                        &dropped_mdat_size));
+    ASSERT_EQ(dropped_mdat_size, media_payload.size() + 8U);
+    EXPECT_TRUE(
+        std::equal(media_payload.begin(), media_payload.end(),
+                   dropped.edited_output.begin()
+                       + static_cast<ptrdiff_t>(dropped_mdat_offset + 8U)));
+
+    PreparedTransferBundle replace_bundle;
+    replace_bundle.target_format = TransferTargetFormat::Avif;
+    PreparedTransferBlock replacement;
+    replacement.kind    = TransferBlockKind::Jumbf;
+    replacement.route   = "bmff:item-jumb";
+    replacement.payload = make_logical_jumbf_payload("replacement");
+    replace_bundle.blocks.push_back(replacement);
+    const ExecutePreparedTransferResult replaced
+        = execute_prepared_transfer(&replace_bundle, input, options);
+    ASSERT_EQ(replaced.edit_apply.status, TransferStatus::Ok)
+        << replaced.edit_plan_message << replaced.edit_apply.message;
+    EXPECT_EQ(count_top_level_bmff_boxes(replaced.edited_output,
+                                         fourcc('j', 'u', 'm', 'b')),
+              0U);
+    EXPECT_EQ(count_top_level_bmff_boxes(replaced.edited_output,
+                                         fourcc('m', 'd', 'a', 't')),
+              1U);
+    size_t replaced_mdat_offset = 0U;
+    size_t replaced_mdat_size   = 0U;
+    ASSERT_TRUE(find_top_level_bmff_box(replaced.edited_output,
+                                        fourcc('m', 'd', 'a', 't'),
+                                        &replaced_mdat_offset,
+                                        &replaced_mdat_size));
+    ASSERT_EQ(replaced_mdat_size, media_payload.size() + 8U);
+    EXPECT_TRUE(
+        std::equal(media_payload.begin(), media_payload.end(),
+                   replaced.edited_output.begin()
+                       + static_cast<ptrdiff_t>(replaced_mdat_offset + 8U)));
+    std::array<ContainerBlockRef, 8> blocks {};
+    const ScanResult scan = scan_bmff(replaced.edited_output, blocks);
+    ASSERT_EQ(scan.status, ScanStatus::Ok);
+    bool found_replacement = false;
+    for (uint32_t i = 0U; i < scan.written; ++i) {
+        found_replacement = found_replacement
+                            || blocks[i].kind == ContainerBlockKind::Jumbf;
+    }
+    size_t iinf_offset         = 0U;
+    size_t iinf_size           = 0U;
+    size_t iloc_offset         = 0U;
+    size_t iloc_size           = 0U;
+    size_t idat_offset         = 0U;
+    size_t idat_size           = 0U;
+    size_t infe_offset         = 0U;
+    size_t infe_size           = 0U;
+    uint32_t emitted_item_type = 0U;
+    uint16_t emitted_item_id   = 0U;
+    const bool has_iinf
+        = find_top_level_bmff_meta_child_box(replaced.edited_output,
+                                             fourcc('i', 'i', 'n', 'f'),
+                                             &iinf_offset, &iinf_size);
+    const bool has_iloc
+        = find_top_level_bmff_meta_child_box(replaced.edited_output,
+                                             fourcc('i', 'l', 'o', 'c'),
+                                             &iloc_offset, &iloc_size);
+    const bool has_idat
+        = find_top_level_bmff_meta_child_box(replaced.edited_output,
+                                             fourcc('i', 'd', 'a', 't'),
+                                             &idat_offset, &idat_size);
+    const bool has_infe
+        = has_iinf && iinf_offset + 14U < replaced.edited_output.size()
+          && find_test_bmff_child_box(replaced.edited_output, iinf_offset + 14U,
+                                      iinf_offset + iinf_size,
+                                      fourcc('i', 'n', 'f', 'e'), &infe_offset,
+                                      &infe_size)
+          && read_test_u16be(replaced.edited_output, infe_offset + 12U,
+                             &emitted_item_id)
+          && read_test_u32be(replaced.edited_output, infe_offset + 16U,
+                             &emitted_item_type);
+    TestBmffIlocRecordInfo iloc_record;
+    const bool has_iloc_record
+        = read_test_bmff_iloc_record(replaced.edited_output, 1U, &iloc_record);
+    EXPECT_TRUE(found_replacement)
+        << "written=" << scan.written << " top_meta="
+        << count_top_level_bmff_boxes(replaced.edited_output,
+                                      fourcc('m', 'e', 't', 'a'))
+        << " top_jumb="
+        << count_top_level_bmff_boxes(replaced.edited_output,
+                                      fourcc('j', 'u', 'm', 'b'))
+        << " has_iinf=" << has_iinf << " iinf_size=" << iinf_size
+        << " has_infe=" << has_infe << " infe_size=" << infe_size
+        << " item_id=" << emitted_item_id << " item_type=" << emitted_item_type
+        << " has_iloc=" << has_iloc << " iloc_size=" << iloc_size
+        << " has_idat=" << has_idat << " idat_size=" << idat_size
+        << " output_size=" << replaced.edited_output.size()
+        << " idat_offset=" << idat_offset
+        << " idat_data_offset=" << idat_offset + 8U
+        << " scan_needed=" << scan.needed
+        << " has_iloc_record=" << has_iloc_record
+        << " iloc_id=" << iloc_record.item_id
+        << " base=" << iloc_record.base_offset
+        << " construction=" << iloc_record.construction_method
+        << " data_ref=" << iloc_record.data_reference_index
+        << " offset=" << iloc_record.extent_offset
+        << " length=" << iloc_record.extent_length
+        << " plan_message=" << replaced.edit_plan_message
+        << " apply_message=" << replaced.edit_apply.message;
+}
+
+TEST(MetadataTransferApi,
+     Jp2AndJxlPrivacyRefuseDestinationOnlyCarriersAndHonorDisabledOnes)
+{
+    using namespace openmeta;
+    const std::string_view xmp_packet = "<x:xmpmeta/>";
+    const auto xmp_payload            = std::as_bytes(
+        std::span(xmp_packet.data(), xmp_packet.size()));
+    std::vector<std::byte> exif_payload;
+    append_u32be(&exif_payload, 0U);
+    append_bytes(&exif_payload, "II");
+    append_u16le(&exif_payload, 42U);
+    append_u32le(&exif_payload, 8U);
+
+    auto check_target = [&](TransferTargetFormat target_format,
+                            std::vector<std::byte> input) {
+        std::array<ContainerBlockRef, 8U> blocks {};
+        const ScanResult scan = target_format == TransferTargetFormat::Jxl
+                                    ? scan_jxl(input, blocks)
+                                    : scan_jp2(input, blocks);
+        ASSERT_EQ(scan.status, ScanStatus::Ok);
+        uint32_t exif_count = 0U;
+        uint32_t xmp_count  = 0U;
+        for (uint32_t i = 0U; i < scan.written; ++i) {
+            exif_count += blocks[i].kind == ContainerBlockKind::Exif;
+            xmp_count += blocks[i].kind == ContainerBlockKind::Xmp;
+        }
+        ASSERT_EQ(exif_count, 1U);
+        ASSERT_EQ(xmp_count, 1U);
+
+        PreparedTransferBundle privacy;
+        privacy.target_format             = target_format;
+        privacy.empty_source              = true;
+        privacy.require_chunk_exif_action = true;
+        privacy.require_chunk_xmp_action  = true;
+        ExecutePreparedTransferOptions options;
+        options.edit_requested = true;
+        options.edit_apply     = true;
+
+        const auto exif_refused = execute_prepared_transfer(&privacy, input,
+                                                            options);
+        EXPECT_EQ(exif_refused.edit_apply.status, TransferStatus::Unsupported);
+        EXPECT_NE(exif_refused.edit_plan_message.find("EXIF"),
+                  std::string::npos);
+        EXPECT_TRUE(exif_refused.edited_output.empty());
+
+        privacy.require_chunk_exif_action = false;
+        const auto xmp_refused = execute_prepared_transfer(&privacy, input,
+                                                           options);
+        EXPECT_EQ(xmp_refused.edit_apply.status, TransferStatus::Unsupported);
+        EXPECT_NE(xmp_refused.edit_plan_message.find("XMP"), std::string::npos);
+        EXPECT_TRUE(xmp_refused.edited_output.empty());
+
+        privacy.require_chunk_xmp_action = false;
+        const auto disabled = execute_prepared_transfer(&privacy, input,
+                                                        options);
+        ASSERT_EQ(disabled.edit_apply.status, TransferStatus::Ok)
+            << disabled.edit_plan_message << disabled.edit_apply.message;
+        EXPECT_EQ(disabled.edited_output, input);
+    };
+
+    std::vector<std::byte> jxl = make_minimal_jxl_file();
+    append_bmff_box(&jxl, fourcc('E', 'x', 'i', 'f'), exif_payload);
+    append_bmff_box(&jxl, fourcc('x', 'm', 'l', ' '), xmp_payload);
+    check_target(TransferTargetFormat::Jxl, std::move(jxl));
+
+    std::vector<std::byte> jp2 = build_minimal_jp2_file({});
+    append_jp2_box(&jp2, fourcc('E', 'x', 'i', 'f'), exif_payload);
+    append_jp2_box(&jp2, fourcc('x', 'm', 'l', ' '), xmp_payload);
+    check_target(TransferTargetFormat::Jp2, std::move(jp2));
 }
 
 TEST(MetadataTransferApi,

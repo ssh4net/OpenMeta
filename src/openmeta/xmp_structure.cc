@@ -13,7 +13,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -1324,6 +1326,119 @@ xmp_structure_language_is_default(std::string_view language) noexcept
     return language_equal_impl(language, "x-default");
 }
 
+bool
+has_multiple_xmp_blocks(const MetaStore& store) noexcept
+{
+    if (store.block_count() < 2U)
+        return false;
+    BlockId first       = kInvalidBlockId;
+    const auto consider = [&](const Entry& entry) {
+        if (entry.key.kind != MetaKeyKind::XmpProperty
+            || entry.origin.wire_type.family != WireFamily::Other
+            || entry.origin.order_in_block != 0U
+            || entry.origin.block == kInvalidBlockId)
+            return false;
+        if (first == kInvalidBlockId)
+            first = entry.origin.block;
+        return first != entry.origin.block;
+    };
+    if (!store.is_finalized())
+        return std::any_of(store.entries().begin(), store.entries().end(),
+                           consider);
+    for (BlockId block = 0U; block < store.block_count(); ++block) {
+        const auto ids = store.entries_in_block(block);
+        if (!ids.empty() && consider(store.entry(ids.front())))
+            return true;
+    }
+    return false;
+}
+
+std::vector<EntryId>
+equivalent_xmp_packet_entries(const MetaStore& store) noexcept
+{
+    // Low-level callers may explicitly append a packet more than once. The
+    // original XML need not be retained. Compare the complete ordered decode,
+    // including the path, scalar bytes, container kind and item multiplicity.
+    // Never coalesce individual values, partial matches or caller edits.
+    std::vector<EntryId> aliases;
+    if (!store.is_finalized() || !has_multiple_xmp_blocks(store))
+        return aliases;
+    const auto key = [&](EntryId id) {
+        const auto& entry = store.entry(id);
+        std::string_view ns, path, text;
+        (void)xmp_key_views(store, entry, &ns, &path);
+        if (entry.value.kind == MetaValueKind::Text && entry.value.count) {
+            const auto bytes = store.arena().span(entry.value.data.span);
+            text             = { reinterpret_cast<const char*>(bytes.data()),
+                                 bytes.size() };
+        }
+        return std::tuple(ns, path, entry.origin.wire_type.code, text);
+    };
+    using Ids       = std::span<const EntryId>;
+    const auto less = [&](Ids a, Ids b) {
+        if (a.size() != b.size())
+            return a.size() < b.size();
+        return std::lexicographical_compare(a.begin(), a.end(), b.begin(),
+                                            b.end(),
+                                            [&](EntryId lhs, EntryId rhs) {
+                                                return key(lhs) < key(rhs);
+                                            });
+    };
+    std::set<Ids, decltype(less)> packets(less);
+    Ids first_block;
+    uint64_t remaining = store.arena().bytes().size();
+    for (BlockId block = 0U; block < store.block_count(); ++block) {
+        const auto ids = store.entries_in_block(block);
+        if (ids.empty())
+            continue;
+        size_t i = 0U;
+        for (; i < ids.size(); ++i) {
+            const auto& entry = store.entry(ids[i]);
+            std::string_view ns, path;
+            if (entry.origin.wire_type.family != WireFamily::Other
+                || entry.origin.order_in_block != i
+                || (entry.flags != EntryFlags::None
+                    && entry.flags != EntryFlags::Derived)
+                || !xmp_key_views(store, entry, &ns, &path))
+                break;
+            if (entry.origin.wire_type.code == 0U) {
+                if (entry.value.kind != MetaValueKind::Text
+                    || entry.value.text_encoding != TextEncoding::Utf8
+                    || entry.value.count != entry.origin.wire_count
+                    || store.arena().span(entry.value.data.span).size()
+                           != entry.value.count)
+                    break;
+            } else if (xmp_container_kind(entry) == XmpContainerKind::None
+                       || entry.value.kind != MetaValueKind::Empty
+                       || entry.origin.wire_count != 0U)
+                break;
+            // Decoder blocks append their own bytes. Refuse to expand
+            // caller-constructed overlapping spans into unbounded comparisons.
+            const uint64_t size = uint64_t(ns.size()) + path.size()
+                                  + entry.value.count;
+            if (size > remaining)
+                return {};
+            remaining -= size;
+        }
+        if (i != ids.size())
+            continue;
+        if (first_block.empty()) {
+            first_block = ids;
+            continue;
+        }
+        if (packets.empty())
+            packets.insert(first_block);
+        const auto [pos, first] = packets.insert(ids);
+        if (first)
+            continue;
+        if (aliases.empty())
+            aliases.resize(store.entries().size(), kInvalidEntryId);
+        for (size_t j = 0; j < ids.size(); ++j)
+            aliases[ids[j]] = (*pos)[j];
+    }
+    return aliases;
+}
+
 XmpStructureBuildResult
 prepare_xmp_structure_tree(const MetaStore& store,
                            const XmpStructureLimits& limits,
@@ -1338,10 +1453,12 @@ XmpStructureBuildResult
 prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
                                  size_t end, const XmpStructureLimits& limits,
                                  XmpStructureTree* output,
-                                 XmpStructureRootFilter omit) noexcept
+                                 XmpStructureRootFilter omit,
+                                 std::span<const EntryId> aliases) noexcept
 {
     const std::span<const Entry> entries = store.entries();
-    if (!output || !xmp_structure_limits_valid(limits) || begin > end
+    if ((!aliases.empty() && aliases.size() != entries.size()) || !output
+        || !xmp_structure_limits_valid(limits) || begin > end
         || end > entries.size()) {
         return build_error(XmpStructureStatus::InvalidOptions, kInvalidEntryId);
     }
@@ -1349,8 +1466,11 @@ prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
     size_t declaration_count             = 0U;
     uint64_t request_bytes               = 0U;
 
-    // Count and charge all retained declarations before reading any key bytes.
+    // Charge retained declarations. Raw decode limits already account for
+    // both inputs. An alias contributes no additional projected node.
     for (size_t i = begin; i < end; ++i) {
+        if (!aliases.empty() && aliases[i] != kInvalidEntryId)
+            continue;
         const Entry& entry = entries[i];
         if (!xmp_structure_is_declaration(entry))
             continue;
@@ -1388,6 +1508,8 @@ prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
     raw_nodes.reserve(limits.max_nodes);
 
     for (size_t i = begin; i < end; ++i) {
+        if (!aliases.empty() && aliases[i] != kInvalidEntryId)
+            continue;
         const Entry& entry = entries[i];
         if (!xmp_structure_is_declaration(entry))
             continue;
@@ -1464,6 +1586,8 @@ prepare_xmp_structure_tree_range(const MetaStore& store, size_t begin,
 
     uint64_t selected_leaf_count = 0U;
     for (size_t i = begin; i < end; ++i) {
+        if (!aliases.empty() && aliases[i] != kInvalidEntryId)
+            continue;
         const Entry& entry = entries[i];
         if (any(entry.flags, EntryFlags::Deleted)
             || entry.key.kind != MetaKeyKind::XmpProperty

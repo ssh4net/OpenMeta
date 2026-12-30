@@ -142,6 +142,13 @@ that alias mutable instance payload storage are rejected. The complete batch
 is validated before any byte changes, so every failure leaves the instance
 unchanged.
 
+Starting in 0.8.55, an instance also patches the embedded portable XMP time
+values generated from each EXIF slot. Supply `GpsTimeStamp` as three TIFF
+RATIONAL values in payload byte order. When a linked value needs a new width
+or an Extended XMP digest, prepare the transfer again. The instance reports
+`InvalidXmpTime` before changing any bytes. Use the prepared bundle when
+you also need the updated sidecar.
+
 Each worker must own a separate instance. Independent instances may patch and
 replay concurrently. A single instance requires exclusive ownership while it
 is patched; indexed views or replay must not run concurrently with patch,

@@ -164,12 +164,37 @@ separately if a replacement credential is required.
 ``preserve_custom_xmp_structures=True`` is also available on
 ``read_bytes``, snapshot readers and transfer helpers. For a snapshot
 transfer the option applies to any additional XMP providers read during
-execution. Set it when reading the original snapshot as well. An
-optional ``MergeIfPresent`` provider has a separate status. Check
-``xmp_existing_sidecar_loaded`` or
-``xmp_existing_destination_embedded_loaded`` and its corresponding status
-if that provider is required. A successful transfer can skip an unusable
-optional input.
+execution. Set it when reading the original snapshot as well.
+
+Merging existing packets
+------------------------
+
+A missing ``MergeIfPresent`` provider is optional. When a selected provider
+exists but cannot be read or decoded, the transfer stops before writing.
+Inspect ``xmp_existing_sidecar_status`` and
+``xmp_existing_destination_embedded_status``. Check the corresponding
+``_loaded`` flags when you require the provider to exist. For ``photo.jpg``
+the sidecar search reads ``photo.xmp`` and then ``photo.jpg.xmp``. The first
+sidecar wins a conflict. The second can add other properties.
+
+The first provider of a history, list or contact supplies the whole property.
+Enable ``xmp_merge_standard_lang_alt`` to fill in missing translations for
+title, description and rights. See :doc:`xmp_provider_precedence`.
+
+JP2, JPEG XL and PSD destinations
+---------------------------------
+
+JP2 image edits use EXIF and XMP UUID boxes. Boxed JPH edits and encoder
+operations keep their existing box types. A JP2 edit preserves unrelated XML,
+including GML. Prepare a new file if an unsupported offset table prevents a
+safe change to the layout.
+
+When filtering GPS or personal metadata, check that a selected destination
+carrier can be replaced or removed. An edit fails if it would retain an
+unhandled carrier that may contain the filtered data. A generic JUMBF box
+can contain private information. Use ``--jumbf-policy drop`` to request
+removal of these boxes. JPEG XT image layers are independent of JUMBF.
+See :doc:`writer_target_contract` for the supported carriers and limits.
 
 Regions, panoramas and auxiliary images
 ---------------------------------------

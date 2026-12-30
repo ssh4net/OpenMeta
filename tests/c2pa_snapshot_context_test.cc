@@ -468,11 +468,13 @@ remove_jpeg_jumbf_app11(std::span<const std::byte> input)
         const size_t payload_offset = offset + 4U;
         const size_t payload_size   = static_cast<size_t>(segment_length) - 2U;
         const bool is_jumbf_app11
-            = marker == 0xEBU && payload_size >= 4U
+            = marker == 0xEBU && payload_size >= 16U
               && input[payload_offset] == std::byte { 'J' }
               && input[payload_offset + 1U] == std::byte { 'P' }
-              && input[payload_offset + 2U] == std::byte { 0U }
-              && input[payload_offset + 3U] == std::byte { 0U };
+              && std::string_view(reinterpret_cast<const char*>(
+                                      input.data() + payload_offset + 12U),
+                                  4U)
+                     == "jumb";
         if (!is_jumbf_app11) {
             output.insert(output.end(),
                           input.begin() + static_cast<std::ptrdiff_t>(offset),

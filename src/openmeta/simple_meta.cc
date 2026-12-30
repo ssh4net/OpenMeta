@@ -10,6 +10,7 @@
 #include "raf_decode_internal.h"
 #include "signature_search_internal.h"
 #include "x3f_decode_internal.h"
+#include "xmp_packet_read_internal.h"
 #include "xmp_probe_internal.h"
 
 #include "jpeg_xmp_read_internal.h"
@@ -944,53 +945,7 @@ namespace {
     }
 
 
-    static void merge_xmp_status(XmpDecodeStatus* out,
-                                 XmpDecodeStatus in,
-                                 bool require_supported = false) noexcept
-    {
-        if (!out) {
-            return;
-        }
-        if (require_supported && in == XmpDecodeStatus::Unsupported)
-            in = XmpDecodeStatus::Malformed;
-        if (*out == XmpDecodeStatus::LimitExceeded) {
-            return;
-        }
-        if (in == XmpDecodeStatus::LimitExceeded) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Malformed) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Malformed) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::OutputTruncated) {
-            return;
-        }
-        if (in == XmpDecodeStatus::OutputTruncated) {
-            *out = in;
-            return;
-        }
-        // `Unsupported` means "no usable XMP in this block".
-        // Promote to the best status seen across all XMP blocks.
-        if (*out == XmpDecodeStatus::Ok) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Ok) {
-            *out = in;
-            return;
-        }
-        if (*out == XmpDecodeStatus::Unsupported) {
-            return;
-        }
-        if (in == XmpDecodeStatus::Unsupported) {
-            *out = in;
-        }
-    }
-
+    using detail::merge_xmp_status;
 
     static void report_jpeg_xmp_malformed(XmpDecodeResult* result) noexcept
     {
@@ -1454,8 +1409,8 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                         std::span<std::byte> payload,
                         std::span<uint32_t> payload_scratch_indices,
                         const SimpleMetaDecodeOptions& configured,
-                        const ScanResult& scan,
-                        detail::DecodeBudget& budget) noexcept
+                        const ScanResult& scan, detail::DecodeBudget& budget,
+                        detail::XmpPacketReadState* sidecars = nullptr) noexcept
 {
     SimpleMetaDecodeOptions options = configured;
     SimpleMetaResult result;
@@ -1516,6 +1471,8 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
     uint32_t casio_qvci_index = 0;
     bool any_exif             = false;
     bool any_xmp              = false;
+    detail::XmpPacketReadState local_packets;
+    auto& xmp_packets = sidecars ? *sidecars : local_packets;
     options.exif.limits.max_total_decode_work_bytes = budget.allowance(
         configured.exif.limits.max_total_decode_work_bytes);
     if (raf_internal::looks_like_raf(file_bytes)) {
@@ -1552,6 +1509,8 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                                                          static_cast<size_t>(
                                                              blocks_written));
     detail::RepeatedItems repeated;
+    const bool multiple_xmp = detail::XmpPacketReadState::multiple_providers(
+        blocks_view);
     if (!repeated.index(blocks_view, payload_scratch_indices)) {
         result.payload.status = PayloadStatus::LimitExceeded;
         return result;
@@ -1976,6 +1935,23 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
         } else if (block.kind == ContainerBlockKind::Xmp
                    || block.kind == ContainerBlockKind::XmpExtended) {
             any_xmp = true;
+            // Duplicate Extended XMP links must still reach the link validator.
+            const bool scratch_packet = block.data_offset > file_bytes.size()
+                                        || block_bytes.data()
+                                               != file_bytes.data()
+                                                      + block.data_offset;
+            if ((multiple_xmp || sidecars) && !jpeg_xmp_link.present
+                && block.kind == ContainerBlockKind::Xmp) {
+                const auto match
+                    = detail::observe_xmp_packet(xmp_packets, store.arena(),
+                                                 block_bytes, scratch_packet,
+                                                 options.xmp, xmp, budget);
+                if (match == detail::XmpPacketReadState::Match::Limit)
+                    break;
+                if (multiple_xmp
+                    && match == detail::XmpPacketReadState::Match::Duplicate)
+                    continue;
+            }
             if (block.format != ContainerFormat::Jpeg
                 || block.kind != ContainerBlockKind::Xmp) {
                 const XmpDecodeResult one = decode_xmp_packet(
@@ -2028,9 +2004,15 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
                 break;
             }
         } else if (block.kind == ContainerBlockKind::PhotoshopIrB) {
+            auto irb_options = options.photoshop_irb;
+            irb_options.xmp.preserve_custom_structures
+                |= options.xmp.preserve_custom_structures;
             const auto one = detail::decode_irb_with_remaining(
-                block_bytes, store, options.photoshop_irb,
-                options.xmp.limits.max_total_decode_work_bytes);
+                block_bytes, store, irb_options,
+                options.xmp.limits.max_total_decode_work_bytes, &xmp_packets);
+            any_xmp |= xmp_packets.saw_irb_packet;
+            merge_xmp_status(&xmp.status, xmp_packets.irb_status);
+            xmp.entries_decoded += one.xmp_entries_decoded;
             xmp.decode_work_bytes += one.xmp_decode_work_bytes;
             if (!budget.charge(one.xmp_decode_work_bytes)
                 || one.status == PhotoshopIrbDecodeStatus::LimitExceeded) {
@@ -2217,7 +2199,12 @@ decode_scanned_metadata(std::span<const std::byte> file_bytes, MetaStore& store,
             &budget.stopped)) {
         options.xmp.limits.max_total_decode_work_bytes = budget.allowance(
             configured.xmp.limits.max_total_decode_work_bytes);
-        if (budget.work_left == 0U) {
+        if (budget.work_left == 0U
+            || (sidecars
+                && detail::observe_xmp_packet(xmp_packets, store.arena(),
+                                              file_bytes, false, options.xmp,
+                                              xmp, budget)
+                       == detail::XmpPacketReadState::Match::Limit)) {
             budget.stopped = true;
         } else {
             any_xmp                   = true;
@@ -2319,6 +2306,21 @@ simple_meta_read_growing(std::span<const std::byte> file_bytes,
                          std::span<uint32_t> payload_scratch_indices,
                          const SimpleMetaDecodeOptions& options)
 {
+    return detail::simple_meta_read_growing_tracked(file_bytes, store, blocks,
+                                                    ifds, payload,
+                                                    payload_scratch_indices,
+                                                    options, nullptr);
+}
+
+SimpleMetaResult
+detail::simple_meta_read_growing_tracked(
+    std::span<const std::byte> file_bytes, MetaStore& store,
+    std::vector<ContainerBlockRef>& blocks, std::vector<ExifIfdRef>& ifds,
+    std::vector<std::byte>& payload,
+    std::span<uint32_t> payload_scratch_indices,
+    const SimpleMetaDecodeOptions& options,
+    detail::XmpPacketReadState* sidecars)
+{
     constexpr uint32_t kMaxDecodePasses = 4U;
     const PayloadLimits& limits         = options.payload.limits;
     const uint32_t max_blocks           = detail::block_limit(limits);
@@ -2348,9 +2350,13 @@ simple_meta_read_growing(std::span<const std::byte> file_bytes,
     }
     for (uint32_t pass = 1U; pass <= kMaxDecodePasses; ++pass) {
         MetaStore trial = store;
+        // Failed sizing passes own a different arena and scratch buffer.
+        // Only the last pass can describe the returned store.
+        if (sidecars)
+            *sidecars = {};
         result = decode_scanned_metadata(file_bytes, trial, blocks, ifds,
                                          payload, payload_scratch_indices,
-                                         options, scan, budget);
+                                         options, scan, budget, sidecars);
         record_decode_work(result, budget, pass);
         // The fixed-buffer API treats an empty IFD span as a size query.
         // The growing overload must also honor that successful sizing result.

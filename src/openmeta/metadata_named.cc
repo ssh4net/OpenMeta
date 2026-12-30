@@ -655,18 +655,7 @@ namespace {
                                                      TextEncoding::Ascii);
             return Status::Ok;
         }
-        // Reuse the exact GPS timestamp parser. GPSTimeStamp is already in
-        // UTC and carries no date or time-zone offset.
-        if (text.ends_with('Z'))
-            text.remove_suffix(1U);
-        if (text.size() < 8U || text.size() > 18U
-            || text.find_first_not_of("0123456789:.", 0U) != text.npos)
-            return Status::InvalidValue;
-        char data[] = "2000-01-01T00:00:00.000000000Z";
-        std::memcpy(data + 11U, text.data(), text.size());
-        data[11U + text.size()] = 'Z';
-        if (!detail::metadata_gps_utc_time({ data, 12U + text.size() },
-                                           &field.components))
+        if (!detail::metadata_gps_utc_clock(text, &field.components))
             return Status::InvalidValue;
         *value
             = make_value_view_array(MetaElementType::URational,

@@ -4,6 +4,7 @@
 
 #include "metadata_projection_internal.h"
 #include "openmeta/xmp_dump.h"
+#include "xmp_patch_internal.h"
 
 #include <span>
 #include <vector>
@@ -26,6 +27,7 @@ XmpDumpResult
 dump_xmp_sidecar_tracked(const MetaStore& store, std::vector<std::byte>* out,
                          const XmpSidecarRequest& request,
                          std::span<ProjectionOutcome> outcomes,
-                         XmpIndexChanges* indices = nullptr) noexcept;
+                         XmpIndexChanges* indices            = nullptr,
+                         std::span<XmpScalarPatchSlot> slots = {}) noexcept;
 
 }  // namespace openmeta::detail

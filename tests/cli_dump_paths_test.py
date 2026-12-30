@@ -141,6 +141,24 @@ def _test_structured_xmp(command: list[str], root: Path, label: str) -> None:
              f"{label}: lost empty container")
     _require(sidecar.read_bytes() == packet, f"{label}: input sidecar changed")
 
+    # Byte-identical providers describe one packet. The second sidecar is
+    # mapped separately and must remain comparable after the first is closed.
+    payload = b"http://ns.adobe.com/xap/1.0/\0" + packet
+    payload = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    other = source.with_name(source.name + ".xmp")
+    other.write_bytes(packet)
+    for embedded in (False, True):
+        jpeg = _jpeg()
+        source.write_bytes(jpeg[:2] + (payload if embedded else b"") + jpeg[2:])
+        _run(label, [*read, "--xmp-sidecar", str(source)], case)
+        _run(label, [*options, "--xmp-sidecar", str(source)], case)
+        xml = ET.fromstring(output.read_bytes())
+        records = xml.findall(".//p:Layers/rdf:Seq/rdf:li/p:Name", names)
+        _require([item.text for item in records] == [" first ", "second"],
+                 f"{label}: matching providers duplicated a structured packet")
+    _require(other.read_bytes() == packet, f"{label}: extra sidecar changed")
+    source.write_bytes(_jpeg())
+
     omit = [arg for arg in options if arg != "--portable-include-existing-xmp"]
     result = _run(label, [*omit, "--xmp-sidecar", str(source)], case)
     _require(result.returncode == 0, f"{label}: decode-only dump failed")

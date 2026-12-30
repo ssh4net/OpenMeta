@@ -2101,6 +2101,82 @@ namespace {
         }
     }
 
+    static MetaStore standard_identity_source(uint16_t tag,
+                                              std::string_view schema,
+                                              std::string_view path,
+                                              std::string_view bytes,
+                                              std::string_view existing)
+    {
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        Entry native;
+        native.key              = make_exif_tag_key(store.arena(), "ifd0", tag);
+        native.value            = make_bytes(store.arena(), wire_bytes(bytes));
+        native.origin.block     = block;
+        native.origin.wire_type = { WireFamily::Tiff, 2U };
+        native.origin.wire_count = static_cast<uint32_t>(bytes.size());
+        (void)store.add_entry(native);
+        if (!existing.empty()) {
+            (void)add_xmp_text(store, store.add_block(BlockInfo {}), schema,
+                               path, existing);
+        }
+        store.finalize();
+        return store;
+    }
+
+    TEST(MetadataProjection, StandardIdentityPaddingClaimsOnlyEmittedText)
+    {
+        struct FieldCase final {
+            uint16_t tag;
+            std::string_view schema;
+            std::string_view path;
+        };
+        static constexpr std::array fields = {
+            FieldCase { 0x010eU, "http://ns.adobe.com/tiff/1.0/",
+                        "ImageDescription" },
+            FieldCase { 0x0131U, "http://ns.adobe.com/xap/1.0/", "CreatorTool" },
+            FieldCase { 0x013bU, "http://purl.org/dc/elements/1.1/",
+                        "creator[1]" },
+            FieldCase { 0x8298U, "http://purl.org/dc/elements/1.1/",
+                        "rights[@xml:lang=x-default]" },
+        };
+        constexpr std::string_view padded("A&B\0\0\0", 6U);
+        constexpr std::string_view opaque("A&B\0XY", 6U);
+        for (const FieldCase& field : fields) {
+            PrepareTransferRequest request;
+            request.xmp_portable_profile = XmpPortableProfile::Standard;
+            request.xmp_conflict_policy  = XmpConflictPolicy::GeneratedWins;
+            request.loss_policy          = TransferLossPolicy::Preserve;
+            PreparedTransferBundle bundle;
+
+            const MetaStore valid
+                = standard_identity_source(field.tag, field.schema, field.path,
+                                           padded, {});
+            const auto valid_result
+                = prepare_metadata_for_target(valid, request, &bundle);
+            ASSERT_EQ(valid_result.status, TransferStatus::Ok)
+                << field.path << ": " << valid_result.message;
+            const std::string_view valid_xml = projection_xml(bundle);
+            EXPECT_NE(valid_xml.find("A&amp;B"), std::string_view::npos)
+                << field.path;
+            EXPECT_EQ(valid_xml.find("stored-text"), std::string_view::npos)
+                << field.path;
+
+            const MetaStore opaque_store
+                = standard_identity_source(field.tag, field.schema, field.path,
+                                           opaque, "stored-text");
+            const auto opaque_result
+                = prepare_metadata_for_target(opaque_store, request, &bundle);
+            ASSERT_EQ(opaque_result.status, TransferStatus::Ok)
+                << field.path << ": " << opaque_result.message;
+            const std::string_view opaque_xml = projection_xml(bundle);
+            EXPECT_EQ(opaque_xml.find("A&amp;B"), std::string_view::npos)
+                << field.path;
+            EXPECT_NE(opaque_xml.find("stored-text"), std::string_view::npos)
+                << field.path;
+        }
+    }
+
     TEST(MetadataProjection, RetainMatchingTimestampDigitsAndZone)
     {
         const auto source = [](std::string_view stamp) {

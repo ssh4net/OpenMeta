@@ -141,6 +141,68 @@ def test_chunk_privacy_decisions():
         )
         assert refused["prepare_status"] == om.TransferStatus.InvalidArgument
 
+    for fmt in (
+        om.TransferTargetFormat.Psd,
+        om.TransferTargetFormat.Jp2,
+        om.TransferTargetFormat.Jxl,
+        om.TransferTargetFormat.Avif,
+    ):
+        projection = om.TransferProjectionOptions()
+        projection.omit_personal = True
+        result = om.transfer_snapshot_probe(
+            snapshot, target_format=fmt, projection=projection
+        )
+        assert result["prepare_status"] == om.TransferStatus.Ok
+        assert result["require_chunk_exif_action"]
+        assert result["require_chunk_xmp_action"]
+        assert result["require_chunk_iptc_action"] == (fmt == om.TransferTargetFormat.Psd)
+        assert result["require_jumbf_action"] == (fmt != om.TransferTargetFormat.Psd)
+
+
+def test_projected_time_writeback():
+    snapshot = om.create_named_metadata(
+        [("ExifIFD:DateTimeOriginal", "2024:01:02 03:04:05"),
+         ("GPS:GPSDateStamp", "2024:01:02"),
+         ("GPS:GPSTimeStamp", "03:04:05.25Z")]
+    ).build_transfer_source_snapshot()
+    for mode in (om.XmpWritebackMode.EmbeddedAndSidecar, om.XmpWritebackMode.SidecarOnly):
+        result = om.unsafe_transfer_snapshot_probe(
+            snapshot,
+            target_format=om.TransferTargetFormat.Jpeg,
+            target_bytes=JPEG,
+            include_edited_bytes=True,
+            xmp_writeback_mode=mode,
+            time_patches={"DateTimeOriginal": "2029:12:31 18:54:20",
+                          "GpsDateStamp": "2029:12:31",
+                          "GpsTimeStamp": "17:54:20.75Z"},
+            time_patch_require_slot=True,
+        )
+        assert result["overall_status"] == om.TransferStatus.Ok
+        assert result["time_patch_patched_slots"] == 3
+        image = result["edited_bytes"]
+        packet = result["xmp_sidecar_output"]
+        assert b"2029:12:31 18:54:20" in image
+        assert b"2024" not in image and b"2024" not in packet
+        assert (packet in image) == (mode == om.XmpWritebackMode.EmbeddedAndSidecar)
+        assert ET.fromstring(packet).findtext(
+            ".//{http://ns.adobe.com/exif/1.0/}DateTimeOriginal"
+        ) == "2029-12-31T18:54:20"
+        assert ET.fromstring(packet).findtext(
+            ".//{http://ns.adobe.com/exif/1.0/}GPSTimeStamp"
+        ) == "2029-12-31T17:54:20.75Z"
+        gps = om.read_bytes(image).find_exif("gpsifd", 0x0007)
+        assert len(gps) == 1 and list(gps[0].value()) == [(17, 1), (54, 1), (83, 4)]
+        assert b"2029:12:31" in image
+
+    rejected = om.unsafe_transfer_snapshot_probe(
+        snapshot, target_format=om.TransferTargetFormat.Jpeg, target_bytes=JPEG,
+        include_edited_bytes=True, time_patch_require_slot=True,
+        time_patches={"GpsDateStamp": "2029:12:31", "GpsTimeStamp": "17:63:42"},
+    )
+    assert rejected["time_patch_patched_slots"] == 0
+    assert rejected["overall_status"] == om.TransferStatus.InvalidArgument
+    assert not rejected["edited_bytes"]
+
 
 def test_logical_fields():
     assert om.METADATA_CREATION_CONTRACT_VERSION == 3
@@ -472,6 +534,7 @@ def test_flat_namespaces():
 if __name__ == "__main__":
     test_thermal_privacy()
     test_chunk_privacy_decisions()
+    test_projected_time_writeback()
     test_logical_fields()
     test_prefixes()
     if "expat" in om.info_lines()[0]:

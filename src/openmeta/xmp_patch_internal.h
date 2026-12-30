@@ -15,6 +15,9 @@ struct XmpScalarPatchSlot final {
     uint64_t byte_width  = 0U;
     uint32_t matches     = 0U;
     bool invalid_utf8    = false;
+    // Only a scalar emitted from this primary EXIF tag qualifies. Zero
+    // requests normal namespace/path matching, regardless of provenance.
+    uint16_t required_exif_tag = 0U;
 };
 
 XmpDumpResult

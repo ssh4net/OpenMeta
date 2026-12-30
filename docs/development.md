@@ -1874,7 +1874,14 @@ Draft C++ transfer entry points (prepare/emit scaffold):
     provide the same reusable route-compile emit plan for TIFF tag emission.
   - `apply_time_patches(...)` applies fixed-width in-place updates over
     `bundle.time_patch_map` (for example EXIF `DateTime*`, `SubSec*`,
-    `OffsetTime*`, GPS date/time slots) without full re-prepare.
+    `OffsetTime*` and GPS date/time slots). Generated portable XMP in the
+    bundle and its sidecar follows those EXIF values. For CLI text input use
+    `--time-patch GpsTimeStamp=14:23:45Z`. For byte input supply three TIFF
+    RATIONALs in payload byte order. Reprepare if the width changes or an
+    Extended XMP packet needs a new digest. BMP and Netpbm have no EXIF
+    slots. The CLI rejects `--time-patch` on those targets. For the API,
+    check `skipped_slots` or enable `require_slot`. See the
+    [handoff guide](prepared_transfer_handoff.md) for per-instance replay.
   - TIFF edit path mirrors JPEG edit path:
     - `plan_prepared_bundle_tiff_edit(...)`
     - `apply_prepared_bundle_tiff_edit(...)`

@@ -1838,6 +1838,316 @@ namespace {
         EXPECT_EQ(find_iptc(output, 5U), kInvalidEntryId);
     }
 
+    TEST(MetadataReconcile, UnrelatedInvalidWireHintDoesNotBlockProjection)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&source, block, kDc,
+                               "title[@xml:lang=x-default]", "kept title"),
+                  kInvalidEntryId);
+
+        Entry unrelated;
+        unrelated.key   = make_exif_tag_key(source.arena(), "ifd0", 0x010fU);
+        unrelated.value = make_text(source.arena(), "opaque make",
+                                    TextEncoding::Utf8);
+        unrelated.origin.block      = block;
+        unrelated.origin.wire_type  = { WireFamily::Tiff, 2U };
+        unrelated.origin.wire_count = static_cast<uint32_t>(
+            unrelated.value.count + 1U);
+        const EntryId unrelated_id = source.add_entry(unrelated);
+        ASSERT_NE(unrelated_id, kInvalidEntryId);
+        source.finalize();
+
+        MetaStore output;
+        const MetadataReconcileResult result = reconcile_descriptive_metadata(
+            source, MetadataReconcileOptions {}, &output);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        const EntryId title = find_xmp(output, kDc,
+                                       "title[@xml:lang=x-default]");
+        ASSERT_NE(title, kInvalidEntryId);
+        EXPECT_EQ(entry_text(output, output.entry(title)), "kept title");
+        const auto make_ids = output.find_all(
+            make_exif_tag_key_view("ifd0", 0x010fU));
+        ASSERT_EQ(make_ids.size(), 1U);
+        EXPECT_EQ(entry_text(output, output.entry(make_ids.front())),
+                  "opaque make");
+    }
+
+    TEST(MetadataReconcile, UnrelatedInvalidRationalDoesNotBlockProjection)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&source, block, kDc,
+                               "title[@xml:lang=x-default]", "kept title"),
+                  kInvalidEntryId);
+
+        Entry unrelated;
+        unrelated.key   = make_exif_tag_key(source.arena(), "exififd", 0x829aU);
+        unrelated.value = make_urational(1U, 0U);
+        unrelated.origin.block      = block;
+        unrelated.origin.wire_type  = { WireFamily::Tiff, 5U };
+        unrelated.origin.wire_count = 1U;
+        const EntryId unrelated_id  = source.add_entry(unrelated);
+        ASSERT_NE(unrelated_id, kInvalidEntryId);
+        source.finalize();
+
+        MetaStore output;
+        const MetadataReconcileResult result = reconcile_descriptive_metadata(
+            source, MetadataReconcileOptions {}, &output);
+        ASSERT_EQ(result.status, MetadataReconcileStatus::Ok);
+        EXPECT_NE(find_iptc(output, 5U), kInvalidEntryId);
+        const auto rational_ids = output.find_all(
+            make_exif_tag_key_view("exififd", 0x829aU));
+        ASSERT_EQ(rational_ids.size(), 1U);
+        const Entry& retained = output.entry(rational_ids.front());
+        ASSERT_EQ(retained.value.kind, MetaValueKind::Scalar);
+        ASSERT_EQ(retained.value.elem_type, MetaElementType::URational);
+        EXPECT_EQ(retained.value.data.ur.numer, 1U);
+        EXPECT_EQ(retained.value.data.ur.denom, 0U);
+    }
+
+    TEST(MetadataReconcile, SelectedInvalidRationalStillBlocksProjection)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        Entry selected;
+        selected.key              = make_xmp_property_key(source.arena(),
+                                                          "http://purl.org/dc/elements/1.1/",
+                                                          "title[@xml:lang=x-default]");
+        selected.value            = make_urational(1U, 0U);
+        selected.origin.block     = block;
+        const EntryId selected_id = source.add_entry(selected);
+        ASSERT_NE(selected_id, kInvalidEntryId);
+        source.finalize();
+
+        MetaStore output;
+        const BlockId output_block = output.add_block(BlockInfo {});
+        const EntryId sentinel     = add_xmp_text(&output, output_block,
+                                                  "https://example.test/custom/",
+                                                  "Note", "unchanged");
+        ASSERT_NE(sentinel, kInvalidEntryId);
+        output.finalize();
+        const size_t original_entries = output.entries().size();
+
+        const MetadataReconcileResult result = reconcile_descriptive_metadata(
+            source, MetadataReconcileOptions {}, &output);
+        EXPECT_EQ(result.status, MetadataReconcileStatus::InvalidSourceValue);
+        EXPECT_EQ(result.failed_field, MetadataReconcileField::Title);
+        EXPECT_EQ(result.failed_family, MetadataReconcileFamily::Xmp);
+        ASSERT_EQ(output.entries().size(), original_entries);
+        ASSERT_LT(sentinel, output.entries().size());
+        EXPECT_EQ(entry_text(output, output.entry(sentinel)), "unchanged");
+    }
+
+    TEST(MetadataReconcile, UnrelatedRationalDoesNotMaskOtherStoreError)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&source, block, kDc,
+                               "title[@xml:lang=x-default]", "kept title"),
+                  kInvalidEntryId);
+
+        Entry unrelated_rational;
+        unrelated_rational.key   = make_exif_tag_key(source.arena(), "exififd",
+                                                     0x829aU);
+        unrelated_rational.value = make_urational(1U, 0U);
+        unrelated_rational.origin.block      = block;
+        unrelated_rational.origin.wire_type  = { WireFamily::Tiff, 5U };
+        unrelated_rational.origin.wire_count = 1U;
+        ASSERT_NE(source.add_entry(unrelated_rational), kInvalidEntryId);
+
+        Entry malformed_unrelated_xmp;
+        malformed_unrelated_xmp.key
+            = make_xmp_property_key(source.arena(),
+                                    "https://example.test/custom/", "Bad[");
+        malformed_unrelated_xmp.value = make_text(source.arena(), "opaque",
+                                                  TextEncoding::Utf8);
+        malformed_unrelated_xmp.origin.block = block;
+        ASSERT_NE(source.add_entry(malformed_unrelated_xmp), kInvalidEntryId);
+        source.finalize();
+
+        MetaStore output;
+        const BlockId output_block = output.add_block(BlockInfo {});
+        const EntryId sentinel     = add_xmp_text(&output, output_block,
+                                                  "https://example.test/custom/",
+                                                  "Note", "unchanged");
+        ASSERT_NE(sentinel, kInvalidEntryId);
+        output.finalize();
+        const size_t original_entries = output.entries().size();
+
+        const MetadataReconcileResult result = reconcile_descriptive_metadata(
+            source, MetadataReconcileOptions {}, &output);
+        EXPECT_EQ(result.status,
+                  MetadataReconcileStatus::UnsupportedSourceShape);
+        EXPECT_EQ(result.validation_issue,
+                  MetadataValidationIssueCode::InvalidXmpPropertyPath);
+        EXPECT_EQ(result.failed_family, MetadataReconcileFamily::Xmp);
+        EXPECT_EQ(result.failed_stage, MetadataReconcileStage::Publish);
+        ASSERT_EQ(output.entries().size(), original_entries);
+        ASSERT_LT(sentinel, output.entries().size());
+        EXPECT_EQ(entry_text(output, output.entry(sentinel)), "unchanged");
+    }
+
+    TEST(MetadataReconcile, IssueLimitStillRejectsUnrelatedRationalErrors)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&source, block, kDc,
+                               "title[@xml:lang=x-default]", "kept title"),
+                  kInvalidEntryId);
+
+        Entry unrelated_rational;
+        unrelated_rational.key   = make_exif_tag_key(source.arena(), "exififd",
+                                                     0x829aU);
+        unrelated_rational.value = make_urational(1U, 0U);
+        unrelated_rational.origin.block      = block;
+        unrelated_rational.origin.wire_type  = { WireFamily::Tiff, 5U };
+        unrelated_rational.origin.wire_count = 1U;
+        ASSERT_NE(source.add_entry(unrelated_rational), kInvalidEntryId);
+
+        Entry malformed_unrelated_xmp;
+        malformed_unrelated_xmp.key
+            = make_xmp_property_key(source.arena(),
+                                    "https://example.test/custom/", "Bad[");
+        malformed_unrelated_xmp.value = make_text(source.arena(), "opaque",
+                                                  TextEncoding::Utf8);
+        malformed_unrelated_xmp.origin.block = block;
+        ASSERT_NE(source.add_entry(malformed_unrelated_xmp), kInvalidEntryId);
+        source.finalize();
+
+        MetaStore output;
+        const BlockId output_block = output.add_block(BlockInfo {});
+        const EntryId sentinel     = add_xmp_text(&output, output_block,
+                                                  "https://example.test/custom/",
+                                                  "Note", "unchanged");
+        ASSERT_NE(sentinel, kInvalidEntryId);
+        output.finalize();
+        const size_t original_entries = output.entries().size();
+
+        MetadataReconcileOptions options;
+        options.validation.max_issues = 1U;
+        const MetadataReconcileResult result
+            = reconcile_descriptive_metadata(source, options, &output);
+        EXPECT_EQ(result.status, MetadataReconcileStatus::SourceLimitExceeded);
+        EXPECT_EQ(result.failed_stage, MetadataReconcileStage::Publish);
+        ASSERT_EQ(output.entries().size(), original_entries);
+        ASSERT_LT(sentinel, output.entries().size());
+        EXPECT_EQ(entry_text(output, output.entry(sentinel)), "unchanged");
+    }
+
+    TEST(MetadataReconcile, SelectedExifWireHintsFollowCallerPolicy)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        Entry description_entry;
+        description_entry.key   = make_exif_tag_key(source.arena(), "ifd0",
+                                                    0x010eU);
+        description_entry.value = make_text(source.arena(), "selected caption",
+                                            TextEncoding::Ascii);
+        description_entry.origin.block      = block;
+        description_entry.origin.wire_type  = { WireFamily::Tiff, 2U };
+        description_entry.origin.wire_count = description_entry.value.count;
+        const EntryId description = source.add_entry(description_entry);
+        ASSERT_NE(description, kInvalidEntryId);
+        source.finalize();
+
+        MetadataReconcileOptions strict;
+        strict.enable_exif_bridge = true;
+        strict.participate_iptc   = false;
+        strict.title              = false;
+        strict.creators           = false;
+        strict.keywords           = false;
+        strict.copyright          = false;
+
+        MetaStore output;
+        const BlockId output_block = output.add_block(BlockInfo {});
+        const EntryId sentinel     = add_xmp_text(&output, output_block,
+                                                  "https://example.test/custom/",
+                                                  "Note", "preserved output");
+        ASSERT_NE(sentinel, kInvalidEntryId);
+        output.finalize();
+        const size_t old_entry_count = output.entries().size();
+
+        const MetadataReconcileResult rejected
+            = reconcile_descriptive_metadata(source, strict, &output);
+        EXPECT_EQ(rejected.status, MetadataReconcileStatus::InvalidSourceValue);
+        EXPECT_EQ(rejected.validation_issue,
+                  MetadataValidationIssueCode::InvalidWireCount);
+        EXPECT_EQ(rejected.failed_field, MetadataReconcileField::Description);
+        EXPECT_EQ(rejected.failed_family, MetadataReconcileFamily::Exif);
+        EXPECT_EQ(rejected.failed_stage, MetadataReconcileStage::Preflight);
+        EXPECT_EQ(rejected.entries_added, 0U);
+        ASSERT_EQ(output.entries().size(), old_entry_count);
+        ASSERT_LT(sentinel, output.entries().size());
+        EXPECT_EQ(entry_text(output, output.entry(sentinel)),
+                  "preserved output");
+
+        MetadataReconcileOptions wire_only   = strict;
+        wire_only.validation.validate_schema = false;
+        const MetadataReconcileResult wire_rejected
+            = reconcile_descriptive_metadata(source, wire_only, &output);
+        EXPECT_EQ(wire_rejected.status,
+                  MetadataReconcileStatus::InvalidSourceValue);
+        EXPECT_EQ(wire_rejected.validation_issue,
+                  MetadataValidationIssueCode::InvalidWireCount);
+        ASSERT_EQ(output.entries().size(), old_entry_count);
+        EXPECT_EQ(entry_text(output, output.entry(sentinel)),
+                  "preserved output");
+
+        MetadataReconcileOptions relaxed       = strict;
+        relaxed.validation.validate_wire_hints = false;
+        MetaStore relaxed_output;
+        const MetadataReconcileResult accepted
+            = reconcile_descriptive_metadata(source, relaxed, &relaxed_output);
+        ASSERT_EQ(accepted.status, MetadataReconcileStatus::Ok);
+        const EntryId projected = find_xmp(relaxed_output,
+                                           "http://ns.adobe.com/tiff/1.0/",
+                                           "ImageDescription");
+        ASSERT_NE(projected, kInvalidEntryId);
+        EXPECT_EQ(entry_text(relaxed_output, relaxed_output.entry(projected)),
+                  "selected caption");
+    }
+
+    TEST(MetadataReconcile, StageEntryLimitFailurePreservesOutput)
+    {
+        static constexpr std::string_view kDc
+            = "http://purl.org/dc/elements/1.1/";
+        MetaStore source;
+        const BlockId source_block = source.add_block(BlockInfo {});
+        ASSERT_NE(add_xmp_text(&source, source_block, kDc,
+                               "title[@xml:lang=x-default]", "bounded title"),
+                  kInvalidEntryId);
+        source.finalize();
+
+        MetaStore output;
+        const BlockId output_block = output.add_block(BlockInfo {});
+        const EntryId sentinel     = add_xmp_text(&output, output_block,
+                                                  "https://example.test/custom/",
+                                                  "Note", "unchanged");
+        ASSERT_NE(sentinel, kInvalidEntryId);
+        output.finalize();
+        const size_t old_entry_count = output.entries().size();
+
+        MetadataReconcileOptions options;
+        options.validation.max_entries = 1U;
+        const MetadataReconcileResult result
+            = reconcile_descriptive_metadata(source, options, &output);
+        EXPECT_EQ(result.status, MetadataReconcileStatus::SourceLimitExceeded);
+        EXPECT_EQ(result.failed_stage, MetadataReconcileStage::Preflight);
+        EXPECT_EQ(result.entries_added, 0U);
+        ASSERT_EQ(output.entries().size(), old_entry_count);
+        ASSERT_LT(sentinel, output.entries().size());
+        EXPECT_EQ(entry_text(output, output.entry(sentinel)), "unchanged");
+    }
+
     TEST(MetadataReconcile, TitleAndKeywordsHaveNoExifProjection)
     {
         static constexpr std::string_view kDc

@@ -628,6 +628,50 @@ TEST(PreparedTransferHandoff, WorkerInstancesAreIndependentAndOwnTheirState)
     EXPECT_EQ(moved.operation_count(), first_operation_count);
 }
 
+TEST(PreparedTransferHandoff, InstancePatchesLinkedDatesAndRejectsInvalidBatch)
+{
+    using namespace openmeta;
+    auto request             = make_request(TransferTargetFormat::Jpeg);
+    request.include_xmp_app1 = true;
+    PreparedTransferHandoff handoff;
+    ASSERT_TRUE(prepare_transfer_handoff(make_source_snapshot(), request,
+                                         EmitTransferOptions {}, &handoff)
+                    .ok());
+    PreparedTransferHandoffInstance instance;
+    ASSERT_TRUE(
+        create_prepared_transfer_handoff_instance(handoff, &instance).ok());
+    ASSERT_EQ(instance.operation_count(), 2U);
+    PreparedTransferHandoffOperationView exif, xmp;
+    ASSERT_TRUE(
+        prepared_transfer_handoff_instance_operation(instance, 0U, &exif).ok());
+    ASSERT_TRUE(
+        prepared_transfer_handoff_instance_operation(instance, 1U, &xmp).ok());
+    const auto old_exif = payload_string(exif);
+    const auto old_xmp  = payload_string(xmp);
+    const auto patch    = [&](std::string_view date) {
+        const auto bytes = exif_date_time_bytes(date);
+        const TimePatchView update { TimePatchField::DateTime, bytes };
+        return patch_prepared_transfer_handoff_instance(&instance,
+                                                           { &update, 1U });
+    };
+    EXPECT_EQ(patch("2025:02:29 03:04:05").code,
+              PreparedTransferHandoffPatchCode::InvalidXmpTime);
+    EXPECT_EQ(payload_string(exif), old_exif);
+    EXPECT_EQ(payload_string(xmp), old_xmp);
+    const auto result = patch("2028:02:29 03:04:05");
+    ASSERT_TRUE(result.ok());
+    EXPECT_EQ(result.patched_slots, 1U);
+    EXPECT_NE(find_payload_text(exif, "2028:02:29 03:04:05"), nullptr);
+    EXPECT_NE(find_payload_text(xmp, "<tiff:DateTime>2028-02-29T03:04:05"),
+              nullptr);
+    EXPECT_NE(find_payload_text(xmp, "<xmp:ModifyDate>2028-02-29T03:04:05"),
+              nullptr);
+    EXPECT_EQ(find_payload_text(xmp, "2024-01-02"), nullptr);
+    ASSERT_TRUE(patch("2030:12:31 23:59:59").ok());
+    EXPECT_EQ(find_payload_text(xmp, "2028-02-29"), nullptr);
+    EXPECT_NE(find_payload_text(xmp, "2030-12-31T23:59:59"), nullptr);
+}
+
 TEST(PreparedTransferHandoff, WorkerPatchBatchIsStrictAndTransactional)
 {
     const openmeta::TransferSourceSnapshot snapshot = make_source_snapshot();

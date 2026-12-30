@@ -692,12 +692,26 @@ enum class TimePatchField : uint8_t {
     GpsTimeStamp,
 };
 
+/// Portable XMP projections of one native EXIF time field. The serializer
+/// records packet-relative offsets for the property and any generated alias.
+/// UINT32_MAX marks an unused position. Treat these values as read-only.
+struct TimePatchXmpLocations final {
+    std::array<uint32_t, 2> offsets = { UINT32_MAX, UINT32_MAX };
+    uint32_t block_index            = UINT32_MAX;
+    uint32_t packet_start           = 0U;
+    uint16_t width                  = 0U;
+    bool requires_rebuild           = false;
+    /// GPSTimeStamp is a triplet of TIFF RATIONALs in payload byte order.
+    bool gps_time_big_endian = false;
+};
+
 /// One fixed-width patch location in a prepared payload block.
 struct TimePatchSlot final {
     TimePatchField field = TimePatchField::DateTime;
     uint32_t block_index = 0;
     uint32_t byte_offset = 0;
     uint16_t width       = 0;
+    TimePatchXmpLocations xmp {};
 };
 
 /// One container-ready payload in emit order.
@@ -832,10 +846,17 @@ struct PreparedTransferBundle final {
     /// Fresh output has no destination records to redact.
     bool redact_tiff_gps      = false;
     bool redact_tiff_personal = false;
-    /// On PNG, WebP, HEIF, AVIF and CR3, refuse to retain destination-only
-    /// EXIF or XMP under a selected privacy filter. Check the actual input.
+    /// On PNG, WebP, HEIF, AVIF, CR3, JPEG XL, JP2 and PSD, refuse to retain
+    /// destination-only EXIF or XMP under a selected privacy filter.
+    /// Check the actual input.
     bool require_chunk_exif_action = false;
     bool require_chunk_xmp_action  = false;
+    /// On PSD, refuse to retain destination-only IPTC under a personal-data
+    /// filter. Check the actual input.
+    bool require_chunk_iptc_action = false;
+    /// On JPEG, JPEG XL, JP2, HEIF, AVIF and CR3, refuse to retain opaque
+    /// destination JUMBF during a privacy edit without a carrier decision.
+    bool require_jumbf_action = false;
     /// Remove recognized private PNG text and opaque profile copies.
     /// The raw EXIF, XMP and IPTC aliases follow their carrier selections.
     bool redact_png_gps      = false;
@@ -2067,6 +2088,8 @@ struct ApplyTimePatchResult final {
 };
 
 /// One high-level time patch input for transfer execution helpers.
+/// Text GpsTimeStamp accepts HH:MM:SS with an optional decimal fraction
+/// and Z suffix. Raw input uses three TIFF RATIONALs in payload byte order.
 struct TransferTimePatchInput final {
     TimePatchField field = TimePatchField::DateTime;
     std::vector<std::byte> value;
@@ -2341,8 +2364,8 @@ struct ExecutePreparedTransferSnapshotOptions final {
     ExecutePreparedTransferOptions execute;
     OpenMetaResourcePolicy policy;
     std::string edit_target_path;
-    /// Base path used to load one existing sibling `.xmp` sidecar for XMP
-    /// merge during bundle preparation.
+    /// Base path for the two possible existing XMP sidecars. Merge
+    /// `stem.xmp` before `name.ext.xmp`, skipping byte-identical packets.
     ///
     /// When empty, the helper uses \ref edit_target_path.
     std::string xmp_existing_sidecar_base_path;
@@ -3525,7 +3548,10 @@ emit_prepared_transfer_adapter_view(const PreparedTransferBundle& bundle,
  * \brief Apply fixed-width time patch updates in-place on a prepared bundle.
  *
  * Patches are applied to byte ranges listed in `bundle.time_patch_map`
- * (typically filled for EXIF APP1 during prepare).
+ * (typically filled for EXIF APP1 during prepare). The batch is validated
+ * before writing. Linked portable XMP dates follow their EXIF source in the
+ * embedded packet and generated sidecar. Reprepare if a linked value changes
+ * representation or requires a new Extended XMP digest.
  */
 ApplyTimePatchResult
 apply_time_patches(PreparedTransferBundle* bundle,

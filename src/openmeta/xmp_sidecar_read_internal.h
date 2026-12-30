@@ -3,6 +3,7 @@
 
 #include "openmeta/mapped_file.h"
 #include "openmeta/simple_meta.h"
+#include "xmp_packet_read_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -78,7 +79,7 @@ sidecar_status_rank(XmpDecodeStatus status) noexcept
 inline XmpDecodeResult
 decode_xmp_sidecar(std::span<const std::byte> data, MetaStore& store,
                    const SimpleMetaDecodeOptions& options,
-                   SimpleMetaResult& read) noexcept
+                   SimpleMetaResult& read, XmpPacketReadState& packets) noexcept
 {
     XmpDecodeOptions xmp = options.xmp;
     const uint64_t configured
@@ -96,7 +97,20 @@ decode_xmp_sidecar(std::span<const std::byte> data, MetaStore& store,
                         work != 0U
                                       ? work
                                       : PayloadLimits {}.max_total_decode_work_bytes);
-        one            = decode_xmp_packet(data, store, EntryFlags::None, xmp);
+        const uint64_t before = work;
+        // The caller can unmap the sidecar immediately after this call.
+        const auto match = data.size() > sidecar_byte_limit(xmp.limits, 0U)
+                               ? XmpPacketReadState::Match::Limit
+                               : packets.observe(store.arena(), data, work, {},
+                                                 true);
+        const uint64_t compared = before - work;
+        if (match == XmpPacketReadState::Match::Duplicate)
+            one.status = read.xmp.status;
+        else if (match == XmpPacketReadState::Match::Limit || work == 0U)
+            one.status = XmpDecodeStatus::LimitExceeded;
+        else
+            one = decode_xmp_packet(data, store, EntryFlags::None, xmp);
+        one.decode_work_bytes += compared;
         read.decode_work_bytes += one.decode_work_bytes;
         read.xmp.decode_work_bytes += one.decode_work_bytes;
         read.xmp.entries_decoded += one.entries_decoded;

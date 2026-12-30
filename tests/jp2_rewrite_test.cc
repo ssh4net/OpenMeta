@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "icc_authoring_test_fixture.h"
+#include "public_metadata_fixtures.h"
 
 #include "openmeta/container_scan.h"
 #include "openmeta/exif_tiff_decode.h"
@@ -345,10 +346,11 @@ TEST(Jp2Rewrite, ReplacesSelectedLiteralAndUuidCarriersOnly)
             const bool xmp  = (selected & 2) != 0;
             Bytes input     = file(brand);
             Bytes expected  = input;
+            constexpr std::string_view old_xmp = "<x:xmpmeta/>";
             const std::array<Bytes, 4> old
                 = { box("Exif", bytes("old-exif")),
-                    uuid(kExif, "old-exif-uuid"), box("xml ", bytes("old-xmp")),
-                    uuid(kXmp, "old-xmp-uuid", SizeForm::Extended) };
+                    uuid(kExif, "old-exif-uuid"), box("xml ", bytes(old_xmp)),
+                    uuid(kXmp, old_xmp, SizeForm::Extended) };
             for (size_t i = 0; i < old.size(); ++i) {
                 append(&input, old[i]);
                 if (i < 2 ? !exif : !xmp) {
@@ -563,6 +565,70 @@ TEST(Jp2Rewrite,
     expect_exif_icc_scopes(jpeg_bundle, "jpeg:app1-exif", false, true);
 }
 
+TEST(Jp2Rewrite, TypedFileEditsUseExifAndXmpUuidsOnlyForJp2)
+{
+    const Bytes tiff = openmeta::test_fixture::tiff_with_nikon_makernote();
+    const std::string_view raw(reinterpret_cast<const char*>(tiff.data()),
+                               tiff.size());
+    constexpr std::string_view packet
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF "
+          "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/></x:xmpmeta>";
+
+    openmeta::PreparedTransferBundle bundle;
+    bundle.target_format = openmeta::TransferTargetFormat::Jp2;
+    openmeta::PreparedTransferBlock exif;
+    exif.kind     = openmeta::TransferBlockKind::Exif;
+    exif.route    = "jp2:box-exif";
+    exif.box_type = { 'E', 'x', 'i', 'f' };
+    integer(&exif.payload, 6U, 4U);
+    append(&exif.payload, bytes(std::string_view("Exif\0\0", 6U)));
+    append(&exif.payload, tiff);
+    openmeta::PreparedTransferBlock xmp;
+    xmp.kind      = openmeta::TransferBlockKind::Xmp;
+    xmp.route     = "jp2:box-xml";
+    xmp.box_type  = { 'x', 'm', 'l', ' ' };
+    xmp.payload   = bytes(packet);
+    bundle.blocks = { exif, xmp };
+    openmeta::ExecutePreparedTransferOptions edit;
+    edit.edit_requested = true;
+    edit.edit_apply     = true;
+    for (const auto brand :
+         { std::string_view("jp2 "), std::string_view("jph ") }) {
+        SCOPED_TRACE(brand);
+        Bytes image = file(brand);
+        append(&image, uuid(kExif, "old camera"));
+        append(&image, uuid(kXmp, "old packet"));
+        const Bytes media = box("jp2c", bytes("sample data"));
+        append(&image, media);
+        Bytes expected = file(brand);
+        append(&expected, media);
+        if (brand == "jp2 ") {
+            append(&expected, uuid(kExif, raw));
+            append(&expected, uuid(kXmp, packet));
+        } else {
+            append(&expected, box("Exif", exif.payload));
+            append(&expected, box("xml ", xmp.payload));
+        }
+        const auto actual = openmeta::execute_prepared_transfer(&bundle, image,
+                                                                edit);
+        ASSERT_EQ(actual.edit_plan_status, openmeta::TransferStatus::Ok)
+            << actual.edit_plan_message;
+        ASSERT_EQ(actual.edit_apply.status, openmeta::TransferStatus::Ok)
+            << actual.edit_apply.message;
+        EXPECT_EQ(actual.edited_output, expected);
+        EXPECT_EQ(bundle.blocks[0].payload, exif.payload);
+        EXPECT_EQ(bundle.blocks[1].payload, xmp.payload);
+    }
+
+    // Do not reinterpret an arbitrary prefix as an EXIF header or
+    // accidentally publish a partial package when the offset is invalid.
+    bundle.blocks[0].payload[0] = std::byte { 0xff };
+    const auto invalid
+        = openmeta::execute_prepared_transfer(&bundle, file("jp2 "), edit);
+    EXPECT_EQ(invalid.edit_plan_status, openmeta::TransferStatus::Malformed);
+    EXPECT_TRUE(invalid.edited_output.empty());
+}
+
 TEST(Jp2Rewrite, KeepsPreservedZeroLengthBoxLast)
 {
     const std::array<Bytes, 3> terminals
@@ -636,6 +702,53 @@ read_at(void* context, uint64_t offset,
     std::memcpy(destination.data(), source.input->data() + offset,
                 destination.size());
     return { openmeta::RandomAccessIoCode::Ok, destination.size() };
+}
+
+TEST(Jp2Rewrite, OnlyXmpRootsAreScannedAndRemovedFromXmlBoxes)
+{
+    Bytes input = file("jp2 ");
+    for (const std::string_view text :
+         { "<gml:FeatureCollection><rdf:RDF/></gml:FeatureCollection>",
+           "<?xpacket begin=''?><!-- <x:xmpmeta/> --><gml:Feature/>",
+           "<rdf:RDF xmlns:rdf='urn:unrelated'/>", "<x:xmpmetadata/>",
+           "<!-- preserved <rdf:RDF/> -->", "<geo title='rdf:RDF'/>" }) {
+        append(&input, box("xml ", bytes(text)));
+    }
+    Bytes expected = input;
+    append(&expected, box("xml ", bytes("new-xmp")));
+    for (const std::string_view text :
+         { "\xEF\xBB\xBF<?xml version='1.0'?>\n<!-- metadata -->"
+           "<?xpacket begin=''?><x:xmpmeta xmlns:x='adobe:ns:meta/'/>",
+           "<alt:RDF a='x' xmlns:alt = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>",
+           "<xmpmeta xmlns=\"adobe:ns:meta/\"/>" }) {
+        append(&input, box("xml ", bytes(text)));
+    }
+    BoundedSource context { &input, 0U, 0U };
+    openmeta::RandomAccessSourceRange range;
+    range.source = openmeta::make_callback_random_access_source(input.size(),
+                                                                &context,
+                                                                read_at);
+    range.size   = input.size();
+    std::array<std::byte, 32> window;
+    openmeta::ContainerRandomAccessScratch scratch;
+    scratch.read_window                       = window;
+    scratch.window_options.minimum_read_bytes = 0U;
+    std::array<openmeta::ContainerBlockRef, 10> contiguous, positional;
+    const auto a = openmeta::scan_jp2(input, contiguous);
+    const auto b = openmeta::scan_jp2_random_access(range, positional, scratch,
+                                                    { 256, 4096, 32 });
+    ASSERT_EQ(a.status, openmeta::ScanStatus::Ok);
+    ASSERT_EQ(a.written, 3U);
+    ASSERT_TRUE(b.complete());
+    ASSERT_EQ(b.scan.written, a.written);
+    for (uint32_t i = 0U; i < a.written; ++i) {
+        EXPECT_EQ(contiguous[i].kind, openmeta::ContainerBlockKind::Xmp);
+        EXPECT_EQ(positional[i].kind, contiguous[i].kind);
+        EXPECT_EQ(positional[i].data_offset, contiguous[i].data_offset);
+    }
+    const auto result = rewrite(input, false, true);
+    ASSERT_EQ(result.edit_apply.status, openmeta::TransferStatus::Ok);
+    EXPECT_EQ(result.edited_output, expected);
 }
 
 TEST(Jp2Rewrite, PositionalUuidScanMatchesAndSkipsCodestream)

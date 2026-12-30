@@ -888,10 +888,13 @@ namespace {
                     }
                     const uint16_t wire_type
                         = detail::exif_text_wire_type(source.arena(), entry);
-                    if ((entry.origin.wire_type.family == WireFamily::Tiff
-                         && entry.origin.wire_type.code != wire_type)
-                        || (entry.origin.wire_type.family != WireFamily::None
-                            && entry.origin.wire_type.family != WireFamily::Tiff)
+                    if ((options.validation.validate_wire_hints
+                         && ((entry.origin.wire_type.family == WireFamily::Tiff
+                              && entry.origin.wire_type.code != wire_type)
+                             || (entry.origin.wire_type.family
+                                     != WireFamily::None
+                                 && entry.origin.wire_type.family
+                                        != WireFamily::Tiff)))
                         || (wire_type != 2U && wire_type != 129U)
                         || (wire_type == 129U
                             && entry.value.text_encoding
@@ -3871,6 +3874,16 @@ namespace {
                     return field_for_mapping(descriptor.mapping);
             }
         }
+        if (entry.key.kind == MetaKeyKind::ExifTag) {
+            std::string_view ifd;
+            if (arena_string(store.arena(), entry.key.data.exif_tag.ifd, &ifd)
+                && ifd == "ifd0") {
+                for (const ExifAliasDescriptor& alias : kExifAliases) {
+                    if (alias.tag == entry.key.data.exif_tag.tag)
+                        return alias.field;
+                }
+            }
+        }
         if (entry.key.kind == MetaKeyKind::XmpProperty) {
             std::string_view schema;
             std::string_view path;
@@ -3889,8 +3902,36 @@ namespace {
                     != XmpPathKind::Other)
                     return field_for_mapping(descriptor.mapping);
             }
+            for (const ExifAliasDescriptor& alias : kExifAliases) {
+                if (schema == alias.schema_ns && path == alias.path)
+                    return alias.field;
+            }
         }
         return MetadataReconcileField::None;
+    }
+
+    static bool
+    entry_participates(const MetaStore& store, EntryId id,
+                       const MetadataReconcileOptions& options) noexcept
+    {
+        const MetadataReconcileField field = field_for_entry(store, id);
+        if (field == MetadataReconcileField::None
+            || !field_enabled(field, options))
+            return false;
+        const Entry& entry = store.entry(id);
+        if (entry.key.kind == MetaKeyKind::IptcDataset)
+            return options.participate_iptc;
+        if (entry.key.kind == MetaKeyKind::ExifTag)
+            return exif_field_selected(field, options);
+        if (entry.key.kind == MetaKeyKind::XmpProperty) {
+            std::string_view schema;
+            return arena_string(store.arena(),
+                                entry.key.data.xmp_property.schema_ns, &schema)
+                   && (schema == kTiffXmpNamespace
+                           ? exif_field_selected(field, options)
+                           : true);
+        }
+        return false;
     }
 
     static MetadataReconcileFamily family_for_entry(const MetaStore& store,
@@ -3909,7 +3950,8 @@ namespace {
     }
 
     static MetadataReconcileStatus
-    map_validation_status(const MetadataValidationResult& validation) noexcept
+    map_validation_status(const MetadataValidationResult& validation,
+                          const MetadataValidationOptions& options) noexcept
     {
         if (validation.status == MetadataValidationStatus::LimitExceeded)
             return MetadataReconcileStatus::SourceLimitExceeded;
@@ -3917,7 +3959,9 @@ namespace {
             return MetadataReconcileStatus::InvalidOptions;
         MetadataValidationIssueCode code = MetadataValidationIssueCode::None;
         for (const MetadataValidationIssue& issue : validation.issues) {
-            if (issue.severity == ValidateIssueSeverity::Error) {
+            if (issue.severity == ValidateIssueSeverity::Error
+                || (options.warnings_as_errors
+                    && issue.severity == ValidateIssueSeverity::Warning)) {
                 code = issue.code;
                 break;
             }
@@ -3942,22 +3986,25 @@ namespace {
         }
     }
 
-    static MetadataReconcileResult
-    validation_failure(const MetaStore& store,
-                       const MetadataValidationResult& validation,
-                       const MetadataValidationOptions& options)
+    static MetadataReconcileResult validation_failure(
+        const MetaStore& store, const MetadataValidationResult& validation,
+        const MetadataValidationOptions& options,
+        MetadataReconcileStage stage = MetadataReconcileStage::Publish)
     {
         EntryId failed_entry = kInvalidEntryId;
         MetadataValidationIssueCode issue_code
             = MetadataValidationIssueCode::None;
         for (const MetadataValidationIssue& issue : validation.issues) {
-            if (issue.severity != ValidateIssueSeverity::Error)
+            if (issue.severity != ValidateIssueSeverity::Error
+                && !(options.warnings_as_errors
+                     && issue.severity == ValidateIssueSeverity::Warning))
                 continue;
             failed_entry = issue.entry;
             issue_code   = issue.code;
             break;
         }
-        MetadataReconcileStatus status = map_validation_status(validation);
+        MetadataReconcileStatus status = map_validation_status(validation,
+                                                               options);
         if (failed_entry != kInvalidEntryId
             && failed_entry < store.entries().size()) {
             const Entry& entry = store.entry(failed_entry);
@@ -3978,10 +4025,40 @@ namespace {
         }
         MetadataReconcileResult result
             = failure(status, field_for_entry(store, failed_entry),
-                      family_for_entry(store, failed_entry),
-                      MetadataReconcileStage::Publish, failed_entry);
+                      family_for_entry(store, failed_entry), stage,
+                      failed_entry);
         result.validation_issue = issue_code;
         return result;
+    }
+
+    static MetadataReconcileResult
+    validate_participating_entries(const MetaStore& store,
+                                   const MetadataReconcileOptions& options,
+                                   MetadataReconcileStage stage)
+    {
+        MetadataValidationOptions validation_options = options.validation;
+        validation_options.require_finalized         = true;
+        for (EntryId id = 0U; id < store.entries().size(); ++id) {
+            if (!entry_participates(store, id, options))
+                continue;
+            const MetadataValidationResult validation
+                = validate_entry(store, id, validation_options);
+            if (!validation.ok())
+                return validation_failure(store, validation, validation_options,
+                                          stage);
+        }
+        return {};
+    }
+
+    static bool unrelated_rational_denominator_issue(
+        const MetaStore& store, const MetadataValidationIssue& issue,
+        const MetadataReconcileOptions& options) noexcept
+    {
+        return issue.severity == ValidateIssueSeverity::Error
+               && issue.code
+                      == MetadataValidationIssueCode::RationalDenominatorZero
+               && issue.entry < store.entries().size()
+               && !entry_participates(store, issue.entry, options);
     }
 
     static MetadataReconcileResult
@@ -4052,6 +4129,12 @@ reconcile_descriptive_metadata(const MetaStore& source,
                            MetadataReconcileFamily::None,
                            MetadataReconcileStage::Preflight);
     }
+
+    const MetadataReconcileResult source_validation
+        = validate_participating_entries(source, options,
+                                         MetadataReconcileStage::Preflight);
+    if (source_validation.status != MetadataReconcileStatus::Ok)
+        return source_validation;
 
     Budget budget;
     budget.charged_input_entries.reserve(
@@ -4210,10 +4293,50 @@ reconcile_descriptive_metadata(const MetaStore& source,
 
     MetadataValidationOptions validation_options = options.validation;
     validation_options.require_finalized         = true;
-    const MetadataValidationResult validation
-        = validate_store(stage, validation_options);
-    if (!validation.ok())
-        return validation_failure(stage, validation, validation_options);
+    // Reconcile preflights validate every selected source value with the
+    // requested schema and wire-hint policy.  The final store can also carry
+    // unrelated opaque metadata, so do not reject a successful projection due
+    // to an unrelated entry that is outside the participating properties.
+    validation_options.validate_schema     = false;
+    validation_options.validate_wire_hints = false;
+    MetadataValidationResult validation    = validate_store(stage,
+                                                            validation_options);
+    if (!validation.ok()) {
+        uint32_t unrelated_rational_errors = 0U;
+        for (const MetadataValidationIssue& issue : validation.issues) {
+            if (unrelated_rational_denominator_issue(stage, issue, options))
+                ++unrelated_rational_errors;
+        }
+        const bool only_unrelated_rational_errors
+            = validation.status == MetadataValidationStatus::InvalidMetadata
+              && unrelated_rational_errors > 0U
+              && unrelated_rational_errors == validation.error_count
+              && !(validation_options.warnings_as_errors
+                   && validation.warning_count > 0U);
+        if (!only_unrelated_rational_errors) {
+            // Remove unrelated rational issues only from the local diagnostic
+            // list. Other validation errors and warnings-as-errors still
+            // reject the transaction and retain their own diagnostic.
+            if (validation.status
+                == MetadataValidationStatus::InvalidMetadata) {
+                validation.issues.erase(
+                    std::remove_if(
+                        validation.issues.begin(), validation.issues.end(),
+                        [&](const MetadataValidationIssue& issue) {
+                            return unrelated_rational_denominator_issue(
+                                stage, issue, options);
+                        }),
+                    validation.issues.end());
+            }
+            return validation_failure(stage, validation, validation_options);
+        }
+    }
+
+    const MetadataReconcileResult staged_validation
+        = validate_participating_entries(stage, options,
+                                         MetadataReconcileStage::Publish);
+    if (staged_validation.status != MetadataReconcileStatus::Ok)
+        return staged_validation;
 
     *out_store = std::move(stage);
     MetadataReconcileResult result

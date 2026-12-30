@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "openmeta/simple_meta.h"
+#include "openmeta/xmp_structure.h"
 
 #include <gtest/gtest.h>
 
@@ -30,6 +31,55 @@ namespace {
         out->push_back(
             std::byte { static_cast<unsigned char>((v >> 8) & 0xFF) });
         out->push_back(std::byte { static_cast<unsigned char>(v & 0xFF) });
+    }
+
+
+    static void append_u32be(uint32_t v, std::vector<std::byte>* out)
+    {
+        out->push_back(
+            std::byte { static_cast<unsigned char>((v >> 24) & 0xFF) });
+        out->push_back(
+            std::byte { static_cast<unsigned char>((v >> 16) & 0xFF) });
+        out->push_back(
+            std::byte { static_cast<unsigned char>((v >> 8) & 0xFF) });
+        out->push_back(std::byte { static_cast<unsigned char>(v & 0xFF) });
+    }
+
+
+    static void append_irb_resource(uint16_t id,
+                                    std::span<const std::byte> payload,
+                                    std::vector<std::byte>* out)
+    {
+        append_bytes("8BIM", out);
+        append_u16be(id, out);
+        out->push_back(std::byte { 0x00 });
+        out->push_back(std::byte { 0x00 });
+        append_u32be(static_cast<uint32_t>(payload.size()), out);
+        out->insert(out->end(), payload.begin(), payload.end());
+        if ((payload.size() & 1U) != 0U)
+            out->push_back(std::byte { 0x00 });
+    }
+
+
+    static std::vector<std::byte>
+    make_simple_meta_psd(std::span<const std::byte> resources)
+    {
+        std::vector<std::byte> out;
+        append_bytes("8BPS", &out);
+        append_u16be(1U, &out);
+        out.insert(out.end(), 6U, std::byte { 0x00 });
+        append_u16be(1U, &out);  // channels
+        append_u32be(1U, &out);  // height
+        append_u32be(1U, &out);  // width
+        append_u16be(8U, &out);  // depth
+        append_u16be(1U, &out);  // grayscale
+        append_u32be(0U, &out);  // color mode data
+        append_u32be(static_cast<uint32_t>(resources.size()), &out);
+        out.insert(out.end(), resources.begin(), resources.end());
+        append_u32be(0U, &out);  // layer and mask data
+        append_u16be(0U, &out);  // raw image compression
+        out.push_back(std::byte { 0x00 });
+        return out;
     }
 
 
@@ -114,6 +164,15 @@ namespace {
         PayloadOptions payload_options;
         return simple_meta_read(bytes, *store, blocks, ifds, payload,
                                 payload_parts, exif_options, payload_options);
+    }
+
+
+    static std::string_view arena_string(const ByteArena& arena,
+                                         ByteSpan span) noexcept
+    {
+        const std::span<const std::byte> bytes = arena.span(span);
+        return std::string_view(reinterpret_cast<const char*>(bytes.data()),
+                                bytes.size());
     }
 
     static std::vector<std::byte>
@@ -201,6 +260,11 @@ TEST(SimpleMetaRead, SharesWorkWithPhotoshopXmpPackets)
 
     std::vector<std::byte> jpeg { std::byte { 0xFF }, std::byte { 0xD8 } };
     append_jpeg_segment(0xEDU, app13, &jpeg);
+    // Distinct packets must share the same budget. Identical packet bytes
+    // are now decoded only once, even across multiple raw resources.
+    const size_t rating = packet.find("Rating='4'");
+    ASSERT_NE(rating, std::string::npos);
+    app13[app13.size() - packet.size() + rating + 8U] = std::byte { '5' };
     append_jpeg_segment(0xEDU, app13, &jpeg);
     jpeg.push_back(std::byte { 0xFF });
     jpeg.push_back(std::byte { 0xD9 });
@@ -235,6 +299,139 @@ TEST(SimpleMetaRead, SharesWorkWithPhotoshopXmpPackets)
             ++decoded;
     }
     EXPECT_EQ(decoded, 1U);
+}
+
+TEST(SimpleMetaRead, IdenticalJpegAndPhotoshopPacketsKeepOneLogicalArray)
+{
+    const std::string packet
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+          "<dc:subject><rdf:Bag><rdf:li>red</rdf:li><rdf:li>red</rdf:li>"
+          "</rdf:Bag></dc:subject></rdf:Description></rdf:RDF>";
+    std::vector<std::byte> app1, app13;
+    append_bytes("http://ns.adobe.com/xap/1.0/", &app1);
+    app1.push_back(std::byte { 0 });
+    append_bytes(packet, &app1);
+    append_bytes("Photoshop 3.0", &app13);
+    app13.push_back(std::byte { 0 });
+    append_irb_resource(0x0424U, std::as_bytes(std::span(packet)), &app13);
+    for (const bool irb_first : { false, true }) {
+        std::vector<std::byte> jpeg { std::byte { 0xFF }, std::byte { 0xD8 } };
+        if (irb_first)
+            append_jpeg_segment(0xEDU, app13, &jpeg);
+        append_jpeg_segment(0xE1U, app1, &jpeg);
+        append_jpeg_segment(0xE1U, app1, &jpeg);
+        if (!irb_first)
+            append_jpeg_segment(0xEDU, app13, &jpeg);
+        jpeg.push_back(std::byte { 0xFF });
+        jpeg.push_back(std::byte { 0xD9 });
+        std::array<ContainerBlockRef, 5> blocks {};
+        std::array<ExifIfdRef, 2> ifds {};
+        std::array<std::byte, 4096U> payload {};
+        std::array<uint32_t, 5> indices {};
+        MetaStore store;
+        const auto read = simple_meta_read(jpeg, store, blocks, ifds, payload,
+                                           indices, SimpleMetaDecodeOptions {});
+        ASSERT_EQ(read.scan.written, 3U);
+        ASSERT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+        uint32_t items = 0U, resources = 0U;
+        for (const auto& entry : store.entries()) {
+            if (entry.key.kind == MetaKeyKind::PhotoshopIrb)
+                ++resources;
+            if (entry.key.kind == MetaKeyKind::XmpProperty
+                && entry.value.kind == MetaValueKind::Text
+                && arena_string(store.arena(), entry.value.data.span) == "red")
+                ++items;
+        }
+        EXPECT_EQ(items, 2U);
+        EXPECT_EQ(resources, 1U);
+    }
+}
+
+TEST(SimpleMetaRead, DecodesPsdXmpPacketOnceAndPreservesStructures)
+{
+    const std::string packet
+        = "<x:xmpmeta xmlns:x='adobe:ns:meta/' "
+          "xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#' "
+          "xmlns:test='urn:test:psd-structure' "
+          "xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+          "<rdf:RDF><rdf:Description>"
+          "<test:Record rdf:parseType='Resource'>"
+          "<test:Value>once</test:Value>"
+          "</test:Record>"
+          "<dc:subject><rdf:Bag><rdf:li>same</rdf:li>"
+          "<rdf:li>same</rdf:li></rdf:Bag></dc:subject>"
+          "</rdf:Description></rdf:RDF></x:xmpmeta>";
+    const std::span<const std::byte> packet_bytes(
+        reinterpret_cast<const std::byte*>(packet.data()), packet.size());
+    std::vector<std::byte> resources;
+    append_irb_resource(0x0424U, packet_bytes, &resources);
+    append_irb_resource(0x0424U, packet_bytes, &resources);
+    const std::vector<std::byte> psd = make_simple_meta_psd(resources);
+
+    std::array<ContainerBlockRef, 8> blocks {};
+    std::array<ExifIfdRef, 8> ifds {};
+    std::vector<std::byte> payload(4096U);
+    std::array<uint32_t, 8> payload_parts {};
+    for (uint32_t mode = 0U; mode < 3U; ++mode) {
+        MetaStore store;
+        SimpleMetaDecodeOptions options;
+        if (mode == 1U) {
+            options.photoshop_irb.xmp.preserve_custom_structures = true;
+        } else if (mode == 2U) {
+            options.photoshop_irb.decode_xmp_packet = false;
+        } else {
+            options.xmp.preserve_custom_structures = true;
+        }
+        const SimpleMetaResult read = simple_meta_read(psd, store, blocks, ifds,
+                                                       payload, payload_parts,
+                                                       options);
+
+        EXPECT_EQ(read.scan.status, ScanStatus::Ok);
+        if (mode == 2U) {
+            EXPECT_EQ(read.xmp.status, XmpDecodeStatus::Unsupported);
+            uint32_t source_xmp_entries = 0U;
+            for (const Entry& entry : store.entries()) {
+                if (entry.key.kind == MetaKeyKind::XmpProperty
+                    && arena_string(store.arena(),
+                                    entry.key.data.xmp_property.schema_ns)
+                           == "urn:test:psd-structure") {
+                    ++source_xmp_entries;
+                }
+            }
+            EXPECT_EQ(source_xmp_entries, 0U);
+            continue;
+        }
+        EXPECT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+        uint32_t values            = 0U;
+        uint32_t repeated_items    = 0U;
+        uint32_t record_containers = 0U;
+        for (const Entry& entry : store.entries()) {
+            if (entry.key.kind != MetaKeyKind::XmpProperty)
+                continue;
+            const std::string_view schema
+                = arena_string(store.arena(),
+                               entry.key.data.xmp_property.schema_ns);
+            const std::string_view path
+                = arena_string(store.arena(),
+                               entry.key.data.xmp_property.property_path);
+            if (schema == "urn:test:psd-structure" && path == "Record"
+                && xmp_container_kind(entry) == XmpContainerKind::Struct) {
+                ++record_containers;
+            }
+            if (schema == "urn:test:psd-structure" && path == "Record/Value")
+                ++values;
+            if (schema == "http://purl.org/dc/elements/1.1/"
+                && entry.value.kind == MetaValueKind::Text
+                && arena_string(store.arena(), entry.value.data.span)
+                       == "same") {
+                ++repeated_items;
+            }
+        }
+        EXPECT_EQ(record_containers, 1U);
+        EXPECT_EQ(values, 1U);
+        EXPECT_EQ(repeated_items, 2U);
+    }
 }
 
 

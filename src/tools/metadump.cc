@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#include "../openmeta/crt_file_compat.h"
 #include "../openmeta/xmp_sidecar_read_internal.h"
 #include "cli_output_safety.h"
 #include "cli_parse.h"
@@ -175,83 +174,6 @@ namespace {
             return true;
         }
         return false;
-    }
-
-
-    static bool read_file_bytes(const char* path, std::vector<std::byte>* out,
-                                uint64_t max_bytes)
-    {
-        if (!out) {
-            return false;
-        }
-        out->clear();
-        if (!path || !*path) {
-            return false;
-        }
-
-        std::FILE* f = detail::open_binary_file(path, "rb");
-        if (!f) {
-            return false;
-        }
-        if (std::fseek(f, 0, SEEK_END) != 0) {
-            std::fclose(f);
-            return false;
-        }
-        const long end = std::ftell(f);
-        if (end < 0) {
-            std::fclose(f);
-            return false;
-        }
-        if (max_bytes != 0U && static_cast<uint64_t>(end) > max_bytes) {
-            std::fclose(f);
-            return false;
-        }
-        if (std::fseek(f, 0, SEEK_SET) != 0) {
-            std::fclose(f);
-            return false;
-        }
-
-        out->resize(static_cast<size_t>(end));
-        if (end > 0) {
-            const size_t n = std::fread(out->data(), 1, out->size(), f);
-            if (n != out->size()) {
-                std::fclose(f);
-                out->clear();
-                return false;
-            }
-        }
-        std::fclose(f);
-        return true;
-    }
-
-
-    static void xmp_sidecar_candidates(const char* path, std::string* out_a,
-                                       std::string* out_b)
-    {
-        if (out_a) {
-            out_a->clear();
-        }
-        if (out_b) {
-            out_b->clear();
-        }
-        if (!path || !*path || !out_a || !out_b) {
-            return;
-        }
-
-        const std::string s(path);
-        *out_b = s + ".xmp";
-
-        const size_t sep = s.find_last_of("/\\");
-        const size_t dot = s.find_last_of('.');
-        if (dot != std::string::npos
-            && (sep == std::string::npos || dot > sep)) {
-            *out_a = s.substr(0, dot) + ".xmp";
-        } else {
-            *out_a = *out_b;
-        }
-        if (*out_a == *out_b) {
-            out_b->clear();
-        }
     }
 
 
@@ -950,9 +872,10 @@ main(int argc, char** argv)
         std::vector<uint32_t> payload_parts(16384);
 
         MetaStore store;
-        SimpleMetaResult read
-            = simple_meta_read_growing(file.bytes(), store, blocks, ifd_refs,
-                                       payload, payload_parts, decode_options);
+        detail::XmpPacketReadState packets;
+        SimpleMetaResult read = detail::simple_meta_read_growing_tracked(
+            file.bytes(), store, blocks, ifd_refs, payload, payload_parts,
+            decode_options, xmp_sidecar ? &packets : nullptr);
         if (detail::read_limit_reached(read)) {
             std::fprintf(stderr, "metadump: metadata read limit exceeded\n");
             exit_code = 1;
@@ -962,36 +885,40 @@ main(int argc, char** argv)
         bool incomplete_xmp = structured
                               && !detail::structured_xmp_read_complete(read);
         if (xmp_sidecar && !incomplete_xmp) {
-            std::string sidecar_a;
-            std::string sidecar_b;
-            xmp_sidecar_candidates(path, &sidecar_a, &sidecar_b);
-            const char* candidates[2]
-                = { sidecar_a.c_str(),
-                    sidecar_b.empty() ? nullptr : sidecar_b.c_str() };
-            for (size_t i = 0; i < 2; ++i) {
-                const char* sp = candidates[i];
-                if (!sp || !*sp) {
+            const uint64_t cap
+                = detail::sidecar_byte_limit(decode_options.xmp.limits,
+                                             max_file_bytes);
+            for (const auto& sp : detail::xmp_sidecar_candidates(path)) {
+                if (sp.empty())
                     continue;
-                }
-                std::vector<std::byte> xmp_bytes;
-                if (!read_file_bytes(sp, &xmp_bytes, max_file_bytes)) {
-                    if (structured && tool_cli::file_exists(sp)) {
+                MappedFile sidecar;
+                const auto status = sidecar.open(sp.c_str(), cap);
+                if (status != MappedFileStatus::Ok) {
+                    if (status == MappedFileStatus::TooLarge) {
+                        read.xmp.status = XmpDecodeStatus::LimitExceeded;
+                        break;
+                    }
+                    if (structured && tool_cli::file_exists(sp.c_str())) {
                         incomplete_xmp = true;
                         break;
                     }
                     continue;
                 }
                 const XmpDecodeResult decoded
-                    = structured
-                          ? detail::decode_xmp_sidecar(xmp_bytes, store,
-                                                       decode_options, read)
-                          : decode_xmp_packet(xmp_bytes, store,
-                                              EntryFlags::None,
-                                              decode_options.xmp);
+                    = detail::decode_xmp_sidecar(sidecar.bytes(), store,
+                                                 decode_options, read, packets);
+                if (decoded.status == XmpDecodeStatus::LimitExceeded)
+                    break;
                 if (structured && decoded.status != XmpDecodeStatus::Ok) {
                     incomplete_xmp = true;
                     break;
                 }
+            }
+            if (detail::read_limit_reached(read)) {
+                std::fprintf(stderr,
+                             "metadump: metadata read limit exceeded\n");
+                exit_code = 1;
+                continue;
             }
         }
         if (incomplete_xmp) {

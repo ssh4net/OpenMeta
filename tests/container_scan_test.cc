@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -1187,6 +1188,83 @@ namespace {
     }
 
 
+    TEST(ContainerScan, BmffTopLevelJumbfBoxesAreReported)
+    {
+        std::vector<std::byte> file;
+        std::vector<std::byte> ftyp_payload;
+        append_fourcc(&ftyp_payload, fourcc('a', 'v', 'i', 'f'));
+        append_u32be(&ftyp_payload, 0U);
+        append_fourcc(&ftyp_payload, fourcc('m', 'i', 'f', '1'));
+        append_bmff_box(&file, fourcc('f', 't', 'y', 'p'), ftyp_payload);
+        const uint64_t jumb_offset              = file.size();
+        const std::array<std::byte, 4U> payload = {
+            std::byte { 0x01 },
+            std::byte { 0x02 },
+            std::byte { 0x03 },
+            std::byte { 0x04 },
+        };
+        append_bmff_box(&file, fourcc('j', 'u', 'm', 'b'), payload);
+
+        std::array<ContainerBlockRef, 4U> blocks {};
+        const ScanResult scan = scan_bmff(file, blocks);
+        ASSERT_EQ(scan.status, ScanStatus::Ok);
+        ASSERT_EQ(scan.written, 1U);
+        EXPECT_EQ(blocks[0].format, ContainerFormat::Avif);
+        EXPECT_EQ(blocks[0].kind, ContainerBlockKind::Jumbf);
+        EXPECT_EQ(blocks[0].id, fourcc('j', 'u', 'm', 'b'));
+        EXPECT_EQ(blocks[0].aux_u32, fourcc('j', 'u', 'm', 'b'));
+        EXPECT_EQ(blocks[0].outer_offset, jumb_offset);
+        EXPECT_EQ(blocks[0].outer_size, 12U);
+        EXPECT_EQ(blocks[0].data_offset, jumb_offset);
+        EXPECT_EQ(blocks[0].data_size, 12U);
+    }
+
+    TEST(ContainerScan, BmffJp2ExifUuidPayload)
+    {
+        std::vector<std::byte> ftyp_payload;
+        append_fourcc(&ftyp_payload, fourcc('j', 'p', '2', ' '));
+        append_u32be(&ftyp_payload, 0U);
+        append_fourcc(&ftyp_payload, fourcc('j', 'p', '2', ' '));
+        std::vector<std::byte> file;
+        append_bmff_box(&file, fourcc('f', 't', 'y', 'p'), ftyp_payload);
+
+        static constexpr std::array<std::byte, 16U> exif_uuid = {
+            std::byte { 0x4A }, std::byte { 0x70 }, std::byte { 0x67 },
+            std::byte { 0x54 }, std::byte { 0x69 }, std::byte { 0x66 },
+            std::byte { 0x66 }, std::byte { 0x45 }, std::byte { 0x78 },
+            std::byte { 0x69 }, std::byte { 0x66 }, std::byte { 0x2D },
+            std::byte { 0x3E }, std::byte { 0x4A }, std::byte { 0x50 },
+            std::byte { 0x32 },
+        };
+        std::vector<std::byte> payload;
+        append_bytes(&payload, "Exif");
+        payload.push_back(std::byte { 0x00 });
+        payload.push_back(std::byte { 0x00 });
+        append_bytes(&payload, "II");
+        append_u16le(&payload, 42U);
+        append_u32le(&payload, 8U);
+        append_u16le(&payload, 0U);
+        append_u32le(&payload, 0U);
+        const uint64_t uuid_offset = file.size();
+        append_u32be(&file, static_cast<uint32_t>(8U + exif_uuid.size()
+                                                  + payload.size()));
+        append_fourcc(&file, fourcc('u', 'u', 'i', 'd'));
+        file.insert(file.end(), exif_uuid.begin(), exif_uuid.end());
+        file.insert(file.end(), payload.begin(), payload.end());
+
+        std::array<ContainerBlockRef, 4U> blocks {};
+        const ScanResult scan = scan_bmff(file, blocks);
+        ASSERT_EQ(scan.status, ScanStatus::Ok);
+        ASSERT_EQ(scan.written, 1U);
+        EXPECT_EQ(blocks[0].format, ContainerFormat::Jp2);
+        EXPECT_EQ(blocks[0].kind, ContainerBlockKind::Exif);
+        EXPECT_EQ(blocks[0].chunking, BlockChunking::Jp2UuidPayload);
+        EXPECT_EQ(blocks[0].id, fourcc('u', 'u', 'i', 'd'));
+        EXPECT_EQ(blocks[0].outer_offset, uuid_offset);
+        EXPECT_EQ(blocks[0].data_offset, uuid_offset + 30U);
+        EXPECT_EQ(blocks[0].data_size, 14U);
+    }
+
     TEST(ContainerScan, BmffUuidExifPayload)
     {
         std::vector<std::byte> file;
@@ -1426,6 +1504,17 @@ namespace {
         append_jumbf_part(1U, "AB");
         append_jumbf_part(2U, "CD");
 
+        for (const std::string_view type : { "SPEC", "RESI" }) {
+            std::vector<std::byte> layer;
+            append_bytes(&layer, "JP");
+            append_u16be(&layer, 3U);
+            append_u32be(&layer, 1U);
+            append_u32be(&layer, 12U);
+            append_bytes(&layer, type);
+            append_bytes(&layer, "abcd");
+            append_jpeg_segment(&jpeg, 0xFFEBU, layer);
+        }
+
         auto append_ambiguous_app11 = [&](std::string_view payload) {
             std::vector<std::byte> part;
             append_bytes(&part, "JP");
@@ -1480,6 +1569,12 @@ namespace {
         std::array<ContainerBlockRef, 16> expected {};
         const ScanResult contiguous = scan_jpeg(jpeg, expected);
         ASSERT_EQ(contiguous.status, ScanStatus::Ok);
+        EXPECT_EQ(std::count_if(expected.begin(), expected.end(),
+                                [](const ContainerBlockRef& block) {
+                                    return block.kind
+                                           == ContainerBlockKind::Jumbf;
+                                }),
+                  4);
         ASSERT_GT(contiguous.written, 0U);
 
         constexpr size_t prefix_size = 37U;
@@ -1710,10 +1805,9 @@ namespace {
         append_fourcc(&jp2, fourcc('j', 'p', '2', 'c'));
         const uint64_t jp2_payload_begin = jp2.size();
         jp2.insert(jp2.end(), payload_size, std::byte { 0x77 });
-        const std::array<std::byte, 6> jp2_xmp = {
-            std::byte { '<' }, std::byte { 'x' }, std::byte { 'm' },
-            std::byte { 'p' }, std::byte { '/' }, std::byte { '>' },
-        };
+        constexpr std::string_view jp2_xmp_text = "<x:xmpmeta/>";
+        const auto jp2_xmp                      = std::as_bytes(
+            std::span(jp2_xmp_text.data(), jp2_xmp_text.size()));
         append_bmff_box(&jp2, fourcc('x', 'm', 'l', ' '), jp2_xmp);
         expect_random_access_parity(
             jp2, jp2_payload_begin + 4096U,
@@ -1734,7 +1828,7 @@ namespace {
         append_fourcc(&jxl, fourcc('j', 'x', 'l', 'c'));
         const uint64_t jxl_payload_begin = jxl.size();
         jxl.insert(jxl.end(), payload_size, std::byte { 0x88 });
-        const std::array<std::byte, 6> jxl_xmp = jp2_xmp;
+        const auto jxl_xmp = jp2_xmp;
         append_bmff_box(&jxl, fourcc('x', 'm', 'l', ' '), jxl_xmp);
         expect_random_access_parity(
             jxl, jxl_payload_begin + 4096U,
@@ -2620,7 +2714,7 @@ namespace {
         jxl.insert(jxl.end(), exif_box_payload.begin(), exif_box_payload.end());
 
         std::vector<std::byte> xml_payload;
-        append_bytes(&xml_payload, "<xmp/>");
+        append_bytes(&xml_payload, "<x:xmpmeta/>");
         append_u32be(&jxl, static_cast<uint32_t>(8 + xml_payload.size()));
         append_fourcc(&jxl, fourcc('x', 'm', 'l', ' '));
         jxl.insert(jxl.end(), xml_payload.begin(), xml_payload.end());
@@ -2654,7 +2748,7 @@ namespace {
         append_u32be(&jp2, 0x0D0A870A);
 
         std::vector<std::byte> xml_payload;
-        append_bytes(&xml_payload, "<xmp/>");
+        append_bytes(&xml_payload, "<x:xmpmeta/>");
         append_bmff_box(&jp2, fourcc('x', 'm', 'l', ' '),
                         std::span<const std::byte>(xml_payload.data(),
                                                    xml_payload.size()));
@@ -2679,6 +2773,22 @@ namespace {
         EXPECT_EQ(blocks[1].kind, ContainerBlockKind::Exif);
         EXPECT_EQ(blocks[1].chunking, BlockChunking::BmffExifTiffOffsetU32Be);
         EXPECT_EQ(blocks[1].aux_u32, 0U);
+    }
+
+    TEST(ContainerScan, Jp2NonXmpXmlIsNotClassifiedAsXmp)
+    {
+        std::vector<std::byte> jp2;
+        append_u32be(&jp2, 12U);
+        append_fourcc(&jp2, fourcc('j', 'P', ' ', ' '));
+        append_u32be(&jp2, 0x0D0A870AU);
+        constexpr std::string_view gml = "<gml:FeatureCollection/>";
+        append_bmff_box(&jp2, fourcc('x', 'm', 'l', ' '),
+                        std::as_bytes(std::span(gml.data(), gml.size())));
+
+        std::array<ContainerBlockRef, 4U> blocks {};
+        const ScanResult scan = scan_jp2(jp2, blocks);
+        EXPECT_EQ(scan.status, ScanStatus::Ok);
+        EXPECT_EQ(scan.written, 0U);
     }
 
 

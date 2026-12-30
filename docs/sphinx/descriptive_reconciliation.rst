@@ -164,10 +164,16 @@ Set ``preserve_custom_xmp_structures=true`` on C++ bytes/file or random-access
 snapshot read options, file preparation options, or prepared-snapshot execution
 options that read destination XMP. The default is false. Retention mode rejects
 unsupported, malformed or truncated XMP packets, even after another packet
-decodes successfully. Size failures report ``LimitExceeded``. Optional destination
-merge failures retain per-carrier status and warnings and contribute no partial
-tree; preparation can continue from other metadata. Low-level XMP
-preservation options remain available.
+decodes successfully. Size failures report ``LimitExceeded``. If a destination packet or sidecar
+selected for merge is present but unusable, preparation fails and reports
+the carrier status. No partial tree enters the selected store.
+
+Reconciliation checks the participating title, description and rights
+fields and validates their native mappings. An unrelated type, count or
+zero rational denominator no longer blocks a valid update. Structural and
+resource limits still apply. An empty selected default or an ambiguous
+native text value can still stop the update. Check the field diagnostics
+before choosing a replacement or deleting a value.
 
 Reconcile the chosen source before preparation. Destination-sidecar and embedded
 XMP merge controls remain separate writer policies; they do not import a source

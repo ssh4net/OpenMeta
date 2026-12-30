@@ -4,6 +4,7 @@
 
 #include "decoder_store_limits_internal.h"
 #include "photoshop_irb_internal.h"
+#include "xmp_packet_read_internal.h"
 
 #include <cstdio>
 #include <cstring>
@@ -3087,6 +3088,16 @@ PhotoshopIrbDecodeResult
 decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
                      const PhotoshopIrbDecodeOptions& options) noexcept
 {
+    return detail::decode_photoshop_irb_tracked(irb_bytes, store, options,
+                                                nullptr);
+}
+
+PhotoshopIrbDecodeResult
+detail::decode_photoshop_irb_tracked(std::span<const std::byte> irb_bytes,
+                                     MetaStore& store,
+                                     const PhotoshopIrbDecodeOptions& options,
+                                     XmpPacketReadState* packets) noexcept
+{
     PhotoshopIrbDecodeResult result;
 
     if (irb_bytes.empty() || !match(irb_bytes, 0, "8BIM", 4)) {
@@ -3228,49 +3239,70 @@ decode_photoshop_irb(std::span<const std::byte> irb_bytes, MetaStore& store,
                 return result;
             }
         }
+        if (packets && resource_id == 0x0424U)
+            packets->saw_irb_packet = true;
         if (options.decode_xmp_packet && resource_id == 0x0424U) {
             constexpr uint64_t kDefaultXmpWorkLimit = 256ULL * 1024ULL
                                                       * 1024ULL;
             const uint64_t xmp_work_limit
-                = options.xmp.limits.max_total_decode_work_bytes == 0U
+                = !packets
+                          && options.xmp.limits.max_total_decode_work_bytes
+                                 == 0U
                       ? kDefaultXmpWorkLimit
                       : options.xmp.limits.max_total_decode_work_bytes;
             if (result.xmp_decode_work_bytes >= xmp_work_limit) {
                 result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
                 return result;
             }
-            XmpDecodeOptions nested_options   = options.xmp;
-            const uint64_t remaining_xmp_work = xmp_work_limit
-                                                - result.xmp_decode_work_bytes;
-            nested_options.limits.max_total_decode_work_bytes
-                = remaining_xmp_work;
-            const uint32_t nested_entry_limit
-                = decoder_store_limits_internal::effective_max_total_entries(
-                    options.limits.max_total_entries);
-            if (nested_options.limits.max_properties > nested_entry_limit) {
-                nested_options.limits.max_properties = nested_entry_limit;
-            }
-            const uint64_t nested_arena_limit
-                = decoder_store_limits_internal::effective_max_arena_bytes(
-                    options.limits.max_arena_bytes);
-            if (nested_options.limits.max_arena_bytes == 0U
-                || nested_options.limits.max_arena_bytes > nested_arena_limit) {
-                nested_options.limits.max_arena_bytes = nested_arena_limit;
-            }
-            const XmpDecodeResult xmp = decode_xmp_packet(payload, store,
-                                                          EntryFlags::Derived,
-                                                          nested_options);
-            result.xmp_entries_decoded += xmp.entries_decoded;
-            if (xmp.decode_work_bytes
-                > UINT64_MAX - result.xmp_decode_work_bytes) {
-                result.xmp_decode_work_bytes = UINT64_MAX;
+            XmpDecodeOptions nested_options = options.xmp;
+            uint64_t& remaining
+                = nested_options.limits.max_total_decode_work_bytes;
+            remaining        = xmp_work_limit - result.xmp_decode_work_bytes;
+            using Match      = detail::XmpPacketReadState::Match;
+            const auto match = packets ? packets->observe(store.arena(),
+                                                          payload, remaining,
+                                                          entry.value.data.span)
+                                       : Match::First;
+            result.xmp_decode_work_bytes = xmp_work_limit - remaining;
+            if (match == Match::Limit
+                || (match == Match::First && !remaining)) {
                 result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
                 return result;
             }
-            result.xmp_decode_work_bytes += xmp.decode_work_bytes;
-            if (xmp.status == XmpDecodeStatus::LimitExceeded) {
-                result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
-                return result;
+            if (match == Match::First) {
+                const uint32_t nested_entry_limit
+                    = decoder_store_limits_internal::effective_max_total_entries(
+                        options.limits.max_total_entries);
+                if (nested_options.limits.max_properties > nested_entry_limit) {
+                    nested_options.limits.max_properties = nested_entry_limit;
+                }
+                const uint64_t nested_arena_limit
+                    = decoder_store_limits_internal::effective_max_arena_bytes(
+                        options.limits.max_arena_bytes);
+                if (nested_options.limits.max_arena_bytes == 0U
+                    || nested_options.limits.max_arena_bytes
+                           > nested_arena_limit) {
+                    nested_options.limits.max_arena_bytes = nested_arena_limit;
+                }
+                const XmpDecodeResult xmp
+                    = decode_xmp_packet(payload, store, EntryFlags::Derived,
+                                        nested_options);
+                if (packets)
+                    detail::merge_xmp_status(
+                        &packets->irb_status, xmp.status,
+                        nested_options.preserve_custom_structures);
+                result.xmp_entries_decoded += xmp.entries_decoded;
+                if (xmp.decode_work_bytes
+                    > UINT64_MAX - result.xmp_decode_work_bytes) {
+                    result.xmp_decode_work_bytes = UINT64_MAX;
+                    result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+                    return result;
+                }
+                result.xmp_decode_work_bytes += xmp.decode_work_bytes;
+                if (xmp.status == XmpDecodeStatus::LimitExceeded) {
+                    result.status = PhotoshopIrbDecodeStatus::LimitExceeded;
+                    return result;
+                }
             }
         }
         if (options.decode_icc_profile && resource_id == 0x040FU) {

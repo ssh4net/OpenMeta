@@ -2606,6 +2606,18 @@ namespace {
         return TransferStatus::InternalError;
     }
 
+    static TransferStatus transfer_status_from_preparation(
+        const PrepareTransferFileResult& result) noexcept
+    {
+        // A selected XMP provider was present but could not be preserved.
+        // Surface its specific status alongside the file-level read error.
+        if (result.file_status == TransferFileStatus::ReadFailed
+            && result.prepare.code == PrepareTransferCode::XmpPackFailed
+            && result.prepare.status != TransferStatus::Ok)
+            return result.prepare.status;
+        return transfer_status_from_file_status(result.file_status);
+    }
+
     static std::string canonical_time_patch_name(std::string_view s)
     {
         std::string out;
@@ -3361,6 +3373,8 @@ namespace {
         out["require_jpeg_iptc_action"] = bundle.require_jpeg_iptc_action;
         out["require_chunk_exif_action"] = bundle.require_chunk_exif_action;
         out["require_chunk_xmp_action"]  = bundle.require_chunk_xmp_action;
+        out["require_chunk_iptc_action"] = bundle.require_chunk_iptc_action;
+        out["require_jumbf_action"]      = bundle.require_jumbf_action;
         out["redact_png_gps"]            = bundle.redact_png_gps;
         out["redact_png_personal"]       = bundle.redact_png_personal;
         out["redact_png_iptc"]           = bundle.redact_png_iptc;
@@ -3765,8 +3779,7 @@ namespace {
             error_code     = "apply_time_patches_failed";
             error_message  = exec.time_patch.message;
         } else if (prepared.file_status != TransferFileStatus::Ok) {
-            overall_status = transfer_status_from_file_status(
-                prepared.file_status);
+            overall_status = transfer_status_from_preparation(prepared);
             error_stage   = "file";
             error_code    = prepare_transfer_file_code_name(prepared.code);
             error_message = prepared.prepare.message;
@@ -4186,8 +4199,7 @@ namespace {
         std::string error_code        = "none";
         std::string error_message;
         if (result.prepared.file_status != TransferFileStatus::Ok) {
-            overall_status = transfer_status_from_file_status(
-                result.prepared.file_status);
+            overall_status = transfer_status_from_preparation(result.prepared);
             error_stage = "file";
             error_code  = prepare_transfer_file_code_name(result.prepared.code);
             error_message = result.prepared.prepare.message;
@@ -4467,8 +4479,7 @@ namespace {
         std::string error_code        = "none";
         std::string error_message;
         if (result.prepared.file_status != TransferFileStatus::Ok) {
-            overall_status = transfer_status_from_file_status(
-                result.prepared.file_status);
+            overall_status = transfer_status_from_preparation(result.prepared);
             error_stage = "file";
             error_code  = prepare_transfer_file_code_name(result.prepared.code);
             error_message = result.prepared.prepare.message;
@@ -5887,8 +5898,7 @@ namespace {
             error_code     = "apply_time_patches_failed";
             error_message  = exec.time_patch.message;
         } else if (prepared.file_status != TransferFileStatus::Ok) {
-            overall_status = transfer_status_from_file_status(
-                prepared.file_status);
+            overall_status = transfer_status_from_preparation(prepared);
             error_stage   = "file";
             error_code    = prepare_transfer_file_code_name(prepared.code);
             error_message = prepared.prepare.message;
@@ -9073,7 +9083,8 @@ make_read_decode_options(const OpenMetaResourcePolicy& policy,
 
 static void
 decode_document_bytes(PyDocument& doc, std::span<const std::byte> bytes,
-                      const SimpleMetaDecodeOptions& decode_options)
+                      const SimpleMetaDecodeOptions& decode_options,
+                      detail::XmpPacketReadState* sidecars = nullptr)
 {
     doc.file_bytes = bytes;
     doc.blocks.resize(128U);
@@ -9082,9 +9093,9 @@ decode_document_bytes(PyDocument& doc, std::span<const std::byte> bytes,
     doc.payload_parts.resize(16384U);
 
     doc.store  = MetaStore();
-    doc.result = simple_meta_read_growing(doc.file_bytes, doc.store, doc.blocks,
-                                          doc.ifds, doc.payload,
-                                          doc.payload_parts, decode_options);
+    doc.result = detail::simple_meta_read_growing_tracked(
+        doc.file_bytes, doc.store, doc.blocks, doc.ifds, doc.payload,
+        doc.payload_parts, decode_options, sidecars);
 
     doc.blocks.resize(doc.result.scan.written);
     const uint32_t ifds_written = doc.result.exif.ifds_written;
@@ -9201,7 +9212,9 @@ read_document(const std::string& path, bool include_pointer_tags,
         }
         throw std::runtime_error("failed to map file");
     }
-    decode_document_bytes(*doc, doc->file.bytes(), decode_options);
+    detail::XmpPacketReadState packets;
+    decode_document_bytes(*doc, doc->file.bytes(), decode_options,
+                          include_xmp_sidecar ? &packets : nullptr);
 
     if (include_xmp_sidecar && !detail::read_limit_reached(doc->result)) {
         const uint64_t cap
@@ -9222,7 +9235,8 @@ read_document(const std::string& path, bool include_pointer_tags,
             }
             const XmpDecodeResult one
                 = detail::decode_xmp_sidecar(sidecar.bytes(), doc->store,
-                                             decode_options, doc->result);
+                                             decode_options, doc->result,
+                                             packets);
             if (one.status != XmpDecodeStatus::Ok)
                 doc->xmp_sidecars_complete = false;
             if (one.status == XmpDecodeStatus::LimitExceeded)

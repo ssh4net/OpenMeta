@@ -2038,9 +2038,10 @@ main(int argc, char** argv)
         std::vector<uint32_t> payload_parts(16384);
 
         MetaStore store;
-        SimpleMetaResult read
-            = simple_meta_read_growing(bytes, store, blocks, ifd_refs, payload,
-                                       payload_parts, decode_options);
+        detail::XmpPacketReadState packets;
+        SimpleMetaResult read = detail::simple_meta_read_growing_tracked(
+            bytes, store, blocks, ifd_refs, payload, payload_parts,
+            decode_options, xmp_sidecar ? &packets : nullptr);
         if (decode_options.xmp.preserve_custom_structures
             && !detail::structured_xmp_read_complete(read)) {
             std::fprintf(
@@ -2089,7 +2090,7 @@ main(int argc, char** argv)
 
                 const XmpDecodeResult one
                     = detail::decode_xmp_sidecar(sidecar.bytes(), store,
-                                                 decode_options, read);
+                                                 decode_options, read, packets);
                 std::printf("xmp_sidecar=%s status=%s entries=%u\n",
                             display_sp.c_str(), xmp_status_name(one.status),
                             static_cast<unsigned>(one.entries_decoded));

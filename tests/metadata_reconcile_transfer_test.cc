@@ -1838,6 +1838,32 @@ make_collection_snapshot(std::string_view title,
     return output->store.is_finalized();
 }
 
+static bool
+make_history_snapshot(std::string_view action, std::string_view instance_id,
+                      std::string_view when,
+                      openmeta::TransferSourceSnapshot* output)
+{
+    if (!output)
+        return false;
+    constexpr std::string_view kXmpMmNamespace
+        = "http://ns.adobe.com/xap/1.0/mm/";
+    std::vector<openmeta::MetadataAuthoringEntry> entries;
+    entries.push_back(make_xmp_text_entry(kXmpMmNamespace,
+                                          "History[1]/stEvt:action", action));
+    entries.push_back(make_xmp_text_entry(kXmpMmNamespace,
+                                          "History[1]/stEvt:instanceID",
+                                          instance_id));
+    if (!when.empty()) {
+        entries.push_back(make_xmp_text_entry(kXmpMmNamespace,
+                                              "History[1]/stEvt:when", when));
+    }
+    openmeta::MetaStore store;
+    if (!openmeta::create_metadata_store(entries, &store).ok())
+        return false;
+    *output = openmeta::build_transfer_source_snapshot(store);
+    return output->store.is_finalized();
+}
+
 static void
 expect_custom_provider(const openmeta::MetaStore& store, std::string_view title)
 {
@@ -2162,27 +2188,105 @@ TEST(MetadataReconcileTransfer,
                     std::byte { 'd' }
                 };
                 ASSERT_TRUE(write_bytes_file(sidecar_path, invalid_packet));
-                const auto failover
+                const auto refused
                     = openmeta::execute_prepared_transfer_snapshot(
                         source_snapshot, before, options);
-                EXPECT_FALSE(failover.prepared.xmp_existing_sidecar_loaded);
-                EXPECT_NE(failover.prepared.xmp_existing_sidecar_status,
+                EXPECT_FALSE(refused.prepared.xmp_existing_sidecar_loaded);
+                EXPECT_NE(refused.prepared.xmp_existing_sidecar_status,
                           openmeta::TransferStatus::Ok);
-                EXPECT_TRUE(failover.xmp_existing_destination_embedded_loaded);
-                ASSERT_EQ(failover.execute.edit_apply.status,
-                          openmeta::TransferStatus::Ok);
-                const auto failover_read
-                    = openmeta::read_transfer_source_snapshot_bytes(
-                        failover.execute.edited_output, read_options);
-                ASSERT_EQ(failover_read.status, openmeta::TransferStatus::Ok);
-                expect_selected_collection(failover_read.snapshot.store,
-                                           labels[1U]);
+                EXPECT_TRUE(refused.xmp_existing_destination_embedded_loaded);
+                // A valid higher-priority packet cannot repair a damaged
+                // input provider. Never publish a partially merged image.
+                EXPECT_EQ(refused.prepared.prepare.code,
+                          openmeta::PrepareTransferCode::XmpPackFailed);
+                EXPECT_EQ(refused.prepared.prepare.status,
+                          openmeta::TransferStatus::Malformed);
+                EXPECT_TRUE(refused.prepared.bundle.blocks.empty());
+                EXPECT_TRUE(refused.execute.edited_output.empty());
+                EXPECT_TRUE(refused.xmp_sidecar_output.empty());
                 ASSERT_TRUE(write_bytes_file(sidecar_path, sidecar));
             }
             EXPECT_EQ(embedded.execute.edited_output, before);
             expect_media_and_unmanaged_bytes(carrier.kind, before,
                                              result.execute.edited_output);
         }
+    }
+}
+
+TEST(MetadataReconcileTransfer,
+     StructuredRootsWithoutContainerMarkerUseWholeProviderPrecedence)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for XMP structure readback.";
+#endif
+    openmeta::TransferSourceSnapshot source_snapshot;
+    openmeta::TransferSourceSnapshot destination_snapshot;
+    ASSERT_TRUE(
+        make_history_snapshot("source event", "S", "2020", &source_snapshot));
+    ASSERT_TRUE(make_history_snapshot("destination event", "D", {},
+                                      &destination_snapshot));
+    Bytes target;
+    ASSERT_TRUE(make_carrier_target(CarrierKind::Jpeg, &target));
+
+    openmeta::ExecutePreparedTransferSnapshotOptions seed;
+    seed.prepare.target_format        = openmeta::TransferTargetFormat::Jpeg;
+    seed.prepare.include_exif_app1    = false;
+    seed.prepare.include_iptc_app13   = false;
+    seed.prepare.xmp_project_exif     = false;
+    seed.prepare.xmp_project_iptc     = false;
+    seed.prepare.xmp_include_existing = true;
+    seed.prepare.xmp_existing_namespace_policy
+        = openmeta::XmpExistingNamespacePolicy::PreserveCustom;
+    seed.preserve_custom_xmp_structures = true;
+    seed.execute.edit_apply             = true;
+    const auto embedded
+        = openmeta::execute_prepared_transfer_snapshot(destination_snapshot,
+                                                       target, seed);
+    ASSERT_EQ(embedded.prepared.prepare.status, openmeta::TransferStatus::Ok);
+    ASSERT_EQ(embedded.execute.edit_apply.status, openmeta::TransferStatus::Ok);
+
+    openmeta::ExecutePreparedTransferSnapshotOptions merge = seed;
+    merge.xmp_existing_destination_embedded_mode
+        = openmeta::XmpExistingDestinationEmbeddedMode::MergeIfPresent;
+    merge.xmp_existing_destination_embedded_precedence
+        = openmeta::XmpExistingDestinationEmbeddedPrecedence::DestinationWins;
+    for (const bool custom : { false, true }) {
+        SCOPED_TRACE(custom);
+        merge.preserve_custom_xmp_structures = custom;
+        merge.prepare.xmp_existing_namespace_policy
+            = custom ? openmeta::XmpExistingNamespacePolicy::PreserveCustom
+                     : openmeta::XmpExistingNamespacePolicy::KnownPortableOnly;
+        const auto result = openmeta::execute_prepared_transfer_snapshot(
+            source_snapshot, embedded.execute.edited_output, merge);
+        ASSERT_EQ(result.prepared.prepare.status, openmeta::TransferStatus::Ok);
+        ASSERT_TRUE(result.xmp_existing_destination_embedded_loaded);
+        ASSERT_EQ(result.execute.edit_apply.status,
+                  openmeta::TransferStatus::Ok);
+
+        openmeta::ReadTransferSourceSnapshotOptions read_options;
+        read_options.preserve_custom_xmp_structures = true;
+        const auto read = openmeta::read_transfer_source_snapshot_bytes(
+            result.execute.edited_output, read_options);
+        ASSERT_EQ(read.status, openmeta::TransferStatus::Ok);
+        constexpr std::string_view kXmpMmNamespace
+            = "http://ns.adobe.com/xap/1.0/mm/";
+        EXPECT_TRUE(has_text(read.snapshot.store,
+                             openmeta::make_xmp_property_key_view(
+                                 kXmpMmNamespace, "History[1]/stEvt:action"),
+                             "destination event"));
+        EXPECT_TRUE(
+            has_text(read.snapshot.store,
+                     openmeta::make_xmp_property_key_view(
+                         kXmpMmNamespace, "History[1]/stEvt:instanceID"),
+                     "D"));
+        EXPECT_FALSE(has_text(read.snapshot.store,
+                              openmeta::make_xmp_property_key_view(
+                                  kXmpMmNamespace, "History[1]/stEvt:action"),
+                              "source event"));
+        EXPECT_TRUE(read.snapshot.store
+                        .find_all(openmeta::make_xmp_property_key_view(
+                            kXmpMmNamespace, "History[1]/stEvt:when"))
+                        .empty());
     }
 }
 }  // namespace

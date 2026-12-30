@@ -316,6 +316,33 @@ namespace {
         const RandomAccessReadWindowOptions& options_;
     };
 
+    static bool jp2_xml_has_xmp_root(std::span<const std::byte> bytes,
+                                     uint64_t offset, uint64_t size) noexcept
+    {
+        return checked_range(offset, size, bytes.size())
+               && detail::jp2_xml_has_xmp_root(
+                   bytes.subspan(static_cast<size_t>(offset),
+                                 static_cast<size_t>(size)));
+    }
+
+    static bool jp2_xml_has_xmp_root(const PositionalBytes& bytes,
+                                     uint64_t offset, uint64_t size) noexcept
+    {
+        std::array<std::byte, detail::kJp2XmlProbeBytes> prefix;
+        const size_t n = size < prefix.size() ? static_cast<size_t>(size)
+                                              : prefix.size();
+        // Keep the same 32-byte scratch contract as the JP2 box reader.
+        for (size_t pos = 0; pos < n;) {
+            const size_t count = std::min<size_t>(32U, n - pos);
+            std::span<const std::byte> part;
+            if (!bytes.view(offset + pos, count, &part))
+                return false;
+            std::memcpy(prefix.data() + pos, part.data(), count);
+            pos += count;
+        }
+        return detail::jp2_xml_has_xmp_root({ prefix.data(), n });
+    }
+
 
     static bool match(const PositionalBytes& bytes, uint64_t offset,
                       const char* s, uint32_t s_len) noexcept
@@ -814,6 +841,59 @@ namespace {
     }
 
 
+    // JPEG XT also uses APP11 with the JP preamble. Only the root type
+    // distinguishes its coding layers from a metadata superbox.
+    static void emit_jpeg_app11_jumbf(std::span<const std::byte> prefix,
+                                      uint64_t payload_offset,
+                                      uint64_t payload_size,
+                                      uint64_t segment_offset,
+                                      uint64_t segment_size,
+                                      BlockSink* sink) noexcept
+    {
+        uint32_t sequence = 0U;
+        uint32_t size32   = 0U;
+        uint32_t type     = 0U;
+        if (prefix.size() < 16U || payload_size < 16U || u8(prefix[0]) != 'J'
+            || u8(prefix[1]) != 'P' || !read_u32be(prefix, 4U, &sequence)
+            || !read_u32be(prefix, 8U, &size32)
+            || !read_u32be(prefix, 12U, &type)
+            || (type != fourcc('j', 'u', 'm', 'b')
+                && type != fourcc('c', '2', 'p', 'a'))) {
+            return;
+        }
+        uint64_t box_size        = size32;
+        const size_t header_size = size32 == 1U ? 16U : 8U;
+        if (payload_size < 8U + header_size
+            || (size32 == 1U && !read_u64be(prefix, 16U, &box_size))
+            || box_size < header_size) {
+            return;
+        }
+        ContainerBlockRef block;
+        block.format       = ContainerFormat::Jpeg;
+        block.kind         = ContainerBlockKind::Jumbf;
+        block.outer_offset = segment_offset;
+        block.outer_size   = segment_size;
+        block.data_offset  = payload_offset + 8U + header_size;
+        block.data_size    = payload_size - (8U + header_size);
+        block.id           = 0xFFEBU;
+        block.aux_u32      = type;
+        // Normalization restores the root header on the first segment.
+        block.part_index   = sequence;
+        block.logical_size = box_size;
+        // The instance number and root header stay constant across parts.
+        // The intervening four-byte sequence number changes on every part.
+        std::array<std::byte, 18U> group_key {};
+        std::memcpy(group_key.data(), prefix.data() + 2U, 2U);
+        std::memcpy(group_key.data() + 2U, prefix.data() + 8U, header_size);
+        block.group = fnv1a_64(
+            std::span<const std::byte>(group_key.data(), 2U + header_size));
+        if (block.group == 0U) {
+            block.group = 1U;
+        }
+        sink_emit(sink, block);
+    }
+
+
 }  // namespace
 
 static ScanResult
@@ -1087,59 +1167,11 @@ scan_jpeg_impl(std::span<const std::byte> bytes,
             }
             sink_emit(&sink, block);
         } else if (marker == 0xFFEB) {
-            // APP11: C2PA/JUMBF payloads are stored as a multi-segment stream.
-            //
-            // Observed segment preamble (per segment):
-            //   "JP.." + u32be(seq) + BMFF box header (size/type[/extsize]) + payload bytes...
-            //
-            // This scanner emits each segment as a \ref ContainerBlockKind::Jumbf
-            // block and normalizes the part indices after scanning so payload
-            // extraction can reassemble the logical stream.
-            if (seg_payload_size >= 16 && u8(bytes[seg_payload_off + 0]) == 'J'
-                && u8(bytes[seg_payload_off + 1]) == 'P') {
-                uint32_t seq    = 0;
-                uint32_t size32 = 0;
-                uint32_t type   = 0;
-                if (read_u32be(bytes, seg_payload_off + 4, &seq)
-                    && read_u32be(bytes, seg_payload_off + 8, &size32)
-                    && read_u32be(bytes, seg_payload_off + 12, &type)) {
-                    uint32_t hdr_len  = 8;
-                    uint64_t box_size = size32;
-                    if (size32 == 1U && seg_payload_size >= 24U) {
-                        uint64_t size64 = 0;
-                        if (read_u64be(bytes, seg_payload_off + 16, &size64)) {
-                            hdr_len  = 16;
-                            box_size = size64;
-                        }
-                    }
-
-                    if (box_size >= hdr_len
-                        && seg_payload_size >= 8U + hdr_len) {
-                        ContainerBlockRef jumbf;
-                        jumbf.format       = ContainerFormat::Jpeg;
-                        jumbf.kind         = ContainerBlockKind::Jumbf;
-                        jumbf.outer_offset = seg_total_off;
-                        jumbf.outer_size   = seg_total_size;
-                        // Skip "JP.." + seq + box header for segment payload bytes.
-                        jumbf.data_offset = seg_payload_off + 8U + hdr_len;
-                        jumbf.data_size   = seg_payload_size - (8U + hdr_len);
-                        jumbf.id          = marker;
-                        jumbf.aux_u32     = type;
-                        // Temporarily store the raw sequence number in part_index.
-                        jumbf.part_index   = seq;
-                        jumbf.logical_size = box_size;
-                        // Group segments by the repeated BMFF box header.
-                        const uint64_t header_off = seg_payload_off + 8U;
-                        jumbf.group               = fnv1a_64(
-                            bytes.subspan(static_cast<size_t>(header_off),
-                                                        static_cast<size_t>(hdr_len)));
-                        if (jumbf.group == 0U) {
-                            jumbf.group = 1U;
-                        }
-                        sink_emit(&sink, jumbf);
-                    }
-                }
-            }
+            emit_jpeg_app11_jumbf(
+                bytes.subspan(static_cast<size_t>(seg_payload_off),
+                              static_cast<size_t>(seg_payload_size)),
+                seg_payload_off, seg_payload_size, seg_total_off,
+                seg_total_size, &sink);
         } else if (marker == 0xFFED) {
             if (match_segment_payload(bytes, seg_payload_off, seg_payload_size,
                                       "Photoshop 3.0\0", 14)) {
@@ -1375,45 +1407,8 @@ namespace {
         }
 
         if (marker == 0xFFEBU) {
-            if (seg_payload_size >= 16U && prefix.size() >= 16U
-                && u8(prefix[0U]) == 'J' && u8(prefix[1U]) == 'P') {
-                uint32_t seq    = 0U;
-                uint32_t size32 = 0U;
-                uint32_t type   = 0U;
-                if (read_u32be(prefix, 4U, &seq)
-                    && read_u32be(prefix, 8U, &size32)
-                    && read_u32be(prefix, 12U, &type)) {
-                    uint32_t header_size = 8U;
-                    uint64_t box_size    = size32;
-                    if (size32 == 1U && seg_payload_size >= 24U
-                        && prefix.size() >= 24U) {
-                        uint64_t size64 = 0U;
-                        if (read_u64be(prefix, 16U, &size64)) {
-                            header_size = 16U;
-                            box_size    = size64;
-                        }
-                    }
-                    if (box_size >= header_size
-                        && seg_payload_size >= 8U + header_size) {
-                        ContainerBlockRef block;
-                        block.format       = ContainerFormat::Jpeg;
-                        block.kind         = ContainerBlockKind::Jumbf;
-                        block.outer_offset = seg_total_off;
-                        block.outer_size   = seg_total_size;
-                        block.data_offset  = seg_payload_off + 8U + header_size;
-                        block.data_size = seg_payload_size - (8U + header_size);
-                        block.id        = marker;
-                        block.aux_u32   = type;
-                        block.part_index   = seq;
-                        block.logical_size = box_size;
-                        block.group = fnv1a_64(prefix.subspan(8U, header_size));
-                        if (block.group == 0U) {
-                            block.group = 1U;
-                        }
-                        sink_emit(sink, block);
-                    }
-                }
-            }
+            emit_jpeg_app11_jumbf(prefix, seg_payload_off, seg_payload_size,
+                                  seg_total_off, seg_total_size, sink);
             return;
         }
 
@@ -3043,7 +3038,8 @@ namespace {
             return;
         }
 
-        if (box.type == fourcc('x', 'm', 'l', ' ')) {
+        if (box.type == fourcc('x', 'm', 'l', ' ')
+            && jp2_xml_has_xmp_root(bytes, payload_off, payload_size)) {
             ContainerBlockRef block;
             block.format       = ContainerFormat::Jp2;
             block.kind         = ContainerBlockKind::Xmp;
@@ -5530,6 +5526,22 @@ namespace {
 
             if (box.type == fourcc('m', 'e', 't', 'a')) {
                 bmff_scan_meta_box(bytes, box, format, sink);
+                if (scan_stopped(*sink)) {
+                    return;
+                }
+            } else if (parent_type == 0U
+                       && (box.type == fourcc('j', 'u', 'm', 'b')
+                           || box.type == fourcc('c', '2', 'p', 'a'))) {
+                ContainerBlockRef block;
+                block.format       = format;
+                block.kind         = ContainerBlockKind::Jumbf;
+                block.outer_offset = box.offset;
+                block.outer_size   = box.size;
+                block.data_offset  = box.offset;
+                block.data_size    = box.size;
+                block.id           = box.type;
+                block.aux_u32      = box.type;
+                sink_emit(sink, block);
                 if (scan_stopped(*sink)) {
                     return;
                 }

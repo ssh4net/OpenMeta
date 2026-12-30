@@ -67,6 +67,7 @@ enum class PreparedTransferHandoffPatchCode : uint16_t {
     WidthMismatch,
     ValueAliasesInstance,
     LimitExceeded,
+    InvalidXmpTime,
 };
 
 /// Allocation-free result for one transactional instance patch batch.

@@ -509,7 +509,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--xmp-existing-standard-namespace-policy", choices=["preserve_all", "canonicalize_managed"], default="preserve_all", help="reconcile existing managed standard portable XMP properties against canonical EXIF/IPTC mappings")
     ap.add_argument("--xmp-merge-standard-lang-alt", action="store_true", help="merge direct dc:title, dc:description, and dc:rights language alternatives across XMP providers")
     ap.add_argument("--xmp-merge-custom-lang-alt", action="store_true", help="merge direct custom XMP language alternatives across providers")
-    ap.add_argument("--xmp-include-existing-sidecar", action="store_true", help="include an existing sibling .xmp sidecar from the output/edit target path in generated transfer XMP")
+    ap.add_argument("--xmp-include-existing-sidecar", action="store_true", help="merge <stem>.xmp then <target.ext>.xmp and stop on unreadable selected packets")
     ap.add_argument("--xmp-existing-sidecar-precedence", choices=["sidecar_wins", "source_wins"], default="sidecar_wins", help="conflict precedence between an existing output-side .xmp and source-embedded existing XMP")
     ap.add_argument("--xmp-include-existing-destination-embedded", action="store_true", help="include existing embedded XMP from the edit target in generated transfer XMP")
     ap.add_argument("--xmp-existing-destination-embedded-precedence", choices=["destination_wins", "source_wins"], default="destination_wins", help="conflict precedence between existing destination embedded XMP and source-embedded existing XMP")
@@ -609,7 +609,7 @@ def main(argv: list[str]) -> int:
         "--time-patch",
         action="append",
         default=[],
-        help="time patch update Field=Value (repeatable)",
+        help="update EXIF and linked generated XMP with Field=Value (repeatable)",
     )
     ap.add_argument(
         "--time-patch-lax-width",

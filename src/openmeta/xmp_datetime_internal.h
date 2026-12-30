@@ -3,11 +3,55 @@
 #pragma once
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 
 namespace openmeta::detail::xmp_datetime {
+
+// Both the portable serializer and fixed-width patches must produce the
+// same UTC clock. Keep at most six decimal places and omit trailing zeroes.
+// Return the number of bytes before the trailing Z, or zero on invalid input.
+inline size_t
+format_gps_clock(double hours, double minutes, double seconds,
+                 std::span<char> dst) noexcept
+{
+    if (dst.size() < 15U || !std::isfinite(hours) || !std::isfinite(minutes)
+        || !std::isfinite(seconds) || seconds < 0.0 || seconds >= 61.0)
+        return 0U;
+    const double hr = std::round(hours);
+    const double mn = std::round(minutes);
+    if (std::fabs(hours - hr) > 1e-6 || std::fabs(minutes - mn) > 1e-6
+        || hr < 0.0 || hr >= 24.0 || mn < 0.0 || mn >= 60.0)
+        return 0U;
+    const double rounded = std::round(seconds);
+    const auto micros    = static_cast<uint32_t>(
+        std::fabs(seconds - rounded) <= 1e-6 ? rounded * 1000000.0
+                                             : std::round(seconds * 1000000.0));
+    if (micros >= 61000000U)
+        return 0U;
+    const auto pair = [&](size_t pos, uint32_t value) {
+        dst[pos]      = static_cast<char>('0' + value / 10U);
+        dst[pos + 1U] = static_cast<char>('0' + value % 10U);
+    };
+    pair(0U, static_cast<uint32_t>(hr));
+    dst[2] = ':';
+    pair(3U, static_cast<uint32_t>(mn));
+    dst[5] = ':';
+    pair(6U, micros / 1000000U);
+    uint32_t fraction = micros % 1000000U;
+    if (!fraction)
+        return 8U;
+    dst[8]      = '.';
+    size_t size = 9U;
+    for (uint32_t divisor = 100000U; fraction != 0U; divisor /= 10U) {
+        dst[size++] = static_cast<char>('0' + fraction / divisor);
+        fraction %= divisor;
+    }
+    return size;
+}
 
 struct ParsedXmpDateTime final {
     uint16_t year      = 0U;

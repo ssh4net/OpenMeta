@@ -262,7 +262,7 @@ stage or validate the host's descriptor against a codestream.
 | `DNG` | same as TIFF plus DNG target-mode policy and minimal `DNGVersion` synthesis | Uses the TIFF-family rewrite contract; preserves DNG core target tags when merging non-DNG source metadata into an existing DNG target | Not a full DNG-specific rewrite engine |
 | `PNG` | `eXIf`, XMP `iTXt`, `iCCP` | Insert prepared chunks after `IHDR`; replace matching managed chunks; preserve unrelated chunks | Requires valid PNG with terminal `IEND` |
 | `WebP` | `EXIF`, XMP RIFF chunk, `ICCP`, bounded `C2PA` | Replace matching managed RIFF chunks; preserve unrelated chunks; patch `VP8X` feature bits | EXIF/XMP/ICC edits require an existing `VP8X` chunk |
-| `JP2` | top-level `Exif`, top-level XMP `xml` box, `jp2h/colr` ICC | Replace matching top-level metadata boxes; rewrite `jp2h` only to replace/insert `colr`; preserve unrelated boxes and unrelated `jp2h` children | Does not synthesize `jp2h`; requires one existing `jp2h` for ICC |
+| `JP2` | EXIF and XMP UUIDs for file edits, `jp2h/colr` ICC | Replace matching top-level metadata boxes; rewrite `jp2h` only to replace/insert `colr`; preserve unrelated boxes and unrelated `jp2h` children | Does not synthesize `jp2h`; requires one existing `jp2h` for ICC |
 | `JXL` | top-level `Exif`, XMP `xml` box, `jumb`, `c2pa` | Replace matching top-level boxes; preserve signature and non-managed boxes; classify `jumb` as generic JUMBF or C2PA | ICC is encoder handoff only; file edit emits uncompressed prepared metadata boxes |
 | `HEIF` / `AVIF` / `CR3` | BMFF metadata items (`Exif`, XMP `mime`, JUMBF/C2PA), bounded `colr/prof` ICC properties, plus OpenMeta-authored metadata-only `meta` boxes | Preserve camera EXIF and patch reserved CR3 XMP. Update item graphs, movie offsets and primary ICC properties for supported HEIF and AVIF layouts. | Does not rewrite arbitrary BMFF scene/property graphs |
 | `PSD` | EXIF, XMP, IIM and ICC image resources | Preserve unselected resources and all bytes after the resource section | Existing PSD v1 only |
@@ -413,8 +413,11 @@ Sidecar-only writeback can strip these XMP markers. An in-place edit
 requires a same-size leading replacement for every selected segment.
 Extra copies force a rewrite. Forced in-place mode then fails before writing.
 
-APP11 fragments with the same JPEG box number and repeated box header
-belong to one group. Removing a C2PA manifest removes its continuations.
+OpenMeta groups APP11 fragments by instance number and repeated box header.
+Only `jumb` and `c2pa` boxes enter this path. JPEG XT residual and HDR
+layers belong to the destination image and remain in place. Transferring
+a JPEG XT source does not copy its layers into a different image.
+Removing a C2PA manifest removes its continuations.
 Replacing metadata or actually removing XMP or ordinary JUMBF invalidates
 the existing manifest. An empty transfer preserves the input.
 
@@ -667,18 +670,30 @@ The editor requires an existing `VP8X` chunk for EXIF, XMP or ICC output.
 
 The JP2 edit path requires a valid JP2 signature box and file-type box.
 
-Prepared top-level `Exif` and XMP `xml` boxes replace existing top-level boxes
-from the same managed family. This includes the EXIF UUID
-`4a706754-6966-6645-7869-662d3e4a5032` and Adobe XMP UUID
-`be7acfcb-97a9-42e8-9c71-999491e3afac`. All matching carriers are removed for
-the selected family; replacement uses the prepared `Exif` or `xml` route.
-Unselected families, unknown UUIDs, IPTC and GeoTIFF UUID boxes remain intact.
+For a `jp2` major brand, image edits write typed EXIF and XMP to
+top-level UUID boxes. The EXIF UUID `4a706754-6966-6645-7869-662d3e4a5032`
+contains a TIFF header and its data. The XMP UUID
+`be7acfcb-97a9-42e8-9c71-999491e3afac` contains the complete packet.
+OpenMeta replaces matching UUIDs and native `Exif` or XMP `xml` boxes
+for the selected family. It leaves unrelated XML, unknown UUIDs, IPTC
+and GeoTIFF boxes in place.
+
+The encoder handoff and boxed JPH edits keep `jp2:box-exif` and
+`jp2:box-xml` framing. A caller supplying a raw box with
+`TransferBlockKind::Other` also retains its requested four-character
+type. Inspect the final file to identify the on-disk carriers. The
+emitter summary describes the prepared blocks.
 
 The same box edit path accepts boxed JPH sources. It preserves codestream
 bytes without decoding them. Raw J2K/J2C codestreams require a host-supplied
 container and are not inputs to this edit path. A preserved zero-length box
 stays last; new metadata is inserted before it. Extended sizes and truncated
 UUID headers are checked before any edit output is produced.
+
+OpenMeta refuses a layout change that could invalidate a fragment table
+and checks the ICC profile against the image channels when editing `colr`.
+Changing metadata retires stale content credentials. If privacy filtering
+would leave an existing unhandled carrier, the edit stops before writing.
 
 On compatible transfers from TIFF, the JP2 colour box carries the selected
 primary ICC profile. OpenMeta omits the primary ICC tag from the embedded
@@ -703,16 +718,17 @@ check rejects preview headers, animation, TIFF layout claims, and EXIF
 ColorSpace claims. The codestream contains the destination orientation and
 color. Metadata edits preserve its bytes.
 
-Prepared top-level `Exif`, XMP `xml`, `jumb`, and `c2pa` boxes replace existing
-boxes from the same managed family. Unrelated top-level boxes are preserved,
-including the JXL signature box. Generic JUMBF and C2PA are distinguished so a
-generic `jumb` replacement does not accidentally remove a C2PA carrier, and
-the C2PA path does not remove unrelated generic JUMBF.
+The writer manages `Exif`, XMP `xml`, `jumb` and `c2pa` boxes. An edit
+that changes metadata retires stale content credentials, including when it
+replaces ordinary JUMBF. A source credential alone cannot remove an unrelated
+vendor box. Use `--jumbf-policy drop` to remove generic JUMBF explicitly.
+A removal that has nothing to remove preserves the original file.
 
-When Brotli support is available, the same family classification can inspect
-compressed `brob` metadata boxes by real type. The file edit path emits
-prepared metadata boxes directly; the `jxl:icc-profile` route remains an
-encoder-side handoff and is not serialized by the file edit path.
+With Brotli support, OpenMeta reads the real type of a compressed `brob`
+box. A snapshot can identify a compressed `jumb` as generic until it
+decompresses the description. Before copying a box, the writer restores its
+root header and checks the label. Prepared metadata boxes are uncompressed.
+The `jxl:icc-profile` operation is available to encoders only.
 
 EXIF or XMP replacement, addition, or removal also removes any JPEG bitstream
 reconstruction box (`jbrd`). Exact reconstruction can depend on the original

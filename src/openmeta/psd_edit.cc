@@ -479,6 +479,49 @@ namespace {
     }
 
 
+    static TransferStatus validate_required_privacy_actions(
+        std::span<const std::byte> input, const PsdDocument& document,
+        const Edits& edits, std::string* message) noexcept
+    {
+        if (!edits.require_exif_action && !edits.require_xmp_action
+            && !edits.require_iptc_action) {
+            return TransferStatus::Ok;
+        }
+        uint64_t offset = document.resource_offset;
+        while (offset < document.resource_end) {
+            ResourceRecord record;
+            const TransferStatus parsed
+                = parse_resource_record(input, offset, document.resource_end,
+                                        &record);
+            if (parsed != TransferStatus::Ok) {
+                set_message(
+                    message,
+                    "PSD resources could not be checked for privacy edits");
+                return parsed;
+            }
+            const uint32_t index     = resource_edit_index(record.id);
+            const bool retained_exif = index == 0U && edits.require_exif_action
+                                       && !edit_is_active(edits.exif);
+            const bool retained_xmp = index == 1U && edits.require_xmp_action
+                                      && !edit_is_active(edits.xmp);
+            const bool retained_iptc = index == 2U && edits.require_iptc_action
+                                       && !edit_is_active(edits.iptc);
+            if (retained_exif || retained_xmp || retained_iptc) {
+                set_message(
+                    message,
+                    retained_exif
+                        ? "PSD privacy edit requires replacement or explicit removal of destination EXIF"
+                        : (retained_xmp
+                               ? "PSD privacy edit requires replacement or explicit removal of destination XMP"
+                               : "PSD privacy edit requires replacement or explicit removal of destination IPTC"));
+                return TransferStatus::Unsupported;
+            }
+            offset = record.end;
+        }
+        return TransferStatus::Ok;
+    }
+
+
     static TransferStatus
     validate_icc_profile(std::span<const std::byte> profile,
                          uint16_t color_mode, std::string* message) noexcept
@@ -847,6 +890,10 @@ rewrite(std::span<const std::byte> input, const Edits& edits,
     }
     PsdDocument document;
     status = parse_psd(input, &document, message);
+    if (status != TransferStatus::Ok) {
+        return status;
+    }
+    status = validate_required_privacy_actions(input, document, edits, message);
     if (status != TransferStatus::Ok) {
         return status;
     }

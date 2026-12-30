@@ -10,6 +10,22 @@ Package selection does not guarantee unchanged experimental APIs or binary
 compatibility. ABI label 4 alone does not establish compatibility with older
 binaries.
 
+## Transfer and JP2 editing in 0.8.55
+
+Rebuild C++ applications, plugins and Python extensions together. ABI 4 is
+still in development. `TimePatchSlot` now records links to generated XMP
+and the handoff patch result can report `InvalidXmpTime`.
+
+JP2 image edits now write EXIF and XMP in UUID boxes. Encoders still receive
+the existing operations. Boxed JPH keeps its previous layout. Verify the
+edited file with the reader that will consume it.
+
+Existing XMP precedence now selects complete structures, arrays and
+language alternatives. Enable `xmp_merge_standard_lang_alt` for missing DC
+translations. A sidecar merge reads `photo.xmp` before `photo.jpg.xmp` and
+uses both if present. If a selected existing packet cannot be decoded,
+preparation fails. Use `Ignore` only when the edit can discard that input.
+
 ## Logical editing and portable XMP
 
 Creation and logical editing advance to contract 3. Existing enum values

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../src/openmeta/crt_file_compat.h"
 #include "jumbf_test_fixture.h"
 #include "openmeta/meta_edit.h"
-#include "../src/openmeta/crt_file_compat.h"
-#include "test_environment.h"
 #include "openmeta/meta_key.h"
 #include "openmeta/metadata_transfer.h"
+#include "test_environment.h"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -229,8 +230,8 @@ static bool
 write_file(std::string_view path, std::span<const std::byte> bytes)
 {
     const std::string owned_path(path);
-    std::FILE* file = ::openmeta::detail::open_binary_file(
-        owned_path.c_str(), "wb");
+    std::FILE* file = ::openmeta::detail::open_binary_file(owned_path.c_str(),
+                                                           "wb");
     if (!file) {
         return false;
     }
@@ -502,7 +503,7 @@ TEST(JpegIptcC2pa, RefusesSigningForUnboundThermalOrIndexChanges)
                                                       request, &context);
     ASSERT_EQ(initial.binding.status, TransferStatus::Ok)
         << initial.binding.message << " " << initial.prepare.message;
-    const auto previous_binding = context.handoff.binding_bytes;
+    const auto previous_binding    = context.handoff.binding_bytes;
     PrepareTransferRequest privacy = request;
     privacy.omit_gps               = true;
     const auto thermal             = thermal_jpeg(true, true, true, false);
@@ -1066,4 +1067,297 @@ TEST(JpegIptcC2pa, RemovingXmpOrJumbfAlsoRemovesContentBoundC2pa)
     ASSERT_EQ(jumbf_applied.status, TransferStatus::Ok)
         << jumbf_applied.message;
     EXPECT_EQ(jumbf_output, expected);
+}
+
+TEST(JpegIptcC2pa, WrittenJumbfBoxesUseDistinctApp11Instances)
+{
+    using namespace openmeta;
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Jpeg;
+    for (const std::string_view label : { "first", "other" }) {
+        const auto app11    = make_app11_payload(label, 0U);
+        const auto appended = append_prepared_bundle_jpeg_jumbf(
+            &bundle, std::span<const std::byte>(app11).subspan(8U));
+        ASSERT_EQ(appended.status, TransferStatus::Ok) << appended.message;
+    }
+    ASSERT_EQ(bundle.blocks.size(), 2U);
+    EXPECT_EQ(bundle.blocks[0].payload.size(), bundle.blocks[1].payload.size());
+    EXPECT_NE(bundle.blocks[0].payload[3U], bundle.blocks[1].payload[3U]);
+
+    std::array<std::byte, 1024U> marker_bytes {};
+    SpanTransferByteWriter writer(marker_bytes);
+    const EmitTransferResult emitted = write_prepared_bundle_jpeg(bundle,
+                                                                  writer);
+    ASSERT_EQ(emitted.status, TransferStatus::Ok) << emitted.message;
+    std::vector<std::byte> jpeg = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+    const std::span<const std::byte> written = writer.written_bytes();
+    jpeg.insert(jpeg.end(), written.begin(), written.end());
+    jpeg.push_back(std::byte { 0xFFU });
+    jpeg.push_back(std::byte { 0xD9U });
+
+    std::array<ContainerBlockRef, 8U> blocks {};
+    const ScanResult scan = scan_jpeg(jpeg, blocks);
+    ASSERT_EQ(scan.status, ScanStatus::Ok);
+    ASSERT_EQ(scan.written, 2U);
+    EXPECT_EQ(blocks[0].part_count, 1U);
+    EXPECT_EQ(blocks[1].part_count, 1U);
+    EXPECT_NE(blocks[0].group, blocks[1].group);
+}
+
+TEST(JpegIptcC2pa, IncomingManifestAvoidsRetainedVendorInstance)
+{
+    using namespace openmeta;
+    const auto vendor            = make_app11_segments("acme", 140U);
+    const auto incoming          = make_app11_segments("c2pa", 140U);
+    std::vector<std::byte> image = { std::byte { 0xFF }, std::byte { 0xD8 } };
+    for (const auto& part : vendor)
+        append_jpeg_segment(&image, 0xEBU, part);
+    image.insert(image.end(), { std::byte { 0xFF }, std::byte { 0xD9 } });
+
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Jpeg;
+    PreparedTransferPolicyDecision decision;
+    decision.subject              = TransferPolicySubject::C2pa;
+    decision.effective            = TransferPolicyAction::Keep;
+    decision.c2pa_mode            = TransferC2paMode::PreserveRaw;
+    decision.c2pa_source_kind     = TransferC2paSourceKind::ContentBound;
+    decision.c2pa_prepared_output = TransferC2paPreparedOutput::PreservedRaw;
+    bundle.policy_decisions.push_back(decision);
+    for (const auto& part : incoming) {
+        PreparedTransferBlock segment;
+        segment.kind    = TransferBlockKind::C2pa;
+        segment.route   = "jpeg:app11-c2pa";
+        segment.order   = 140U + static_cast<uint32_t>(bundle.blocks.size());
+        segment.payload = part;
+        bundle.blocks.push_back(std::move(segment));
+    }
+    const auto check = [&](const std::vector<std::byte>& source) {
+        const auto plan = plan_prepared_bundle_jpeg_edit(source, bundle);
+        EXPECT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+        std::vector<std::byte> output;
+        const auto applied = apply_prepared_bundle_jpeg_edit(source, bundle,
+                                                             plan, &output);
+        EXPECT_EQ(applied.status, TransferStatus::Ok) << applied.message;
+        PreparedTransferPackagePlan package;
+        const auto built = build_prepared_bundle_jpeg_package(source, bundle,
+                                                              plan, &package);
+        EXPECT_EQ(built.status, TransferStatus::Ok) << built.message;
+        std::vector<std::byte> replay(output.size());
+        SpanTransferByteWriter writer(replay);
+        EXPECT_EQ(write_prepared_transfer_package(source, bundle, package,
+                                                  writer)
+                      .status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(replay, output);
+        return output;
+    };
+    const auto output = check(image);
+    std::array<ContainerBlockRef, 8U> blocks {};
+    const auto result = scan_jpeg(output, blocks);
+    ASSERT_EQ(result.status, ScanStatus::Ok);
+    ASSERT_EQ(result.written, 4U);
+    unsigned vendor_parts = 0U;
+    unsigned c2pa_parts   = 0U;
+    for (uint32_t i = 0U; i < result.written; ++i) {
+        ASSERT_EQ(blocks[i].part_count, 2U);
+        const size_t offset = static_cast<size_t>(blocks[i].outer_offset) + 4U;
+        const auto payload  = std::span<const std::byte>(output).subspan(
+            offset, static_cast<size_t>(blocks[i].outer_size) - 4U);
+        ASSERT_LT(blocks[i].part_index, 2U);
+        const size_t part = blocks[i].part_index;
+        if (payload[2] == std::byte { 0U }
+            && payload[3] == std::byte { 140U }) {
+            EXPECT_EQ(std::vector<std::byte>(payload.begin(), payload.end()),
+                      vendor[part]);
+            ++vendor_parts;
+        } else {
+            ASSERT_EQ(payload.size(), incoming[part].size());
+            EXPECT_TRUE(std::equal(payload.begin() + 4, payload.end(),
+                                   incoming[part].begin() + 4));
+            ++c2pa_parts;
+        }
+        EXPECT_EQ(bundle.blocks[part].payload, incoming[part]);
+    }
+    EXPECT_EQ(vendor_parts, 2U);
+    EXPECT_EQ(c2pa_parts, 2U);
+    // Remapping selects the same number on repeat and package replay.
+    EXPECT_EQ(check(output), output);
+}
+
+TEST(JpegIptcC2pa, JpegXtApp11BoxesArePreservedWhenDroppingJumbf)
+{
+    using namespace openmeta;
+    std::vector<std::byte> jpeg = { std::byte { 0xFFU }, std::byte { 0xD8U } };
+    constexpr std::array<std::byte, 4U> layer_data = {
+        std::byte { 'H' },
+        std::byte { 'D' },
+        std::byte { 'R' },
+        std::byte { '!' },
+    };
+    const std::array<std::array<char, 4U>, 2U> layer_types = {
+        std::array<char, 4U> { 'S', 'P', 'E', 'C' },
+        std::array<char, 4U> { 'R', 'E', 'S', 'I' },
+    };
+    for (const auto type : layer_types) {
+        std::vector<std::byte> box;
+        append_box(&box, type, layer_data);
+        std::vector<std::byte> payload = {
+            std::byte { 'J' },
+            std::byte { 'P' },
+            std::byte { 0U },
+            std::byte { 0U },
+        };
+        append_u32be(&payload, 1U);
+        payload.insert(payload.end(), box.begin(), box.end());
+        append_jpeg_segment(&jpeg, 0xEBU, payload);
+    }
+    constexpr std::array<std::byte, 7U> scan_tail = {
+        std::byte { 0xFFU }, std::byte { 0xDAU }, std::byte { 0U },
+        std::byte { 2U },    std::byte { 0x55U }, std::byte { 0xFFU },
+        std::byte { 0xD9U },
+    };
+    jpeg.insert(jpeg.end(), scan_tail.begin(), scan_tail.end());
+
+    PreparedTransferBundle drop_jumbf;
+    PreparedTransferPolicyDecision decision;
+    decision.subject         = TransferPolicySubject::Jumbf;
+    decision.effective       = TransferPolicyAction::Drop;
+    decision.matched_entries = 1U;
+    drop_jumbf.policy_decisions.push_back(decision);
+
+    const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(jpeg, drop_jumbf);
+    ASSERT_EQ(plan.status, TransferStatus::Ok) << plan.message;
+    EXPECT_EQ(plan.removed_existing_jumbf_segments, 0U);
+    EXPECT_EQ(plan.removed_existing_segments, 0U);
+    std::vector<std::byte> output;
+    const EmitTransferResult applied
+        = apply_prepared_bundle_jpeg_edit(jpeg, drop_jumbf, plan, &output);
+    ASSERT_EQ(applied.status, TransferStatus::Ok) << applied.message;
+    EXPECT_EQ(output, jpeg);
+}
+
+TEST(JpegIptcC2pa, C2paSourceEntriesDoNotDropUnrelatedTargetJumbf)
+{
+    using namespace openmeta;
+    MetaStore source;
+    const BlockId c2pa_block = source.add_block(BlockInfo {});
+    Entry entry;
+    entry.origin.block = c2pa_block;
+    entry.key          = make_jumbf_field_key(source.arena(), "c2pa.detected");
+    entry.value        = make_u64(1U);
+    ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+    entry.key = make_jumbf_cbor_key(source.arena(), "claims.0.claim_generator");
+    entry.value = make_text(source.arena(), "fixture", TextEncoding::Ascii);
+    ASSERT_NE(source.add_entry(entry), kInvalidEntryId);
+    source.finalize();
+
+    const TransferSafetyAudit audit
+        = transfer_safety_audit_from_store(source,
+                                           TransferSafetyMode::CompatibleFile);
+    EXPECT_EQ(audit.source_non_c2pa_jumbf, 0U);
+    EXPECT_EQ(audit.source_c2pa, 1U);
+
+    MetaStore separate_groups;
+    const BlockId separate_c2pa = separate_groups.add_block(BlockInfo {});
+    Entry separate_entry;
+    separate_entry.origin.block = separate_c2pa;
+    separate_entry.key          = make_jumbf_field_key(separate_groups.arena(),
+                                                       "c2pa.detected");
+    separate_entry.value        = make_u64(1U);
+    ASSERT_NE(separate_groups.add_entry(separate_entry), kInvalidEntryId);
+    const BlockId generic_block = separate_groups.add_block(BlockInfo {});
+    separate_entry.origin.block = generic_block;
+    separate_entry.key          = make_jumbf_field_key(separate_groups.arena(),
+                                                       "vendor.semantic.title");
+    separate_entry.value        = make_text(separate_groups.arena(), "generic",
+                                            TextEncoding::Ascii);
+    ASSERT_NE(separate_groups.add_entry(separate_entry), kInvalidEntryId);
+    separate_groups.finalize();
+    const TransferSafetyAudit separate_audit
+        = transfer_safety_audit_from_store(separate_groups,
+                                           TransferSafetyMode::CompatibleFile);
+    EXPECT_EQ(separate_audit.source_c2pa, 1U);
+    EXPECT_EQ(separate_audit.source_non_c2pa_jumbf, 1U);
+
+    MetaStore unfinalized;
+    const BlockId unfinalized_block = unfinalized.add_block(BlockInfo {});
+    Entry unfinalized_entry;
+    unfinalized_entry.origin.block = unfinalized_block;
+    unfinalized_entry.key          = make_jumbf_field_key(unfinalized.arena(),
+                                                          "c2pa.semantic.manifest_count");
+    unfinalized_entry.value        = make_u64(1U);
+    ASSERT_NE(unfinalized.add_entry(unfinalized_entry), kInvalidEntryId);
+    unfinalized_entry.key   = make_jumbf_cbor_key(unfinalized.arena(),
+                                                  "claims.0.claim_generator");
+    unfinalized_entry.value = make_text(unfinalized.arena(), "fixture",
+                                        TextEncoding::Ascii);
+    ASSERT_NE(unfinalized.add_entry(unfinalized_entry), kInvalidEntryId);
+    const TransferSafetyAudit unfinalized_audit
+        = transfer_safety_audit_from_store(unfinalized,
+                                           TransferSafetyMode::CompatibleFile);
+    EXPECT_EQ(unfinalized_audit.source_non_c2pa_jumbf, 1U);
+
+    MetaStore unassigned;
+    Entry unassigned_entry;
+    unassigned_entry.key   = make_jumbf_cbor_key(unassigned.arena(),
+                                                 "claims.0.claim_generator");
+    unassigned_entry.value = make_text(unassigned.arena(), "fixture",
+                                       TextEncoding::Ascii);
+    ASSERT_NE(unassigned.add_entry(unassigned_entry), kInvalidEntryId);
+    unassigned.finalize();
+    const TransferSafetyAudit unassigned_audit
+        = transfer_safety_audit_from_store(unassigned,
+                                           TransferSafetyMode::CompatibleFile);
+    EXPECT_EQ(unassigned_audit.source_non_c2pa_jumbf, 1U);
+    PreparedTransferBundle bundle;
+    bundle.target_format = TransferTargetFormat::Jpeg;
+    bundle.empty_source  = true;
+    PreparedTransferPolicyDecision keep_jumbf;
+    keep_jumbf.subject         = TransferPolicySubject::Jumbf;
+    keep_jumbf.effective       = TransferPolicyAction::Keep;
+    keep_jumbf.reason          = TransferPolicyReason::NotPresent;
+    keep_jumbf.matched_entries = 0U;
+    bundle.policy_decisions.push_back(keep_jumbf);
+
+    const std::vector<std::byte> generic_jumbf = make_app11_payload("vendor",
+                                                                    0U);
+    std::vector<std::byte> target              = { std::byte { 0xFFU },
+                                                   std::byte { 0xD8U } };
+    append_jpeg_segment(&target, 0xEBU, generic_jumbf);
+    constexpr std::array<std::byte, 7U> scan_tail = {
+        std::byte { 0xFFU }, std::byte { 0xDAU }, std::byte { 0U },
+        std::byte { 2U },    std::byte { 0x44U }, std::byte { 0xFFU },
+        std::byte { 0xD9U },
+    };
+    target.insert(target.end(), scan_tail.begin(), scan_tail.end());
+    ExecutePreparedTransferOptions options;
+    options.edit_requested = true;
+    options.edit_apply     = true;
+    const ExecutePreparedTransferResult edited
+        = execute_prepared_transfer(&bundle, target, options);
+    ASSERT_EQ(edited.edit_apply.status, TransferStatus::Ok)
+        << edited.edit_plan_message << edited.edit_apply.message;
+    EXPECT_EQ(edited.edited_output, target);
+
+    PreparedTransferBundle privacy_bundle = bundle;
+    privacy_bundle.require_jumbf_action   = true;
+    const ExecutePreparedTransferResult privacy_edit
+        = execute_prepared_transfer(&privacy_bundle, target, options);
+    EXPECT_EQ(privacy_edit.edit_apply.status, TransferStatus::Unsupported);
+    EXPECT_NE(privacy_edit.edit_plan_message.find("destination JUMBF"),
+              std::string::npos);
+    EXPECT_TRUE(privacy_edit.edited_output.empty());
+
+    PreparedTransferBundle drop_bundle             = bundle;
+    drop_bundle.policy_decisions.front().effective = TransferPolicyAction::Drop;
+    drop_bundle.policy_decisions.front().reason
+        = TransferPolicyReason::ExplicitDrop;
+    const ExecutePreparedTransferResult dropped
+        = execute_prepared_transfer(&drop_bundle, target, options);
+    ASSERT_EQ(dropped.edit_apply.status, TransferStatus::Ok)
+        << dropped.edit_plan_message << dropped.edit_apply.message;
+    std::vector<std::byte> expected = { std::byte { 0xFFU },
+                                        std::byte { 0xD8U } };
+    expected.insert(expected.end(), scan_tail.begin(), scan_tail.end());
+    EXPECT_EQ(dropped.edited_output, expected);
 }

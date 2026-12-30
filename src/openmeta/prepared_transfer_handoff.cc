@@ -2,6 +2,8 @@
 
 #include "openmeta/prepared_transfer_handoff.h"
 
+#include "time_patch_internal.h"
+
 #include <cstring>
 #include <limits>
 #include <new>
@@ -127,29 +129,6 @@ namespace {
         }
         *out_offset = static_cast<uint64_t>(child_begin - parent_begin);
         return true;
-    }
-
-    static bool pointer_ranges_overlap(const void* first_data,
-                                       uint64_t first_size,
-                                       const void* second_data,
-                                       uint64_t second_size) noexcept
-    {
-        if (first_size == 0U || second_size == 0U || !first_data
-            || !second_data) {
-            return false;
-        }
-        const uintptr_t first_begin  = reinterpret_cast<uintptr_t>(first_data);
-        const uintptr_t second_begin = reinterpret_cast<uintptr_t>(second_data);
-        const uintptr_t max_address  = std::numeric_limits<uintptr_t>::max();
-        if (first_size > max_address - first_begin
-            || second_size > max_address - second_begin) {
-            return true;
-        }
-        const uintptr_t first_end = first_begin
-                                    + static_cast<uintptr_t>(first_size);
-        const uintptr_t second_end = second_begin
-                                     + static_cast<uintptr_t>(second_size);
-        return first_begin < second_end && second_begin < first_end;
     }
 
     static PreparedTransferHandoffPatchResult
@@ -412,6 +391,8 @@ prepared_transfer_handoff_patch_code_name(
         return "value_aliases_instance";
     case PreparedTransferHandoffPatchCode::LimitExceeded:
         return "limit_exceeded";
+    case PreparedTransferHandoffPatchCode::InvalidXmpTime:
+        return "invalid_xmp_time";
     }
     return "unknown";
 }
@@ -444,6 +425,8 @@ prepared_transfer_handoff_patch_code_message(
         return "time patch value aliases mutable instance payload storage";
     case PreparedTransferHandoffPatchCode::LimitExceeded:
         return "time patch count exceeds the stable result limit";
+    case PreparedTransferHandoffPatchCode::InvalidXmpTime:
+        return "linked XMP time cannot be patched in place";
     }
     return "unknown prepared handoff patch result";
 }
@@ -923,12 +906,33 @@ patch_prepared_transfer_handoff_instance(
                 TransferStatus::InvalidArgument,
                 PreparedTransferHandoffPatchCode::WidthMismatch, update_index);
         }
-        if (pointer_ranges_overlap(update.value.data(), update.value.size(),
-                                   state->payloads, state->payload_size)) {
+        if (detail::time_patch_ranges_overlap(update.value.data(),
+                                              update.value.size(),
+                                              state->payloads,
+                                              state->payload_size)) {
             return make_patch_error(
                 TransferStatus::InvalidArgument,
                 PreparedTransferHandoffPatchCode::ValueAliasesInstance,
                 update_index);
+        }
+        for (uint32_t si = 0U; si < state->time_patch_slot_count; ++si) {
+            const auto& slot = state->time_patch_slots[si];
+            if (slot.field != update.field)
+                continue;
+            const auto& link = slot.xmp;
+            if (link.block_index == UINT32_MAX && !link.requires_rebuild)
+                continue;
+            std::span<const std::byte> native, xmp;
+            if (!instance_block_payload(*state, slot.block_index, &native)
+                || !instance_block_payload(*state, link.block_index, &xmp)
+                || !detail::check_time_patch_xmp(
+                    slot, native.subspan(slot.byte_offset, slot.width), xmp,
+                    update.value)) {
+                return make_patch_error(
+                    TransferStatus::InvalidArgument,
+                    PreparedTransferHandoffPatchCode::InvalidXmpTime,
+                    update_index, si);
+            }
         }
         patch_count += field_view.slot_count;
         if (patch_count
@@ -948,6 +952,12 @@ patch_prepared_transfer_handoff_instance(
             }
             const PreparedTransferHandoffInstanceBlock& block
                 = state->blocks[slot.block_index];
+            if (slot.xmp.block_index != UINT32_MAX) {
+                const auto& xmp = state->blocks[slot.xmp.block_index];
+                detail::write_time_patch_xmp(
+                    slot, update.value,
+                    state->payloads + static_cast<size_t>(xmp.payload_offset));
+            }
             std::memcpy(state->payloads
                             + static_cast<size_t>(block.payload_offset)
                             + static_cast<size_t>(slot.byte_offset),

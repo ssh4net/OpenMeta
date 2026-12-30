@@ -95,8 +95,9 @@ struct XmpDecodeResult final {
  * - \ref MetaValueKind::Text (UTF-8)
  *
  * When `preserve_custom_structures` is enabled, custom RDF container nodes
- * also produce persistent declarations. Standard namespace roots keep the
- * existing flattened behavior.
+ * also produce persistent declarations. Validation during decode applies to
+ * the appended packet. Check the finalized store before combining providers.
+ * Standard namespace roots keep the existing flattened behavior.
  *
  * Duplicate properties are preserved. The six camera/lens/spectral ASCII
  * writeback properties retain leading/trailing XML-decoded whitespace in their

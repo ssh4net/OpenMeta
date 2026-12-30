@@ -1042,6 +1042,22 @@ detail::metadata_gps_utc_time(std::string_view text,
 }
 
 bool
+detail::metadata_gps_utc_clock(std::string_view text,
+                               std::array<URational, 3>* components) noexcept
+{
+    // GPSTimeStamp is UTC. The date is immaterial for a zero offset.
+    if (text.ends_with('Z'))
+        text.remove_suffix(1U);
+    if (text.size() < 8U || text.size() > 18U
+        || text.find_first_not_of("0123456789:.", 0U) != text.npos)
+        return false;
+    char data[] = "2000-01-01T00:00:00.000000000Z";
+    std::memcpy(data + 11U, text.data(), text.size());
+    data[11U + text.size()] = 'Z';
+    return metadata_gps_utc_time({ data, 12U + text.size() }, components);
+}
+
+bool
 detail::metadata_gps_coordinate(std::string_view value, bool latitude,
                                 std::array<URational, 3>* components,
                                 char* reference) noexcept

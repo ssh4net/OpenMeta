@@ -5,6 +5,7 @@
 #include "openmeta/meta_store.h"
 #include "openmeta/meta_value.h"
 #include "openmeta/metadata_authoring.h"
+#include "openmeta/metadata_transfer.h"
 #include "openmeta/xmp_decode.h"
 #include "openmeta/xmp_dump.h"
 #include "openmeta/xmp_structure.h"
@@ -468,6 +469,89 @@ TEST(XmpStructureIo, RejectsOutputAliasAndRetainsShortSpanPrefix)
     EXPECT_TRUE(std::equal(short_output.begin(), short_output.end(),
                            complete.begin(),
                            complete.begin() + short_output.size()));
+}
+
+TEST(XmpStructureIo, PortableOutputCoalescesOnlyCompleteDecodedPackets)
+{
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+    GTEST_SKIP() << "Expat is required for XMP packet readback.";
+#endif
+    static constexpr std::string_view standard
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+          "<dc:subject><rdf:Bag><rdf:li>blue</rdf:li><rdf:li>blue</rdf:li>"
+          "</rdf:Bag></dc:subject></rdf:Description></rdf:RDF>";
+    XmpDecodeOptions decode;
+    decode.preserve_custom_structures = true;
+    for (const auto packet :
+         { custom_packet(), std::as_bytes(std::span(standard)) }) {
+        MetaStore once, twice;
+        ASSERT_EQ(
+            decode_xmp_packet(packet, once, EntryFlags::None, decode).status,
+            XmpDecodeStatus::Ok);
+        once.finalize();
+        for (unsigned n = 0; n < 2U; ++n)
+            ASSERT_EQ(decode_xmp_packet(packet, twice, EntryFlags::None, decode)
+                          .status,
+                      XmpDecodeStatus::Ok);
+        twice.finalize();
+        const auto reference = render_custom_tree(once);
+        ASSERT_FALSE(reference.empty());
+        EXPECT_EQ(render_custom_tree(twice), reference);
+        EXPECT_EQ(twice.entries().size(), 2U * once.entries().size());
+        PrepareTransferRequest request;
+        request.xmp_include_existing = true;
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        PreparedTransferBundle bundle;
+        const auto prepared = prepare_metadata_for_target(twice, request,
+                                                          &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        ASSERT_FALSE(bundle.generated_xmp_sidecar.empty());
+        PreparedTransferBundle single;
+        ASSERT_EQ(prepare_metadata_for_target(once, request, &single).status,
+                  TransferStatus::Ok);
+        EXPECT_EQ(bundle.generated_xmp_sidecar, single.generated_xmp_sidecar);
+        EXPECT_EQ(twice.entries().size(), 2U * once.entries().size());
+    }
+    // A retained declaration needs one node even if the raw store has two.
+    const std::string_view empty
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+          "<rdf:Description xmlns:t='urn:test'><t:List><rdf:Bag/></t:List>"
+          "</rdf:Description></rdf:RDF>";
+    MetaStore repeated;
+    for (unsigned i = 0U; i < 2U; ++i)
+        ASSERT_EQ(decode_xmp_packet(std::as_bytes(std::span(empty)), repeated,
+                                    EntryFlags::None, decode)
+                      .status,
+                  XmpDecodeStatus::Ok);
+    repeated.finalize();
+    ASSERT_EQ(repeated.entries().size(), 2U);
+    PrepareTransferRequest bounded;
+    bounded.xmp_include_existing = true;
+    bounded.xmp_existing_namespace_policy
+        = XmpExistingNamespacePolicy::PreserveCustom;
+    bounded.xmp_structures.max_nodes         = 1U;
+    bounded.xmp_structures.max_request_bytes = 12U;  // urn:test + List
+    PreparedTransferBundle output;
+    EXPECT_EQ(prepare_metadata_for_target(repeated, bounded, &output).status,
+              TransferStatus::Ok);
+    bounded.xmp_structures.max_request_bytes = 11U;
+    EXPECT_EQ(prepare_metadata_for_target(repeated, bounded, &output).status,
+              TransferStatus::LimitExceeded);
+
+    // Equal path counts and a shared first value are insufficient.
+    std::string changed(standard);
+    changed.replace(changed.rfind("blue"), 4U, "rose");
+    MetaStore mixed;
+    ASSERT_EQ(
+        decode_xmp_packet(std::as_bytes(std::span(standard)), mixed).status,
+        XmpDecodeStatus::Ok);
+    ASSERT_EQ(decode_xmp_packet(std::as_bytes(std::span(changed)), mixed).status,
+              XmpDecodeStatus::Ok);
+    mixed.finalize();
+    const auto packet = render_custom_tree(mixed);
+    EXPECT_NE(as_string(packet).find(">rose</rdf:li>"), std::string_view::npos);
 }
 
 TEST(XmpStructureIo, OptInDecodeRetainsTreesAndDefaultRemainsFlat)

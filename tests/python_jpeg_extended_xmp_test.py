@@ -365,15 +365,22 @@ def check_custom_extended_transfer(directory):
             and e.xmp_container_kind == om.XmpContainerKind.Bag for e in restored
         )
 
-    # Optional providers keep their separate status. No partial tree may leak.
+    # A selected sidecar may be absent. A malformed packet stops the edit
+    # before the existing destination or a second output can be changed.
     packet = custom_structure_packet()
     source.with_suffix(".xmp").write_bytes(packet[: packet.index(b"</x:xmpmeta>")])
-    output = directory / "skipped-provider.jpg"
-    result = om.transfer_file(str(source), output_path=str(output), **options)
+    output = directory / "malformed-provider.jpg"
+    output.write_bytes(b"previous image")
+    result = om.transfer_file(str(source), output_path=str(output),
+                              overwrite_output=True, **options)
     assert result["xmp_existing_sidecar_status"] == om.TransferStatus.Malformed
     assert not result["xmp_existing_sidecar_loaded"]
-    assert result["overall_status"] == om.TransferStatus.Ok
-    assert output.read_bytes() == JPEG and not output.with_suffix(".xmp").exists()
+    assert result["file_status"] == om.TransferFileStatus.ReadFailed
+    assert result["prepare_status"] == om.TransferStatus.Malformed
+    assert result["prepare_code"] == om.PrepareTransferCode.XmpPackFailed
+    assert result["overall_status"] == om.TransferStatus.Malformed
+    assert output.read_bytes() == b"previous image"
+    assert not output.with_suffix(".xmp").exists()
 
 
 def check_subject_providers(directory):

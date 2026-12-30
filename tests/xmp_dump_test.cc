@@ -150,7 +150,101 @@ namespace {
         return store.add_entry(entry);
     }
 
+    static EntryId add_xmp_container_entry(MetaStore& store, BlockId block,
+                                           std::string_view schema_ns,
+                                           std::string_view path,
+                                           XmpContainerKind kind)
+    {
+        const MetadataAuthoringEntry request
+            = make_xmp_container_entry(schema_ns, path, kind);
+        Entry entry;
+        entry.key = make_xmp_property_key(store.arena(), schema_ns, path);
+        entry.origin.block      = block;
+        entry.origin.wire_type  = request.wire_type;
+        entry.origin.wire_count = request.wire_count;
+        return store.add_entry(entry);
+    }
+
 }  // namespace
+
+TEST(XmpDump, PortableKeepsStandardCreatorContactTextAndMarkerSequence)
+{
+    static constexpr std::string_view kCore
+        = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+    static constexpr std::string_view kXmpDm
+        = "http://ns.adobe.com/xmp/1.0/DynamicMedia/";
+    static constexpr std::string_view kDc = "http://purl.org/dc/elements/1.1/";
+
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    ASSERT_NE(add_xmp_container_entry(store, block, kCore, "CreatorContactInfo",
+                                      XmpContainerKind::Struct),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCore,
+                                 "CreatorContactInfo/CiAdrRegion", "Tokyo"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCore,
+                                 "CreatorContactInfo/CiAdrCity", "Kyoto"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCore,
+                                 "CreatorContactInfo/CiAdrExtadr", "Street 1"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_container_entry(store, block, kXmpDm, "markers",
+                                      XmpContainerKind::Seq),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_container_entry(store, block, kXmpDm, "markers[1]",
+                                      XmpContainerKind::Struct),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kXmpDm, "markers[1]/name",
+                                 "Verse"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kXmpDm, "markers[1]/startTime",
+                                 "00:00:05.000"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_container_entry(store, block, kDc, "title",
+                                      XmpContainerKind::LangAlt),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kDc, "title[@xml:lang=fr-FR]",
+                                 "Titre"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kDc,
+                                 "title[@xml:lang=x-default]", "Title"),
+              kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif         = false;
+    options.include_iptc         = false;
+    options.include_existing_xmp = true;
+    options.profile              = XmpPortableProfile::Standard;
+    std::vector<std::byte> output(8192U);
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_NE(xml.find(
+                  "<Iptc4xmpCore:CiAdrRegion>Tokyo</Iptc4xmpCore:CiAdrRegion>"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<Iptc4xmpCore:CiAdrCity>Kyoto</Iptc4xmpCore:CiAdrCity>"),
+              std::string_view::npos);
+    EXPECT_NE(
+        xml.find(
+            "<Iptc4xmpCore:CiAdrExtadr>Street 1</Iptc4xmpCore:CiAdrExtadr>"),
+        std::string_view::npos);
+    const size_t marker_array = xml.find("<xmpDM:markers>");
+    EXPECT_NE(marker_array, std::string_view::npos);
+    EXPECT_NE(xml.find("<rdf:Seq>", marker_array), std::string_view::npos);
+    EXPECT_NE(xml.find("<rdf:li rdf:parseType=\"Resource\">", marker_array),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<xmpDM:name>Verse</xmpDM:name>", marker_array),
+              std::string_view::npos);
+    const size_t default_lang = xml.find("xml:lang=\"x-default\"");
+    const size_t french_lang  = xml.find("xml:lang=\"fr-FR\"");
+    ASSERT_NE(default_lang, std::string_view::npos);
+    ASSERT_NE(french_lang, std::string_view::npos);
+    EXPECT_LT(default_lang, french_lang);
+}
 
 TEST(XmpDump, EmitsValidPacketAndKey)
 {
@@ -2721,6 +2815,60 @@ TEST(XmpDump, PortableSkipsInvalidUndefinedRationalTags)
               std::string_view::npos);
 }
 
+TEST(XmpDump, PortableSkipsRw2CameraFieldsBeforeClaimingResolution)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    Entry invalid;
+    invalid.key = make_exif_tag_key(store.arena(), "ifd0", 0x011bU);
+    const std::array<std::byte, 8U> opaque {
+        std::byte { 0xff }, std::byte { 0x00 }, std::byte { 0xff },
+        std::byte { 0x00 }, std::byte { 0xaa }, std::byte { 0xbb },
+        std::byte { 0xcc }, std::byte { 0xdd },
+    };
+    invalid.value                 = make_bytes(store.arena(), opaque);
+    invalid.origin.block          = block;
+    invalid.origin.wire_type      = { WireFamily::Tiff, 7U };
+    invalid.origin.wire_count     = static_cast<uint32_t>(opaque.size());
+    invalid.origin.order_in_block = 0U;
+    ASSERT_NE(store.add_entry(invalid), kInvalidEntryId);
+
+    Entry valid;
+    valid.key               = make_exif_tag_key(store.arena(), "ifd0", 0x011bU);
+    valid.value             = make_urational(200U, 1U);
+    valid.origin.block      = block;
+    valid.origin.wire_type  = { WireFamily::Tiff, 5U };
+    valid.origin.wire_count = 1U;
+    valid.origin.order_in_block = 1U;
+    ASSERT_NE(store.add_entry(valid), kInvalidEntryId);
+    Entry camera            = invalid;
+    camera.key              = make_exif_tag_key(store.arena(), "ifd0", 0x011aU);
+    camera.value            = make_u16(17U);
+    camera.origin.wire_type = { WireFamily::Tiff, 3U };
+    camera.origin.wire_count     = 1U;
+    camera.origin.order_in_block = 2U;
+    ASSERT_NE(store.add_entry(camera), kInvalidEntryId);
+    valid.key                   = camera.key;
+    valid.value                 = make_urational(300U, 1U);
+    valid.origin.order_in_block = 3U;
+    ASSERT_NE(store.add_entry(valid), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif = true;
+    options.include_iptc = false;
+    std::vector<std::byte> packet(4096U);
+    const XmpDumpResult result = dump_xmp_portable(store, packet, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(packet.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_NE(xml.find("<tiff:XResolution>300</tiff:XResolution>"),
+              std::string_view::npos);
+    EXPECT_EQ(xml.find("<tiff:XResolution>17"), std::string_view::npos);
+    EXPECT_NE(xml.find("<tiff:YResolution>200</tiff:YResolution>"),
+              std::string_view::npos);
+}
 
 TEST(XmpDump, PortableNormalizesEnumAndGpsRefTextValues)
 {
@@ -3480,6 +3628,50 @@ TEST(XmpDump, PortableGeneratedIptcCanOverrideExistingIndexedXmp)
     EXPECT_NE(s.find("<rdf:li>iptc-keyword</rdf:li>"),
               std::string_view::npos);
     EXPECT_EQ(s.find("<rdf:li>xmp-keyword</rdf:li>"), std::string_view::npos);
+}
+
+TEST(XmpDump, PortableInvalidIptcKeywordDoesNotClaimExistingXmpSubject)
+{
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    const std::array<std::byte, 2U> invalid_keyword { std::byte { 0xff },
+                                                      std::byte { 0xfe } };
+    Entry iptc_keyword;
+    iptc_keyword.key          = make_iptc_dataset_key(2U, 25U);
+    iptc_keyword.value        = make_bytes(store.arena(), invalid_keyword);
+    iptc_keyword.origin.block = block;
+    iptc_keyword.origin.order_in_block = 0U;
+    ASSERT_NE(store.add_entry(iptc_keyword), kInvalidEntryId);
+
+    Entry xmp_subject;
+    xmp_subject.key          = make_xmp_property_key(store.arena(),
+                                                     "http://purl.org/dc/elements/1.1/",
+                                                     "subject[1]");
+    xmp_subject.value        = make_text(store.arena(), "stored-keyword",
+                                         TextEncoding::Utf8);
+    xmp_subject.origin.block = block;
+    xmp_subject.origin.order_in_block = 1U;
+    ASSERT_NE(store.add_entry(xmp_subject), kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif         = false;
+    options.include_iptc         = true;
+    options.include_existing_xmp = true;
+    options.conflict_policy      = XmpConflictPolicy::GeneratedWins;
+    options.existing_standard_namespace_policy
+        = XmpExistingStandardNamespacePolicy::CanonicalizeManaged;
+
+    std::vector<std::byte> output(4096U);
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_NE(xml.find("<dc:subject>"), std::string_view::npos);
+    EXPECT_NE(xml.find("<rdf:li>stored-keyword</rdf:li>"),
+              std::string_view::npos);
 }
 
 TEST(XmpDump,
@@ -7366,7 +7558,7 @@ TEST(XmpDump, PortableCanonicalizesRemainingStructuredIndexedBaseShapes)
     EXPECT_EQ(s.find("legacy-transcript-base"), std::string_view::npos);
 }
 
-TEST(XmpDump, PortableCanonicalizesKnownStructuredChildShapes)
+TEST(XmpDump, PortableKeepsStandardStructuredChildScalarShapes)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -7382,6 +7574,17 @@ TEST(XmpDump, PortableCanonicalizesKnownStructuredChildShapes)
     bad_region_scalar.origin.order_in_block = 0;
     (void)store.add_entry(bad_region_scalar);
 
+    Entry bad_region_indexed;
+    bad_region_indexed.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+                                "CreatorContactInfo/CiAdrRegion[1]");
+    bad_region_indexed.value = make_text(store.arena(), "legacy-indexed-region",
+                                         TextEncoding::Utf8);
+    bad_region_indexed.origin.block          = block;
+    bad_region_indexed.origin.order_in_block = 1;
+    (void)store.add_entry(bad_region_indexed);
+
     Entry good_region_nested;
     good_region_nested.key = make_xmp_property_key(
         store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
@@ -7389,7 +7592,7 @@ TEST(XmpDump, PortableCanonicalizesKnownStructuredChildShapes)
     good_region_nested.value = make_text(store.arena(), "Tokyo",
                                          TextEncoding::Utf8);
     good_region_nested.origin.block          = block;
-    good_region_nested.origin.order_in_block = 1;
+    good_region_nested.origin.order_in_block = 2;
     (void)store.add_entry(good_region_nested);
 
     Entry bad_address_scalar;
@@ -7428,21 +7631,21 @@ TEST(XmpDump, PortableCanonicalizesKnownStructuredChildShapes)
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
     EXPECT_NE(
-        s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
+        s.find(
+            "<Iptc4xmpCore:CiAdrRegion>legacy-region</Iptc4xmpCore:CiAdrRegion>"),
         std::string_view::npos);
-    EXPECT_NE(
-        s.find("<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"),
-        std::string_view::npos);
+    EXPECT_EQ(s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    EXPECT_EQ(s.find("Tokyo"), std::string_view::npos);
+    EXPECT_EQ(s.find("legacy-indexed-region"), std::string_view::npos);
     EXPECT_NE(s.find("<Iptc4xmpExt:City>Kyoto</Iptc4xmpExt:City>"),
               std::string_view::npos);
-    EXPECT_EQ(
-        s.find("<Iptc4xmpExt:Address rdf:parseType=\"Resource\">"),
-        std::string_view::npos);
-    EXPECT_EQ(s.find("legacy-region"), std::string_view::npos);
+    EXPECT_EQ(s.find("<Iptc4xmpExt:Address rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
     EXPECT_EQ(s.find("legacy-address"), std::string_view::npos);
 }
 
-TEST(XmpDump, PortableCanonicalizesKnownIndexedStructuredChildShapes)
+TEST(XmpDump, PortableKeepsStandardScalarAndDropsIndexedChildVariants)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -7497,13 +7700,16 @@ TEST(XmpDump, PortableCanonicalizesKnownIndexedStructuredChildShapes)
         s.find("<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"),
         std::string_view::npos);
     EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrExtadr>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:Seq>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>Line 1</rdf:li>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>Line 2</rdf:li>"), std::string_view::npos);
-    EXPECT_EQ(s.find("legacy-line"), std::string_view::npos);
+    EXPECT_NE(
+        s.find(
+            "<Iptc4xmpCore:CiAdrExtadr>legacy-line</Iptc4xmpCore:CiAdrExtadr>"),
+        std::string_view::npos);
+    EXPECT_EQ(s.find("<rdf:Seq>"), std::string_view::npos);
+    EXPECT_EQ(s.find("Line 1"), std::string_view::npos);
+    EXPECT_EQ(s.find("Line 2"), std::string_view::npos);
 }
 
-TEST(XmpDump, PortablePreservesStructuredChildLangAltResources)
+TEST(XmpDump, PortableScalarizesXDefaultForCreatorContactCity)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -7559,12 +7765,12 @@ TEST(XmpDump, PortablePreservesStructuredChildLangAltResources)
     EXPECT_NE(
         s.find("<Iptc4xmpCore:CiEmailWork>editor@example.test</Iptc4xmpCore:CiEmailWork>"),
         std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrCity>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:Alt>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"),
+    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrCity>Tokyo</Iptc4xmpCore:CiAdrCity>"),
               std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"ja-JP\">東京</rdf:li>"),
+    EXPECT_EQ(s.find("<rdf:Alt>"), std::string_view::npos);
+    EXPECT_EQ(s.find("<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"),
               std::string_view::npos);
+    EXPECT_EQ(s.find("東京"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortablePreservesIndexedStructuredChildLangAltResources)
@@ -7630,7 +7836,7 @@ TEST(XmpDump, PortablePreservesIndexedStructuredChildLangAltResources)
               std::string_view::npos);
 }
 
-TEST(XmpDump, PortablePreservesStructuredChildIndexedResources)
+TEST(XmpDump, PortableScalarizesFirstIndexForCreatorContactExtadr)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -7672,10 +7878,11 @@ TEST(XmpDump, PortablePreservesStructuredChildIndexedResources)
     EXPECT_NE(
         s.find("<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"),
         std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrExtadr>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:Seq>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>Line 1</rdf:li>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>Line 2</rdf:li>"), std::string_view::npos);
+    EXPECT_NE(
+        s.find("<Iptc4xmpCore:CiAdrExtadr>Line 1</Iptc4xmpCore:CiAdrExtadr>"),
+        std::string_view::npos);
+    EXPECT_EQ(s.find("<rdf:Seq>"), std::string_view::npos);
+    EXPECT_EQ(s.find("Line 2"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortablePreservesIndexedStructuredChildIndexedResources)
@@ -7726,7 +7933,7 @@ TEST(XmpDump, PortablePreservesIndexedStructuredChildIndexedResources)
     EXPECT_NE(s.find("<rdf:li>Hanamikoji</rdf:li>"), std::string_view::npos);
 }
 
-TEST(XmpDump, PortablePreservesNestedStructuredResources)
+TEST(XmpDump, PortableRejectsFictionalNestedCreatorContactRegionFields)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -7767,18 +7974,15 @@ TEST(XmpDump, PortablePreservesNestedStructuredResources)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(
+    EXPECT_EQ(
         s.find("<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"),
         std::string_view::npos);
-    EXPECT_NE(
-        s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
-        std::string_view::npos);
-    EXPECT_NE(
-        s.find("<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"),
-        std::string_view::npos);
-    EXPECT_NE(
-        s.find("<rdf:li>13</rdf:li>"),
-        std::string_view::npos);
+    EXPECT_EQ(s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    EXPECT_EQ(s.find("ProvinceName"), std::string_view::npos);
+    EXPECT_EQ(s.find("ProvinceCode"), std::string_view::npos);
+    EXPECT_EQ(s.find("Tokyo"), std::string_view::npos);
+    EXPECT_EQ(s.find("13"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortableGroupsMixedNestedChildrenByStructuredBase)
@@ -9613,7 +9817,7 @@ TEST(XmpDump, PortablePromotesFlatStructuredChildScalarsToCanonicalShapes)
               std::string_view::npos);
 }
 
-TEST(XmpDump, PortablePromotesAdditionalStandardStructuredChildScalars)
+TEST(XmpDump, PortableKeepsCoreAddressScalarsAndPromotesOtherStandardChildren)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -9674,8 +9878,7 @@ TEST(XmpDump, PortablePromotesAdditionalStandardStructuredChildScalars)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrCity>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Paris</rdf:li>"),
+    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrCity>Paris</Iptc4xmpCore:CiAdrCity>"),
               std::string_view::npos);
     EXPECT_NE(s.find("<Iptc4xmpExt:CvTermName>"), std::string_view::npos);
     EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Culture</rdf:li>"),
@@ -9683,11 +9886,9 @@ TEST(XmpDump, PortablePromotesAdditionalStandardStructuredChildScalars)
     EXPECT_NE(s.find("<Iptc4xmpExt:Name>"), std::string_view::npos);
     EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Witness</rdf:li>"),
               std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpExt:LinkQualifier>"),
-              std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>keyframe</rdf:li>"),
-              std::string_view::npos);
-    EXPECT_EQ(s.find("<Iptc4xmpCore:CiAdrCity>Paris</Iptc4xmpCore:CiAdrCity>"),
+    EXPECT_NE(s.find("<Iptc4xmpExt:LinkQualifier>"), std::string_view::npos);
+    EXPECT_NE(s.find("<rdf:li>keyframe</rdf:li>"), std::string_view::npos);
+    EXPECT_EQ(s.find("<rdf:li xml:lang=\"x-default\">Paris</rdf:li>"),
               std::string_view::npos);
     EXPECT_EQ(
         s.find("<Iptc4xmpExt:CvTermName>Culture</Iptc4xmpExt:CvTermName>"),
@@ -9699,17 +9900,18 @@ TEST(XmpDump, PortablePromotesAdditionalStandardStructuredChildScalars)
         std::string_view::npos);
 }
 
-TEST(XmpDump, PortableRepairsAdditionalStructuredChildCrossShapes)
+TEST(XmpDump, PortablePrefersCoreScalarsOverInvalidChildCrossShapes)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
     ASSERT_NE(block, kInvalidBlockId);
 
     Entry city_indexed;
-    city_indexed.key = make_xmp_property_key(
-        store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
-        "CreatorContactInfo/CiAdrCity[1]");
-    city_indexed.value = make_text(store.arena(), "Paris",
+    city_indexed.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+                                "CreatorContactInfo/CiAdrCity[1]");
+    city_indexed.value = make_text(store.arena(), "bad indexed city",
                                    TextEncoding::Utf8);
     city_indexed.origin.block          = block;
     city_indexed.origin.order_in_block = 0;
@@ -9719,30 +9921,52 @@ TEST(XmpDump, PortableRepairsAdditionalStructuredChildCrossShapes)
     extadr_lang.key = make_xmp_property_key(
         store.arena(), "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
         "CreatorContactInfo/CiAdrExtadr[@xml:lang=x-default]");
-    extadr_lang.value = make_text(store.arena(), "Line 1",
+    extadr_lang.value = make_text(store.arena(), "bad alt address",
                                   TextEncoding::Utf8);
     extadr_lang.origin.block          = block;
     extadr_lang.origin.order_in_block = 1;
     (void)store.add_entry(extadr_lang);
 
+    Entry city_scalar;
+    city_scalar.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+                                "CreatorContactInfo/CiAdrCity");
+    city_scalar.value = make_text(store.arena(), "Paris", TextEncoding::Utf8);
+    city_scalar.origin.block          = block;
+    city_scalar.origin.order_in_block = 2;
+    (void)store.add_entry(city_scalar);
+
+    Entry extadr_scalar;
+    extadr_scalar.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/",
+                                "CreatorContactInfo/CiAdrExtadr");
+    extadr_scalar.value                 = make_text(store.arena(), "Street 1",
+                                                    TextEncoding::Utf8);
+    extadr_scalar.origin.block          = block;
+    extadr_scalar.origin.order_in_block = 3;
+    (void)store.add_entry(extadr_scalar);
+
     Entry cv_term_name_indexed;
-    cv_term_name_indexed.key = make_xmp_property_key(
-        store.arena(), "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
-        "AboutCvTerm[1]/CvTermName[1]");
-    cv_term_name_indexed.value = make_text(store.arena(), "Culture",
-                                           TextEncoding::Utf8);
-    cv_term_name_indexed.origin.block          = block;
-    cv_term_name_indexed.origin.order_in_block = 2;
+    cv_term_name_indexed.key
+        = make_xmp_property_key(store.arena(),
+                                "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
+                                "AboutCvTerm[1]/CvTermName[1]");
+    cv_term_name_indexed.value        = make_text(store.arena(), "Culture",
+                                                  TextEncoding::Utf8);
+    cv_term_name_indexed.origin.block = block;
+    cv_term_name_indexed.origin.order_in_block = 4;
     (void)store.add_entry(cv_term_name_indexed);
 
     Entry link_qualifier_lang;
     link_qualifier_lang.key = make_xmp_property_key(
         store.arena(), "http://iptc.org/std/Iptc4xmpExt/2008-02-29/",
         "DopesheetLink[1]/LinkQualifier[@xml:lang=x-default]");
-    link_qualifier_lang.value = make_text(store.arena(), "keyframe",
-                                          TextEncoding::Utf8);
-    link_qualifier_lang.origin.block          = block;
-    link_qualifier_lang.origin.order_in_block = 3;
+    link_qualifier_lang.value        = make_text(store.arena(), "keyframe",
+                                                 TextEncoding::Utf8);
+    link_qualifier_lang.origin.block = block;
+    link_qualifier_lang.origin.order_in_block = 5;
     (void)store.add_entry(link_qualifier_lang);
 
     store.finalize();
@@ -9760,24 +9984,102 @@ TEST(XmpDump, PortableRepairsAdditionalStructuredChildCrossShapes)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrCity>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Paris</rdf:li>"),
+    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrCity>Paris</Iptc4xmpCore:CiAdrCity>"),
               std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:CiAdrExtadr>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>Line 1</rdf:li>"), std::string_view::npos);
+    EXPECT_NE(
+        s.find("<Iptc4xmpCore:CiAdrExtadr>Street 1</Iptc4xmpCore:CiAdrExtadr>"),
+        std::string_view::npos);
     EXPECT_NE(s.find("<Iptc4xmpExt:CvTermName>"), std::string_view::npos);
     EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Culture</rdf:li>"),
               std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpExt:LinkQualifier>"),
-              std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>keyframe</rdf:li>"),
-              std::string_view::npos);
-    EXPECT_EQ(s.find("<rdf:li>Paris</rdf:li>"), std::string_view::npos);
-    EXPECT_EQ(s.find("<rdf:li xml:lang=\"x-default\">Line 1</rdf:li>"),
-              std::string_view::npos);
+    EXPECT_NE(s.find("<Iptc4xmpExt:LinkQualifier>"), std::string_view::npos);
+    EXPECT_NE(s.find("<rdf:li>keyframe</rdf:li>"), std::string_view::npos);
+    EXPECT_EQ(s.find("bad indexed city"), std::string_view::npos);
+    EXPECT_EQ(s.find("bad alt address"), std::string_view::npos);
     EXPECT_EQ(s.find("<rdf:li>Culture</rdf:li>"), std::string_view::npos);
     EXPECT_EQ(s.find("<rdf:li xml:lang=\"x-default\">keyframe</rdf:li>"),
               std::string_view::npos);
+}
+
+TEST(XmpDump, PortableCoreContactScalarMembersWinWhenListedFirst)
+{
+    static constexpr std::string_view kCore
+        = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/";
+    struct FieldCase final {
+        std::string_view name;
+        std::string_view scalar;
+        std::string_view indexed;
+    };
+    static constexpr std::array<FieldCase, 8U> kFields = { {
+        { "CiAdrExtadr", "scalar-CiAdrExtadr", "indexed-CiAdrExtadr" },
+        { "CiAdrCity", "scalar-CiAdrCity", "indexed-CiAdrCity" },
+        { "CiAdrRegion", "scalar-CiAdrRegion", "indexed-CiAdrRegion" },
+        { "CiAdrPcode", "scalar-CiAdrPcode", "indexed-CiAdrPcode" },
+        { "CiAdrCtry", "scalar-CiAdrCtry", "indexed-CiAdrCtry" },
+        { "CiTelWork", "scalar-CiTelWork", "indexed-CiTelWork" },
+        { "CiEmailWork", "scalar-CiEmailWork", "indexed-CiEmailWork" },
+        { "CiUrlWork", "scalar-CiUrlWork", "indexed-CiUrlWork" },
+    } };
+
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+
+    uint32_t order = 0U;
+    for (const FieldCase& field : kFields) {
+        std::string path = "CreatorContactInfo/";
+        path.append(field.name);
+        path.append("[1]");
+        Entry entry;
+        entry.key          = make_xmp_property_key(store.arena(), kCore, path);
+        entry.value        = make_text(store.arena(), field.indexed,
+                                       TextEncoding::Utf8);
+        entry.origin.block = block;
+        entry.origin.order_in_block = order++;
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    }
+    for (const FieldCase& field : kFields) {
+        std::string path = "CreatorContactInfo/";
+        path.append(field.name);
+        Entry entry;
+        entry.key          = make_xmp_property_key(store.arena(), kCore, path);
+        entry.value        = make_text(store.arena(), field.scalar,
+                                       TextEncoding::Utf8);
+        entry.origin.block = block;
+        entry.origin.order_in_block = order++;
+        ASSERT_NE(store.add_entry(entry), kInvalidEntryId);
+    }
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif         = false;
+    options.include_iptc         = false;
+    options.include_existing_xmp = true;
+    std::vector<std::byte> out(8192U);
+    const XmpDumpResult result
+        = dump_xmp_portable(store, std::span<std::byte>(out), options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+
+    const std::string_view xml(reinterpret_cast<const char*>(out.data()),
+                               static_cast<size_t>(result.written));
+    EXPECT_EQ(
+        count_substring(
+            xml, "<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"),
+        1U);
+    for (const FieldCase& field : kFields) {
+        std::string element = "<Iptc4xmpCore:";
+        element.append(field.name);
+        element.push_back('>');
+        element.append(field.scalar);
+        element.append("</Iptc4xmpCore:");
+        element.append(field.name);
+        element.push_back('>');
+        EXPECT_EQ(count_substring(xml, element), 1U) << field.name;
+        EXPECT_EQ(xml.find(field.indexed), std::string_view::npos)
+            << field.name;
+    }
+    EXPECT_EQ(xml.find("<rdf:Seq>"), std::string_view::npos);
+    EXPECT_EQ(xml.find("<rdf:Alt>"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortablePromotesManagedFlatBaseScalarsToCanonicalShapes)
@@ -11671,7 +11973,7 @@ TEST(XmpDump, PortableRepairsMalformedIndexedLocationShownCrossShapes)
         std::string_view::npos);
 }
 
-TEST(XmpDump, PortablePreservesNestedStructuredChildLangAltResources)
+TEST(XmpDump, PortableDropsNestedAlternativesUnderScalarCreatorContactRegion)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -11711,20 +12013,17 @@ TEST(XmpDump, PortablePreservesNestedStructuredChildLangAltResources)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(
+    EXPECT_EQ(
         s.find("<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"),
         std::string_view::npos);
-    EXPECT_NE(
-        s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
-        std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:ProvinceName>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"),
+    EXPECT_EQ(s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
               std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"ja-JP\">東京</rdf:li>"),
-              std::string_view::npos);
+    EXPECT_EQ(s.find("ProvinceName"), std::string_view::npos);
+    EXPECT_EQ(s.find("Tokyo"), std::string_view::npos);
+    EXPECT_EQ(s.find("東京"), std::string_view::npos);
 }
 
-TEST(XmpDump, PortablePreservesNestedStructuredChildIndexedResources)
+TEST(XmpDump, PortableDropsNestedArraysUnderScalarCreatorContactRegion)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -11763,16 +12062,15 @@ TEST(XmpDump, PortablePreservesNestedStructuredChildIndexedResources)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(
+    EXPECT_EQ(
         s.find("<Iptc4xmpCore:CreatorContactInfo rdf:parseType=\"Resource\">"),
         std::string_view::npos);
-    EXPECT_NE(
-        s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
-        std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:ProvinceCode>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:Seq>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>13</rdf:li>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>JP-13</rdf:li>"), std::string_view::npos);
+    EXPECT_EQ(s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
+              std::string_view::npos);
+    EXPECT_EQ(s.find("<Iptc4xmpCore:ProvinceCode>"), std::string_view::npos);
+    EXPECT_EQ(s.find("<rdf:Seq>"), std::string_view::npos);
+    EXPECT_EQ(s.find("<rdf:li>13</rdf:li>"), std::string_view::npos);
+    EXPECT_EQ(s.find("<rdf:li>JP-13</rdf:li>"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortablePreservesIndexedNestedStructuredChildLangAltResources)
@@ -11875,8 +12173,7 @@ TEST(XmpDump, PortablePreservesIndexedNestedStructuredChildIndexedResources)
     EXPECT_NE(s.find("<rdf:li>JP-26</rdf:li>"), std::string_view::npos);
 }
 
-TEST(XmpDump,
-     PortablePromotesFlatNestedStructuredChildScalarsToCanonicalShapes)
+TEST(XmpDump, PortableRejectsFictionalNestedCreatorContactRegionScalars)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -11917,17 +12214,15 @@ TEST(XmpDump,
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(s.find("<Iptc4xmpCore:ProvinceName>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"),
+    EXPECT_EQ(s.find("<Iptc4xmpCore:CreatorContactInfo"),
               std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:ProvinceCode>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>JP-13</rdf:li>"), std::string_view::npos);
-    EXPECT_EQ(
-        s.find("<Iptc4xmpCore:ProvinceName>Tokyo</Iptc4xmpCore:ProvinceName>"),
-        std::string_view::npos);
+    EXPECT_EQ(s.find("ProvinceName"), std::string_view::npos);
+    EXPECT_EQ(s.find("ProvinceCode"), std::string_view::npos);
+    EXPECT_EQ(s.find("Tokyo"), std::string_view::npos);
+    EXPECT_EQ(s.find("JP-13"), std::string_view::npos);
 }
 
-TEST(XmpDump, PortableRepairsNestedStructuredChildCrossShapes)
+TEST(XmpDump, PortableRejectsCrossShapesUnderScalarCreatorContactRegion)
 {
     MetaStore store;
     const BlockId block = store.add_block(BlockInfo {});
@@ -11968,17 +12263,13 @@ TEST(XmpDump, PortableRepairsNestedStructuredChildCrossShapes)
 
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
-    EXPECT_NE(
-        s.find("<Iptc4xmpCore:CiAdrRegion rdf:parseType=\"Resource\">"),
-        std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:ProvinceName>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li xml:lang=\"x-default\">Tokyo</rdf:li>"),
+    EXPECT_EQ(s.find("<Iptc4xmpCore:CreatorContactInfo"),
               std::string_view::npos);
-    EXPECT_NE(s.find("<Iptc4xmpCore:ProvinceCode>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:li>JP-13</rdf:li>"), std::string_view::npos);
-    EXPECT_EQ(s.find("<rdf:li>Tokyo</rdf:li>"), std::string_view::npos);
-    EXPECT_EQ(s.find("<rdf:li xml:lang=\"x-default\">JP-13</rdf:li>"),
-              std::string_view::npos);
+    EXPECT_EQ(s.find("<Iptc4xmpCore:CiAdrRegion"), std::string_view::npos);
+    EXPECT_EQ(s.find("ProvinceName"), std::string_view::npos);
+    EXPECT_EQ(s.find("ProvinceCode"), std::string_view::npos);
+    EXPECT_EQ(s.find("Tokyo"), std::string_view::npos);
+    EXPECT_EQ(s.find("JP-13"), std::string_view::npos);
 }
 
 TEST(XmpDump, PortablePreservesCrsNamespace)

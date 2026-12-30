@@ -386,8 +386,10 @@ validate_file(const char* path, const ValidateOptions& options) noexcept
     std::vector<uint32_t> payload_parts(16384);
 
     MetaStore store;
-    out.read = simple_meta_read_growing(file.bytes(), store, blocks, ifd_refs,
-                                        payload, payload_parts, decode_options);
+    detail::XmpPacketReadState packets;
+    out.read = detail::simple_meta_read_growing_tracked(
+        file.bytes(), store, blocks, ifd_refs, payload, payload_parts,
+        decode_options, options.include_xmp_sidecar ? &packets : nullptr);
     if (out.read.scan.status == ScanStatus::LimitExceeded
         && out.read.scan.needed > max_block_retry) {
         fail_validate_retry_growth(&out, "scan", out.read.scan.needed,
@@ -432,7 +434,7 @@ validate_file(const char* path, const ValidateOptions& options) noexcept
             }
             const XmpDecodeResult one
                 = detail::decode_xmp_sidecar(sidecar.bytes(), store,
-                                             decode_options, out.read);
+                                             decode_options, out.read, packets);
             if (one.status == XmpDecodeStatus::LimitExceeded)
                 break;
         }

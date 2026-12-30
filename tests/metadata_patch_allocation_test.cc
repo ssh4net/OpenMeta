@@ -2,6 +2,7 @@
 
 #include "openmeta/metadata_authoring.h"
 #include "openmeta/metadata_patch.h"
+#include "openmeta/prepared_transfer_handoff.h"
 
 #include <array>
 #include <cstdio>
@@ -382,12 +383,58 @@ main()
         = { std::byte { 1U }, std::byte { 2U }, std::byte { 3U } };
     std::array<MetadataPatchUpdate, 5> bad_iptc = good;
     bad_iptc[4].value = make_value_view_bytes(short_iptc);
+    TransferSourceSnapshot source;
+    constexpr std::array<URational, 3> gps
+        = { { { 8U, 1U }, { 9U, 1U }, { 12U, 10U } } };
+    const std::array dates = {
+        entry(make_exif_tag_key_view("exififd", 0x9004U),
+              make_value_view_text("2025:01:01 00:00:00", TextEncoding::Ascii)),
+        entry(make_exif_tag_key_view("gpsifd", 0x001dU),
+              make_value_view_text("2025:01:01", TextEncoding::Ascii)),
+        entry(make_exif_tag_key_view("gpsifd", 0x0007U),
+              make_value_view_array(MetaElementType::URational,
+                                    std::as_bytes(std::span(gps)), 3U))
+    };
+    if (!create_metadata_store(dates, &source.store, {}).ok())
+        return 6;
+    PreparedTransferHandoff handoff;
+    PreparedTransferHandoffInstance instance;
+    if (!prepare_transfer_handoff(source, PrepareTransferRequest {},
+                                  EmitTransferOptions {}, &handoff)
+             .ok()
+        || !create_prepared_transfer_handoff_instance(handoff, &instance).ok()
+        || instance.operation_count() != 2U)
+        return 7;
+    const auto time = [](const char (&date)[20]) noexcept {
+        return TimePatchView { TimePatchField::DateTimeDigitized,
+                               std::as_bytes(std::span(date)) };
+    };
+    const std::array times = { time("2026:04:12 11:12:13"),
+                               time("2028:02:29 12:13:14") };
+    const auto invalid     = time("2027:02:29 12:13:14");
+    std::array<std::byte, 24> gps_time {};
+    gps_time[0] = std::byte { 12U };
+    gps_time[4] = gps_time[12]                        = std::byte { 1U };
+    gps_time[8]                                       = std::byte { 34U };
+    gps_time[20]                                      = std::byte { 10U };
     std::array<MetadataPatchUpdate, 5> bad_iptc_width = good;
     bad_iptc_width[4].value.payload                   = short_iptc;
     allocations                                       = 0U;
     counting                                          = true;
     bool ok                                           = true;
     for (uint32_t i = 0; i < 10000U; ++i) {
+        const auto& date = times[i % times.size()];
+        gps_time[16]     = i % 2U ? std::byte { 43U } : std::byte { 32U };
+        const std::array<TimePatchView, 2> edits {
+            { date, { TimePatchField::GpsTimeStamp, gps_time } }
+        };
+        ok = ok
+             && patch_prepared_transfer_handoff_instance(&instance, edits).ok();
+        ok = ok
+             && patch_prepared_transfer_handoff_instance(&instance,
+                                                         { &invalid, 1U })
+                        .code
+                    == PreparedTransferHandoffPatchCode::InvalidXmpTime;
         PreparedMetadataPatchInstance& worker = workers[i % workers.size()];
         const std::span<const std::byte> exif = worker.payload(
             MetadataPatchPayload::ExifTiff);
