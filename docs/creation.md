@@ -58,6 +58,23 @@ The report counts native entries, including companions.
 before using the counts. Repeating a completed request leaves the bytes
 unchanged.
 
+For a JPEG edit that adds only XMP, OpenMeta validates the XMP packet and
+compares every byte outside the XMP segments. In multi-picture JPEGs,
+only the primary image size and secondary image offsets in the MPF index
+may change. OpenMeta checks the updated index against the planned values
+and requires identical image data through the end of the file.
+
+Existing EXIF can remain intact even if the typed editor would reject one
+of its values. An edit that also adds EXIF still validates the combined
+store. A failed source read stops either edit.
+
+OpenMeta retains the original RDF subject and supported frame properties
+on the same JPEG. Several descriptions of one subject can share a single
+output description. Conflicting subjects or properties that cannot be
+preserved stop the edit. The library preserves existing frame values without
+certifying their accuracy. Check the image header before using dimensions
+to allocate a buffer.
+
 ```python
 import openmeta
 

@@ -7,9 +7,24 @@ namespace openmeta::detail {
 
 // Only the create-only editor may select this path. It validates new region
 // coordinates against the input and checks the raster and metadata on readback.
+// Keep the image's own RDF subject, frame properties and JPEG APP11 data.
 PrepareTransferResult
 prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
                              const PrepareTransferRequest& request,
                              PreparedTransferBundle* out_bundle) noexcept;
+
+// The JPEG edit plan can relocate an MP Index even when only XMP changes.
+// Retain the exact replacement bytes and their original position for readback.
+struct JpegMpfRewrite final {
+    size_t input_offset = 0U;
+    std::vector<std::byte> table;
+};
+
+EmitTransferResult
+apply_jpeg_edit_with_mpf(std::span<const std::byte> input,
+                         const PreparedTransferBundle& bundle,
+                         const JpegEditPlan& plan,
+                         std::vector<std::byte>* output,
+                         JpegMpfRewrite* mpf) noexcept;
 
 }  // namespace openmeta::detail

@@ -11,6 +11,11 @@
 
 namespace openmeta::detail {
 
+// Keep the default spelling unless it would rename an existing standard
+// property. Callers still verify every name after writing the whole packet.
+XmpPortableProfile
+xmp_profile_for_existing_names(const MetaStore& store) noexcept;
+
 // Positions refer to emitted flat Bag/Seq items, after filtering and sorting.
 // Explicit XMP indices only. Generated IPTC positions do not identify XMP keys.
 struct XmpIndexChanges final {

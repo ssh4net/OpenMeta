@@ -67,6 +67,11 @@ struct MetadataCreateOnlyResult final {
  * XMP record or list protects the complete root from partial insertions.
  * New IPTC pixel coordinates and MWG applied dimensions are checked against
  * the JPEG frame or primary TIFF directory before display orientation.
+ * When a JPEG edit adds only XMP, the typed editor validates the XMP store
+ * and OpenMeta compares all bytes outside the XMP segments. Only the planned
+ * size and offset changes in an MPF index are allowed. A decoded EXIF value
+ * that cannot be authored may remain untouched. Source read errors still
+ * fail the request.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

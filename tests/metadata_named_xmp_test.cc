@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace openmeta {
@@ -424,6 +425,100 @@ namespace {
     }
 
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    static void add_3x2_frame(container_test::JpegFixture& fixture)
+    {
+        const unsigned char sof[] = { 0xff, 0xc0, 0, 11, 8,    0, 2,
+                                      0,    3,    1, 1,  0x11, 0 };
+        const auto frame          = std::as_bytes(std::span(sof));
+        fixture.bytes.insert(fixture.bytes.begin()
+                                 + static_cast<std::ptrdiff_t>(
+                                     fixture.scan_offset),
+                             frame.begin(), frame.end());
+        fixture.scan_offset += frame.size();
+    }
+
+    static Bytes jpeg_with_descriptions(View descriptions)
+    {
+        const std::string xml
+            = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'"
+              " xmlns:tiff='http://ns.adobe.com/tiff/1.0/'"
+              " xmlns:exif='http://ns.adobe.com/exif/1.0/'>"
+              + std::string(descriptions) + "</rdf:RDF>";
+        constexpr char prefix[] = "http://ns.adobe.com/xap/1.0/";
+        const size_t length     = 2U + sizeof(prefix) + xml.size();
+        Bytes header            = { std::byte { 0xFF }, std::byte { 0xE1 },
+                                    static_cast<std::byte>(length >> 8U),
+                                    static_cast<std::byte>(length & 0xFFU) };
+        container_test::append_bytes(&header, std::as_bytes(std::span(prefix)));
+        container_test::append_bytes(&header, std::as_bytes(std::span(xml)));
+        auto fixture = container_test::make_jpeg_fixture();
+        add_3x2_frame(fixture);
+        fixture.bytes.insert(fixture.bytes.begin() + 2, header.begin(),
+                             header.end());
+        return std::move(fixture.bytes);
+    }
+
+    TEST(NamedXmp, SameJpegPreservesSubjectAndNativeFramePropertyNames)
+    {
+        constexpr View rdf      = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+        constexpr View tiff     = "http://ns.adobe.com/tiff/1.0/";
+        constexpr View exif     = "http://ns.adobe.com/exif/1.0/";
+        constexpr Field title[] = { { "XMP-dc:Title", "keep-title" } };
+        for (const bool standard : { false, true }) {
+            const auto jpeg = jpeg_with_descriptions(
+                standard ? "<rdf:Description rdf:about='urn:image:original'"
+                           " tiff:Orientation='6' tiff:ImageLength='2'/>"
+                           "<rdf:Description rdf:about='urn:image:original'"
+                           " exif:PixelXDimension='3'/>"
+                         : "<rdf:Description rdf:about='urn:image:original'"
+                           " tiff:Orientation='6' tiff:ImageHeight='2'"
+                           " exif:ExifImageWidth='3'/>");
+            Bytes edited;
+            const auto result = create_missing_metadata(jpeg, title, &edited);
+            ASSERT_TRUE(result.ok())
+                << metadata_create_only_status_name(result.status);
+            const auto read = read_transfer_source_snapshot_bytes(edited);
+            ASSERT_EQ(read.status, TransferStatus::Ok);
+            const auto& store = read.snapshot.store;
+            EXPECT_EQ(text(store, rdf, "About"), "urn:image:original");
+            EXPECT_EQ(text(store, tiff, "Orientation"), "6");
+            EXPECT_EQ(text(store, tiff,
+                           standard ? "ImageLength" : "ImageHeight"),
+                      "2");
+            EXPECT_EQ(text(store, exif,
+                           standard ? "PixelXDimension" : "ExifImageWidth"),
+                      "3");
+
+            PrepareTransferRequest request;
+            request.xmp_existing_namespace_policy
+                = XmpExistingNamespacePolicy::PreserveCustom;
+            PreparedTransferBundle bundle;
+            ASSERT_EQ(
+                prepare_metadata_for_target(store, request, &bundle).status,
+                TransferStatus::Ok);
+            const auto xml = bytes_view(bundle.generated_xmp_sidecar);
+            EXPECT_NE(xml.find("keep-title"), View::npos);
+            for (View token :
+                 { "urn:image:original", "tiff:Orientation", "tiff:ImageLength",
+                   "tiff:ImageHeight", "exif:PixelXDimension",
+                   "exif:ExifImageWidth" }) {
+                EXPECT_EQ(xml.find(token), View::npos) << token;
+            }
+        }
+        const Bytes sentinel = { std::byte { 0x71 } };
+        for (View descriptions :
+             { "<rdf:Description rdf:about='urn:one'/>"
+               "<rdf:Description rdf:about='urn:two'/>",
+               "<rdf:Description tiff:StripOffsets='8'/>" }) {
+            Bytes output = sentinel;
+            EXPECT_FALSE(
+                create_missing_metadata(jpeg_with_descriptions(descriptions),
+                                        title, &output)
+                    .ok());
+            EXPECT_EQ(output, sentinel);
+        }
+    }
+
     TEST(NamedXmp, PreservesOccupiedRecordsWithoutSplicingNewMembers)
     {
         const auto blank = container_test::make_jpeg_fixture();
@@ -470,13 +565,7 @@ namespace {
         EXPECT_EQ(create_missing_metadata(fixture.bytes, kFace, &output).status,
                   MetadataCreateOnlyStatus::IncompatibleMetadata);
         EXPECT_EQ(output, sentinel);
-        const unsigned char sof[] = { 0xff, 0xc0, 0, 11, 8,    0, 2,
-                                      0,    3,    1, 1,  0x11, 0 };
-        const auto frame          = std::as_bytes(std::span(sof));
-        fixture.bytes.insert(fixture.bytes.begin()
-                                 + static_cast<std::ptrdiff_t>(
-                                     fixture.scan_offset),
-                             frame.begin(), frame.end());
+        add_3x2_frame(fixture);
         auto box           = kBox;
         box[1].value       = "pixel";
         box[2].value       = "2.5";

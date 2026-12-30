@@ -810,7 +810,7 @@ namespace {
     };
 
     struct TransferPrepareCapabilities final {
-        bool create_only_regions                   = false;
+        bool same_image_creation                   = false;
         bool jpeg_jumbf_passthrough                = false;
         bool jxl_jumbf_passthrough                 = false;
         bool bmff_jumbf_passthrough                = false;
@@ -14128,11 +14128,40 @@ namespace {
                || name == "RelatedImageLength";
     }
 
+    struct XmpImageFilter final {
+        detail::XmpStructureRootFilter omit_root = detail::image_bound_xmp;
+        bool keep_existing_jpeg_facts            = false;
+    };
+
+    static bool is_jpeg_frame_fact(std::string_view ns,
+                                   std::string_view path) noexcept
+    {
+        // Existing values describe the same pixels, profile and orientation.
+        // Never exempt file offsets, layout tables or auxiliary directories.
+        if (ns == "http://ns.adobe.com/tiff/1.0/") {
+            return path == "ImageWidth" || path == "ImageLength"
+                   || path == "ImageHeight" || path == "Orientation"
+                   || path == "YCbCrPositioning" || path == "SamplesPerPixel"
+                   || path == "PhotometricInterpretation"
+                   || path == "BitsPerSample"
+                   || path.starts_with("BitsPerSample[")
+                   || path == "YCbCrSubSampling"
+                   || path.starts_with("YCbCrSubSampling[");
+        }
+        if (ns == "http://ns.adobe.com/exif/1.0/") {
+            return path == "PixelXDimension" || path == "PixelYDimension"
+                   || path == "ExifImageWidth" || path == "ExifImageHeight"
+                   || path == "ColorSpace" || path == "CompressedBitsPerPixel"
+                   || path == "ComponentsConfiguration"
+                   || path.starts_with("ComponentsConfiguration[");
+        }
+        return ns == "http://ns.adobe.com/photoshop/1.0/"
+               && (path == "ColorMode" || path == "ICCProfile");
+    }
+
     static bool entry_is_image_dependent_for_target_transfer(
         const MetaStore& store, const Entry& entry, bool rendered,
-        bool plain_tiff = false,
-        detail::XmpStructureRootFilter omit_image_root
-        = detail::image_bound_xmp) noexcept
+        bool plain_tiff = false, XmpImageFilter filter = {}) noexcept
     {
         if (any(entry.flags, EntryFlags::Deleted)) {
             return false;
@@ -14193,10 +14222,14 @@ namespace {
                     return true;
                 }
             }
-            if (omit_image_root && omit_image_root(ns, path))
+            if (filter.omit_root && filter.omit_root(ns, path))
                 return true;
             if ((plain_tiff || rendered) && is_interop_property(ns, path))
                 return true;
+            if (filter.keep_existing_jpeg_facts
+                && !any(entry.flags, EntryFlags::Dirty)
+                && is_jpeg_frame_fact(ns, path))
+                return false;
             return is_xmp_image_dependent_transfer_property(ns, path);
         }
 
@@ -14688,8 +14721,7 @@ namespace {
         TransferSafetyFilterCounts* out_counts,
         const DngBackingIdentity* dng     = nullptr,
         bool normalize_projected_identity = false, bool plain_tiff = false,
-        detail::XmpStructureRootFilter omit_image_root
-        = detail::image_bound_xmp) noexcept
+        XmpImageFilter image_filter = {}) noexcept
     {
         if (!out_counts) {
             return;
@@ -14709,7 +14741,7 @@ namespace {
                 out_counts->normalize_camera_identity = true;
             }
             if (entry_is_image_dependent_for_target_transfer(
-                    store, entry, filter_raw, plain_tiff, omit_image_root)) {
+                    store, entry, filter_raw, plain_tiff, image_filter)) {
                 out_counts->image_properties += 1U;
                 continue;
             }
@@ -14894,8 +14926,7 @@ namespace {
         TransferSafetyFilterCounts* out_counts, const DngBackingIdentity* dng,
         bool project_exr_capture, bool normalize_projected_identity,
         const CaptureConversions& conversions,
-        const PrepareTransferRequest& request,
-        detail::XmpStructureRootFilter omit_image_root,
+        const PrepareTransferRequest& request, XmpImageFilter image_filter,
         detail::TransferProjectionTrace* trace) noexcept
     {
         if (!dst) {
@@ -14952,7 +14983,7 @@ namespace {
             if (entry_is_image_dependent_for_target_transfer(
                     src, entry, filter_raw,
                     request.target_format == TransferTargetFormat::Tiff,
-                    omit_image_root)) {
+                    image_filter)) {
                 if (out_counts) {
                     out_counts->image_properties += 1U;
                     out_counts->exif_image_properties
@@ -19254,9 +19285,11 @@ namespace {
         return nullptr;
     }
 
-    static bool omit_non_region_image_root(std::string_view ns,
-                                           std::string_view path) noexcept
+    static bool omit_auxiliary_image_root(std::string_view ns,
+                                          std::string_view path) noexcept
     {
+        if (detail::xmp_rdf_subject(ns, path))
+            return false;
         return detail::image_bound_xmp(ns, path)
                && !detail::creation_region(ns, path);
     }
@@ -20416,8 +20449,8 @@ prepare_metadata_for_target_impl(
         return r;
     }
 
-    const auto omit_image_root = caps.create_only_regions
-                                     ? omit_non_region_image_root
+    const auto omit_image_root = caps.same_image_creation
+                                     ? omit_auxiliary_image_root
                                      : omitted_image_roots(request);
     detail::XmpStructureTree custom_structures;
     detail::XmpStructureBuildResult custom_check
@@ -20584,11 +20617,17 @@ prepare_metadata_for_target_impl(
         conversions.fnumber     = exact_capture_conversion(store, 0x829DU);
         conversions.sensitivity = exact_capture_conversion(store, 0x8827U);
     }
+    const XmpImageFilter image_filter { omit_image_root,
+                                        caps.same_image_creation && jpeg
+                                            && request.include_xmp_app1
+                                            && !request.include_exif_app1
+                                            && !request.include_iptc_app13
+                                            && !request.include_icc_app2 };
     count_transfer_safety_filter_entries(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,
         panasonic_rw2_raw_entries, &filter_counts,
         backing_dng ? &identity : nullptr, normalize_projected_identity,
-        request.target_format == TransferTargetFormat::Tiff, omit_image_root);
+        request.target_format == TransferTargetFormat::Tiff, image_filter);
     if (filter_counts.image_properties > 0U
         || filter_counts.raw_color_calibration > 0U
         || filter_counts.camera_raw_settings > 0U
@@ -20609,7 +20648,7 @@ prepare_metadata_for_target_impl(
                 &target_safe_store, &built_filter_counts,
                 backing_dng ? &identity : nullptr, project_exr_capture,
                 normalize_projected_identity, conversions, request,
-                omit_image_root, tracking ? &trace : nullptr)) {
+                image_filter, tracking ? &trace : nullptr)) {
             r.status    = TransferStatus::LimitExceeded;
             r.code      = PrepareTransferCode::RequestedMetadataNotSerializable;
             r.errors    = 1U;
@@ -20946,6 +20985,16 @@ prepare_metadata_for_target_impl(
                                requested_profile.jumbf, effective_profile.jumbf,
                                TransferPolicyReason::NotPresent, 0U,
                                "no jumbf entries in source metadata");
+    } else if (caps.same_image_creation
+               && request.target_format == TransferTargetFormat::Jpeg
+               && effective_jumbf == TransferPolicyAction::Keep) {
+        // No named assignment rewrites APP11. The JPEG editor keeps these
+        // segments in place, including opaque data that cannot be projected.
+        jumbf_reason = TransferPolicyReason::Default;
+        append_policy_decision(&bundle, TransferPolicySubject::Jumbf,
+                               requested_profile.jumbf, effective_jumbf,
+                               jumbf_reason, jumbf_count,
+                               "retain existing JPEG JUMBF segments in place");
     } else if (can_pack_source_jumbf) {
         effective_jumbf = resolve_raw_jumbf_policy(effective_profile.jumbf,
                                                    &jumbf_reason);
@@ -22683,7 +22732,11 @@ append_snapshot_raw_jumbf_blocks(const TransferSourceSnapshot& snapshot,
         const TransferSourceRawCarrier& carrier
             = snapshot.raw_carriers[decision.carrier_index];
         const bool multipart = carrier.block.part_count > 1U;
-        if (multipart && carrier.block.part_index != 0U) {
+        // JPEG also splits ICC and FLIR data. Only reclassify a multipart
+        // payload after the scanner identified its carrier as JUMBF.
+        if (multipart
+            && (!is_source_jumbf_block(carrier.block)
+                || carrier.block.part_index != 0U)) {
             continue;
         }
         if (!multipart && !decision.eligible) {
@@ -22891,7 +22944,7 @@ static PrepareTransferResult
 prepare_metadata_for_target_snapshot_impl(const TransferSourceSnapshot& snapshot,
                                           const PrepareTransferRequest& request,
                                           PreparedTransferBundle* out_bundle,
-                                          bool create_only_regions) noexcept
+                                          bool same_image_creation) noexcept
 {
     if (!out_bundle)
         return prepare_metadata_for_target_impl(snapshot.store, request, {},
@@ -22908,7 +22961,7 @@ prepare_metadata_for_target_snapshot_impl(const TransferSourceSnapshot& snapshot
         caps  = snapshot_raw_passthrough_capabilities_from_audit(audit);
     }
 
-    caps.create_only_regions = create_only_regions;
+    caps.same_image_creation = same_image_creation;
     MetaStore store = snapshot.store;
     store.finalize();
     bool exif_replacement_required = false;
@@ -29709,13 +29762,26 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
                                 const JpegEditPlan& plan,
                                 std::vector<std::byte>* out_jpeg) noexcept
 {
+    return detail::apply_jpeg_edit_with_mpf(input_jpeg, bundle, plan, out_jpeg,
+                                            nullptr);
+}
+
+EmitTransferResult
+detail::apply_jpeg_edit_with_mpf(std::span<const std::byte> input_jpeg,
+                                 const PreparedTransferBundle& bundle,
+                                 const JpegEditPlan& plan,
+                                 std::vector<std::byte>* out_jpeg,
+                                 JpegMpfRewrite* mpf) noexcept
+{
+    if (mpf)
+        *mpf = {};
     if (bundle.overlay_existing_exif && out_jpeg) {
         PreparedTransferBundle resolved;
         const auto bound = bind_partial_exif(input_jpeg, bundle, &resolved);
         if (bound.status != TransferStatus::Ok)
             return bound;
-        return apply_prepared_bundle_jpeg_edit(input_jpeg, resolved, plan,
-                                               out_jpeg);
+        return apply_jpeg_edit_with_mpf(input_jpeg, resolved, plan, out_jpeg,
+                                        mpf);
     }
     EmitTransferResult out;
     if (!out_jpeg) {
@@ -29921,6 +29987,10 @@ apply_prepared_bundle_jpeg_edit(std::span<const std::byte> input_jpeg,
                      });
     out.skipped += static_cast<uint32_t>(later_removals.size());
 
+    if (mpf && !scan.mpf.table.empty()) {
+        mpf->input_offset = scan.mpf.table_offset;
+        mpf->table        = std::move(scan.mpf.table);
+    }
     *out_jpeg  = std::move(staged);
     out.status = TransferStatus::Ok;
     out.code   = EmitTransferCode::None;

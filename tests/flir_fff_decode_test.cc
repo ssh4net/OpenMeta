@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../src/openmeta/jpeg_flir_privacy_internal.h"
+#include "metadata_container_test_fixture.h"
+#include "openmeta/metadata_create_only.h"
 #include "openmeta/simple_meta.h"
 
 #include <gtest/gtest.h>
@@ -427,6 +429,70 @@ namespace {
         EXPECT_TRUE(redactions.empty());
     }
 
+
+    TEST(Flir, MultipartApp1StaysOutOfJumbfDuringCreationAndTransfer)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        const auto plain  = container_test::make_jpeg_fixture();
+        const auto stream = privacy_fff_stream(true);
+        const auto data   = std::span<const std::byte>(stream);
+        std::vector<std::byte> parts;
+        append_jpeg_segment(&parts, 0xE1U,
+                            make_flir_part_payload(data.first(256U), 0U, 1U));
+        append_jpeg_segment(&parts, 0xE1U,
+                            make_flir_part_payload(data.subspan(256U), 1U, 1U));
+        auto jpeg = plain.bytes;
+        jpeg.insert(jpeg.begin() + 2, parts.begin(), parts.end());
+
+        const MetadataAssignment fields[] = { { "XMP-dc:Title", "Thermal" } };
+        std::vector<std::byte> edited;
+        const auto result = create_missing_metadata(jpeg, fields, &edited);
+        ASSERT_TRUE(result.ok())
+            << metadata_create_only_status_name(result.status);
+        EXPECT_NE(std::search(edited.begin(), edited.end(), parts.begin(),
+                              parts.end()),
+                  edited.end());
+
+        ReadTransferSourceSnapshotOptions options;
+        options.preserve_raw_carriers = true;
+        const auto read = read_transfer_source_snapshot_bytes(edited, options);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        size_t flir_parts  = 0U;
+        uint64_t xmp_bytes = 0U;
+        for (const auto& carrier : read.snapshot.raw_carriers) {
+            if (carrier.block.kind == ContainerBlockKind::Xmp) {
+                xmp_bytes += carrier.block.outer_size;
+            }
+            if (carrier.block.kind == ContainerBlockKind::MakerNote
+                && carrier.block.part_count == 2U) {
+                ++flir_parts;
+            }
+        }
+        ASSERT_EQ(flir_parts, 2U);
+        ASSERT_GT(xmp_bytes, 0U);
+        EXPECT_EQ(edited.size(), jpeg.size() + xmp_bytes);
+
+        PrepareTransferRequest request;
+        request.target_format        = TransferTargetFormat::Jpeg;
+        request.include_exif_app1    = false;
+        request.include_iptc_app13   = false;
+        request.include_icc_app2     = false;
+        request.include_xmp_app1     = true;
+        request.xmp_include_existing = true;
+        request.xmp_project_exif     = false;
+        request.xmp_project_iptc     = false;
+        request.raw_carrier_passthrough_mode
+            = TransferRawCarrierPassthroughMode::WhenSafe;
+        PreparedTransferBundle bundle;
+        const auto prepared
+            = prepare_metadata_for_target_snapshot(read.snapshot, request,
+                                                   &bundle);
+        ASSERT_EQ(prepared.status, TransferStatus::Ok) << prepared.message;
+        ASSERT_EQ(bundle.blocks.size(), 1U);
+        EXPECT_EQ(bundle.blocks.front().route, "jpeg:app1-xmp");
+    }
 
     TEST(Flir, SimpleMetaReadJpegFff)
     {

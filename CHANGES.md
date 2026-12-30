@@ -1,5 +1,14 @@
 # OpenMeta Changes
 
+## 0.8.58 - 2026-12-31
+
+- Add missing JPEG XMP fields without re-authoring unrelated camera EXIF or
+  PrintIM. Keep the RDF subject and existing frame properties on the same
+  image. Verify all other bytes, including the exact MPF size and offset
+  adjustments needed to keep secondary images accessible.
+- Retain vendor APP11 segments in place during JPEG creation. Exclude
+  multipart FLIR and ICC data from JUMBF reassembly in snapshot transfers.
+
 ## 0.8.57 - 2026-12-31
 
 - Add 58 names for contacts, locations, rights owners, licensees, image

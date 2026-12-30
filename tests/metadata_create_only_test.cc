@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "jumbf_test_fixture.h"
 #include "metadata_container_test_fixture.h"
 
 #include "openmeta/metadata_create_only.h"
@@ -47,18 +48,9 @@ namespace {
         output->insert(output->end(), payload.begin(), payload.end());
     }
 
-    static Bytes c2pa_jpeg_fixture()
+    static Bytes jpeg_with_jumbf(std::string_view label)
     {
-        const std::array<std::byte, 23U> jumd = {
-            std::byte { 0x63U }, std::byte { 0x62U }, std::byte { 0x6FU },
-            std::byte { 0x72U }, std::byte { 0x00U }, std::byte { 0x11U },
-            std::byte { 0x00U }, std::byte { 0x10U }, std::byte { 0x80U },
-            std::byte { 0x00U }, std::byte { 0x00U }, std::byte { 0xAAU },
-            std::byte { 0x00U }, std::byte { 0x38U }, std::byte { 0x9BU },
-            std::byte { 0x71U }, std::byte { 0x03U }, std::byte { 'c' },
-            std::byte { '2' },   std::byte { 'p' },   std::byte { 'a' },
-            std::byte { 0U },    std::byte { 0U },
-        };
+        const auto jumd = jumbf_test::cbor_description(label);
         const std::array<std::byte, 4U> cbor = {
             std::byte { 0xA1U },
             std::byte { 0x61U },
@@ -77,7 +69,7 @@ namespace {
 
         Bytes segment_payload = {
             std::byte { 'J' }, std::byte { 'P' }, std::byte { 0U },
-            std::byte { 0U },  std::byte { 0U },  std::byte { 0U },
+            std::byte { 7U },  std::byte { 0U },  std::byte { 0U },
             std::byte { 0U },  std::byte { 1U },
         };
         segment_payload.insert(segment_payload.end(), jumb_box.begin(),
@@ -89,9 +81,211 @@ namespace {
         jpeg.push_back(static_cast<std::byte>((segment_length >> 8U) & 0xFFU));
         jpeg.push_back(static_cast<std::byte>(segment_length & 0xFFU));
         jpeg.insert(jpeg.end(), segment_payload.begin(), segment_payload.end());
-        jpeg.push_back(std::byte { 0xFFU });
-        jpeg.push_back(std::byte { 0xD9U });
+        const auto blank = container_test::make_jpeg_fixture();
+        jpeg.insert(jpeg.end(), blank.bytes.begin() + 2, blank.bytes.end());
         return jpeg;
+    }
+
+    static Bytes little_endian_tiff_header()
+    {
+        return { std::byte { 'I' }, std::byte { 'I' }, std::byte { 42U },
+                 std::byte { 0U },  std::byte { 8U },  std::byte { 0U },
+                 std::byte { 0U },  std::byte { 0U } };
+    }
+
+    static Bytes jpeg_with_exif(std::span<const std::byte> tiff)
+    {
+        Bytes jpeg            = container_test::make_jpeg_fixture().bytes;
+        Bytes app1            = { std::byte { 0xFFU }, std::byte { 0xE1U } };
+        const uint16_t length = static_cast<uint16_t>(tiff.size() + 8U);
+        app1.push_back(static_cast<std::byte>(length >> 8U));
+        app1.push_back(static_cast<std::byte>(length & 0xFFU));
+        const auto signature = std::as_bytes(std::span("Exif\0\0", 6U));
+        app1.insert(app1.end(), signature.begin(), signature.end());
+        app1.insert(app1.end(), tiff.begin(), tiff.end());
+        jpeg.insert(jpeg.begin() + 2, app1.begin(), app1.end());
+        return jpeg;
+    }
+
+    static Bytes jpeg_with_zero_denominator_rational()
+    {
+        Bytes tiff = little_endian_tiff_header();
+        container_test::append_tiff_uint(&tiff, 2U, 1U, false);
+        container_test::append_tiff_scalar_entry(&tiff, {}, 0x8769U, 4U, 26U);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        container_test::append_tiff_uint(&tiff, 2U, 1U, false);
+        container_test::append_tiff_entry(&tiff, {}, 0x829DU, 5U, 1U, {}, 44U);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        container_test::append_tiff_uint(&tiff, 4U, 28U, false);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        return jpeg_with_exif(tiff);
+    }
+
+    static Bytes jpeg_with_printim()
+    {
+        constexpr std::array<uint8_t, 22U> printim
+            = { 'P', 'r', 'i', 'n', 't', 'I', 'M', 0U, '0', '3', '0',
+                '0', 0U,  0U,  1U,  0U,  1U,  0U,  0U, 3U,  2U,  1U };
+        const auto payload = std::as_bytes(std::span(printim));
+        Bytes tiff         = little_endian_tiff_header();
+        container_test::append_tiff_uint(&tiff, 2U, 1U, false);
+        container_test::append_tiff_entry(&tiff, {}, 0xC4A5U, 7U,
+                                          payload.size(), payload, 26U);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        tiff.insert(tiff.end(), payload.begin(), payload.end());
+        return jpeg_with_exif(tiff);
+    }
+
+    static bool
+    jpeg_without_single_xmp_matches(std::span<const std::byte> jpeg,
+                                    std::span<const std::byte> original)
+    {
+        std::array<ContainerBlockRef, 8U> blocks {};
+        const ScanResult scan = scan_jpeg(jpeg, blocks);
+        if (scan.status != ScanStatus::Ok) {
+            return false;
+        }
+        const ContainerBlockRef* xmp = nullptr;
+        for (uint32_t index = 0U; index < scan.written; ++index) {
+            const ContainerBlockRef& block = blocks[index];
+            if (block.kind == ContainerBlockKind::Xmp
+                || block.kind == ContainerBlockKind::XmpExtended) {
+                if (xmp != nullptr) {
+                    return false;
+                }
+                xmp = &block;
+            }
+        }
+        if (xmp == nullptr || xmp->outer_offset > jpeg.size()
+            || xmp->outer_size > jpeg.size() - xmp->outer_offset
+            || jpeg.size() - xmp->outer_size != original.size()) {
+            return false;
+        }
+        const size_t begin = static_cast<size_t>(xmp->outer_offset);
+        const size_t end   = static_cast<size_t>(xmp->outer_offset
+                                                 + xmp->outer_size);
+        return std::ranges::equal(jpeg.first(begin), original.first(begin))
+               && std::ranges::equal(jpeg.subspan(end),
+                                     original.subspan(begin));
+    }
+
+    static MetaKeyView printim_key(std::string_view field)
+    {
+        MetaKeyView key;
+        key.kind                     = MetaKeyKind::PrintImField;
+        key.data.printim_field.field = field;
+        return key;
+    }
+
+    static MetadataCreateOnlyResult create_xmp_and_replay(
+        std::span<const std::byte> input, std::span<const std::byte> original,
+        const MetadataAssignment& field, MetaKeyView key, Bytes* output)
+    {
+        const std::span<const MetadataAssignment> fields(&field, 1U);
+        const MetadataCreateOnlyResult created
+            = create_missing_metadata(input, fields, output);
+        if (!created.ok()) {
+            return created;
+        }
+        EXPECT_EQ(created.created, 1U);
+        EXPECT_TRUE(jpeg_without_single_xmp_matches(*output, original));
+        const auto read = read_transfer_source_snapshot_bytes(*output);
+        EXPECT_EQ(read.status, TransferStatus::Ok);
+        EXPECT_EQ(text_value(read.snapshot.store, key), field.value);
+        Bytes replay;
+        const MetadataCreateOnlyResult repeated
+            = create_missing_metadata(*output, fields, &replay);
+        EXPECT_TRUE(repeated.ok())
+            << metadata_create_only_status_name(repeated.status);
+        EXPECT_EQ(repeated.created, 0U);
+        EXPECT_EQ(repeated.preserved, 1U);
+        EXPECT_EQ(replay, *output);
+        return created;
+    }
+
+    TEST(MetadataCreateOnly, AddsLocalizedXmpBesideDecodedInvalidExif)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        const Bytes input = jpeg_with_zero_denominator_rational();
+        const auto source = read_transfer_source_snapshot_bytes(input);
+        ASSERT_EQ(source.status, TransferStatus::Ok);
+        ASSERT_EQ(source.read.exif.status, ExifDecodeStatus::Ok);
+        const auto ids = source.snapshot.store.find_all(
+            make_exif_tag_key_view("exififd", 0x829DU));
+        ASSERT_EQ(ids.size(), 1U);
+        const Entry& rational = source.snapshot.store.entry(ids.front());
+        ASSERT_EQ(rational.value.kind, MetaValueKind::Scalar);
+        ASSERT_EQ(rational.value.elem_type, MetaElementType::URational);
+        EXPECT_EQ(rational.value.data.ur.denom, 0U);
+        EXPECT_EQ(rational.origin.wire_type.code, 5U);
+        EXPECT_FALSE(any(rational.flags,
+                         EntryFlags::Unreadable | EntryFlags::Truncated));
+
+        const MetadataAssignment localized = { "XMP-xmpRights:UsageTerms-fr",
+                                               "Droits pour la photo" };
+        const MetaKeyView rights
+            = make_xmp_property_key_view("http://ns.adobe.com/xap/1.0/rights/",
+                                         "UsageTerms[@xml:lang=fr]");
+        Bytes with_localized;
+        ASSERT_TRUE(create_xmp_and_replay(input, input, localized, rights,
+                                          &with_localized)
+                        .ok());
+
+        const MetadataAssignment title = { "XMP-dc:Title", "Second XMP field" };
+        Bytes with_both;
+        ASSERT_TRUE(
+            create_xmp_and_replay(
+                with_localized, input, title,
+                make_xmp_property_key_view("http://purl.org/dc/elements/1.1/",
+                                           "title[@xml:lang=x-default]"),
+                &with_both)
+                .ok());
+        const auto read = read_transfer_source_snapshot_bytes(with_both);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        EXPECT_EQ(text_value(read.snapshot.store, rights),
+                  "Droits pour la photo");
+
+        const std::array<MetadataAssignment, 2U> mixed = { {
+            { "IFD0:Make", "Must not be authored" },
+            { "XMP-dc:Description", "Mixed request" },
+        } };
+        const Bytes sentinel { std::byte { 0xA5U }, std::byte { 0x5AU } };
+        Bytes refused = sentinel;
+        EXPECT_FALSE(create_missing_metadata(input, mixed, &refused).ok());
+        EXPECT_EQ(refused, sentinel);
+    }
+
+    TEST(MetadataCreateOnly, AddsXmpBesideDecodedPrintImAndReplaysExactly)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        const Bytes input = jpeg_with_printim();
+        const auto source = read_transfer_source_snapshot_bytes(input);
+        ASSERT_EQ(source.status, TransferStatus::Ok);
+        ASSERT_EQ(source.read.exif.status, ExifDecodeStatus::Ok);
+        ASSERT_EQ(text_value(source.snapshot.store, printim_key("version")),
+                  "0300");
+        const auto values = source.snapshot.store.find_all(
+            printim_key("0x0001"));
+        ASSERT_EQ(values.size(), 1U);
+        const auto& value = source.snapshot.store.entry(values.front()).value;
+        ASSERT_EQ(value.kind, MetaValueKind::Scalar);
+        ASSERT_EQ(value.elem_type, MetaElementType::U32);
+        EXPECT_EQ(value.data.u64, 0x01020300U);
+
+        const MetadataAssignment localized = { "XMP-xmpRights:UsageTerms-ja",
+                                               "Hikari" };
+        Bytes output;
+        ASSERT_TRUE(
+            create_xmp_and_replay(input, input, localized,
+                                  make_xmp_property_key_view(
+                                      "http://ns.adobe.com/xap/1.0/rights/",
+                                      "UsageTerms[@xml:lang=ja]"),
+                                  &output)
+                .ok());
     }
 
     TEST(MetadataCreateOnly, AddsToJpegAndTiffAndKeepsImageBytes)
@@ -642,9 +836,37 @@ namespace {
         EXPECT_EQ(output, before);
     }
 
+    TEST(MetadataCreateOnly, KeepsVendorApp11BytesWhenAddingExifAndXmp)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        const auto input   = jpeg_with_jumbf("vendor");
+        const auto segment = std::span<const std::byte>(input).subspan(
+            2U,
+            input.size() - container_test::make_jpeg_fixture().bytes.size());
+        const MetadataAssignment fields[] = { { "XMP-dc:Title", "Photo" },
+                                              { "IFD0:Artist", "Author" } };
+        for (size_t count : { 1U, 2U }) {
+            Bytes output;
+            const auto made
+                = create_missing_metadata(input, std::span(fields).first(count),
+                                          &output);
+            ASSERT_TRUE(made.ok())
+                << metadata_create_only_status_name(made.status);
+            EXPECT_EQ(made.created, count);
+            const auto match = std::search(output.begin(), output.end(),
+                                           segment.begin(), segment.end());
+            ASSERT_NE(match, output.end());
+            EXPECT_EQ(std::search(match + 1, output.end(), segment.begin(),
+                                  segment.end()),
+                      output.end());
+        }
+    }
+
     TEST(MetadataCreateOnly, RefusesC2paCarrierWithoutChangingOutput)
     {
-        const Bytes input                               = c2pa_jpeg_fixture();
+        const Bytes input = jpeg_with_jumbf("c2pa");
         const std::array<MetadataAssignment, 1U> fields = { {
             { "IFD0:Artist", "Do not rewrite a C2PA file" },
         } };
@@ -652,7 +874,11 @@ namespace {
         const Bytes before = output;
         const MetadataCreateOnlyResult result
             = create_missing_metadata(input, fields, &output);
-        EXPECT_FALSE(result.ok());
+        EXPECT_EQ(result.status, MetadataCreateOnlyStatus::UnsafeCarrier);
+        EXPECT_EQ(output, before);
+        const MetadataAssignment xmp[] = { { "XMP-dc:Title", "Blocked" } };
+        EXPECT_EQ(create_missing_metadata(input, xmp, &output).status,
+                  MetadataCreateOnlyStatus::UnsafeCarrier);
         EXPECT_EQ(output, before);
     }
 

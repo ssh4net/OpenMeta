@@ -27,6 +27,21 @@ The input budget is 1,024 assignments and 8 MiB of names and values.
 A failed assignment has a zero-based index. A successful edit reports
 created, preserved and rejected native entries, including companions.
 
+When an edit adds only JPEG XMP, OpenMeta validates the XMP packet and
+compares all bytes outside its segments. Only the primary image size and
+secondary image offsets in a multi-picture (MPF) index may change. OpenMeta
+checks the updated index against the planned values and requires identical
+image data through the end of the file.
+
+Existing camera EXIF can remain untouched even when a value would fail
+typed authoring. Adding EXIF still requires a valid combined store.
+A source read error stops either edit.
+
+OpenMeta retains the RDF subject and supported frame properties on the same
+JPEG. Descriptions of one subject may share a single output description.
+Conflicting subjects or other preservation failures stop the edit. Verify
+the original frame dimensions against the header before allocating buffers.
+
 .. code-block:: console
 
     metacreate --format xmp --output photo.xmp XMP-dc:Title-fr=Ciel
@@ -65,8 +80,9 @@ generated GPS version.
 Structured and custom XMP
 ~~~~~~~~~~~~~~~~~~~~~~~~~
 
-OpenMeta 0.8.57 adds 53 names for creator contact information, locations,
-licensees, rights owners, and IPTC and MWG image regions. Rebuild C++ clients
+OpenMeta 0.8.57 adds 58 names for creator contacts, locations, licensees,
+rights owners, accessibility text, genre, scene and subject codes, and IPTC
+and MWG image regions. Rebuild C++ clients
 with the expanded ``MetadataNamedOptions`` on development ABI 4.
 
 Use the qualified names in ``metacreate --list``. Replace each ``[]`` in a

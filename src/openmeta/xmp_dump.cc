@@ -17213,6 +17213,30 @@ namespace {
 }  // namespace
 
 
+XmpPortableProfile
+detail::xmp_profile_for_existing_names(const MetaStore& store) noexcept
+{
+    for (const Entry& entry : store.entries()) {
+        if (entry.key.kind != MetaKeyKind::XmpProperty
+            || any(entry.flags, EntryFlags::Deleted))
+            continue;
+        const auto& key = entry.key.data.xmp_property;
+        std::string_view prefix;
+        if (!xmp_ns_to_portable_prefix(arena_string(store.arena(),
+                                                    key.schema_ns),
+                                       &prefix))
+            continue;
+        const auto path = arena_string(store.arena(), key.property_path);
+        const auto root = path.substr(0U, path.find_first_of("/["));
+        if (canonical_portable_property_name(prefix, root) != root
+            && canonical_portable_property_name(prefix, root,
+                                                XmpPortableProfile::Standard)
+                   == root)
+            return XmpPortableProfile::Standard;
+    }
+    return XmpPortableProfile::Compatibility;
+}
+
 bool
 detail::xmp_prefix_equal_ignore_case(std::string_view a,
                                      std::string_view b) noexcept

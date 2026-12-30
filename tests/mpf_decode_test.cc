@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "openmeta/metadata_create_only.h"
 #include "openmeta/metadata_transfer.h"
 #include "openmeta/simple_meta.h"
 
@@ -9,6 +10,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -132,22 +134,22 @@ namespace {
 
     // Build the expected MP index directly from each finished image layout.
     // The offsets are relative to the TIFF header after the MPF signature.
-    static std::vector<std::byte> mpf_jpeg(bool little, bool exif_first,
+    static std::vector<std::byte> mpf_jpeg(bool little, bool app1_first,
                                            bool late_mpf,
-                                           std::span<const std::byte> exif,
+                                           std::span<const std::byte> app1,
                                            bool broken = false)
     {
         std::vector<std::byte> image;
         append_u16be(&image, 0xFFD8U);
-        const auto write_exif = [&] {
-            if (exif.empty())
+        const auto write_app1 = [&] {
+            if (app1.empty())
                 return;
             append_u16be(&image, 0xFFE1U);
-            append_u16be(&image, static_cast<uint16_t>(exif.size() + 2U));
-            image.insert(image.end(), exif.begin(), exif.end());
+            append_u16be(&image, static_cast<uint16_t>(app1.size() + 2U));
+            image.insert(image.end(), app1.begin(), app1.end());
         };
-        if (exif_first)
-            write_exif();
+        if (app1_first)
+            write_app1();
         if (late_mpf) {
             append_u16be(&image, 0xFFDBU);
             append_u16be(&image, 2U);
@@ -184,8 +186,8 @@ namespace {
         put32(0U);
         const size_t table = image.size();
         image.resize(table + 48U);
-        if (!exif_first)
-            write_exif();
+        if (!app1_first)
+            write_app1();
         append_u16be(&image, 0xFFDAU);
         append_u16be(&image, 2U);
         append_bytes(&image, "frame");
@@ -218,6 +220,54 @@ namespace {
         std::copy_n(image.data() + end, 48U, image.data() + table);
         image.resize(end);
         return image;
+    }
+
+    TEST(MpfDecode, AddingOnlyXmpPreservesEveryIndexedImage)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        const MetadataAssignment fields[] = { { "XMP-dc:Title", "MP image" } };
+        for (const bool little : { false, true }) {
+            SCOPED_TRACE(little);
+            for (const bool late : { false, true }) {
+                SCOPED_TRACE(late);
+                const auto input = mpf_jpeg(little, false, late, {});
+                std::vector<std::byte> edited;
+                const auto result = create_missing_metadata(input, fields,
+                                                            &edited);
+                ASSERT_TRUE(result.ok())
+                    << metadata_create_only_status_name(result.status);
+                ASSERT_EQ(result.created, 1U);
+
+                // The first non-APP marker determines whether XMP precedes
+                // the MP index. Rebuild the entire file using only the new
+                // APP1 payload and the original fixture's image data.
+                ASSERT_GT(edited.size(), input.size() + 4U);
+                const size_t size = edited.size() - input.size();
+                std::array<ContainerBlockRef, 4U> blocks {};
+                const auto scan = scan_jpeg(edited, blocks);
+                ASSERT_EQ(scan.status, ScanStatus::Ok);
+                const auto found = std::find_if(
+                    blocks.begin(), blocks.end(), [](const auto& block) {
+                        return block.kind == ContainerBlockKind::Xmp;
+                    });
+                ASSERT_NE(found, blocks.end());
+                ASSERT_EQ(found->outer_size, size);
+                ASSERT_LE(found->outer_offset, edited.size() - size);
+                const auto packet = std::span(edited).subspan(
+                    static_cast<size_t>(found->outer_offset) + 4U, size - 4U);
+                EXPECT_EQ(edited, mpf_jpeg(little, late, late, packet));
+                std::vector<std::byte> replay;
+                ASSERT_TRUE(
+                    create_missing_metadata(edited, fields, &replay).ok());
+                EXPECT_EQ(replay, edited);
+            }
+            const auto broken = mpf_jpeg(little, false, false, {}, true);
+            std::vector<std::byte> out = { std::byte { 0x83 } };
+            EXPECT_FALSE(create_missing_metadata(broken, fields, &out).ok());
+            EXPECT_EQ(out, std::vector<std::byte> { std::byte { 0x83 } });
+        }
     }
 
     TEST(MpfDecode, JpegEditsRebaseEveryIndexedImageAndRetainTrailer)
@@ -322,12 +372,16 @@ namespace {
                                                       &output)
                           .status,
                       TransferStatus::Ok);
-            auto expected              = stripped;
-            constexpr auto after_index = 2 + 4 + 4 + 50 + 48;
-            expected.erase(expected.begin() + after_index,
-                           expected.begin() + after_index + 4
-                               + static_cast<std::ptrdiff_t>(old.size()));
-            EXPECT_EQ(output, expected);
+            constexpr size_t after_index = 2U + 4U + 4U + 50U + 48U;
+            const size_t after_exif      = after_index + 4U + old.size();
+            ASSERT_GE(stripped.size(), after_exif);
+            ASSERT_GE(output.size(), after_index);
+            EXPECT_TRUE(
+                std::ranges::equal(std::span(output).first(after_index),
+                                   std::span(stripped).first(after_index)));
+            EXPECT_TRUE(
+                std::ranges::equal(std::span(output).subspan(after_index),
+                                   std::span(stripped).subspan(after_exif)));
         }
     }
 }  // namespace
