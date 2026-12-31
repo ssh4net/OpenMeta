@@ -1177,6 +1177,7 @@ if(OPENMETA_BUILD_TESTS)
       tests/jpeg_photoshop_irb_test.cc
       tests/jpeg_xmp_split_test.cc
       tests/metadata_creation_wire_test.cc
+      tests/psd_creation_wire_test.cc
       tests/nikon_capture_decode_test.cc
       tests/quick_exif_test.cc
       tests/quick_headers_test.cc

@@ -515,8 +515,9 @@ bind_named_creation(nb::module_& module)
         "synchronize"_a = false, "max_fields"_a = kMetadataCreationMaxFields,
         "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
         "xmp_namespaces"_a = nb::none(), "xmp_fields"_a = nb::none(),
-        "Add missing metadata to JPEG, classic TIFF, PNG or still WebP. "
-        "PNG accepts text alongside EXIF and XMP. Preserve existing values.");
+        "Add missing metadata to JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1. "
+        "PNG accepts text alongside EXIF and XMP. PSD cannot add Orientation. "
+        "Preserve existing values.");
     module.def("metadata_creation_tags", &metadata_creation_tags_python,
                "Return supported named metadata fields and their choices.");
 }

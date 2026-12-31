@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "../src/openmeta/jp2_metadata_internal.h"
+#include "../src/openmeta/metadata_create_only_internal.h"
 #include "../src/openmeta/metadata_creation_wire_internal.h"
 #include "metadata_container_test_fixture.h"
 #include "openmeta/container_scan.h"
@@ -17,6 +19,58 @@ namespace openmeta {
 namespace {
 
     using Bytes = std::vector<std::byte>;
+
+    TEST(MetadataCreationWireTest,
+         Jp2RequiresUniqueUuidsAndCompleteUnselectedBoxes)
+    {
+        const auto box = [](Bytes* out, uint32_t type,
+                            std::span<const std::byte> body) {
+            for (const uint32_t value :
+                 { static_cast<uint32_t>(body.size() + 8U), type }) {
+                for (uint32_t i = 4; i > 0U; --i)
+                    out->push_back(static_cast<std::byte>(
+                        (value >> (8U * (i - 1U))) & 0xFFU));
+            }
+            out->insert(out->end(), body.begin(), body.end());
+        };
+        constexpr uint32_t uuid = fourcc('u', 'u', 'i', 'd');
+        Bytes before;
+        box(&before, fourcc('x', 'm', 'l', ' '),
+            std::as_bytes(std::span("<geo/>", 6U)));
+        box(&before, fourcc('j', 'p', '2', 'c'),
+            std::as_bytes(std::span("pixels", 6U)));
+        Bytes after = before;
+        box(&after, uuid, detail::kJp2UuidExif);
+        box(&after, uuid, detail::kJp2UuidXmp);
+        ASSERT_TRUE(
+            detail::verify_jp2_metadata_edit(before, after, true, true));
+        EXPECT_FALSE(
+            detail::verify_jp2_metadata_edit(before, after, true, false));
+        EXPECT_FALSE(
+            detail::verify_jp2_metadata_edit(before, before, true, false));
+        for (size_t offset : { 9U, 24U }) {
+            Bytes bad = after;
+            bad[offset] ^= std::byte { 1U };
+            EXPECT_FALSE(
+                detail::verify_jp2_metadata_edit(before, bad, true, true));
+        }
+        Bytes duplicate = after;
+        box(&duplicate, uuid, detail::kJp2UuidXmp);
+        EXPECT_FALSE(
+            detail::verify_jp2_metadata_edit(before, duplicate, true, true));
+        EXPECT_FALSE(
+            detail::verify_jp2_metadata_edit(duplicate, after, true, true));
+        Bytes native = before;
+        box(&native, fourcc('E', 'x', 'i', 'f'),
+            std::as_bytes(std::span("old", 3U)));
+        EXPECT_TRUE(
+            detail::verify_jp2_metadata_edit(native, after, true, true));
+        EXPECT_FALSE(
+            detail::verify_jp2_metadata_edit(before, native, true, false));
+        after.pop_back();
+        EXPECT_FALSE(
+            detail::verify_jp2_metadata_edit(before, after, true, true));
+    }
 
     static void set_webp_riff_size(Bytes* webp)
     {

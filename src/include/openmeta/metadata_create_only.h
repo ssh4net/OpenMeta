@@ -83,9 +83,9 @@ create_metadata_text_frames(ContainerFormat format,
                             const MetadataNamedOptions& options = {}) noexcept;
 
 /**
- * Add absent named metadata to JPEG, classic TIFF, PNG or still WebP.
+ * Add missing metadata to JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1.
  *
- * The request is authored and validated before the image is decoded. The
+ * The request is authored and validated before reading image metadata. The
  * output is replaced only after the edited bytes pass readback verification.
  * Unsupported containers, unsafe carriers, or preservation failures leave the
  * caller's output unchanged. With synchronize enabled, selected existing
@@ -106,6 +106,10 @@ create_metadata_text_frames(ContainerFormat format,
  * for mapped IPTC names. An explicit IIM assignment fails. PNG text can
  * accompany other assignments. Each keyword and language pair forms a
  * separate group. New PNG text uses uncompressed UTF-8 iTXt.
+ *
+ * JP2 writes EXIF and XMP UUID boxes and uses the same group selection as
+ * WebP. PSD v1 supports EXIF, XMP and IPTC IIM image resources but cannot
+ * add EXIF Orientation. The original image and layer bytes must survive.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

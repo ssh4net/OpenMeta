@@ -8,7 +8,7 @@ Use ``metadata_creation_tags()`` or ``metacreate --list`` to discover supported
 names, aliases, types, enum choices, lists and language alternatives.
 ``openmeta/metadata_named.h`` accepts ordered pairs of names and values.
 Use ``openmeta/metadata_create_only.h`` to add missing fields to an existing
-JPEG, classic TIFF, PNG or still WebP. The C++ output changes only
+JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1 file. The C++ output changes only
 after a successful call.
 
 .. code-block:: python
@@ -68,6 +68,16 @@ unselected chunks and image data unchanged. A WebP edit can change the
 RIFF length and selected metadata flag bits. Neither target writes IPTC
 IIM. With ``preferred=True`` an unqualified ``Keywords`` selects
 ``XMP-dc:Subject`` here. An explicit ``IPTC:Keywords`` fails the request.
+
+JP2 accepts EXIF and XMP in UUID boxes with the same preferred groups
+as WebP. OpenMeta preserves all unselected boxes, including unrelated
+XML and codestream bytes. Supply a boxed JP2 file with a matching
+codestream header. Raw codestreams, JPX and JPH are outside this API.
+
+An existing PSD v1 document accepts EXIF, XMP and native IIM resources.
+The header, color mode data, other resources, layer and mask data and
+composite image stay unchanged. An IIM edit removes the stale IPTC digest.
+The API cannot add EXIF Orientation to PSD or edit PSB documents.
 
 Native comments and PNG text
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

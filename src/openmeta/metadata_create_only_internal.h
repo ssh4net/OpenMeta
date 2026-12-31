@@ -27,6 +27,11 @@ apply_create_only_packet_edit(std::span<const std::byte> input,
                               const PreparedTransferBundle& bundle,
                               std::vector<std::byte>* staged) noexcept;
 
+bool
+verify_jp2_metadata_edit(std::span<const std::byte> input,
+                         std::span<const std::byte> output, bool changed_exif,
+                         bool changed_xmp) noexcept;
+
 // The JPEG edit plan can relocate an MP Index even when only XMP changes.
 // Retain the exact replacement bytes and their original position for readback.
 struct JpegMpfRewrite final {

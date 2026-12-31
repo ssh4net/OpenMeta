@@ -14131,11 +14131,11 @@ namespace {
 
     struct XmpImageFilter final {
         detail::XmpStructureRootFilter omit_root = detail::image_bound_xmp;
-        bool keep_existing_jpeg_facts            = false;
+        bool keep_existing_frame_facts           = false;
     };
 
-    static bool is_jpeg_frame_fact(std::string_view ns,
-                                   std::string_view path) noexcept
+    static bool is_existing_frame_fact(std::string_view ns,
+                                       std::string_view path) noexcept
     {
         // Existing values describe the same pixels, profile and orientation.
         // Never exempt file offsets, layout tables or auxiliary directories.
@@ -14208,7 +14208,8 @@ namespace {
                 const std::string_view name = xmp_transfer_property_base(path);
                 if (ns == "http://purl.org/dc/elements/1.1/"
                     && name == "format") {
-                    return true;
+                    return !filter.keep_existing_frame_facts
+                           || any(entry.flags, EntryFlags::Dirty);
                 }
                 if (ns == "http://ns.adobe.com/tiff/1.0/"
                     && (name == "ExifTag" || name == "GPSTag"
@@ -14227,9 +14228,9 @@ namespace {
                 return true;
             if ((plain_tiff || rendered) && is_interop_property(ns, path))
                 return true;
-            if (filter.keep_existing_jpeg_facts
+            if (filter.keep_existing_frame_facts
                 && !any(entry.flags, EntryFlags::Dirty)
-                && is_jpeg_frame_fact(ns, path))
+                && is_existing_frame_fact(ns, path))
                 return false;
             return is_xmp_image_dependent_transfer_property(ns, path);
         }
@@ -20618,11 +20619,12 @@ prepare_metadata_for_target_impl(
         conversions.fnumber     = exact_capture_conversion(store, 0x829DU);
         conversions.sensitivity = exact_capture_conversion(store, 0x8827U);
     }
+    // Same-image additions verify the encoded data and existing values
+    // before publication. An accompanying EXIF or IIM addition does not
+    // turn the original XMP frame description into a donor projection.
     const XmpImageFilter image_filter { omit_image_root,
-                                        caps.same_image_creation && jpeg
+                                        caps.same_image_creation
                                             && request.include_xmp_app1
-                                            && !request.include_exif_app1
-                                            && !request.include_iptc_app13
                                             && !request.include_icc_app2 };
     count_transfer_safety_filter_entries(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,
@@ -23063,6 +23065,10 @@ detail::apply_create_only_packet_edit(std::span<const std::byte> input,
         uint32_t removed = 0U;
         prepared = build_prepared_bundle_webp_package(input, bundle, false,
                                                       &plan, &removed, true);
+    } else if (bundle.target_format == TransferTargetFormat::Jp2) {
+        uint32_t removed = 0U;
+        prepared = build_prepared_bundle_jp2_package(input, bundle, false,
+                                                     &plan, &removed);
     } else {
         return TransferStatus::Unsupported;
     }
@@ -39684,6 +39690,45 @@ namespace {
         return BoxMetadataFamily::Unknown;
     }
 
+    struct Jp2PreservationScan final {
+        std::span<const std::byte> bytes;
+        uint64_t offset = 0U;
+        bool exif       = false;
+        bool xmp        = false;
+    };
+
+    static bool
+    next_preserved_jp2_box(Jp2PreservationScan* scan, bool output,
+                           bool changed_exif, bool changed_xmp,
+                           std::span<const std::byte>* retained) noexcept
+    {
+        const auto bytes = scan->bytes;
+        *retained        = {};
+        while (scan->offset < bytes.size()) {
+            TransferBmffBox box;
+            if (!parse_transfer_bmff_box(bytes, scan->offset, bytes.size(), &box)
+                || box.size == 0U)
+                return false;
+            scan->offset += box.size;
+            const auto family = classify_source_jp2_rewrite_family(bytes, box);
+            bool* seen        = nullptr;
+            if (changed_exif && family == BoxMetadataFamily::Exif)
+                seen = &scan->exif;
+            if (changed_xmp && family == BoxMetadataFamily::Xmp)
+                seen = &scan->xmp;
+            if (!seen) {
+                *retained = bytes.subspan(static_cast<size_t>(box.offset),
+                                          static_cast<size_t>(box.size));
+                return true;
+            }
+            if (*seen || (output && !box.has_uuid))
+                return false;
+            *seen = true;
+        }
+        return !output
+               || (changed_exif == scan->exif && changed_xmp == scan->xmp);
+    }
+
     static bool bmff_uuid_equals(const std::array<std::byte, 16>& a,
                                  const std::array<std::byte, 16>& b) noexcept
     {
@@ -50684,6 +50729,29 @@ namespace {
     }
 
 }  // namespace
+
+bool
+detail::verify_jp2_metadata_edit(std::span<const std::byte> input,
+                                 std::span<const std::byte> output,
+                                 bool changed_exif, bool changed_xmp) noexcept
+{
+    // An unrelated XML box may contain GML. Keep it, the complete header,
+    // codestream and every other unselected top-level box in source order.
+    Jp2PreservationScan before { input }, after { output };
+    for (;;) {
+        std::span<const std::byte> left, right;
+        if (!next_preserved_jp2_box(&before, false, changed_exif, changed_xmp,
+                                    &left)
+            || !next_preserved_jp2_box(&after, true, changed_exif, changed_xmp,
+                                       &right)
+            || left.size() != right.size())
+            return false;
+        if (left.empty())
+            return true;
+        if (std::memcmp(left.data(), right.data(), left.size()) != 0)
+            return false;
+    }
+}
 
 static EmitTransferResult
 build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,

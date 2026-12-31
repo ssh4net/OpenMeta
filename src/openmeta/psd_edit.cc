@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace openmeta::psd_edit_internal {
@@ -852,7 +853,182 @@ namespace {
         return TransferStatus::Ok;
     }
 
+
+    enum class ResourceWalkStatus : uint8_t { Invalid, Done, Record, Tail };
+
+    struct ResourceCursor final {
+        std::span<const std::byte> bytes;
+        uint64_t offset  = 0U;
+        uint64_t end     = 0U;
+        bool before_walk = false;
+        std::array<size_t, 3U> changed_count {};
+        std::array<ResourceRecord, 3U> changed_record {};
+    };
+
+    static ResourceWalkStatus
+    next_resource(ResourceCursor* cursor, const std::array<bool, 3U>& changed,
+                  std::span<const std::byte>* item) noexcept
+    {
+        while (cursor->offset < cursor->end) {
+            const uint64_t remaining = cursor->end - cursor->offset;
+            if (remaining < 12U
+                || !has_signature(cursor->bytes, cursor->offset, "8BIM", 4U)) {
+                if (!is_zero_tail(cursor->bytes, cursor->offset, cursor->end)) {
+                    return ResourceWalkStatus::Invalid;
+                }
+                *item
+                    = cursor->bytes.subspan(static_cast<size_t>(cursor->offset),
+                                            static_cast<size_t>(remaining));
+                cursor->offset = cursor->end;
+                return ResourceWalkStatus::Tail;
+            }
+
+            ResourceRecord record;
+            if (parse_resource_record(cursor->bytes, cursor->offset,
+                                      cursor->end, &record)
+                != TransferStatus::Ok) {
+                return ResourceWalkStatus::Invalid;
+            }
+            cursor->offset = record.end;
+            bool selected  = false;
+            if (record.id != kPsdExifAlternateResourceId) {
+                for (uint32_t index = 0U; index < changed.size(); ++index) {
+                    if (changed[index]
+                        && record.id == kCanonicalResourceIds[index]) {
+                        ++cursor->changed_count[index];
+                        if (cursor->changed_count[index] == 1U) {
+                            cursor->changed_record[index] = record;
+                        }
+                        selected = true;
+                        break;
+                    }
+                }
+            }
+            if (selected) {
+                continue;
+            }
+            if (changed[2U] && record.id == kPsdIptcDigestResourceId) {
+                if (!cursor->before_walk || record.data_size != 16U) {
+                    return ResourceWalkStatus::Invalid;
+                }
+                continue;
+            }
+            *item = cursor->bytes.subspan(static_cast<size_t>(record.start),
+                                          static_cast<size_t>(record.end
+                                                              - record.start));
+            return ResourceWalkStatus::Record;
+        }
+        return ResourceWalkStatus::Done;
+    }
+
+    static bool changed_resource_results_are_valid(
+        const ResourceCursor& before, const ResourceCursor& after,
+        std::span<const std::byte> before_bytes,
+        std::span<const std::byte> after_bytes,
+        const std::array<bool, 3U>& changed) noexcept
+    {
+        for (uint32_t index = 0U; index < 3U; ++index) {
+            if (!changed[index]) {
+                continue;
+            }
+            if (before.changed_count[index] > 1U
+                || after.changed_count[index] != 1U) {
+                return false;
+            }
+            if (before.changed_count[index] == 1U) {
+                const ResourceRecord& old_record = before.changed_record[index];
+                const ResourceRecord& new_record = after.changed_record[index];
+                if (old_record.name_size != new_record.name_size
+                    || std::memcmp(
+                           before_bytes.data()
+                               + static_cast<size_t>(old_record.name_offset),
+                           after_bytes.data()
+                               + static_cast<size_t>(new_record.name_offset),
+                           static_cast<size_t>(old_record.name_size))
+                           != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static bool compare_resource_sections(
+        std::span<const std::byte> before, const PsdDocument& before_document,
+        std::span<const std::byte> after, const PsdDocument& after_document,
+        const std::array<bool, 3U>& changed) noexcept
+    {
+        ResourceCursor before_cursor { before, before_document.resource_offset,
+                                       before_document.resource_end, true };
+        ResourceCursor after_cursor { after, after_document.resource_offset,
+                                      after_document.resource_end, false };
+        std::span<const std::byte> before_item;
+        std::span<const std::byte> after_item;
+        while (true) {
+            const ResourceWalkStatus before_status
+                = next_resource(&before_cursor, changed, &before_item);
+            const ResourceWalkStatus after_status
+                = next_resource(&after_cursor, changed, &after_item);
+            if (before_status == ResourceWalkStatus::Invalid
+                || after_status == ResourceWalkStatus::Invalid) {
+                return false;
+            }
+            const bool before_done = before_status == ResourceWalkStatus::Done;
+            const bool after_done  = after_status == ResourceWalkStatus::Done;
+            if (before_done && after_done) {
+                break;
+            }
+            if (before_status != after_status
+                || before_item.size() != after_item.size()
+                || std::memcmp(before_item.data(), after_item.data(),
+                               before_item.size())
+                       != 0) {
+                return false;
+            }
+        }
+        return changed_resource_results_are_valid(before_cursor, after_cursor,
+                                                  before, after, changed);
+    }
+
 }  // namespace
+
+bool
+verify_creation(std::span<const std::byte> before,
+                std::span<const std::byte> after, bool changed_exif,
+                bool changed_xmp, bool changed_iptc) noexcept
+{
+    PsdDocument before_document;
+    PsdDocument after_document;
+    if (parse_psd(before, &before_document, nullptr) != TransferStatus::Ok
+        || parse_psd(after, &after_document, nullptr) != TransferStatus::Ok
+        || before_document.resource_length_offset
+               != after_document.resource_length_offset) {
+        return false;
+    }
+
+    const size_t prefix_size = static_cast<size_t>(
+        before_document.resource_length_offset);
+    if (std::memcmp(before.data(), after.data(), prefix_size) != 0) {
+        return false;
+    }
+    const uint64_t before_suffix_size = static_cast<uint64_t>(before.size())
+                                        - before_document.resource_end;
+    const uint64_t after_suffix_size = static_cast<uint64_t>(after.size())
+                                       - after_document.resource_end;
+    if (before_suffix_size != after_suffix_size
+        || std::memcmp(before.data()
+                           + static_cast<size_t>(before_document.resource_end),
+                       after.data()
+                           + static_cast<size_t>(after_document.resource_end),
+                       static_cast<size_t>(before_suffix_size))
+               != 0) {
+        return false;
+    }
+    return compare_resource_sections(before, before_document, after,
+                                     after_document,
+                                     { changed_exif, changed_xmp,
+                                       changed_iptc });
+}
 
 TransferStatus
 validate(std::span<const std::byte> input, const TransferTargetImageSpec& spec,

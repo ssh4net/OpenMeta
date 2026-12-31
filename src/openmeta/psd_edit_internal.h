@@ -27,6 +27,11 @@ struct Edits {
     bool require_iptc_action = false;
 };
 
+bool
+verify_creation(std::span<const std::byte> before,
+                std::span<const std::byte> after, bool changed_exif,
+                bool changed_xmp, bool changed_iptc) noexcept;
+
 TransferStatus
 validate(std::span<const std::byte> input, const TransferTargetImageSpec& spec,
          std::string* message) noexcept;

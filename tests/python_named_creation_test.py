@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check named metadata creation, discovery, and Python input bounds."""
 
+from pathlib import Path
+import runpy
 import struct
 
 import openmeta
@@ -297,6 +299,18 @@ def _test_exv():
 
 def main():
     _test_exv()
+    # Wheel tests run with -I and no source tree on the module search path.
+    documents = runpy.run_path(str(Path(__file__).with_name("creation_documents.py")))
+    for image in (documents["jp2_image"](), documents["psd_image"]()):
+        case = [("IFD0:Artist", "Owner")]
+        output, counts = openmeta.create_missing_metadata(image, case)
+        assert counts == {"created": 1, "preserved": 0, "rejected": 0}
+        changed = [("IFD0:Artist", "New"), ("IFD0:Copyright", "Team")]
+        new, counts = openmeta.create_missing_metadata(output, changed)
+        assert counts == {"created": 1, "preserved": 1, "rejected": 0}
+        assert b"Owner\0" in new and b"New\0" not in new and b"Team\0" in new
+        _expect_status(openmeta.create_missing_metadata, "incompatible_metadata", None,
+                       output, changed, synchronize=True)
     tags = openmeta.metadata_creation_tags()
     assert isinstance(tags, list) and tags
     for tag in tags:

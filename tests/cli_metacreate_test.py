@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from cli_jpeg_extended_xmp_test import gray_frame
 from cli_metacreate_catalog import check_catalog
 from cli_metacreate_containers import check_packets
+from creation_documents import check_documents
 from cli_metacreate_structures import check_custom_arguments, custom_arguments, structured_fields
 from creation_native_text import itxt, jpeg_comment, png_chunk, png_image
 
@@ -156,6 +157,7 @@ def check(executable, work, has_expat):
     check_templates(run, work)
     check_exv(run, work)
     check_packets(run, work, has_expat)
+    check_documents(run, work, has_expat)
 
     tags = run("--list")
     assert b"ExifIFD:ISO" in tags and b"XMP-dc:Subject" in tags

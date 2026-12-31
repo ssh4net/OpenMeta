@@ -47,7 +47,7 @@ schema validation still apply.
 ### Add missing fields to an existing image
 
 Use `create_missing_metadata(input, fields, &output, options)` with the
-original bytes of a JPEG, classic TIFF, PNG or still WebP.
+original bytes of a JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1 file.
 Supply an output vector. It can also own the input bytes.
 OpenMeta checks the result by reading the edited bytes before it replaces the
 vector. An unsupported layout, unreadable carrier or incomplete preservation
@@ -68,14 +68,27 @@ If the input has a single bare VP8 or VP8L frame, the first addition creates
 a VP8X header from the frame dimensions and the VP8L alpha hint. Other
 layouts need an existing VP8X header. Animated WebP is unsupported.
 
-These two targets have no native IIM route. With `preferred`, an
+For JP2, provide a boxed file with the `jp2 ` major brand and matching
+image header and codestream dimensions. OpenMeta writes EXIF and XMP in
+UUID boxes. It verifies every unselected box in order, including unrelated
+XML, unknown UUIDs and the compressed image. A bare codestream, JPH and
+JPX are outside this named creation route.
+
+PNG, WebP and JP2 have no native IIM route here. With `preferred`, an
 unqualified `Keywords` selects `XMP-dc:Subject` and `Headline` selects
 `XMP-photoshop:Headline`. Synchronization uses the supported EXIF and XMP
 fields. An explicit `IPTC:Keywords` fails the complete request.
 
+For an existing PSD v1 document, OpenMeta adds EXIF, XMP and native IIM
+image resources. It keeps the header, color mode data, unrelated resources,
+layers, masks and composite image intact. An IIM edit removes the stale
+IPTC digest. Adding EXIF Orientation and editing PSB files are unsupported.
+
 ```sh
 metacreate --input photo.png --output copy.png PNG:Title=Lake IFD0:Artist=Lee XMP-dc:Title=Lake
 metacreate --input photo.webp --output copy.webp --preferred Artist=Lee Keywords=lake
+metacreate --input photo.jp2 --output copy.jp2 IFD0:Artist=Lee XMP-dc:Title=Lake
+metacreate --input layers.psd --output copy.psd IFD0:Artist=Lee IPTC:Keywords=lake
 ```
 
 For a JPEG edit that adds only XMP, comments or both, OpenMeta validates the

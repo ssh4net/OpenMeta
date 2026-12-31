@@ -160,8 +160,9 @@ namespace {
             ASSERT_TRUE(result.ok())
                 << metadata_create_only_status_name(result.status);
             EXPECT_EQ(result.created, 7U);
-            if (source[0] == std::byte { 'R' })
+            if (source[0] == std::byte { 'R' }) {
                 EXPECT_EQ(out[20U], std::byte { 0x2CU });
+            }
             EXPECT_TRUE(contains(out, "dc:subject"));
             EXPECT_TRUE(contains(out, "dc:title"));
             EXPECT_TRUE(contains(out, "photoshop:Headline"));

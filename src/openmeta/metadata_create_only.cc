@@ -13,6 +13,7 @@
 #include "metadata_creation_wire_internal.h"
 #include "metadata_named_xmp_internal.h"
 #include "metadata_png_creation_internal.h"
+#include "psd_edit_internal.h"
 #include "transfer_xmp_internal.h"
 #include "xmp_projection_internal.h"
 #include "xmp_structure_internal.h"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace openmeta {
@@ -42,6 +44,24 @@ namespace {
     static bool identify_target(std::span<const std::byte> input,
                                 TransferTargetFormat* kind) noexcept
     {
+        if (input.size() >= 6U
+            && std::memcmp(input.data(), "8BPS\0\1", 6U) == 0) {
+            *kind = TransferTargetFormat::Psd;
+            return true;
+        }
+        if (input.size() >= 24U
+            && std::memcmp(input.data(), "\0\0\0\x0cjP  \r\n\x87\n", 12U) == 0
+            && std::memcmp(input.data() + 16U, "ftyp", 4U) == 0) {
+            const size_t brand = std::memcmp(input.data() + 12U, "\0\0\0\1", 4U)
+                                         == 0
+                                     ? 28U
+                                     : 20U;
+            if (input.size() < brand + 4U
+                || std::memcmp(input.data() + brand, "jp2 ", 4U) != 0)
+                return false;
+            *kind = TransferTargetFormat::Jp2;
+            return true;
+        }
         if (input.size() >= 12U && std::memcmp(input.data(), "RIFF", 4U) == 0
             && std::memcmp(input.data() + 8U, "WEBP", 4U) == 0) {
             *kind = TransferTargetFormat::Webp;
@@ -1270,8 +1290,9 @@ create_missing_metadata(std::span<const std::byte> input,
 
     TransferTargetFormat kind = TransferTargetFormat::Jpeg;
     const bool recognized     = identify_target(input, &kind);
-    const bool native_iptc    = kind != TransferTargetFormat::Png
-                             && kind != TransferTargetFormat::Webp;
+    const bool native_iptc    = kind == TransferTargetFormat::Jpeg
+                             || kind == TransferTargetFormat::Tiff
+                             || kind == TransferTargetFormat::Psd;
     MetaStore requested;
     detail::NamedRegionBounds region_bounds;
     result.named = detail::build_named_store(fields, &requested, options,
@@ -1293,8 +1314,8 @@ create_missing_metadata(std::span<const std::byte> input,
         return finish_png_text(input, requested, options.synchronize, result,
                                output);
     }
-    const bool packet_target = kind == TransferTargetFormat::Png
-                               || kind == TransferTargetFormat::Webp;
+    const bool packet_target = kind != TransferTargetFormat::Jpeg
+                               && kind != TransferTargetFormat::Tiff;
     if (packet_target) {
         result.transfer_status = check_packet_target(input, kind);
         if (result.transfer_status != TransferStatus::Ok) {
@@ -1620,6 +1641,12 @@ create_missing_metadata(std::span<const std::byte> input,
                 && entry.key.data.exif_tag.tag == 0x0112U
                 && arena_string(requested.arena(), entry.key.data.exif_tag.ifd)
                        == "ifd0") {
+                if (kind == TransferTargetFormat::Psd) {
+                    result.status
+                        = MetadataCreateOnlyStatus::IncompatibleMetadata;
+                    result.transfer_status = TransferStatus::Unsupported;
+                    return result;
+                }
                 request.target_image_spec.has_orientation = true;
                 request.target_image_spec.orientation = static_cast<uint16_t>(
                     entry.value.data.u64);
@@ -1632,7 +1659,7 @@ create_missing_metadata(std::span<const std::byte> input,
         request.xmp_project_exif     = false;
         request.xmp_project_iptc     = false;
         request.xmp_include_existing = true;
-        if (text_only) {
+        if (has_xmp) {
             request.xmp_portable_profile
                 = detail::xmp_profile_for_existing_names(base.store);
         }
@@ -1703,6 +1730,23 @@ create_missing_metadata(std::span<const std::byte> input,
             result.transfer_status = applied.status;
             return result;
         }
+    } else if (kind == TransferTargetFormat::Psd) {
+        ExecutePreparedTransferOptions edit;
+        edit.edit_requested = true;
+        edit.edit_apply     = true;
+        auto psd            = execute_prepared_transfer(&bundle, input, edit);
+        result.transfer_status = psd.edit_plan_status == TransferStatus::Ok
+                                     ? psd.edit_apply.status
+                                     : psd.edit_plan_status;
+        if (result.transfer_status != TransferStatus::Ok
+            || psd.edit_apply.errors != 0U || psd.edited_output.empty()
+            || psd.edit_output_size != psd.edited_output.size()) {
+            result.status = MetadataCreateOnlyStatus::EditFailed;
+            if (result.transfer_status == TransferStatus::Ok)
+                result.transfer_status = TransferStatus::InternalError;
+            return result;
+        }
+        staged = std::move(psd.edited_output);
     } else {
         result.transfer_status
             = detail::apply_create_only_packet_edit(input, bundle, &staged);
@@ -1752,14 +1796,22 @@ create_missing_metadata(std::span<const std::byte> input,
             return result;
         }
     } else {
-        const bool unchanged
-            = kind == TransferTargetFormat::Png
-                  ? detail::verify_png_metadata_edit(input, staged, has_exif,
-                                                     has_xmp)
+        bool unchanged = false;
+        if (kind == TransferTargetFormat::Png)
+            unchanged = detail::verify_png_metadata_edit(input, staged,
+                                                         has_exif, has_xmp)
                         && detail::check_png_creation_layout(staged)
-                               == TransferStatus::Ok
-                  : detail::verify_webp_metadata_edit(input, staged, has_exif,
-                                                      has_xmp);
+                               == TransferStatus::Ok;
+        else if (kind == TransferTargetFormat::Webp)
+            unchanged = detail::verify_webp_metadata_edit(input, staged,
+                                                          has_exif, has_xmp);
+        else if (kind == TransferTargetFormat::Jp2)
+            unchanged = detail::verify_jp2_metadata_edit(input, staged,
+                                                         has_exif, has_xmp);
+        else if (kind == TransferTargetFormat::Psd)
+            unchanged = psd_edit_internal::verify_creation(input, staged,
+                                                           has_exif, has_xmp,
+                                                           has_iptc);
         if (!unchanged) {
             result.status = MetadataCreateOnlyStatus::VerificationFailed;
             result.transfer_status = TransferStatus::UnsafeData;
