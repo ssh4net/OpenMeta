@@ -3,6 +3,7 @@
 #include "openmeta/metadata_reconcile.h"
 
 #include "metadata_logical_field_internal.h"
+#include "metadata_reconcile_exif_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "metadata_translation_iptc_xmp_mapping_internal.h"
 
@@ -29,26 +30,9 @@ namespace {
     using Descriptor         = detail::IptcXmpMappingDescriptor;
     using DescriptiveMapping = MetadataDescriptiveTranslationMapping;
 
-    struct ExifAliasDescriptor final {
-        MetadataReconcileField field = MetadataReconcileField::None;
-        std::string_view schema_ns;
-        std::string_view path;
-        uint16_t tag = 0U;
-        MetadataCaptureTranslationMapping mapping
-            = MetadataCaptureTranslationMapping::None;
-    };
-
-    static constexpr std::string_view kTiffXmpNamespace
-        = "http://ns.adobe.com/tiff/1.0/";
-    static constexpr std::array<ExifAliasDescriptor, 3U> kExifAliases = { {
-        { MetadataReconcileField::Description, kTiffXmpNamespace,
-          "ImageDescription", 0x010eU,
-          MetadataCaptureTranslationMapping::XmpTiffImageDescription },
-        { MetadataReconcileField::Creator, kTiffXmpNamespace, "Artist", 0x013bU,
-          MetadataCaptureTranslationMapping::XmpTiffArtist },
-        { MetadataReconcileField::Rights, kTiffXmpNamespace, "Copyright",
-          0x8298U, MetadataCaptureTranslationMapping::XmpTiffCopyright },
-    } };
+    using detail::ExifAliasDescriptor;
+    using detail::kExifAliases;
+    using detail::kTiffXmpNamespace;
 
     enum class ValueState : uint8_t { Absent, Active, Deleted };
     enum class XmpPathKind : uint8_t {

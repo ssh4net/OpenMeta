@@ -233,7 +233,7 @@ namespace {
 
     TEST(NamedRecords, UnrelatedNamespaceCannotCompleteRequiredGenre)
     {
-        constexpr XmpNamespacePrefix namespaces[] = { { "urn:lab", "lab" } };
+        const XmpNamespacePrefix namespaces[]     = { { "urn:lab", "lab" } };
         constexpr MetadataNamedXmpField schema[]  = {
             { "XMP-lab:Genre", XmpContainerKind::Bag },
             { "XMP-lab:Genre[]/CvTermId" },

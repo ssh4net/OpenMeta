@@ -245,13 +245,19 @@ namespace {
 
     bool changed_carrier_counts_are_valid(const Cursor& before,
                                           const Cursor& after,
-                                          bool changed_exif,
-                                          bool changed_xmp) noexcept
+                                          bool changed_exif, bool changed_xmp,
+                                          NamedCarrierRemovals removed) noexcept
     {
-        return (!changed_exif
-                || (before.exif_count <= 1U && after.exif_count == 1U))
-               && (!changed_xmp
-                   || (before.xmp_count <= 1U && after.xmp_count == 1U));
+        const auto valid = [](bool changed, bool erase, size_t old_count,
+                              size_t new_count) {
+            if (erase)
+                return changed && old_count == 1U && new_count == 0U;
+            return !changed || (old_count <= 1U && new_count == 1U);
+        };
+        return valid(changed_exif, removed.exif, before.exif_count,
+                     after.exif_count)
+               && valid(changed_xmp, removed.xmp, before.xmp_count,
+                        after.xmp_count);
     }
 
     bool compare_webp_vp8x(const Cursor& before, const Cursor& after,
@@ -304,7 +310,8 @@ namespace {
     bool verify_metadata_edit(std::span<const std::byte> before_bytes,
                               std::span<const std::byte> after_bytes,
                               WireFormat format, bool changed_exif,
-                              bool changed_xmp) noexcept
+                              bool changed_xmp,
+                              NamedCarrierRemovals removed) noexcept
     {
         Cursor before;
         Cursor after;
@@ -346,12 +353,14 @@ namespace {
         }
 
         if (!changed_carrier_counts_are_valid(before, after, changed_exif,
-                                              changed_xmp)) {
+                                              changed_xmp, removed)) {
             return false;
         }
         if (format == WireFormat::Webp
-            && ((changed_exif && (after.vp8x_flags & 0x08U) == 0U)
-                || (changed_xmp && (after.vp8x_flags & 0x04U) == 0U))) {
+            && ((changed_exif
+                 && ((after.vp8x_flags & 0x08U) == 0U) != removed.exif)
+                || (changed_xmp
+                    && ((after.vp8x_flags & 0x04U) == 0U) != removed.xmp))) {
             return false;
         }
         return true;
@@ -362,19 +371,21 @@ namespace {
 bool
 verify_png_metadata_edit(std::span<const std::byte> before,
                          std::span<const std::byte> after, bool changed_exif,
-                         bool changed_xmp) noexcept
+                         bool changed_xmp,
+                         NamedCarrierRemovals removed) noexcept
 {
     return verify_metadata_edit(before, after, WireFormat::Png, changed_exif,
-                                changed_xmp);
+                                changed_xmp, removed);
 }
 
 bool
 verify_webp_metadata_edit(std::span<const std::byte> before,
                           std::span<const std::byte> after, bool changed_exif,
-                          bool changed_xmp) noexcept
+                          bool changed_xmp,
+                          NamedCarrierRemovals removed) noexcept
 {
     return verify_metadata_edit(before, after, WireFormat::Webp, changed_exif,
-                                changed_xmp);
+                                changed_xmp, removed);
 }
 
 }  // namespace openmeta::detail

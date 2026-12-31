@@ -60,6 +60,14 @@ def check_templates(run, work):
     assert (work / "plain.jpg").read_bytes() == original
     assert not (work / "ref.jpg").exists()
 
+    source = work / "写真 原本.jpg"
+    source.write_bytes(original)
+    target = work / "写真 出力.jpg"
+    text = "Eröffnung 朝 🌊"
+    run("--input", source, "--edit", "add", "--output", target, f"JPEG:Comment={text}")
+    assert target.read_bytes() == original[:2] + jpeg_comment(text) + original[2:]
+    assert source.read_bytes() == original
+
     (work / "inventory.csv").write_bytes(
         'SourceFile,PNG:Title,PNG:Title-fr,PNG:Comment\r\n'
         'other.png,Other,,\r\n'
@@ -146,6 +154,94 @@ def check_exv(run, work):
     assert b"Exif\0\0" in synced and b"Photoshop 3.0\0" in synced and b"dc:creator" in synced
 
 
+def check_named_edits(run, work):
+    def edit_counts(report):
+        fields = dict(part.split(b"=", 1) for part in report.strip().split())
+        assert set(fields) == {b"added", b"removed"}
+        return {name: int(value) for name, value in fields.items()}
+
+    source = work / "named-edit-source.jpg"
+    source.write_bytes(gray_frame(False))
+    added = work / "named-edit-added.jpg"
+    report = run(
+        "--input", source,
+        "IFD0:Artist=First Author",
+        "--output", added,
+        "IPTC:Keywords=sky",
+        "--edit", "add",
+        "IPTC:Keywords=blue",
+    )
+    counts = edit_counts(report)
+    assert counts[b"added"] > 0 and counts[b"removed"] == 0
+    assert b"First Author" in added.read_bytes()
+    assert b"sky" in added.read_bytes() and b"blue" in added.read_bytes()
+
+    conflict = work / "named-edit-conflict.jpg"
+    error = run(
+        "--edit", "add", "--input", added, "--output", conflict,
+        "IFD0:Artist=Second Author", success=False
+    )
+    assert b"already_exists" in error and b"field 0" in error
+    assert not conflict.exists()
+
+    replaced = work / "named-edit-replaced.jpg"
+    report = run(
+        "--input", added, "--output", replaced, "--edit", "replace",
+        "IFD0:Artist=Second Author", "IPTC:Keywords=green"
+    )
+    counts = edit_counts(report)
+    assert counts[b"added"] > 0 and counts[b"removed"] > 0
+    assert b"Second Author" in replaced.read_bytes()
+    assert b"green" in replaced.read_bytes()
+
+    appended = work / "named-edit-appended.jpg"
+    report = run(
+        "--edit", "append", "--input", replaced, "--output", appended,
+        "IPTC:Keywords=gold"
+    )
+    counts = edit_counts(report)
+    assert counts[b"added"] > 0 and counts[b"removed"] == 0
+    assert b"green" in appended.read_bytes() and b"gold" in appended.read_bytes()
+
+    removed = work / "named-edit-removed.jpg"
+    report = run(
+        "--input", appended, "--output", removed, "--edit", "remove",
+        "IPTC:Keywords", "IFD0:Artist"
+    )
+    counts = edit_counts(report)
+    assert counts[b"added"] == 0 and counts[b"removed"] > 0
+    removed_bytes = removed.read_bytes()
+    assert b"Second Author" not in removed_bytes
+    assert b"green" not in removed_bytes and b"gold" not in removed_bytes
+
+    protected = work / "named-edit-protected.jpg"
+    protected.write_bytes(b"keep this output")
+    error = run(
+        "--input", added, "--output", protected, "--edit", "replace",
+        "IFD0:Artist=Third Author", success=False
+    )
+    assert b"output already exists" in error
+    assert protected.read_bytes() == b"keep this output"
+
+    for args in (
+        ("--input", source, "--output", "invalid-remove", "--edit", "remove",
+         "IFD0:Artist=not-bare"),
+        ("--input", source, "--output", "invalid-remove", "--edit", "remove",
+         "--json", "labels.json", "IFD0:Artist"),
+        ("--input", source, "--output", "invalid-mode", "--edit", "merge",
+         "IFD0:Artist=Name"),
+    ):
+        run(*args, success=False)
+        assert not (work / "invalid-remove").exists()
+        assert not (work / "invalid-mode").exists()
+    run("--output", "invalid-no-input", "--edit", "add", "IFD0:Artist=Name",
+        success=False)
+    assert not (work / "invalid-no-input").exists()
+    run("--input", "--edit", "add", "--output", "invalid-input-value",
+        "IFD0:Artist=Name", success=False)
+    assert not (work / "invalid-input-value").exists()
+
+
 def check(executable, work, has_expat):
     def run(*args, success=True):
         proc = subprocess.run([executable, *args], cwd=work, capture_output=True)
@@ -156,6 +252,7 @@ def check(executable, work, has_expat):
     check_custom_arguments(run, work)
     check_templates(run, work)
     check_exv(run, work)
+    check_named_edits(run, work)
     check_packets(run, work, has_expat)
     check_documents(run, work, has_expat)
 

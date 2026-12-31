@@ -28,6 +28,7 @@
 #include "openmeta/metadata_fuzzy_search.h"
 #include "openmeta/metadata_interpretation.h"
 #include "openmeta/metadata_named.h"
+#include "openmeta/metadata_named_editing.h"
 #include "openmeta/metadata_query.h"
 #include "openmeta/metadata_template.h"
 #include "openmeta/metadata_transfer.h"
@@ -12231,6 +12232,14 @@ NB_MODULE(_openmeta, m)
              "Apply exact EXIF/XMP typed operations transactionally. "
              "Set and remove default to one unambiguous occurrence. "
              "Validation and request limits apply before output is published.")
+        .def("edit_named_metadata", &edit_named_metadata_document, "fields"_a,
+             nb::kw_only(), "mode"_a, "preferred"_a = false,
+             "synchronize"_a    = false,
+             "max_fields"_a     = kMetadataCreationMaxFields,
+             "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+             "xmp_namespaces"_a = nb::none(), "xmp_fields"_a = nb::none(),
+             "Return a new Document after a transactional named-field edit. "
+             "Choose add, replace, remove or append. For remove, supply empty strings.")
         .def("translate_creation_dates", &translate_creation_dates_document,
              "source_mode"_a = MetadataDateTranslationSourceMode::DirtyOnly,
              "conflict_policy"_a
@@ -13086,6 +13095,18 @@ NB_MODULE(_openmeta, m)
     bind_named_creation(m);
 
     nb::class_<PyEntry>(m, "Entry")
+        .def_prop_ro(
+            "is_deleted",
+            [](const PyEntry& e) {
+                return any(e.doc->store.entry(e.id).flags, EntryFlags::Deleted);
+            },
+            "This raw entry is a tombstone. Active lookups skip it.")
+        .def_prop_ro(
+            "is_dirty",
+            [](const PyEntry& e) {
+                return any(e.doc->store.entry(e.id).flags, EntryFlags::Dirty);
+            },
+            "An edit has changed this entry or marked it for deletion.")
         .def_prop_ro("key_kind",
                      [](const PyEntry& e) {
                          return e.doc->store.entry(e.id).key.kind;

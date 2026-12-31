@@ -1,5 +1,14 @@
 # Metadata Editing
 
+## Edit metadata by name (0.8.65)
+
+Use [named editing](creation.md#edit-named-fields-0865) for transactions
+on a store or an existing JPEG, classic TIFF, PNG, still WebP, JP2 or PSD
+v1 image. C++, Python and `metacreate --edit` support add, replace, remove
+and append with optional synchronization. A removal can leave old bytes
+outside the active metadata. For privacy-sensitive output, check all
+carriers and any unreferenced data.
+
 ## Primary ICC removal and collection precedence (0.8.28)
 
 Explicit C++ primary ICC removal now reaches JPEG and TIFF/DNG edits and exact

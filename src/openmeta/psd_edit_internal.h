@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include "metadata_creation_wire_internal.h"
 #include "openmeta/metadata_transfer.h"
 
 #include <cstddef>
@@ -30,7 +31,8 @@ struct Edits {
 bool
 verify_creation(std::span<const std::byte> before,
                 std::span<const std::byte> after, bool changed_exif,
-                bool changed_xmp, bool changed_iptc) noexcept;
+                bool changed_xmp, bool changed_iptc,
+                detail::NamedCarrierRemovals removed = {}) noexcept;
 
 TransferStatus
 validate(std::span<const std::byte> input, const TransferTargetImageSpec& spec,

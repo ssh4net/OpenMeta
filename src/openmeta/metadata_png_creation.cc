@@ -11,6 +11,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string_view>
 #include <vector>
 
@@ -32,7 +33,9 @@ namespace {
     struct WireTextGroup final {
         TextGroup value;
         std::string_view translated;
-        bool utf8 = false;
+        bool utf8           = false;
+        size_t chunk_offset = 0U;
+        size_t chunk_size   = 0U;
     };
 
     struct PngLayout final {
@@ -375,6 +378,8 @@ namespace {
                 if (!xmp) {
                     if (layout->text_groups.size() >= kMaxContainerBlocks)
                         return false;
+                    group.chunk_offset = offset;
+                    group.chunk_size   = total;
                     layout->text_groups.push_back(group);
                     if (!saw_idat) {
                         ++layout->text_before_idat;
@@ -581,6 +586,71 @@ namespace {
         return true;
     }
 
+    static TextGroup text_group(const NamedPngTextEdit& edit) noexcept
+    {
+        return { edit.keyword, edit.language, edit.text };
+    }
+
+    static bool same_identity(const NamedPngTextEdit& left,
+                              const NamedPngTextEdit& right) noexcept
+    {
+        return same_identity(text_group(left), text_group(right));
+    }
+
+    static bool same_identity(const NamedPngTextEdit& left,
+                              const WireTextGroup& right) noexcept
+    {
+        return same_identity(text_group(left), right.value);
+    }
+
+    static bool
+    named_edit_shape_is_valid(MetadataNamedEditMode mode,
+                              std::span<const NamedPngTextEdit> fields) noexcept
+    {
+        if (fields.empty() || mode > MetadataNamedEditMode::Append)
+            return false;
+        for (const NamedPngTextEdit& field : fields) {
+            if (field.keyword.empty() || field.keyword.size() > 79U
+                || field.keyword.find('\0') != std::string_view::npos
+                || (!field.language.empty()
+                    && !xmp_structure_language_valid(field.language))
+                || field.text.find('\0') != std::string_view::npos
+                || !metadata_logical_text_is_valid(field.text)
+                || (mode == MetadataNamedEditMode::Remove
+                    && !field.text.empty())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool
+    request_contains_identity(std::span<const NamedPngTextEdit> fields,
+                              const WireTextGroup& candidate) noexcept
+    {
+        return std::any_of(fields.begin(), fields.end(),
+                           [&candidate](const NamedPngTextEdit& field) {
+                               return same_identity(field, candidate);
+                           });
+    }
+
+    static bool
+    wire_text_sequence_matches(std::span<const WireTextGroup> actual,
+                               std::span<const WireTextGroup> expected) noexcept
+    {
+        if (actual.size() != expected.size())
+            return false;
+        for (size_t i = 0U; i < actual.size(); ++i) {
+            if (!same_identity(actual[i].value, expected[i].value)
+                || actual[i].value.text != expected[i].value.text
+                || actual[i].translated != expected[i].translated
+                || actual[i].utf8 != expected[i].utf8) {
+                return false;
+            }
+        }
+        return true;
+    }
+
 }  // namespace
 
 TransferStatus
@@ -722,6 +792,241 @@ create_png_text_only(std::span<const std::byte> input,
     result.preserved = preserved;
     for (const auto& group : additions)
         result.created += group.entry_count();
+    return result;
+}
+
+MetadataNamedEditResult
+edit_png_text(std::span<const std::byte> input, MetadataNamedEditMode mode,
+              std::span<const NamedPngTextEdit> fields,
+              std::vector<std::byte>* output) noexcept
+{
+    MetadataNamedEditResult result;
+    if (!output) {
+        result.status = MetadataNamedEditStatus::NullOutput;
+        return result;
+    }
+    if (!named_edit_shape_is_valid(mode, fields)) {
+        result.status          = MetadataNamedEditStatus::InvalidRequest;
+        result.transfer_status = TransferStatus::Unsupported;
+        return result;
+    }
+
+    PngLayout layout;
+    if (!scan_png(input, &layout)) {
+        result.status          = MetadataNamedEditStatus::InputReadFailed;
+        result.transfer_status = TransferStatus::Malformed;
+        return result;
+    }
+    if (layout.unsafe_cabx) {
+        result.status          = MetadataNamedEditStatus::UnsafeCarrier;
+        result.transfer_status = TransferStatus::UnsafeData;
+        return result;
+    }
+    const ReadTransferSourceSnapshotBytesResult read
+        = read_transfer_source_snapshot_bytes(input);
+    if (read.status != TransferStatus::Ok) {
+        result.status          = MetadataNamedEditStatus::InputReadFailed;
+        result.transfer_status = read.status;
+        return result;
+    }
+    if (!match_decoded_text(read.snapshot.store, &layout)) {
+        result.status          = MetadataNamedEditStatus::InputReadFailed;
+        result.transfer_status = TransferStatus::Malformed;
+        return result;
+    }
+
+    // Resolve preconditions once per exact keyword/language identity. Each
+    // request element remains a wire occurrence in caller order.
+    for (size_t i = 0U; i < fields.size(); ++i) {
+        bool first = true;
+        for (size_t prior = 0U; prior < i; ++prior) {
+            if (same_identity(fields[prior], fields[i])) {
+                first = false;
+                break;
+            }
+        }
+        if (!first)
+            continue;
+
+        const size_t occupied = static_cast<size_t>(
+            std::count_if(layout.text_groups.begin(), layout.text_groups.end(),
+                          [&fields, i](const WireTextGroup& group) {
+                              return same_identity(fields[i], group);
+                          }));
+        if (mode == MetadataNamedEditMode::Add && occupied != 0U) {
+            result.status       = MetadataNamedEditStatus::AlreadyExists;
+            result.failed_field = fields[i].field;
+            return result;
+        }
+        if ((mode == MetadataNamedEditMode::Replace
+             || mode == MetadataNamedEditMode::Remove)
+            && occupied == 0U) {
+            result.status       = MetadataNamedEditStatus::Missing;
+            result.failed_field = fields[i].field;
+            return result;
+        }
+    }
+
+    std::vector<bool> remove_group(layout.text_groups.size(), false);
+    size_t removed_count = 0U;
+    if (mode == MetadataNamedEditMode::Replace
+        || mode == MetadataNamedEditMode::Remove) {
+        for (size_t i = 0U; i < layout.text_groups.size(); ++i) {
+            remove_group[i] = request_contains_identity(fields,
+                                                        layout.text_groups[i]);
+            removed_count += static_cast<size_t>(remove_group[i]);
+        }
+    }
+
+    std::vector<TextGroup> additions;
+    if (mode != MetadataNamedEditMode::Remove) {
+        additions.reserve(fields.size());
+        for (const NamedPngTextEdit& field : fields)
+            additions.push_back(text_group(field));
+    }
+    if (removed_count > std::numeric_limits<uint32_t>::max()
+        || additions.size() > std::numeric_limits<uint32_t>::max()) {
+        result.status          = MetadataNamedEditStatus::EditFailed;
+        result.transfer_status = TransferStatus::LimitExceeded;
+        return result;
+    }
+
+    std::vector<std::byte> inserted;
+    if (!encode_groups(additions, &inserted)) {
+        result.status          = MetadataNamedEditStatus::EditFailed;
+        result.transfer_status = TransferStatus::LimitExceeded;
+        return result;
+    }
+
+    size_t insertion_offset = layout.first_idat;
+    if (mode == MetadataNamedEditMode::Replace) {
+        for (size_t i = 0U; i < remove_group.size(); ++i) {
+            if (remove_group[i]) {
+                insertion_offset = layout.text_groups[i].chunk_offset;
+                break;
+            }
+        }
+    } else if (mode == MetadataNamedEditMode::Append) {
+        bool found_existing      = false;
+        size_t last_existing_end = 0U;
+        for (const WireTextGroup& group : layout.text_groups) {
+            if (request_contains_identity(fields, group)) {
+                found_existing    = true;
+                last_existing_end = std::max(last_existing_end,
+                                             group.chunk_offset
+                                                 + group.chunk_size);
+            }
+        }
+        insertion_offset = found_existing ? last_existing_end
+                                          : layout.first_idat;
+    }
+
+    const size_t removed_bytes = [&remove_group, &layout]() noexcept {
+        size_t total = 0U;
+        for (size_t i = 0U; i < remove_group.size(); ++i) {
+            if (remove_group[i])
+                total += layout.text_groups[i].chunk_size;
+        }
+        return total;
+    }();
+    if (removed_bytes > input.size()) {
+        result.status          = MetadataNamedEditStatus::EditFailed;
+        result.transfer_status = TransferStatus::Malformed;
+        return result;
+    }
+    const size_t retained_bytes = input.size() - removed_bytes;
+    std::vector<std::byte> staged;
+    if (retained_bytes > staged.max_size()
+        || inserted.size() > staged.max_size() - retained_bytes) {
+        result.status          = MetadataNamedEditStatus::EditFailed;
+        result.transfer_status = TransferStatus::LimitExceeded;
+        return result;
+    }
+    const size_t expected_staged_size = retained_bytes + inserted.size();
+    staged.reserve(expected_staged_size);
+
+    auto append_input = [&staged, input](size_t begin, size_t end) {
+        if (begin <= end && end <= input.size())
+            staged.insert(staged.end(),
+                          input.begin() + static_cast<std::ptrdiff_t>(begin),
+                          input.begin() + static_cast<std::ptrdiff_t>(end));
+    };
+    size_t cursor      = 0U;
+    bool inserted_once = mode == MetadataNamedEditMode::Remove;
+    for (size_t i = 0U; i < remove_group.size(); ++i) {
+        if (!remove_group[i])
+            continue;
+        const WireTextGroup& group = layout.text_groups[i];
+        if (!inserted_once && insertion_offset <= group.chunk_offset) {
+            append_input(cursor, insertion_offset);
+            staged.insert(staged.end(), inserted.begin(), inserted.end());
+            cursor        = insertion_offset;
+            inserted_once = true;
+        }
+        append_input(cursor, group.chunk_offset);
+        cursor = group.chunk_offset + group.chunk_size;
+    }
+    if (!inserted_once) {
+        append_input(cursor, insertion_offset);
+        staged.insert(staged.end(), inserted.begin(), inserted.end());
+        cursor = insertion_offset;
+    }
+    append_input(cursor, input.size());
+    if (staged.size() != expected_staged_size) {
+        result.status          = MetadataNamedEditStatus::EditFailed;
+        result.transfer_status = TransferStatus::Malformed;
+        return result;
+    }
+
+    std::vector<WireTextGroup> expected;
+    expected.reserve(layout.text_groups.size() - removed_count
+                     + additions.size());
+    bool expected_inserted      = mode == MetadataNamedEditMode::Remove;
+    size_t expected_before_idat = 0U;
+    const auto append_expected_additions = [&]() {
+        for (const TextGroup& addition : additions)
+            expected.push_back({ addition, {}, true, 0U, 0U });
+        if (insertion_offset <= layout.first_idat)
+            expected_before_idat += additions.size();
+    };
+    for (size_t i = 0U; i < layout.text_groups.size(); ++i) {
+        const WireTextGroup& group = layout.text_groups[i];
+        if (!expected_inserted && insertion_offset <= group.chunk_offset) {
+            append_expected_additions();
+            expected_inserted = true;
+        }
+        if (!remove_group[i]) {
+            expected.push_back(group);
+            if (group.chunk_offset < layout.first_idat)
+                ++expected_before_idat;
+        }
+    }
+    if (!expected_inserted)
+        append_expected_additions();
+
+    PngLayout verified_layout;
+    const ReadTransferSourceSnapshotBytesResult verified
+        = read_transfer_source_snapshot_bytes(staged);
+    if (!scan_png(staged, &verified_layout)
+        || verified.status != TransferStatus::Ok
+        || !match_decoded_text(verified.snapshot.store, &verified_layout)) {
+        result.status          = MetadataNamedEditStatus::VerificationFailed;
+        result.transfer_status = verified.status == TransferStatus::Ok
+                                     ? TransferStatus::Malformed
+                                     : verified.status;
+        return result;
+    }
+    if (verified_layout.unsafe_cabx
+        || verified_layout.text_before_idat != expected_before_idat
+        || !wire_text_sequence_matches(verified_layout.text_groups, expected)) {
+        result.status          = MetadataNamedEditStatus::VerificationFailed;
+        result.transfer_status = TransferStatus::UnsafeData;
+        return result;
+    }
+
+    *output        = std::move(staged);
+    result.added   = static_cast<uint32_t>(additions.size());
+    result.removed = static_cast<uint32_t>(removed_count);
     return result;
 }
 

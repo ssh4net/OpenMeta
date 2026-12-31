@@ -741,10 +741,14 @@ struct PreparedTransferBundle final {
     std::vector<PreparedTransferPolicyDecision> policy_decisions;
     std::vector<PreparedTransferBlock> blocks;
     /// Sorted native TIFF IFD0 tags to remove during TIFF/DNG editing.
-    /// Preparation emits only ImageDescription (0x010E), Make (0x010F),
+    /// Preparation emits ImageDescription (0x010E), Make (0x010F),
     /// Model (0x0110), Software (0x0131), DateTime (0x0132), Artist (0x013B),
     /// and Copyright (0x8298), from dirty native tombstones with
-    /// EXIF output enabled. TIFF edit APIs consume this list. Fresh TIFF emit,
+    /// EXIF output enabled. Same-image named edits on plain TIFF can also
+    /// remove Orientation (0x0112), XResolution (0x011A), YResolution
+    /// (0x011B) and ResolutionUnit (0x0128). Ordinary transfer preparation
+    /// keeps the original set even if the donor has those tombstones.
+    /// TIFF edit APIs consume this list. Fresh TIFF emit,
     /// adapter, payload, and codec handoff APIs reject non-empty lists because
     /// their operation schemas cannot represent deletion. Keep this list empty
     /// for other consumers. Source snapshots retain the tombstone flags used
@@ -772,6 +776,9 @@ struct PreparedTransferBundle final {
     /// (0xA460-0xA462, 0x8828, 0xA20C, 0xA302, 0xA40B); and EXIF text/version
     /// fields ExifVersion (0x9000), FlashpixVersion (0xA000), UserComment
     /// (0x9286), CameraOwnerName (0xA430), and EXIF 3 text (0xA436-0xA43C).
+    /// Same-image named edits on plain TIFF can additionally remove
+    /// SpectralSensitivity (0x8824). Ordinary transfer preparation does
+    /// not propagate that tombstone.
     /// Explicit per-tag removals preserve unspecified destination ExifIFD
     /// entries. Fresh emit, adapter, payload, and codec handoff APIs reject
     /// non-empty removal lists because their operation schemas cannot express

@@ -925,10 +925,17 @@ namespace {
         const ResourceCursor& before, const ResourceCursor& after,
         std::span<const std::byte> before_bytes,
         std::span<const std::byte> after_bytes,
-        const std::array<bool, 3U>& changed) noexcept
+        const std::array<bool, 3U>& changed,
+        const std::array<bool, 3U>& removed) noexcept
     {
         for (uint32_t index = 0U; index < 3U; ++index) {
             if (!changed[index]) {
+                continue;
+            }
+            if (removed[index]) {
+                if (before.changed_count[index] != 1U
+                    || after.changed_count[index] != 0U)
+                    return false;
                 continue;
             }
             if (before.changed_count[index] > 1U
@@ -956,7 +963,8 @@ namespace {
     static bool compare_resource_sections(
         std::span<const std::byte> before, const PsdDocument& before_document,
         std::span<const std::byte> after, const PsdDocument& after_document,
-        const std::array<bool, 3U>& changed) noexcept
+        const std::array<bool, 3U>& changed,
+        const std::array<bool, 3U>& removed) noexcept
     {
         ResourceCursor before_cursor { before, before_document.resource_offset,
                                        before_document.resource_end, true };
@@ -987,7 +995,8 @@ namespace {
             }
         }
         return changed_resource_results_are_valid(before_cursor, after_cursor,
-                                                  before, after, changed);
+                                                  before, after, changed,
+                                                  removed);
     }
 
 }  // namespace
@@ -995,7 +1004,8 @@ namespace {
 bool
 verify_creation(std::span<const std::byte> before,
                 std::span<const std::byte> after, bool changed_exif,
-                bool changed_xmp, bool changed_iptc) noexcept
+                bool changed_xmp, bool changed_iptc,
+                detail::NamedCarrierRemovals removed) noexcept
 {
     PsdDocument before_document;
     PsdDocument after_document;
@@ -1024,10 +1034,10 @@ verify_creation(std::span<const std::byte> before,
                != 0) {
         return false;
     }
-    return compare_resource_sections(before, before_document, after,
-                                     after_document,
-                                     { changed_exif, changed_xmp,
-                                       changed_iptc });
+    return compare_resource_sections(
+        before, before_document, after, after_document,
+        { changed_exif, changed_xmp, changed_iptc },
+        { removed.exif, removed.xmp, removed.iptc });
 }
 
 TransferStatus

@@ -79,6 +79,44 @@ The header, color mode data, other resources, layer and mask data and
 composite image stay unchanged. An IIM edit removes the stale IPTC digest.
 The API cannot add EXIF Orientation to PSD or edit PSB documents.
 
+Edit named fields
+~~~~~~~~~~~~~~~~~
+
+Use ``openmeta/metadata_named_editing.h`` for a transaction on a finalized
+store or one of the six image formats above. Set ``MetadataNamedEditMode``
+once per batch. ``Add`` requires every selected group to be absent.
+``Replace`` and ``Remove`` require each group to exist. ``Append`` extends
+repeatable lists in order and can start a new list. Unchanged callers of
+``create_missing_metadata`` retain the create-only policy.
+
+.. code-block:: python
+
+   updated, counts = openmeta.edit_named_metadata(
+       image, [("XMP-dc:Subject", "night")], mode="append"
+   )
+   revised = document.edit_named_metadata(
+       [("XMP-dc:Title-fr", "")], mode="remove"
+   )
+
+Use ``synchronize=True`` to include supported native peers. Replacement
+updates the whole group. Append requires matching prefixes on existing
+peers. Supply all existing children when replacing a structured record.
+Remove an entire record array by its property name. Localized fields
+select a single language. Use ``entry.is_deleted`` and ``entry.is_dirty``
+to identify deletion intent in the returned document.
+
+The image API counts native additions and removals, including companions.
+Each JPEG comment or PNG text chunk counts once. A failed transaction
+leaves the output unchanged. Rewriting embedded EXIF on the same image
+preserves existing frame properties such as ``YCbCrPositioning`` without
+certifying their accuracy. A logical deletion can leave unreferenced
+bytes in the image. Use a separate workflow for secure erasure.
+
+.. code-block:: console
+
+   metacreate --input first.jpg --output second.jpg --edit replace --synchronize IFD0:Artist=Lee
+   metacreate --input second.jpg --output third.jpg --edit remove JPEG:Comment
+
 Native comments and PNG text
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 

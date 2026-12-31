@@ -123,6 +123,9 @@ With `preferred`, an unqualified name uses EXIF, then IPTC-IIM, then XMP
 in order of availability. The example selects IFD0 Artist, IPTC Headline
 and XMP-dc Title. A qualified name always selects its specified group.
 
+`metacreate` accepts UTF-8 arguments. On Windows it converts the native
+Unicode command line to UTF-8 for both filenames and metadata values.
+
 ```sh
 metacreate --format exif --output photo.exif ExifIFD:ExposureTime=1/125
 metacreate --format iptc --output photo.iim IPTC:Keywords=sky IPTC:Keywords=night
@@ -133,6 +136,91 @@ metacreate --input photo.jpg --output copy.jpg --preferred 'Artist=A. Lee' Title
 For each of these detached outputs, all assignments must belong to the
 chosen family. EXIF output starts at the TIFF header. The command requires
 a new path and leaves the input file alone.
+
+### Edit named fields (0.8.65)
+
+Use `edit_named_metadata` when the caller knows what may change. Select one
+mode for the whole request. Every field must meet its precondition. A failed
+request leaves the input and the caller's output unchanged, even for a batch
+that mixes JPEG comments or PNG text with EXIF or XMP.
+
+| Mode | Rule |
+| --- | --- |
+| `add` | Every selected group must be absent. Even an identical value counts as present. |
+| `replace` | Every group must exist. Supply the complete new value or ordered list. |
+| `remove` | Every group must exist. Specify its name once with an empty value in C++ and Python. |
+| `append` | Supply repeatable fields only. Extend each list in order. A missing list starts empty. |
+
+`create_missing_metadata` keeps its earlier behavior. It skips occupied
+groups and can add the requested fields that are missing. The CLI uses
+that behavior unless you pass `--edit`. Use a new output path. For `remove`,
+pass bare names. JSON and CSV templates apply to the other modes.
+
+```sh
+metacreate --input photo.jpg --output credit.jpg --edit replace --synchronize IFD0:Artist=Lee
+metacreate --input credit.jpg --output tagged.jpg --edit append IPTC:Keywords=night IPTC:Keywords=sky
+metacreate --input tagged.jpg --output clean.jpg --edit remove JPEG:Comment
+```
+
+The C++ overloads accept either a finalized `MetaStore` or the encoded
+bytes of any of the six image formats described above. The output can own
+the input. Use encoded bytes for native JPEG and PNG text or for checks
+against the image dimensions.
+
+```cpp
+#include "openmeta/metadata_named_editing.h"
+
+openmeta::MetadataNamedEditResult add_keyword(std::vector<std::byte>& image)
+{
+    const openmeta::MetadataAssignment fields[] = { { "XMP-dc:Subject", "night" } };
+    return openmeta::edit_named_metadata(
+        image, openmeta::MetadataNamedEditMode::Append, fields, &image);
+}
+```
+
+Python returns new image bytes and a count dictionary. The method on a
+`Document` returns a new document. Read `entry.is_deleted` and `entry.is_dirty`
+when iterating the raw entries. A removed store entry retains deletion intent
+for a later transfer. Use the active values for display.
+
+```python
+edited, counts = openmeta.edit_named_metadata(
+    image_bytes, [("XMP-dc:Subject", "night")], mode="append"
+)
+updated = document.edit_named_metadata(
+    [("XMP-dc:Title-fr", "")], mode="remove"
+)
+```
+
+- `added` and `removed` count native metadata entries, including generated
+  companions. Each JPEG COM or PNG text chunk counts once. A replacement
+  counts both sides. On failure, C++ reports zero counts and the zero-based
+  `failed_field` when known. Python raises an exception.
+- With `synchronize`, at least one participating peer must exist for `replace`
+  or `remove`. A replacement supplies the new value for all supported peers.
+  An append requires matching existing lists and copies their prefix into
+  missing peers. A list that cannot fit a selected single-value field fails.
+  Other language variants survive. On PNG, WebP and JP2, synchronization
+  omits native IPTC-IIM.
+- Timestamps own their offset and fractional seconds. Replace a date without
+  those parts to clear old companions. Coordinates include their references.
+  The ISO and composite image fields each form a group.
+- To remove TIFF orientation, resolution, resolution units or spectral
+  sensitivity, edit the encoded image. Ordinary transfer preparation does
+  not propagate deletions of these fields from a donor store.
+- When rebuilding embedded EXIF, OpenMeta preserves existing dimensions,
+  orientation, color space and component information such as
+  `YCbCrPositioning`. This applies only to the same image. The editor
+  checks that the fields survive. It cannot certify their original values.
+- Replace a structured XMP property with a complete record, including all
+  existing children. To remove an array of records, name the whole property,
+  such as `XMP-iptcExt:LocationShown`. Supply the same namespace and field
+  declarations on every call for custom properties. Use the root names
+  `ExifIFD:OECF` and `ExifIFD:SpatialFrequencyResponse` to remove these tables.
+- An edit removes active metadata. Old bytes can remain in unreferenced
+  storage, particularly in TIFF. Use a separate sanitization workflow when
+  every copy must be erased. The host must synchronize access to objects
+  that it shares across threads.
 
 ### Create an EXV sidecar
 

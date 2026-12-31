@@ -281,15 +281,13 @@ namespace {
         std::vector<std::byte> expected_device;
         append_test_u16(&expected_device, 2U);
         append_test_u16(&expected_device, 2U);
-        append_test_u16(&expected_device, 0xfeffU);
-        for (const uint16_t code :
-             { 0x0041U, 0x0020U, 0x0026U, 0x0020U, 0x003cU, 0x0000U })
+        // Three UTF-16 strings. Each has its own BOM and terminator.
+        constexpr uint16_t units[] = {
+            0xfeffU, 0x0041U, 0x0020U, 0x0026U, 0x0020U, 0x003cU, 0x0000U,
+            0xfeffU, 0x65e5U, 0xd83dU, 0xde00U, 0x0000U, 0xfeffU, 0x0000U,
+        };
+        for (const uint16_t code : units)
             append_test_u16(&expected_device, code);
-        append_test_u16(&expected_device, 0xfeffU);
-        for (const uint16_t code : { 0x65e5U, 0xd83dU, 0xde00U, 0x0000U })
-            append_test_u16(&expected_device, code);
-        append_test_u16(&expected_device, 0xfeffU);
-        append_test_u16(&expected_device, 0U);
         const auto& device = plan.entries[0].entry.value.payload;
         ASSERT_EQ(device.size(), expected_device.size());
         EXPECT_EQ(std::vector<std::byte>(device.begin(), device.end()),

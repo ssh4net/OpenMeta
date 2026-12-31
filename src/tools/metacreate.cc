@@ -7,10 +7,12 @@
 #include "openmeta/mapped_file.h"
 #include "openmeta/metadata_create_only.h"
 #include "openmeta/metadata_named.h"
+#include "openmeta/metadata_named_editing.h"
 #include "openmeta/metadata_template.h"
 #include "openmeta/xmp_dump.h"
 
 #include <cstdio>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -26,6 +28,7 @@ usage(FILE* stream)
         "metacreate --format exif|iptc|xmp|jpeg-com|png-text --output NEW [--preferred] FIELDS\n"
         "metacreate --format exv --output NEW [--preferred] [--synchronize] FIELDS\n"
         "metacreate --input IMAGE --output NEW [--preferred] [--synchronize] FIELDS\n"
+        "metacreate --input IMAGE --output NEW --edit add|replace|remove|append [--preferred] [--synchronize] FIELDS\n"
         "IMAGE accepts JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1.\n"
         "PNG, WebP and JP2 accept EXIF and XMP. PNG also accepts native text.\n"
         "PSD v1 accepts EXIF except Orientation, XMP and IPTC IIM.\n"
@@ -36,7 +39,8 @@ usage(FILE* stream)
         "exv combines EXIF, IPTC, XMP and JPEG comments in one sidecar.\n"
         "Use qualified names such as IFD0:Artist or XMP-dc:Title-fr.\n"
         "Repeat list fields for multiple items. Append # for numeric enum codes.\n"
-        "--preferred also accepts names without a group. --input adds missing fields only.\n"
+        "--preferred also accepts names without a group. --input adds missing fields only unless --edit is supplied.\n"
+        "--edit requires an explicit mode. Remove fields are bare names without values.\n"
         "--synchronize reconciles supported fields across selected image carriers.\n"
         "Replace [] in a listed name with [1], [2], ... for successive records.\n"
         "--xmp-namespace PREFIX=URI binds a custom namespace for this request.\n"
@@ -128,6 +132,7 @@ struct Command final {
     MetadataTemplateFormat template_format = MetadataTemplateFormat::Json;
     MetadataTemplate imported;
     std::string_view format;
+    std::optional<MetadataNamedEditMode> edit_mode;
     MetadataNamedOptions options;
     std::vector<MetadataAssignment> fields;
     std::vector<XmpNamespacePrefix> namespaces;
@@ -135,25 +140,52 @@ struct Command final {
 };
 
 bool
-parse(int argc, char** argv, Command* command)
+has_option_value(int argc, const char* const* argv, int index)
 {
-    command->fields.reserve(kMetadataCreationMaxFields);
+    if (index + 1 >= argc)
+        return false;
+    const std::string_view value(argv[index + 1]);
+    return !value.empty() && !value.starts_with("--");
+}
+
+bool
+parse(int argc, const char* const* argv, Command* command)
+{
+    std::vector<std::string_view> raw_fields;
+    raw_fields.reserve(kMetadataCreationMaxFields);
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);
-        if (arg == "--input" && i + 1 < argc && !command->input)
+        if (arg == "--input" && has_option_value(argc, argv, i)
+            && !command->input)
             command->input = argv[++i];
-        else if (arg == "--output" && i + 1 < argc && !command->output)
+        else if (arg == "--output" && has_option_value(argc, argv, i)
+                 && !command->output)
             command->output = argv[++i];
-        else if ((arg == "--json" || arg == "--csv") && i + 1 < argc
+        else if ((arg == "--json" || arg == "--csv")
+                 && has_option_value(argc, argv, i)
                  && !command->template_path) {
             command->template_path   = argv[++i];
             command->template_format = arg == "--json"
                                            ? MetadataTemplateFormat::Json
                                            : MetadataTemplateFormat::Csv;
-        } else if (arg == "--source-file" && i + 1 < argc
+        } else if (arg == "--source-file" && has_option_value(argc, argv, i)
                    && !command->source_file)
             command->source_file = argv[++i];
-        else if (arg == "--format" && i + 1 < argc && command->format.empty()) {
+        else if (arg == "--edit" && has_option_value(argc, argv, i)
+                 && !command->edit_mode) {
+            const std::string_view mode(argv[++i]);
+            if (mode == "add")
+                command->edit_mode = MetadataNamedEditMode::Add;
+            else if (mode == "replace")
+                command->edit_mode = MetadataNamedEditMode::Replace;
+            else if (mode == "remove")
+                command->edit_mode = MetadataNamedEditMode::Remove;
+            else if (mode == "append")
+                command->edit_mode = MetadataNamedEditMode::Append;
+            else
+                return false;
+        } else if (arg == "--format" && has_option_value(argc, argv, i)
+                   && command->format.empty()) {
             command->format = argv[++i];
             if (command->format != "exif" && command->format != "iptc"
                 && command->format != "xmp" && command->format != "jpeg-com"
@@ -191,12 +223,23 @@ parse(int argc, char** argv, Command* command)
                 return false;
             if (arg.starts_with('-'))
                 arg.remove_prefix(1U);
-            const size_t eq = arg.find('=');
-            if (eq == 0U || eq == std::string_view::npos
-                || command->fields.size() == kMetadataCreationMaxFields)
+            if (arg.empty() || raw_fields.size() == kMetadataCreationMaxFields)
+                return false;
+            raw_fields.push_back(arg);
+        }
+    }
+    command->fields.reserve(raw_fields.size());
+    for (const std::string_view field : raw_fields) {
+        const size_t eq = field.find('=');
+        if (command->edit_mode == MetadataNamedEditMode::Remove) {
+            if (eq != std::string_view::npos)
+                return false;
+            command->fields.push_back({ field, {} });
+        } else {
+            if (eq == 0U || eq == std::string_view::npos)
                 return false;
             command->fields.push_back(
-                { arg.substr(0U, eq), arg.substr(eq + 1U) });
+                { field.substr(0U, eq), field.substr(eq + 1U) });
         }
     }
     command->options.xmp_namespaces = command->namespaces;
@@ -206,6 +249,9 @@ parse(int argc, char** argv, Command* command)
            && command->output && *command->output
            && (!command->source_file
                || (command->template_path && *command->source_file))
+           && (command->edit_mode != MetadataNamedEditMode::Remove
+               || !command->template_path)
+           && (!command->edit_mode || command->input)
            && (command->template_path ? *command->template_path != '\0'
                                       : !command->fields.empty())
            && (command->input ? (*command->input && command->format.empty())
@@ -220,6 +266,20 @@ report_error(const char* message, uint32_t index)
         std::fprintf(stderr, " at field %u", static_cast<unsigned>(index));
     std::fputc('\n', stderr);
     return 1;
+}
+
+int
+report_named_edit_error(const MetadataNamedEditResult& result)
+{
+    std::string message = metadata_named_edit_status_name(result.status);
+    if (!result.named.ok()) {
+        message += ": ";
+        message += metadata_named_status_name(result.named.status);
+    }
+    uint32_t failed_field = result.failed_field;
+    if (failed_field == kInvalidMetadataCreationFieldIndex)
+        failed_field = result.named.failed_field;
+    return report_error(message.c_str(), failed_field);
 }
 
 int
@@ -258,12 +318,9 @@ load_template(Command* command)
     return 0;
 }
 
-}  // namespace
-
 int
-main(int argc, char** argv)
+run(int argc, const char* const* argv)
 {
-    using namespace openmeta;
     if (argc == 2 && std::string_view(argv[1]) == "--version") {
         std::string version;
         std::string compiler;
@@ -291,8 +348,22 @@ main(int argc, char** argv)
     uint32_t created   = 0U;
     uint32_t preserved = 0U;
     uint32_t rejected  = 0U;
-    if (command.input || command.format == "exv" || command.format == "jpeg-com"
-        || command.format == "png-text") {
+    uint32_t removed   = 0U;
+    if (command.edit_mode) {
+        MappedFile input;
+        if (input.open(command.input) != MappedFileStatus::Ok)
+            return report_error("cannot open input",
+                                kInvalidMetadataCreationFieldIndex);
+        const auto result
+            = edit_named_metadata(input.bytes(), *command.edit_mode,
+                                  command.fields, &output, command.options);
+        if (!result.ok())
+            return report_named_edit_error(result);
+        created = result.added;
+        removed = result.removed;
+    } else if (command.input || command.format == "exv"
+               || command.format == "jpeg-com"
+               || command.format == "png-text") {
         MetadataCreateOnlyResult result;
         if (command.input) {
             MappedFile input;
@@ -339,9 +410,52 @@ main(int argc, char** argv)
                                 ? "output already exists"
                                 : "cannot publish output",
                             kInvalidMetadataCreationFieldIndex);
-    std::printf("created=%u preserved=%u rejected=%u\n",
-                static_cast<unsigned>(created),
-                static_cast<unsigned>(preserved),
-                static_cast<unsigned>(rejected));
+    if (command.edit_mode)
+        std::printf("added=%u removed=%u\n", static_cast<unsigned>(created),
+                    static_cast<unsigned>(removed));
+    else
+        std::printf("created=%u preserved=%u rejected=%u\n",
+                    static_cast<unsigned>(created),
+                    static_cast<unsigned>(preserved),
+                    static_cast<unsigned>(rejected));
     return 0;
 }
+
+}  // namespace
+
+#if defined(_WIN32)
+int
+wmain(int argc, wchar_t** wide_argv)
+{
+    // Keep the UTF-8 backing storage alive for all views held by Command.
+    std::vector<std::string> args(static_cast<size_t>(argc));
+    std::vector<const char*> argv(args.size() + 1U, nullptr);
+    for (size_t i = 0; i < args.size(); ++i) {
+        const int count = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                                                wide_argv[i], -1, nullptr, 0,
+                                                nullptr, nullptr);
+        if (count <= 0) {
+            std::fputs("Invalid Unicode command-line argument.\n", stderr);
+            return 2;
+        }
+        auto& arg = args[i];
+        arg.resize(static_cast<size_t>(count));
+        if (::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide_argv[i],
+                                  -1, arg.data(), count, nullptr, nullptr)
+            != count) {
+            std::fputs("Cannot convert command-line argument to UTF-8.\n",
+                       stderr);
+            return 2;
+        }
+        arg.pop_back();  // The count includes the terminator.
+        argv[i] = arg.c_str();
+    }
+    return run(argc, argv.data());
+}
+#else
+int
+main(int argc, char** argv)
+{
+    return run(argc, argv);
+}
+#endif

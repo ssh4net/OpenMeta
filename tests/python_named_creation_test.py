@@ -141,6 +141,17 @@ def _test_custom_named_xmp():
         check_document(
             openmeta.read_bytes(created, preserve_custom_xmp_structures=True)
         )
+        schema = dict(xmp_namespaces=namespaces, xmp_fields=declarations)
+        _expect_status(
+            openmeta.edit_named_metadata, "incompatible_metadata", 0, created,
+            [("XMP-lab:Record/Session/Crew[1]/Name", "Kai")],
+            mode="replace", **schema,
+        )
+        cleared, counts = openmeta.edit_named_metadata(
+            created, [("XMP-lab:Record", "")], mode="remove", **schema,
+        )
+        assert counts["added"] == 0 and counts["removed"] >= len(fields)
+        assert cleared == source
 
     # Prefixes and custom declarations belong to each call. Reusing the same
     # qualified field without its schema in either API stays an unknown name.
@@ -297,8 +308,116 @@ def _test_exv():
     _expect_status(create, "unknown_name", 3, fields, preferred=True)
 
 
+def _test_named_editing():
+    source = _jpeg_1x1()
+    source_before = bytes(source)
+    fields = [
+        ("IFD0:Artist", "First Author"),
+        ("IPTC:Keywords", "sky"),
+        ("IPTC:Keywords", "blue"),
+    ]
+    added, counts = openmeta.edit_named_metadata(source, fields, mode="add")
+    assert isinstance(added, bytes) and added != source
+    assert set(counts) == {"added", "removed"}
+    assert counts["added"] > 0 and counts["removed"] == 0
+    assert source == source_before
+    try:
+        openmeta.edit_named_metadata(source, fields, "add")
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("edit mode was accepted as a positional argument")
+    created = openmeta.read_bytes(added)
+    assert created.find_exif("ifd0", 0x013B)[0].value() == b"First Author"
+    keywords = [entry for entry in _entry_values(created)
+                if entry.iptc_record == 2 and entry.iptc_dataset == 25]
+    assert [_text(entry) for entry in keywords] == ["sky", "blue"]
+
+    _expect_status(
+        openmeta.edit_named_metadata, "already_exists", 0, added,
+        [("IFD0:Artist", "Second Author")], mode="add",
+    )
+    _expect_status(
+        openmeta.edit_named_metadata, "missing", 0, added,
+        [("IFD0:Make", "Camera")], mode="replace",
+    )
+    _expect_status(
+        openmeta.edit_named_metadata, "unknown_name", 0, source,
+        [("NotAField", "value")], mode="add",
+    )
+    _expect_status(
+        openmeta.edit_named_metadata, "invalid_request", 0, added,
+        [("IFD0:Artist", "must be empty")], mode="remove",
+    )
+    _expect_status(
+        openmeta.edit_named_metadata, "invalid_request", None, source, fields,
+        mode="Add",
+    )
+    _expect_status(
+        openmeta.edit_named_metadata, "input must be bytes", None,
+        bytearray(source), fields, mode="add",
+    )
+    _expect_status(
+        openmeta.edit_named_metadata, "limit_exceeded", 2, source, fields,
+        mode="add", max_fields=2,
+    )
+
+    replaced, counts = openmeta.edit_named_metadata(
+        added,
+        [("IFD0:Artist", "Second Author"), ("IPTC:Keywords", "green")],
+        mode="replace",
+    )
+    assert counts["added"] > 0 and counts["removed"] > 0
+    replacement = openmeta.read_bytes(replaced)
+    assert replacement.find_exif("ifd0", 0x013B)[0].value() == b"Second Author"
+    keywords = [entry for entry in _entry_values(replacement)
+                if entry.iptc_record == 2 and entry.iptc_dataset == 25]
+    assert [_text(entry) for entry in keywords] == ["green"]
+
+    appended, counts = openmeta.edit_named_metadata(
+        replaced, [("IPTC:Keywords", "gold")], mode="append"
+    )
+    assert counts["added"] > 0 and counts["removed"] == 0
+    keywords = [entry for entry in _entry_values(openmeta.read_bytes(appended))
+                if entry.iptc_record == 2 and entry.iptc_dataset == 25]
+    assert [_text(entry) for entry in keywords] == ["green", "gold"]
+
+    removed, counts = openmeta.edit_named_metadata(
+        appended, [("IFD0:Artist", ""), ("IPTC:Keywords", "")],
+        mode="remove",
+    )
+    assert counts["added"] == 0 and counts["removed"] > 0
+    final = openmeta.read_bytes(removed)
+    assert not final.find_exif("ifd0", 0x013B)
+    assert not [entry for entry in _entry_values(final)
+                if entry.iptc_record == 2 and entry.iptc_dataset == 25]
+    assert b"Second Author" not in removed
+    assert b"green" not in removed and b"gold" not in removed
+
+    original_document = openmeta.create_named_metadata(fields)
+    edited_document = original_document.edit_named_metadata(
+        [("IFD0:Artist", "Document Author"), ("IPTC:Keywords", "new")],
+        mode="replace",
+    )
+    assert isinstance(edited_document, openmeta.Document)
+    assert original_document.find_exif("ifd0", 0x013B)[0].value() == b"First Author"
+    assert edited_document.find_exif("ifd0", 0x013B)[0].value() == b"Document Author"
+    edited_keywords = [entry for entry in _entry_values(edited_document)
+                       if entry.iptc_record == 2 and entry.iptc_dataset == 25]
+    assert [_text(entry) for entry in edited_keywords if not entry.is_deleted] == ["new"]
+    assert sum(entry.is_deleted for entry in edited_keywords) == 2
+    assert all(entry.is_dirty for entry in edited_keywords)
+    assert edited_document.serialize_iptc_iim() == b"\x1c\x02\x19\x00\x03new"
+    removed_document = edited_document.edit_named_metadata(
+        [("IFD0:Artist", ""), ("IPTC:Keywords", "")], mode="remove"
+    )
+    assert not removed_document.find_exif("ifd0", 0x013B)
+    assert all(entry.is_deleted for entry in _entry_values(removed_document))
+
+
 def main():
     _test_exv()
+    _test_named_editing()
     capture = runpy.run_path(str(Path(__file__).with_name("creation_capture.py")))
     capture_fields = capture["capture_fields"]()
     assert openmeta.create_named_metadata(capture_fields).entry_count == 27
@@ -341,6 +460,20 @@ def main():
         assert b"Owner\0" in new and b"New\0" not in new and b"Team\0" in new
         _expect_status(openmeta.create_missing_metadata, "incompatible_metadata", None,
                        output, changed, synchronize=True)
+        replacement = [("IFD0:Artist", "New")]
+        if openmeta.build_info()["has_expat"]:
+            output, _ = openmeta.edit_named_metadata(
+                output, [("XMP-dc:Title", "Sky")], mode="add"
+            )
+            replacement.append(("XMP-dc:Title", "Lake"))
+        edited, counts = openmeta.edit_named_metadata(output, replacement, mode="replace")
+        assert counts == {"added": len(replacement), "removed": len(replacement)}
+        assert b"New\0" in edited and b"Owner\0" not in edited
+        cleared, counts = openmeta.edit_named_metadata(
+            edited, [(name, "") for name, _ in replacement], mode="remove"
+        )
+        assert counts == {"added": 0, "removed": len(replacement)}
+        assert cleared == image
     tags = openmeta.metadata_creation_tags()
     assert isinstance(tags, list) and tags
     for tag in tags:

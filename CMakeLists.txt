@@ -429,6 +429,7 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_authoring.cc
   src/openmeta/metadata_creation.cc
   src/openmeta/metadata_named.cc
+  src/openmeta/metadata_named_editing.cc
   src/openmeta/metadata_named_capture.cc
   src/openmeta/metadata_named_exif.cc
   src/openmeta/metadata_named_xmp.cc
@@ -698,6 +699,9 @@ if(OPENMETA_BUILD_TOOLS)
 
   add_executable(metacreate src/tools/metacreate.cc)
   openmeta_apply_target_settings(metacreate)
+  if(MINGW)
+    target_link_options(metacreate PRIVATE -municode)
+  endif()
   target_link_libraries(metacreate PRIVATE ${OPENMETA_LIB_TARGET})
 
   add_executable(metatransfer src/tools/metatransfer.cc)
@@ -1101,6 +1105,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/gps_edit_test.cc
     tests/metadata_creation_test.cc
     tests/metadata_named_test.cc
+    tests/metadata_named_editing_test.cc
     tests/metadata_named_exif_test.cc
     tests/metadata_named_xmp_test.cc
     tests/metadata_named_records_test.cc
@@ -1182,6 +1187,7 @@ if(OPENMETA_BUILD_TESTS)
       tests/jpeg_xmp_split_test.cc
       tests/metadata_creation_wire_test.cc
       tests/metadata_named_capture_test.cc
+      tests/metadata_png_editing_test.cc
       tests/psd_creation_wire_test.cc
       tests/nikon_capture_decode_test.cc
       tests/quick_exif_test.cc

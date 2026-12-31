@@ -389,6 +389,24 @@ create_metadata_text_frames_python(ContainerFormat format, nb::handle fields,
                      output.size());
 }
 
+// The caller holds this owned bytes reference across the GIL release.
+static std::span<const std::byte>
+named_input_bytes(const nb::object& bytes, const char* label)
+{
+    if (!PyBytes_Check(bytes.ptr()))
+        throw std::invalid_argument(std::string(label)
+                                    + " input must be bytes");
+    char* data      = nullptr;
+    Py_ssize_t size = 0;
+    if (PyBytes_AsStringAndSize(bytes.ptr(), &data, &size) < 0)
+        throw nb::python_error();
+    if (size < 0 || (size != 0 && !data))
+        throw std::invalid_argument(std::string(label)
+                                    + " input has invalid bytes");
+    return { reinterpret_cast<const std::byte*>(data),
+             static_cast<size_t>(size) };
+}
+
 static std::pair<nb::bytes, nb::dict>
 create_missing_metadata_document(nb::handle data, nb::handle fields,
                                  bool preferred, bool synchronize,
@@ -396,30 +414,13 @@ create_missing_metadata_document(nb::handle data, nb::handle fields,
                                  nb::handle xmp_namespaces,
                                  nb::handle xmp_fields)
 {
-    if (!PyBytes_Check(data.ptr())) {
-        throw std::invalid_argument("metadata create-only input must be bytes");
-    }
-
-    nb::object keepalive  = nb::borrow<nb::object>(data);
-    char* input_data      = nullptr;
-    Py_ssize_t input_size = 0;
-    if (PyBytes_AsStringAndSize(keepalive.ptr(), &input_data, &input_size)
-        < 0) {
-        throw nb::python_error();
-    }
-    if (input_size < 0 || (input_size != 0 && !input_data)) {
-        throw std::invalid_argument(
-            "metadata create-only input has invalid bytes");
-    }
-
+    const auto keepalive = nb::borrow<nb::object>(data);
+    const auto input     = named_input_bytes(keepalive, "metadata create-only");
     PyNamedCreationRequest request;
     prepare_named_creation_request(fields, preferred, synchronize, max_fields,
                                    max_text_bytes, xmp_namespaces, xmp_fields,
                                    &request);
 
-    const std::span<const std::byte> input(reinterpret_cast<const std::byte*>(
-                                               input_data),
-                                           static_cast<size_t>(input_size));
     std::vector<std::byte> output;
     MetadataCreateOnlyResult result;
     {
@@ -455,6 +456,110 @@ create_missing_metadata_document(nb::handle data, nb::handle fields,
     const char* output_data
         = output.empty() ? "" : reinterpret_cast<const char*>(output.data());
     return { nb::bytes(output_data, output.size()), std::move(report) };
+}
+
+static MetadataNamedEditMode
+named_edit_mode_from_python(const std::string& mode)
+{
+    if (mode == "add")
+        return MetadataNamedEditMode::Add;
+    if (mode == "replace")
+        return MetadataNamedEditMode::Replace;
+    if (mode == "remove")
+        return MetadataNamedEditMode::Remove;
+    if (mode == "append")
+        return MetadataNamedEditMode::Append;
+    std::string message = "metadata named edit failed: ";
+    message += metadata_named_edit_status_name(
+        MetadataNamedEditStatus::InvalidRequest);
+    message += ": mode must be add, replace, remove or append";
+    throw std::invalid_argument(message);
+}
+
+[[noreturn]] static void
+named_edit_result_error(const MetadataNamedEditResult& result)
+{
+    std::string message = "metadata named edit failed: ";
+    message += metadata_named_edit_status_name(result.status);
+    uint32_t failed_field = result.failed_field;
+    if (failed_field == kInvalidMetadataCreationFieldIndex
+        && result.named.failed_field != kInvalidMetadataCreationFieldIndex) {
+        failed_field = result.named.failed_field;
+    }
+    if (failed_field != kInvalidMetadataCreationFieldIndex) {
+        message += " at field ";
+        message += std::to_string(failed_field);
+    }
+    if (!result.named.ok()) {
+        message += " (named status: ";
+        message += metadata_named_status_name(result.named.status);
+        message += ")";
+    }
+    throw std::invalid_argument(message);
+}
+
+static std::pair<nb::bytes, nb::dict>
+edit_named_metadata_bytes(nb::handle data, nb::handle fields,
+                          const std::string& mode, bool preferred,
+                          bool synchronize, uint32_t max_fields,
+                          uint64_t max_text_bytes, nb::handle xmp_namespaces,
+                          nb::handle xmp_fields)
+{
+    const MetadataNamedEditMode edit_mode = named_edit_mode_from_python(mode);
+    const auto keepalive                  = nb::borrow<nb::object>(data);
+    const auto input = named_input_bytes(keepalive, "metadata named edit");
+    PyNamedCreationRequest request;
+    prepare_named_creation_request(fields, preferred, synchronize, max_fields,
+                                   max_text_bytes, xmp_namespaces, xmp_fields,
+                                   &request);
+    std::vector<std::byte> output;
+    MetadataNamedEditResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = openmeta::edit_named_metadata(input, edit_mode,
+                                               request.assignments, &output,
+                                               request.options);
+    }
+    if (!result.ok())
+        named_edit_result_error(result);
+
+    nb::dict report;
+    report["added"]   = nb::int_(result.added);
+    report["removed"] = nb::int_(result.removed);
+    const char* output_data
+        = output.empty() ? "" : reinterpret_cast<const char*>(output.data());
+    return { nb::bytes(output_data, output.size()), std::move(report) };
+}
+
+static std::shared_ptr<PyDocument>
+edit_named_metadata_document(std::shared_ptr<PyDocument> source,
+                             nb::handle fields, const std::string& mode,
+                             bool preferred, bool synchronize,
+                             uint32_t max_fields, uint64_t max_text_bytes,
+                             nb::handle xmp_namespaces, nb::handle xmp_fields)
+{
+    const MetadataNamedEditMode edit_mode = named_edit_mode_from_python(mode);
+    PyNamedCreationRequest request;
+    prepare_named_creation_request(fields, preferred, synchronize, max_fields,
+                                   max_text_bytes, xmp_namespaces, xmp_fields,
+                                   &request);
+
+    MetaStore edited;
+    MetadataNamedEditResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = openmeta::edit_named_metadata(source->store, edit_mode,
+                                               request.assignments, &edited,
+                                               request.options);
+    }
+    if (!result.ok())
+        named_edit_result_error(result);
+
+    auto document                        = std::make_shared<PyDocument>();
+    document->store                      = std::move(edited);
+    document->result.xmp.entries_decoded = active_xmp_entry_count(
+        document->store);
+    return document;
 }
 
 static nb::list
@@ -518,6 +623,14 @@ bind_named_creation(nb::module_& module)
         "Add missing metadata to JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1. "
         "PNG accepts text alongside EXIF and XMP. PSD cannot add Orientation. "
         "Preserve existing values.");
+    module.def(
+        "edit_named_metadata", &edit_named_metadata_bytes, "data"_a, "fields"_a,
+        nb::kw_only(), "mode"_a, "preferred"_a = false, "synchronize"_a = false,
+        "max_fields"_a     = kMetadataCreationMaxFields,
+        "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+        "xmp_namespaces"_a = nb::none(), "xmp_fields"_a = nb::none(),
+        "Edit named metadata in JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1. "
+        "Mode is add, replace, remove or append. Return edited bytes and entry counts.");
     module.def("metadata_creation_tags", &metadata_creation_tags_python,
                "Return supported named metadata fields and their choices.");
 }

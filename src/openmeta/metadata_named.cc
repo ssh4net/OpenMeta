@@ -10,9 +10,11 @@
 #include "metadata_gps_fields_internal.h"
 #include "metadata_logical_field_internal.h"
 #include "metadata_named_capture_internal.h"
+#include "metadata_named_editing_internal.h"
 #include "metadata_named_exif_internal.h"
 #include "metadata_named_xmp_internal.h"
 #include "metadata_ratio_internal.h"
+#include "metadata_reconcile_exif_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "metadata_translation_iptc_xmp_mapping_internal.h"
 #include "xmp_datetime_internal.h"
@@ -1469,7 +1471,255 @@ namespace {
         }
         return {};
     }
+    static detail::NamedEditTarget
+    edit_target(const Definition& def, std::string_view language) noexcept
+    {
+        using Kind = MetaKeyKind;
+        if (def.family == Family::Exif)
+            return { Kind::ExifTag, def.group, def.id };
+        if (def.family == Family::Iptc)
+            return { Kind::IptcDataset, {}, def.id, {}, {}, def.tag.repeatable };
+        if (def.tag.localized && language.empty())
+            language = "x-default";
+        return { Kind::XmpProperty, def.group, 0U,
+                 def.path,          language,  def.tag.repeatable };
+    }
+
+    static void edit_peers(const Definition& def, bool native_iptc,
+                           detail::NamedEditField* selected)
+    {
+        const auto sync = sync_group(def);
+        if (sync == SyncField::CreationTimestamp) {
+            if (def.family == Family::Xmp)
+                selected->targets.push_back(
+                    { MetaKeyKind::ExifTag, "exififd", 0x9004U });
+            else
+                selected->targets.push_back(
+                    { MetaKeyKind::XmpProperty, kXmp, 0U, "CreateDate" });
+            if (native_iptc)
+                for (const uint16_t id : std::array<uint16_t, 2U> { 62U, 63U })
+                    selected->targets.push_back(
+                        { MetaKeyKind::IptcDataset, {}, id });
+            return;
+        }
+        if (sync == SyncField::None
+            && (def.family == Family::Exif || def.id == 0U))
+            return;
+        for (const auto& alias : detail::kExifAliases)
+            if (alias.field == sync)
+                selected->targets.push_back({ MetaKeyKind::XmpProperty,
+                                              alias.schema_ns, 0U,
+                                              alias.path });
+        for (const Definition& peer : kSimpleDefinitions) {
+            if (def.family == peer.family
+                || (peer.family == Family::Iptc && !native_iptc)
+                || peer.family == Family::Png || peer.family == Family::Jpeg)
+                continue;
+            const bool matching = sync != SyncField::None
+                                      ? sync_group(peer) == sync
+                                      : peer.family != Family::Exif
+                                            && def.id == peer.id;
+            if (matching)
+                selected->targets.push_back(edit_target(peer, {}));
+        }
+    }
+
+    // Require the entire property name for record deletion. A child name
+    // such as PersonInImageWDetails[1]/PersonName cannot delete siblings.
+    static Status record_target(std::string_view name,
+                                const MetadataNamedOptions& options,
+                                bool removing,
+                                detail::NamedEditTarget* out) noexcept
+    {
+        const auto root  = name.substr(0U, name.find_first_of("[/"));
+        const auto colon = root.find(':');
+        if (colon == root.npos || colon <= 4U || colon + 1U == root.size())
+            return Status::UnknownName;
+        const auto property = root.substr(colon + 1U);
+        const auto prefix   = root.substr(4U, colon - 4U);
+        std::string_view uri;
+        for (const auto& ns : options.xmp_namespaces)
+            if (ns.prefix == prefix)
+                uri = ns.uri;
+        if (!uri.empty()) {
+            // A declared array of records is removed as a whole. Its
+            // container declaration alone looks like a simple text list.
+            if (removing && name == root) {
+                for (const auto& field : options.xmp_fields) {
+                    if (field.name.starts_with(root)
+                        && field.name.find_first_of("[/") == root.size()) {
+                        *out = { MetaKeyKind::XmpProperty,
+                                 uri,
+                                 0U,
+                                 property,
+                                 {},
+                                 false,
+                                 true };
+                        return Status::Ok;
+                    }
+                }
+            }
+            for (const auto& field : options.xmp_fields) {
+                std::string_view language;
+                if (name.starts_with(field.name)
+                    && match_name(name, field.name,
+                                  field.kind == XmpContainerKind::LangAlt,
+                                  false, &language)
+                    && field.name.find_first_of("[/") == name.npos
+                    && field.kind != XmpContainerKind::Struct) {
+                    if (field.kind == XmpContainerKind::LangAlt) {
+                        if (language.empty()
+                            || detail::xmp_structure_language_is_default(
+                                language))
+                            language = "x-default";
+                        else if (!detail::xmp_structure_language_valid(language))
+                            return Status::InvalidValue;
+                    }
+                    const bool list = field.kind == XmpContainerKind::Bag
+                                      || field.kind == XmpContainerKind::Seq;
+                    *out = { MetaKeyKind::XmpProperty,      uri,      0U,
+                             field.name.substr(colon + 1U), language, list };
+                    return Status::Ok;
+                }
+            }
+        }
+        if (removing && name != root)
+            return Status::Unsupported;
+        bool known = false;
+        if (!uri.empty()) {
+            for (const auto& field : options.xmp_fields)
+                known |= field.name.substr(0U, field.name.find_first_of("[/"))
+                         == root;
+        } else {
+            for (const auto& tag : detail::kNamedStructuredTags)
+                known |= tag.name.substr(0U, tag.name.find_first_of("[/"))
+                         == root;
+            if (prefix == "iptcExt")
+                uri = detail::kNamedIptcExt;
+            else if (prefix == "plus")
+                uri = detail::kNamedPlus;
+            else if (prefix == "mwg-rs")
+                uri = detail::kNamedMwg;
+            else if (root == "XMP-iptcCore:CreatorContactInfo") {
+                uri   = detail::kIptcXmpNsIptcCore;
+                known = true;
+            }
+        }
+        if (!known || uri.empty())
+            return Status::UnknownName;
+        *out = { MetaKeyKind::XmpProperty, uri, 0U, property, {}, false, true };
+        return Status::Ok;
+    }
+
 }  // namespace
+
+MetadataNamedResult
+detail::describe_named_edits(MetadataNamedEditMode mode,
+                             std::span<const MetadataAssignment> fields,
+                             const MetadataNamedOptions& options,
+                             bool native_iptc, NamedEditPlan* plan) noexcept
+{
+    using Mode          = MetadataNamedEditMode;
+    const bool removing = mode == Mode::Remove;
+    // Value-bearing requests have already passed build_named_store. Removed
+    // names go through the same limits and resolver without inventing values.
+    uint64_t remaining = options.max_text_bytes;
+    if (removing) {
+        if (options.max_fields > kMetadataCreationMaxFields
+            || options.max_text_bytes > kMetadataCreationMaxTotalTextBytes)
+            return failure(Status::InvalidOptions);
+        if (fields.size() > options.max_fields)
+            return failure(Status::LimitExceeded, options.max_fields);
+        const auto schema = validate_named_xmp_options(options, &remaining);
+        if (schema != Status::Ok)
+            return failure(schema);
+    }
+    plan->fields.reserve(fields.size());
+    for (uint32_t i = 0U; i < fields.size(); ++i) {
+        const auto& [name, value] = fields[i];
+        if (removing) {
+            if (name.size() > kMetadataNamedMaxNameBytes
+                || name.size() > remaining)
+                return failure(Status::LimitExceeded, i);
+            remaining -= name.size();
+            if (!value.empty() || name.ends_with('#'))
+                return failure(Status::InvalidValue, i);
+        }
+        Resolved field;
+        const Status status = resolve(name, options.preferred, native_iptc,
+                                      &field);
+        NamedEditField selected { i, {} };
+        if (status == Status::UnknownName && name.starts_with("XMP-")) {
+            NamedEditTarget key {};
+            const auto looked_up = record_target(name, options, removing, &key);
+            if (looked_up != Status::Ok)
+                return failure(looked_up, i);
+            selected.targets.push_back(key);
+        } else if (removing && status == Status::UnknownName
+                   && name.find('/') == name.npos
+                   && named_capture_tag(name) != 0U) {
+            selected.targets.push_back(
+                { MetaKeyKind::ExifTag, "exififd", named_capture_tag(name) });
+        } else if (status != Status::Ok) {
+            return failure(status, i);
+        } else {
+            const auto& def = *field.def;
+            if (removing && def.type == Type::Capture
+                && name.find('/') != name.npos)
+                return failure(Status::Unsupported, i);
+            if (!field.language.empty()
+                && !xmp_structure_language_valid(field.language))
+                return failure(Status::InvalidValue, i);
+            if (def.family == Family::Jpeg) {
+                if (plan->comment == kInvalidMetadataCreationFieldIndex)
+                    plan->comment = i;
+                else if (removing)
+                    return failure(Status::Duplicate, i);
+                continue;
+            }
+            if (def.family == Family::Png) {
+                if (mode == Mode::Append && !def.tag.repeatable)
+                    return failure(Status::Unsupported, i);
+                if (removing)
+                    for (const auto& item : plan->png)
+                        if (item.keyword == def.path
+                            && xmp_structure_language_equal(item.language,
+                                                            field.language))
+                            return failure(Status::Duplicate, i);
+                plan->png.push_back({ def.path, field.language, value, i });
+                continue;
+            }
+            if (!native_iptc && def.family == Family::Iptc)
+                return failure(Status::Unsupported, i);
+            selected.targets.push_back(edit_target(def, field.language));
+            if (options.synchronize
+                && (field.language.empty()
+                    || xmp_structure_language_is_default(field.language)))
+                edit_peers(def, native_iptc, &selected);
+        }
+        const auto& target = selected.targets.front();
+        if (mode == Mode::Append && !target.list)
+            return failure(Status::Unsupported, i);
+        const auto same_target = [&](const NamedEditField& previous) {
+            const auto& old = previous.targets.front();
+            return target.kind == old.kind && target.group == old.group
+                   && target.id == old.id && target.path == old.path
+                   && xmp_structure_language_equal(target.language,
+                                                   old.language);
+        };
+        bool repeated = false;
+        for (const auto& prior : plan->fields)
+            if (same_target(prior)) {
+                repeated = true;
+                break;
+            }
+        if (!repeated)
+            plan->fields.push_back(std::move(selected));
+        else if (removing)
+            return failure(Status::Duplicate, i);
+    }
+    return {};
+}
 
 std::span<const MetadataNamedTag>
 metadata_creation_tags() noexcept

@@ -292,6 +292,11 @@ Host-facing API map
      - Ordered assignments, bounded per-request schemas and transactional
        output. The create-only contract reports created, preserved and
        rejected entries. See :doc:`creation`.
+   * - Named editing of stores and images
+     - ``openmeta/metadata_named_editing.h``
+     - Experimental
+     - Contract 1. Add, replace, remove or append groups in one
+       transaction with optional peer synchronization. See :doc:`creation`.
    * - Fresh metadata creation: ``create_metadata(...)`` and typed field
        helpers
      - ``openmeta/metadata_creation.h``

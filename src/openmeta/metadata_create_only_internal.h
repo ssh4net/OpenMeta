@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
+#include "metadata_creation_wire_internal.h"
 #include "openmeta/metadata_transfer.h"
 
 namespace openmeta::detail {
@@ -12,7 +13,14 @@ collect_jpeg_comments(
     std::span<const std::byte> input,
     std::vector<std::span<const std::byte>>* comments) noexcept;
 
-// Only the create-only editor may select this path. It validates new region
+// Edit only primary-image COM segments and the sizes and offsets of any
+// dependent MPF entries. The caller has already framed the new comments.
+TransferStatus
+rewrite_jpeg_comments(std::span<const std::byte> input,
+                      std::span<const std::byte> frames, bool keep_existing,
+                      std::vector<std::byte>* output) noexcept;
+
+// Only same-image named editors may select this path. It validates new region
 // coordinates against the input and checks the raster and metadata on readback.
 // Keep the image's own RDF subject, frame properties and JPEG APP11 data.
 PrepareTransferResult
@@ -25,12 +33,14 @@ prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
 TransferStatus
 apply_create_only_packet_edit(std::span<const std::byte> input,
                               const PreparedTransferBundle& bundle,
-                              std::vector<std::byte>* staged) noexcept;
+                              std::vector<std::byte>* staged,
+                              NamedCarrierRemovals removed = {}) noexcept;
 
 bool
 verify_jp2_metadata_edit(std::span<const std::byte> input,
                          std::span<const std::byte> output, bool changed_exif,
-                         bool changed_xmp) noexcept;
+                         bool changed_xmp,
+                         NamedCarrierRemovals removed = {}) noexcept;
 
 // The JPEG edit plan can relocate an MP Index even when only XMP changes.
 // Retain the exact replacement bytes and their original position for readback.
