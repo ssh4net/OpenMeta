@@ -85,7 +85,8 @@ namespace {
     }
 
     static bool collect_groups(const MetaStore& requested,
-                               std::vector<TextGroup>* groups) noexcept
+                               std::vector<TextGroup>* groups,
+                               bool mixed) noexcept
     {
         if (!groups || !requested.is_finalized()) {
             return false;
@@ -97,7 +98,10 @@ namespace {
         while (index < entries.size()) {
             const Entry& first = entries[index];
             if (first.key.kind != MetaKeyKind::PngText) {
-                return false;
+                if (!mixed)
+                    return false;
+                ++index;
+                continue;
             }
             const std::string_view keyword
                 = arena_string(requested.arena(),
@@ -579,6 +583,15 @@ namespace {
 
 }  // namespace
 
+TransferStatus
+check_png_creation_layout(std::span<const std::byte> input) noexcept
+{
+    PngLayout layout;
+    if (!scan_png(input, &layout))
+        return TransferStatus::Malformed;
+    return layout.unsafe_cabx ? TransferStatus::UnsafeData : TransferStatus::Ok;
+}
+
 bool
 serialize_png_text_chunks(const MetaStore& requested,
                           std::vector<std::byte>* output) noexcept
@@ -587,7 +600,7 @@ serialize_png_text_chunks(const MetaStore& requested,
         return false;
     }
     std::vector<TextGroup> groups;
-    if (!collect_groups(requested, &groups)) {
+    if (!collect_groups(requested, &groups, false)) {
         return false;
     }
     std::vector<std::byte> staged;
@@ -608,7 +621,7 @@ create_png_text_only(std::span<const std::byte> input,
         return result;
     }
     std::vector<TextGroup> requested_groups;
-    if (!collect_groups(requested, &requested_groups)) {
+    if (!collect_groups(requested, &requested_groups, true)) {
         result.status          = MetadataCreateOnlyStatus::IncompatibleMetadata;
         result.transfer_status = TransferStatus::Unsupported;
         return result;

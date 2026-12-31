@@ -288,7 +288,7 @@ namespace {
     }
 
     static Status resolve(std::string_view name, bool preferred,
-                          Resolved* result) noexcept
+                          bool native_iptc, Resolved* result) noexcept
     {
         if (name.ends_with('#')) {
             name.remove_suffix(1U);
@@ -340,6 +340,20 @@ namespace {
             return Status::UnknownName;
         if (ambiguous)
             return Status::AmbiguousName;
+        // Keep a qualified group authoritative. On targets without IIM,
+        // unqualified Keywords and similar names use their XMP equivalent.
+        if (unqualified && !native_iptc
+            && result->def->family == Family::Iptc) {
+            const auto dataset = result->def->id;
+            for (const Definition& def : kDefinitions) {
+                if (def.family == Family::Xmp && def.id == dataset) {
+                    result->def = &def;
+                    if (def.tag.localized)
+                        result->language = "x-default";
+                    break;
+                }
+            }
+        }
         if (result->numeric) {
             switch (result->def->type) {
             case Type::U8:
@@ -972,8 +986,9 @@ namespace {
         return {};
     }
 
-    static MetadataNamedResult
-    plan_fields(Plan& plan, const MetadataNamedOptions& options) noexcept
+    static MetadataNamedResult plan_fields(Plan& plan,
+                                           const MetadataNamedOptions& options,
+                                           bool native_iptc) noexcept
     {
         uint64_t remaining = options.max_text_bytes;
         const Status schema = detail::validate_named_xmp_options(options,
@@ -993,7 +1008,7 @@ namespace {
             remaining -= input.name.size() + input.value.size();
             Resolved& field     = plan.resolved[i];
             const Status status = resolve(input.name, options.preferred,
-                                          &field);
+                                          native_iptc, &field);
             if (status == Status::UnknownName
                 && input.name.starts_with("XMP-")) {
                 if (structured.empty())
@@ -1173,7 +1188,8 @@ namespace {
     }
 
     static MetadataNamedResult synchronize_fields(const Plan& plan,
-                                                  MetaStore* store) noexcept
+                                                  MetaStore* store,
+                                                  bool native_iptc) noexcept
     {
         bool descriptive = false, timestamp = false, iptc = false, xmp = false;
         for (const auto& field : plan.resolved) {
@@ -1193,6 +1209,7 @@ namespace {
         if (descriptive) {
             MetadataReconcileOptions options;
             options.enable_exif_bridge = true;
+            options.participate_iptc   = native_iptc;
             const auto result = reconcile_descriptive_metadata(*store, options,
                                                                store);
             if (result.status != MetadataReconcileStatus::Ok)
@@ -1212,7 +1229,7 @@ namespace {
                                     SyncField::None, result.failed_mapping);
             *store = std::move(next);
         }
-        if (xmp) {
+        if (xmp && native_iptc) {
             MetadataIptcTranslationOptions options;
             options.source_mode = MetadataDescriptiveTranslationSourceMode::All;
             options.title_to_iptc_object_name
@@ -1229,7 +1246,10 @@ namespace {
             *store = std::move(next);
         }
         if (timestamp) {
-            const auto result = reconcile_creation_timestamp(*store, {}, store);
+            MetadataCreationTimestampReconcileOptions options;
+            options.participate_iptc = native_iptc;
+            const auto result = reconcile_creation_timestamp(*store, options,
+                                                             store);
             if (result.status != MetadataReconcileStatus::Ok)
                 return sync_failure(plan, sync_status(result.status),
                                     SyncField::CreationTimestamp,
@@ -1257,7 +1277,7 @@ MetadataNamedResult
 detail::build_named_store(std::span<const MetadataAssignment> fields,
                           MetaStore* output,
                           const MetadataNamedOptions& options,
-                          NamedRegionBounds* bounds) noexcept
+                          NamedRegionBounds* bounds, bool native_iptc) noexcept
 {
     if (!output)
         return failure(Status::NullOutput);
@@ -1267,7 +1287,7 @@ detail::build_named_store(std::span<const MetadataAssignment> fields,
     if (fields.size() > options.max_fields)
         return failure(Status::LimitExceeded, options.max_fields);
     Plan plan(fields);
-    MetadataNamedResult result = plan_fields(plan, options);
+    MetadataNamedResult result = plan_fields(plan, options, native_iptc);
     if (!result.ok())
         return result;
     MetaStore staged;
@@ -1285,7 +1305,7 @@ detail::build_named_store(std::span<const MetadataAssignment> fields,
     }
     result.entries_created = made.entries_created;
     if (options.synchronize) {
-        result = synchronize_fields(plan, &staged);
+        result = synchronize_fields(plan, &staged, native_iptc);
         if (!result.ok())
             return result;
         // Reconciliation may leave deletion intents for absent timestamp

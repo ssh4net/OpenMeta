@@ -8,7 +8,7 @@ Use ``metadata_creation_tags()`` or ``metacreate --list`` to discover supported
 names, aliases, types, enum choices, lists and language alternatives.
 ``openmeta/metadata_named.h`` accepts ordered pairs of names and values.
 Use ``openmeta/metadata_create_only.h`` to add missing fields to an existing
-JPEG or classic TIFF, or native text to a PNG. The C++ output changes only
+JPEG, classic TIFF, PNG or still WebP. The C++ output changes only
 after a successful call.
 
 .. code-block:: python
@@ -60,13 +60,22 @@ also accepts ``--preferred``, ``--synchronize`` and assignment templates.
 
     metacreate --format exv --output photo.exv IFD0:Artist=Lee IPTC:Keywords=lake XMP-dc:Title=Lake
 
+PNG and WebP support EXIF and XMP in a single request. PNG also supports
+native text. For a single bare VP8 or VP8L frame, the first WebP addition
+creates a VP8X header from the frame dimensions and any VP8L alpha hint.
+Other layouts need an existing VP8X header. Whole-file edits keep
+unselected chunks and image data unchanged. A WebP edit can change the
+RIFF length and selected metadata flag bits. Neither target writes IPTC
+IIM. With ``preferred=True`` an unqualified ``Keywords`` selects
+``XMP-dc:Subject`` here. An explicit ``IPTC:Keywords`` fails the request.
+
 Native comments and PNG text
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 Use ``JPEG:Comment`` for ordered UTF-8 comments up to 65,533 bytes each.
 An existing COM protects the complete list, even between scans. For PNG,
 use explicit names such as ``PNG:Title``, ``PNG:Title-fr`` or repeated
-``PNG:Collection``. Only native PNG text is accepted for PNG edits. Each
+``PNG:Collection``. PNG text can accompany EXIF and XMP. Each
 keyword and language forms a group. An omitted language means untagged
 text. A language suffix adds a language entry before its text entry.
 Existing text remains in place. Synchronization checks the complete
@@ -167,7 +176,7 @@ records. Each ``ImageRegion[n]/RegionBoundary`` needs ``rbShape`` and
 and horizontal radius ``rbRx``. Polygons take ordered ``rbVertices[n]``
 with paired ``rbX`` and ``rbY``. MWG areas use normalized center coordinates
 and require matching pixel dimensions in ``AppliedToDimensions``. Create-only
-edits check pixel bounds against the JPEG frame or primary TIFF directory,
+edits check pixel bounds against the encoded canvas or primary TIFF directory,
 before display orientation. A detached XMP packet cannot verify the image.
 For localized fields on an existing region, ``PreserveCustom`` keeps each
 namespace distinct even when two fields share a local name. With

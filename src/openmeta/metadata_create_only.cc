@@ -10,6 +10,7 @@
 #include "openmeta/metadata_xmp_editing.h"
 
 #include "metadata_create_only_internal.h"
+#include "metadata_creation_wire_internal.h"
 #include "metadata_named_xmp_internal.h"
 #include "metadata_png_creation_internal.h"
 #include "transfer_xmp_internal.h"
@@ -28,8 +29,6 @@
 namespace openmeta {
 namespace {
 
-    enum class InputKind : uint8_t { Unsupported, Jpeg, Tiff, Png };
-
     static std::string_view arena_string(const ByteArena& arena,
                                          ByteSpan span) noexcept
     {
@@ -40,14 +39,23 @@ namespace {
         return { reinterpret_cast<const char*>(bytes.data()), bytes.size() };
     }
 
-    static InputKind input_kind(std::span<const std::byte> input) noexcept
+    static bool identify_target(std::span<const std::byte> input,
+                                TransferTargetFormat* kind) noexcept
     {
+        if (input.size() >= 12U && std::memcmp(input.data(), "RIFF", 4U) == 0
+            && std::memcmp(input.data() + 8U, "WEBP", 4U) == 0) {
+            *kind = TransferTargetFormat::Webp;
+            return true;
+        }
         if (input.size() >= 8U
-            && std::memcmp(input.data(), "\x89PNG\r\n\x1A\n", 8U) == 0)
-            return InputKind::Png;
+            && std::memcmp(input.data(), "\x89PNG\r\n\x1A\n", 8U) == 0) {
+            *kind = TransferTargetFormat::Png;
+            return true;
+        }
         if (input.size() >= 2U && input[0U] == std::byte { 0xFFU }
             && input[1U] == std::byte { 0xD8U }) {
-            return InputKind::Jpeg;
+            *kind = TransferTargetFormat::Jpeg;
+            return true;
         }
         if (input.size() >= 4U
             && ((input[0U] == std::byte { 'I' } && input[1U] == std::byte { 'I' }
@@ -57,9 +65,10 @@ namespace {
                     && input[1U] == std::byte { 'M' }
                     && input[2U] == std::byte { 0U }
                     && input[3U] == std::byte { 42U }))) {
-            return InputKind::Tiff;
+            *kind = TransferTargetFormat::Tiff;
+            return true;
         }
-        return InputKind::Unsupported;
+        return false;
     }
 
     static MetaKeyView key_view(const MetaKey& key,
@@ -960,8 +969,44 @@ namespace {
         return true;
     }
 
+    static ImageDimensions named_canvas(std::span<const std::byte> input,
+                                        TransferTargetFormat kind) noexcept
+    {
+        // The native image canvas and primary TIFF IFD precede display
+        // orientation. EXIF PixelXDimension may refer to a different image.
+        QuickInfoOptions options;
+        options.mode   = kind == TransferTargetFormat::Tiff
+                             ? QuickInfoMode::ExifOnly
+                             : QuickInfoMode::HeaderOnly;
+        options.fields = QuickInfoFields::Dimensions;
+        const auto header
+            = read_image_quick_info(make_random_access_source_range(
+                                        make_memory_random_access_source(input)),
+                                    options);
+        if (!header.ok())
+            return {};
+        return kind == TransferTargetFormat::Tiff
+                   ? header.info.ifd0_dimensions
+                   : header.info.header_dimensions;
+    }
+
+    static TransferStatus check_packet_target(std::span<const std::byte> input,
+                                              TransferTargetFormat kind) noexcept
+    {
+        if (kind == TransferTargetFormat::Png)
+            return detail::check_png_creation_layout(input);
+        const ImageDimensions size = named_canvas(input, kind);
+        if (!size.valid())
+            return TransferStatus::Malformed;
+        TransferTargetImageSpec spec;
+        spec.has_dimensions = true;
+        spec.width          = size.width;
+        spec.height         = size.height;
+        return validate_transfer_target_image_spec_for_edit(kind, input, spec);
+    }
+
     static bool region_canvas_matches(std::span<const std::byte> input,
-                                      InputKind kind,
+                                      TransferTargetFormat kind,
                                       const detail::NamedRegionBounds& bounds,
                                       bool iptc, bool mwg,
                                       uint32_t* failed) noexcept
@@ -971,20 +1016,8 @@ namespace {
                                      != kInvalidMetadataCreationFieldIndex;
         if (!absolute && !mwg)
             return true;
-        // The native JPEG canvas and primary TIFF IFD precede display
-        // orientation. EXIF PixelXDimension may refer to a different image.
-        QuickInfoOptions options;
-        options.mode   = kind == InputKind::Jpeg ? QuickInfoMode::HeaderOnly
-                                                 : QuickInfoMode::ExifOnly;
-        options.fields = QuickInfoFields::Dimensions;
-        const auto header
-            = read_image_quick_info(make_random_access_source_range(
-                                        make_memory_random_access_source(input)),
-                                    options);
-        const auto size = kind == InputKind::Jpeg
-                              ? header.info.header_dimensions
-                              : header.info.ifd0_dimensions;
-        if (!header.ok() || !size.valid()) {
+        const auto size = named_canvas(input, kind);
+        if (!size.valid()) {
             *failed = absolute ? bounds.minimum_width.field
                                : bounds.applied_width.field;
             return false;
@@ -1046,6 +1079,24 @@ namespace {
             bundle->blocks.push_back(std::move(block));
         }
         return bytes;
+    }
+
+    static MetadataCreateOnlyResult
+    finish_png_text(std::span<const std::byte> input,
+                    const MetaStore& requested, bool synchronize,
+                    const MetadataCreateOnlyResult& previous,
+                    std::vector<std::byte>* output) noexcept
+    {
+        MetadataCreateOnlyResult edited
+            = detail::create_png_text_only(input, requested, synchronize,
+                                           output);
+        edited.named = previous.named;
+        if (edited.ok()) {
+            edited.created += previous.created;
+            edited.preserved += previous.preserved;
+            edited.rejected += previous.rejected;
+        }
+        return edited;
     }
 
     static bool only_keys(const MetaStore& store, MetaKeyKind kind) noexcept
@@ -1217,33 +1268,41 @@ create_missing_metadata(std::span<const std::byte> input,
         return result;
     }
 
+    TransferTargetFormat kind = TransferTargetFormat::Jpeg;
+    const bool recognized     = identify_target(input, &kind);
+    const bool native_iptc    = kind != TransferTargetFormat::Png
+                             && kind != TransferTargetFormat::Webp;
     MetaStore requested;
     detail::NamedRegionBounds region_bounds;
     result.named = detail::build_named_store(fields, &requested, options,
-                                             &region_bounds);
+                                             &region_bounds, native_iptc);
     if (!result.named.ok()) {
         result.status       = MetadataCreateOnlyStatus::NamedCreationFailed;
         result.failed_field = result.named.failed_field;
         return result;
     }
 
-    const InputKind kind = input_kind(input);
-    if (kind == InputKind::Unsupported) {
+    if (!recognized) {
         result.status          = MetadataCreateOnlyStatus::UnsupportedFormat;
         result.transfer_status = TransferStatus::Unsupported;
         return result;
     }
 
-    if (kind == InputKind::Png) {
-        if (!only_keys(requested, MetaKeyKind::PngText)) {
-            result.status = MetadataCreateOnlyStatus::IncompatibleMetadata;
-            result.transfer_status = TransferStatus::Unsupported;
+    if (kind == TransferTargetFormat::Png
+        && only_keys(requested, MetaKeyKind::PngText)) {
+        return finish_png_text(input, requested, options.synchronize, result,
+                               output);
+    }
+    const bool packet_target = kind == TransferTargetFormat::Png
+                               || kind == TransferTargetFormat::Webp;
+    if (packet_target) {
+        result.transfer_status = check_packet_target(input, kind);
+        if (result.transfer_status != TransferStatus::Ok) {
+            result.status = result.transfer_status == TransferStatus::UnsafeData
+                                ? MetadataCreateOnlyStatus::UnsafeCarrier
+                                : MetadataCreateOnlyStatus::InputReadFailed;
             return result;
         }
-        auto edited  = detail::create_png_text_only(input, requested,
-                                                    options.synchronize, output);
-        edited.named = result.named;
-        return edited;
     }
 
     ReadTransferSourceSnapshotOptions read_options;
@@ -1264,10 +1323,18 @@ create_missing_metadata(std::span<const std::byte> input,
     }
 
     bool has_gps_request = false;
+    bool has_png_text    = false;
     for (const Entry& entry : requested.entries()) {
-        if (kind == InputKind::Jpeg && entry.key.kind == MetaKeyKind::Comment)
+        if (kind == TransferTargetFormat::Jpeg
+            && entry.key.kind == MetaKeyKind::Comment)
             continue;
-        if (!key_is_supported(entry.key)) {
+        if (kind == TransferTargetFormat::Png
+            && entry.key.kind == MetaKeyKind::PngText) {
+            has_png_text = true;
+            continue;
+        }
+        if (!key_is_supported(entry.key)
+            || (!native_iptc && entry.key.kind == MetaKeyKind::IptcDataset)) {
             result.status = MetadataCreateOnlyStatus::IncompatibleMetadata;
             result.transfer_status = TransferStatus::Unsupported;
             return result;
@@ -1292,7 +1359,7 @@ create_missing_metadata(std::span<const std::byte> input,
             return result;
         }
         if (carrier.semantic_kind == TransferBlockKind::Jumbf
-            && kind != InputKind::Jpeg) {
+            && kind != TransferTargetFormat::Jpeg) {
             result.status          = MetadataCreateOnlyStatus::UnsafeCarrier;
             result.transfer_status = TransferStatus::Unsupported;
             return result;
@@ -1337,7 +1404,8 @@ create_missing_metadata(std::span<const std::byte> input,
     selected_entries.reserve(requested_entry_count);
     for (size_t index = 0U; index < requested_entry_count; ++index) {
         const Entry& candidate          = requested.entries()[index];
-        if (candidate.key.kind == MetaKeyKind::Comment)
+        if (candidate.key.kind == MetaKeyKind::Comment
+            || candidate.key.kind == MetaKeyKind::PngText)
             continue;
         const MetaKeyView candidate_key = key_view(candidate.key,
                                                    requested.arena());
@@ -1435,7 +1503,7 @@ create_missing_metadata(std::span<const std::byte> input,
         result.transfer_status = TransferStatus::UnsafeData;
         return result;
     }
-    if (has_xmp && kind == InputKind::Jpeg) {
+    if (has_xmp && kind == TransferTargetFormat::Jpeg) {
         for (const TransferSourceRawCarrier& carrier :
              read.snapshot.raw_carriers) {
             if (carrier.block.kind == ContainerBlockKind::XmpExtended) {
@@ -1448,7 +1516,8 @@ create_missing_metadata(std::span<const std::byte> input,
 
     for (const Entry& old_entry : read.snapshot.store.entries()) {
         for (const Entry& candidate : requested.entries()) {
-            if (candidate.key.kind == MetaKeyKind::Comment)
+            if (candidate.key.kind == MetaKeyKind::Comment
+                || candidate.key.kind == MetaKeyKind::PngText)
                 continue;
             if (candidate_key_or_group_matches(candidate.key, requested.arena(),
                                                old_entry,
@@ -1490,6 +1559,9 @@ create_missing_metadata(std::span<const std::byte> input,
     }
 
     if (add_ops.empty() && !add_comments) {
+        if (has_png_text)
+            return finish_png_text(input, requested, options.synchronize,
+                                   result, output);
         std::vector<std::byte> staged(input.begin(), input.end());
         *output = std::move(staged);
         return result;
@@ -1501,7 +1573,7 @@ create_missing_metadata(std::span<const std::byte> input,
         result.transfer_status = TransferStatus::UnsafeData;
         return result;
     }
-    if (kind == InputKind::Tiff
+    if (kind == TransferTargetFormat::Tiff
         && (tiff_has_unsupported_raw_layout(read.snapshot.store)
             || !same_tiff_raster(input, read.snapshot.store, input,
                                  read.snapshot.store))) {
@@ -1510,18 +1582,18 @@ create_missing_metadata(std::span<const std::byte> input,
         return result;
     }
 
-    // With only XMP and/or COM additions, verify unaffected JPEG bytes
-    // directly. Camera EXIF and PrintIM need no re-authoring.
-    const bool jpeg_text_only = kind == InputKind::Jpeg && !has_exif
-                                && !has_iptc;
+    // Verify unaffected bytes directly for packet edits. Camera EXIF and
+    // PrintIM need no re-authoring when only XMP or COM changes.
+    const bool text_only = kind != TransferTargetFormat::Tiff && !has_exif
+                           && !has_iptc;
     TransferSourceSnapshot existing_xmp;
-    if (jpeg_text_only && has_xmp
+    if (text_only && has_xmp
         && !extract_xmp_store(read.snapshot.store, &existing_xmp.store).ok()) {
         result.status          = MetadataCreateOnlyStatus::UnsafeCarrier;
         result.transfer_status = TransferStatus::UnsafeData;
         return result;
     }
-    const auto& base = jpeg_text_only ? existing_xmp : read.snapshot;
+    const auto& base = text_only ? existing_xmp : read.snapshot;
     PreparedTransferBundle bundle;
     if (!add_ops.empty()) {
         MetadataTypedEditingOptions edit_options;
@@ -1539,9 +1611,7 @@ create_missing_metadata(std::span<const std::byte> input,
         TransferSourceSnapshot merged_snapshot;
         merged_snapshot.store = std::move(merged_store);
         PrepareTransferRequest request;
-        request.target_format = kind == InputKind::Jpeg
-                                    ? TransferTargetFormat::Jpeg
-                                    : TransferTargetFormat::Tiff;
+        request.target_format = kind;
         // Orientation describes how to present these unchanged pixels. The
         // transfer serializer accepts it only as a fact of the target image.
         for (const auto id : selected_entries) {
@@ -1562,7 +1632,7 @@ create_missing_metadata(std::span<const std::byte> input,
         request.xmp_project_exif     = false;
         request.xmp_project_iptc     = false;
         request.xmp_include_existing = true;
-        if (jpeg_text_only) {
+        if (text_only) {
             request.xmp_portable_profile
                 = detail::xmp_profile_for_existing_names(base.store);
         }
@@ -1590,11 +1660,11 @@ create_missing_metadata(std::span<const std::byte> input,
                                          : prepared.status;
             return result;
         }
-        if (kind == InputKind::Tiff) {
+        if (kind == TransferTargetFormat::Tiff) {
             bundle.tiff_merge_existing_exif = true;
             bundle.tiff_merge_existing_gps  = true;
         } else if (has_exif) {
-            // JPEG creation edits the same image. Preserve existing camera
+            // Creation edits the same image. Preserve existing camera
             // fields that a cross-image transfer would deliberately omit.
             bundle.overlay_existing_exif = true;
         }
@@ -1604,7 +1674,7 @@ create_missing_metadata(std::span<const std::byte> input,
 
     std::vector<std::byte> staged;
     detail::JpegMpfRewrite mpf;
-    if (kind == InputKind::Jpeg) {
+    if (kind == TransferTargetFormat::Jpeg) {
         const JpegEditPlan plan = plan_prepared_bundle_jpeg_edit(input, bundle);
         if (plan.status != TransferStatus::Ok) {
             result.status          = MetadataCreateOnlyStatus::EditFailed;
@@ -1613,13 +1683,13 @@ create_missing_metadata(std::span<const std::byte> input,
         }
         const EmitTransferResult applied
             = detail::apply_jpeg_edit_with_mpf(input, bundle, plan, &staged,
-                                               jpeg_text_only ? &mpf : nullptr);
+                                               text_only ? &mpf : nullptr);
         if (applied.status != TransferStatus::Ok) {
             result.status          = MetadataCreateOnlyStatus::EditFailed;
             result.transfer_status = applied.status;
             return result;
         }
-    } else {
+    } else if (kind == TransferTargetFormat::Tiff) {
         const TiffEditPlan plan = plan_prepared_bundle_tiff_edit(input, bundle);
         if (plan.status != TransferStatus::Ok) {
             result.status          = MetadataCreateOnlyStatus::EditFailed;
@@ -1633,6 +1703,13 @@ create_missing_metadata(std::span<const std::byte> input,
             result.transfer_status = applied.status;
             return result;
         }
+    } else {
+        result.transfer_status
+            = detail::apply_create_only_packet_edit(input, bundle, &staged);
+        if (result.transfer_status != TransferStatus::Ok) {
+            result.status = MetadataCreateOnlyStatus::EditFailed;
+            return result;
+        }
     }
 
     ReadTransferSourceSnapshotOptions verify_options = read_options;
@@ -1643,15 +1720,15 @@ create_missing_metadata(std::span<const std::byte> input,
         || !verify_created_entries(requested, selected_entries,
                                    verified.snapshot)
         || !verify_preserved_entries(base, verified.snapshot,
-                                     kind == InputKind::Tiff, has_xmp,
-                                     has_iptc)) {
+                                     kind == TransferTargetFormat::Tiff,
+                                     has_xmp, has_iptc)) {
         result.status          = MetadataCreateOnlyStatus::VerificationFailed;
         result.transfer_status = verified.status == TransferStatus::Ok
                                      ? TransferStatus::Malformed
                                      : verified.status;
         return result;
     }
-    if (kind == InputKind::Jpeg) {
+    if (kind == TransferTargetFormat::Jpeg) {
         CommentList after;
         if ((!comments.empty()
              && (detail::collect_jpeg_comments(staged, &after)
@@ -1662,23 +1739,40 @@ create_missing_metadata(std::span<const std::byte> input,
                                        has_xmp, false },
                                      { staged, verified.snapshot.raw_carriers,
                                        has_xmp, add_comments },
-                                     jpeg_text_only, mpf)) {
+                                     text_only, mpf)) {
             result.status = MetadataCreateOnlyStatus::VerificationFailed;
             result.transfer_status = TransferStatus::UnsafeData;
             return result;
         }
-    } else {
+    } else if (kind == TransferTargetFormat::Tiff) {
         if (!same_tiff_raster(input, read.snapshot.store, staged,
                               verified.snapshot.store)) {
             result.status = MetadataCreateOnlyStatus::VerificationFailed;
             result.transfer_status = TransferStatus::UnsafeData;
             return result;
         }
+    } else {
+        const bool unchanged
+            = kind == TransferTargetFormat::Png
+                  ? detail::verify_png_metadata_edit(input, staged, has_exif,
+                                                     has_xmp)
+                        && detail::check_png_creation_layout(staged)
+                               == TransferStatus::Ok
+                  : detail::verify_webp_metadata_edit(input, staged, has_exif,
+                                                      has_xmp);
+        if (!unchanged) {
+            result.status = MetadataCreateOnlyStatus::VerificationFailed;
+            result.transfer_status = TransferStatus::UnsafeData;
+            return result;
+        }
     }
 
-    *output        = std::move(staged);
     result.created = static_cast<uint32_t>(
         add_ops.size() + (add_comments ? comments.size() : 0U));
+    if (has_png_text)
+        return finish_png_text(staged, requested, options.synchronize, result,
+                               output);
+    *output = std::move(staged);
     return result;
 }
 

@@ -247,7 +247,8 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
                                    const PreparedTransferBundle& bundle,
                                    bool strip_existing_xmp,
                                    PreparedTransferPackagePlan* out_plan,
-                                   uint32_t* out_removed_chunks) noexcept;
+                                   uint32_t* out_removed_chunks,
+                                   bool allow_simple_creation = false) noexcept;
 
 
 namespace {
@@ -23045,6 +23046,41 @@ detail::prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
 {
     return prepare_metadata_for_target_snapshot_impl(snapshot, request,
                                                      out_bundle, true);
+}
+
+TransferStatus
+detail::apply_create_only_packet_edit(std::span<const std::byte> input,
+                                      const PreparedTransferBundle& bundle,
+                                      std::vector<std::byte>* staged) noexcept
+{
+    PreparedTransferPackagePlan plan;
+    EmitTransferResult prepared;
+    if (bundle.target_format == TransferTargetFormat::Png) {
+        PngEditCounts counts;
+        prepared = build_prepared_bundle_png_package(input, bundle, false,
+                                                     &plan, &counts);
+    } else if (bundle.target_format == TransferTargetFormat::Webp) {
+        uint32_t removed = 0U;
+        prepared = build_prepared_bundle_webp_package(input, bundle, false,
+                                                      &plan, &removed, true);
+    } else {
+        return TransferStatus::Unsupported;
+    }
+    if (prepared.status != TransferStatus::Ok)
+        return prepared.status;
+    if (prepared.errors != 0U || plan.output_size == 0U)
+        return TransferStatus::InternalError;
+    if (plan.output_size > staged->max_size())
+        return TransferStatus::LimitExceeded;
+    staged->resize(static_cast<size_t>(plan.output_size));
+    SpanTransferByteWriter writer(*staged);
+    const auto written = write_prepared_transfer_package(input, bundle, plan,
+                                                         writer);
+    if (written.status != TransferStatus::Ok)
+        return written.status;
+    return written.errors == 0U && writer.bytes_written() == plan.output_size
+               ? TransferStatus::Ok
+               : TransferStatus::InternalError;
 }
 
 static BuildPreparedC2paBindingResult
@@ -50654,17 +50690,17 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
                                    const PreparedTransferBundle& bundle,
                                    bool strip_existing_xmp,
                                    PreparedTransferPackagePlan* out_plan,
-                                   uint32_t* out_removed_chunks) noexcept
+                                   uint32_t* out_removed_chunks,
+                                   bool allow_simple_creation) noexcept
 {
     if (bundle.overlay_existing_exif && out_plan)
         return build_partial_exif_package(
             input_webp, bundle, out_plan,
             [&](const PreparedTransferBundle& resolved,
                 PreparedTransferPackagePlan* staged) {
-                return build_prepared_bundle_webp_package(input_webp, resolved,
-                                                          strip_existing_xmp,
-                                                          staged,
-                                                          out_removed_chunks);
+                return build_prepared_bundle_webp_package(
+                    input_webp, resolved, strip_existing_xmp, staged,
+                    out_removed_chunks, allow_simple_creation);
             });
     EmitTransferResult out;
     if (!out_plan) {
@@ -50846,7 +50882,11 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
     const bool final_xmp  = retained_xmp || inserted_xmp;
     const bool final_icc  = retained_icc || inserted_icc;
     const bool needs_vp8x = final_exif || final_xmp || final_icc;
-    if (needs_vp8x && !saw_vp8x) {
+    const bool promote    = needs_vp8x && !saw_vp8x;
+    if (promote
+        && (!allow_simple_creation || chunks.size() != 1U
+            || (chunks.front().type != fourcc('V', 'P', '8', ' ')
+                && chunks.front().type != fourcc('V', 'P', '8', 'L')))) {
         out.status = TransferStatus::Unsupported;
         out.code   = EmitTransferCode::InvalidArgument;
         out.errors = 1U;
@@ -50872,6 +50912,38 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
     bool inserted_chunks    = false;
 
     if (!saw_vp8x) {
+        if (promote) {
+            // Only a bare, validated still frame can acquire a header.
+            // Do not guess at a canvas for an existing multi-chunk layout.
+            EncodedUniformRasterFacts facts;
+            out.status = parse_encoded_webp_raster_facts(input_webp, &facts,
+                                                         &out.message);
+            if (out.status != TransferStatus::Ok) {
+                out.errors = 1U;
+                out.code   = EmitTransferCode::InvalidPayload;
+                return out;
+            }
+            std::array<std::byte, 18> vp8x {
+                std::byte { 'V' }, std::byte { 'P' }, std::byte { '8' },
+                std::byte { 'X' }, std::byte { 10 }
+            };
+            // A lossless frame carries its own alpha_is_used hint. Preserve
+            // that signal without decoding or changing the bitstream.
+            const bool alpha = chunks.front().type == fourcc('V', 'P', '8', 'L')
+                               && (std::to_integer<uint8_t>(input_webp[24])
+                                   & 0x10U);
+            vp8x[8] = static_cast<std::byte>(
+                (alpha ? 0x10U : 0U) | (final_exif ? kWebpVp8xExifBit : 0U)
+                | (final_xmp ? kWebpVp8xXmpBit : 0U)
+                | (final_icc ? kWebpVp8xIccBit : 0U));
+            for (unsigned i = 0; i < 3; ++i) {
+                vp8x[12U + i] = static_cast<std::byte>(
+                    ((facts.width - 1U) >> (i * 8U)) & 0xffU);
+                vp8x[15U + i] = static_cast<std::byte>(
+                    ((facts.height - 1U) >> (i * 8U)) & 0xffU);
+            }
+            append_package_inline_chunk(&plan, vp8x);
+        }
         for (uint32_t i = 0U; i < bundle.blocks.size(); ++i) {
             const PreparedTransferBlock& block = bundle.blocks[i];
             if (block.payload.empty()) {
@@ -50937,7 +51009,8 @@ build_prepared_bundle_webp_package(std::span<const std::byte> input_webp,
 
     plan.output_size = package_plan_next_output_offset(plan);
     if (plan.output_size < 8U
-        || plan.output_size - 8U > static_cast<uint64_t>(0xFFFFFFFFU)) {
+        || plan.output_size - 8U
+               > (allow_simple_creation ? 0xFFFFFFF6ULL : 0xFFFFFFFFULL)) {
         out.status  = TransferStatus::LimitExceeded;
         out.code    = EmitTransferCode::InvalidPayload;
         out.errors  = 1U;

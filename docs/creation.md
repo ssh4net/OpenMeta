@@ -47,8 +47,8 @@ schema validation still apply.
 ### Add missing fields to an existing image
 
 Use `create_missing_metadata(input, fields, &output, options)` with the
-original bytes of a JPEG, classic TIFF or PNG. PNG accepts native text
-assignments only. Supply a separate output vector.
+original bytes of a JPEG, classic TIFF, PNG or still WebP.
+Supply an output vector. It can also own the input bytes.
 OpenMeta checks the result by reading the edited bytes before it replaces the
 vector. An unsupported layout, unreadable carrier or incomplete preservation
 fails the request. XMP edits require Expat for readback. Rewriting a packet
@@ -59,6 +59,24 @@ The report counts native entries, including companions.
 `rejected` counts withheld additions in a protected group. Check `ok()`
 before using the counts. Repeating a completed request leaves the bytes
 unchanged.
+
+PNG and WebP accept EXIF and XMP together. A PNG request can also contain
+native text. All changes succeed or fail together. The editor preserves
+unselected chunks, pixel data and their order. For WebP, only the RIFF
+length and the selected metadata flags can change outside the new chunks.
+If the input has a single bare VP8 or VP8L frame, the first addition creates
+a VP8X header from the frame dimensions and the VP8L alpha hint. Other
+layouts need an existing VP8X header. Animated WebP is unsupported.
+
+These two targets have no native IIM route. With `preferred`, an
+unqualified `Keywords` selects `XMP-dc:Subject` and `Headline` selects
+`XMP-photoshop:Headline`. Synchronization uses the supported EXIF and XMP
+fields. An explicit `IPTC:Keywords` fails the complete request.
+
+```sh
+metacreate --input photo.png --output copy.png PNG:Title=Lake IFD0:Artist=Lee XMP-dc:Title=Lake
+metacreate --input photo.webp --output copy.webp --preferred Artist=Lee Keywords=lake
+```
 
 For a JPEG edit that adds only XMP, comments or both, OpenMeta validates the
 changed metadata and compares every byte outside those segments. In multi-picture JPEGs,
@@ -395,7 +413,7 @@ The area must fit the frame.
 
 A detached packet cannot establish the actual image dimensions. During
 create-only insertion, OpenMeta checks pixel bounds and applied dimensions
-against the JPEG frame or primary TIFF directory. If it cannot confirm them,
+against the encoded canvas or primary TIFF directory. If it cannot confirm them,
 it refuses the edit. A populated record or list protects the entire property.
 This prevents a new member from being joined to a different person or place.
 Use [structured editing](structured_xmp_editing.md) or the typed API to

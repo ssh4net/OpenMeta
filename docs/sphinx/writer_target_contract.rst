@@ -730,8 +730,10 @@ When EXIF, XMP, or ICC is present after rewrite, OpenMeta patches the existing
 Prepared WebP ``EXIF`` chunks carry the TIFF byte stream directly. They do
 not include the JPEG APP1 ``Exif\0\0`` preamble.
 
-The current WebP edit contract requires an existing ``VP8X`` chunk for EXIF,
-XMP, or ICC metadata edits. It does not synthesize ``VP8X``.
+Prepared transfers require an existing ``VP8X`` chunk for EXIF, XMP or ICC
+edits. The separate :doc:`named creation API <creation>` can add that
+header for a single bare VP8 or VP8L frame. It checks the canvas and
+preserves the compressed bytes and the VP8L alpha hint.
 
 JP2
 ---

@@ -9,6 +9,9 @@
 
 namespace openmeta::detail {
 
+TransferStatus
+check_png_creation_layout(std::span<const std::byte> input) noexcept;
+
 bool
 serialize_png_text_chunks(const MetaStore& requested,
                           std::vector<std::byte>* output) noexcept;

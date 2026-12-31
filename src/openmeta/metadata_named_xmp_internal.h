@@ -134,6 +134,6 @@ validate_named_regions(std::span<const MetadataAssignment> fields,
 MetadataNamedResult
 build_named_store(std::span<const MetadataAssignment> fields, MetaStore* output,
                   const MetadataNamedOptions& options,
-                  NamedRegionBounds* bounds) noexcept;
+                  NamedRegionBounds* bounds, bool native_iptc = true) noexcept;
 
 }  // namespace openmeta::detail

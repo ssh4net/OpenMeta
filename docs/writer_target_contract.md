@@ -667,7 +667,10 @@ replace existing chunks from the same family. The editor preserves unrelated
 chunks and updates the `VP8X` metadata flags. Prepared `EXIF` chunks start
 with the TIFF byte stream. They omit the JPEG APP1 `Exif\0\0` preamble.
 
-The editor requires an existing `VP8X` chunk for EXIF, XMP or ICC output.
+The prepared transfer editor requires an existing `VP8X` chunk for EXIF,
+XMP or ICC output. The separate [named creation API](creation.md) can add
+one for a single bare VP8 or VP8L frame. It checks the frame dimensions,
+keeps compressed bytes intact and carries the VP8L alpha hint forward.
 
 ## JP2
 

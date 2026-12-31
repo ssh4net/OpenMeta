@@ -108,7 +108,8 @@ For the public per-target preserve/replace guarantees, see
   from prepared bundles, and the owned package batch/replay path can persist
   or hand off those bytes without keeping the source bundle alive.
 - The file edit path rewrites managed metadata chunks and patches existing
-  `VP8X` feature bits. It does not synthesize a missing `VP8X` chunk.
+  `VP8X` feature bits. Only [named creation](creation.md) can add a missing
+  `VP8X` chunk for a single bare VP8 or VP8L frame.
 - Full WebP signed C2PA rewrite/re-sign is still outside the current WebP
   transfer contract.
 

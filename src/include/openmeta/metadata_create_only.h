@@ -83,9 +83,9 @@ create_metadata_text_frames(ContainerFormat format,
                             const MetadataNamedOptions& options = {}) noexcept;
 
 /**
- * Add absent named metadata to JPEG, classic TIFF or PNG bytes.
+ * Add absent named metadata to JPEG, classic TIFF, PNG or still WebP.
  *
- * The request is authored and validated before the input is classified. The
+ * The request is authored and validated before the image is decoded. The
  * output is replaced only after the edited bytes pass readback verification.
  * Unsupported containers, unsafe carriers, or preservation failures leave the
  * caller's output unchanged. With synchronize enabled, selected existing
@@ -93,15 +93,19 @@ create_metadata_text_frames(ContainerFormat format,
  * incomplete existing list/group returns IncompatibleMetadata. An occupied
  * XMP record or list protects the complete root from partial insertions.
  * New IPTC pixel coordinates and MWG applied dimensions are checked against
- * the JPEG frame or primary TIFF directory before display orientation.
+ * the encoded canvas or primary TIFF directory before display orientation.
  * When a JPEG edit adds only XMP, the typed editor validates the XMP store
  * and OpenMeta compares all bytes outside the XMP segments. Only the planned
  * size and offset changes in an MPF index are allowed. A decoded EXIF value
  * that cannot be authored may remain untouched. Source read errors still
  * fail the request.
  * JPEG comments form a single ordered group, including any markers between
- * scans. PNG accepts only native PNG text. Each keyword and language pair
- * forms a separate group. New PNG text uses uncompressed UTF-8 iTXt.
+ * scans. PNG and WebP accept EXIF and XMP. A WebP with one bare VP8 or
+ * VP8L frame receives a VP8X header on the first addition. Neither has
+ * native IPTC IIM. Preferred group selection and synchronization use XMP
+ * for mapped IPTC names. An explicit IIM assignment fails. PNG text can
+ * accompany other assignments. Each keyword and language pair forms a
+ * separate group. New PNG text uses uncompressed UTF-8 iTXt.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

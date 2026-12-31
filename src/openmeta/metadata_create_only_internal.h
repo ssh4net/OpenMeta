@@ -20,6 +20,13 @@ prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
                              const PrepareTransferRequest& request,
                              PreparedTransferBundle* out_bundle) noexcept;
 
+// Use one sized buffer for the complete replacement. Source ranges in the
+// plan borrow the original pixels until the last write.
+TransferStatus
+apply_create_only_packet_edit(std::span<const std::byte> input,
+                              const PreparedTransferBundle& bundle,
+                              std::vector<std::byte>* staged) noexcept;
+
 // The JPEG edit plan can relocate an MP Index even when only XMP changes.
 // Retain the exact replacement bytes and their original position for readback.
 struct JpegMpfRewrite final {

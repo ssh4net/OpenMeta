@@ -250,8 +250,17 @@ def _native_text_and_templates():
     _expect_status(frames, "limit_exceeded", 1, jpeg, comments, max_fields=1)
     _expect_status(frames, "incompatible_metadata", None, jpeg, fields)
     _expect_status(frames, "incompatible_metadata", None, png, comments)
+    mixed = photographic + fields
+    if openmeta.build_info()["has_expat"]:
+        mixed += (("XMP-dc:Title", "A view"),)
+    edited, counts = openmeta.create_missing_metadata(source, mixed)
+    assert counts == {"created": len(mixed) + 1, "preserved": 0, "rejected": 0}
+    assert edited.endswith(source[33:]) and frames(png, fields) in edited
+    assert openmeta.read_bytes(edited).find_exif("exififd", 0x8827)[0].value() == 200
+    replay, counts = openmeta.create_missing_metadata(edited, mixed)
+    assert replay == edited and counts["created"] == 0
     _expect_status(openmeta.create_missing_metadata, "incompatible_metadata", None,
-                   source, photographic)
+                   source, photographic + (("IPTC:Keywords", "sky"),))
 
     key = openmeta.metadata_typed_png_text_key("Café")
     comment = openmeta.metadata_typed_comment_key()

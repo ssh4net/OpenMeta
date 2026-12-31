@@ -63,7 +63,8 @@ bool
 metadata_named_xmp_kind(std::string_view type, XmpContainerKind* kind) noexcept;
 
 struct MetadataNamedOptions final {
-    /// Also accept unqualified names in JPEG/TIFF preferred group order.
+    /// Accept unqualified names in EXIF, IIM, XMP order where available.
+    /// A destination without IIM uses the corresponding XMP property.
     bool preferred = false;
     /// These budgets may only be tightened. Text includes names and values,
     /// namespace URIs, prefixes and custom field names. The field count limits

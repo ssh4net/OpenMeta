@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 
 from cli_jpeg_extended_xmp_test import gray_frame
 from cli_metacreate_catalog import check_catalog
+from cli_metacreate_containers import check_packets
 from cli_metacreate_structures import check_custom_arguments, custom_arguments, structured_fields
 from creation_native_text import itxt, jpeg_comment, png_chunk, png_image
 
@@ -90,7 +91,7 @@ def check_templates(run, work):
         ("--format", "jpeg-com", "--json", "missing.json"),
         ("--format", "png-text", *fields, "PNG:Title=Conflict"),
         ("--input", "source.png", *fields, "--synchronize"),
-        ("--input", "source.png", *fields, "IFD0:Artist=A"),
+        ("--input", "source.png", *fields, "IPTC:By-line=A"),
         ("--input", "plain.jpg", "PNG:Comment=B"),
         ("--format", "png-text", "PNG:ModDate=2026-02-29"),
         ("--format", "png-text", "PNG:URL=relative/path"),
@@ -154,6 +155,7 @@ def check(executable, work, has_expat):
     check_custom_arguments(run, work)
     check_templates(run, work)
     check_exv(run, work)
+    check_packets(run, work, has_expat)
 
     tags = run("--list")
     assert b"ExifIFD:ISO" in tags and b"XMP-dc:Subject" in tags

@@ -433,6 +433,7 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_named_regions.cc
   src/openmeta/metadata_template.cc
   src/openmeta/metadata_png_creation.cc
+  src/openmeta/metadata_creation_wire.cc
   src/openmeta/metadata_create_only.cc
   src/openmeta/metadata_exv.cc
   src/openmeta/metadata_editing.cc
@@ -1101,6 +1102,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_named_xmp_test.cc
     tests/metadata_template_test.cc
     tests/metadata_png_creation_test.cc
+    tests/metadata_packet_creation_test.cc
     tests/metadata_create_only_test.cc
     tests/metadata_exv_test.cc
     tests/metadata_editing_test.cc
@@ -1174,6 +1176,7 @@ if(OPENMETA_BUILD_TESTS)
       tests/ciff_raw_gap_test.cc
       tests/jpeg_photoshop_irb_test.cc
       tests/jpeg_xmp_split_test.cc
+      tests/metadata_creation_wire_test.cc
       tests/nikon_capture_decode_test.cc
       tests/quick_exif_test.cc
       tests/quick_headers_test.cc
