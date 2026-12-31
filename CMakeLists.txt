@@ -434,6 +434,7 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_template.cc
   src/openmeta/metadata_png_creation.cc
   src/openmeta/metadata_create_only.cc
+  src/openmeta/metadata_exv.cc
   src/openmeta/metadata_editing.cc
   src/openmeta/metadata_xmp_editing.cc
   src/openmeta/metadata_translation.cc
@@ -1101,6 +1102,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_template_test.cc
     tests/metadata_png_creation_test.cc
     tests/metadata_create_only_test.cc
+    tests/metadata_exv_test.cc
     tests/metadata_editing_test.cc
     tests/metadata_editing_transfer_test.cc
     tests/metadata_xmp_editing_test.cc

@@ -272,7 +272,7 @@ OpenMeta ships a small set of CLI tools:
 | --- | --- |
 | `metaread` | Human-readable metadata dump |
 | `metavalidate` | Metadata validation and issue reporting |
-| `metacreate` | List writable names, import JSON or CSV, emit detached metadata or add missing fields to JPEG, TIFF and PNG |
+| `metacreate` | List writable names, import JSON or CSV, create detached metadata including EXV or add missing fields to JPEG, TIFF and PNG |
 | `metadump` | Sidecar and preview dump tool |
 | `metatransfer` | Transfer/edit smoke tool over the core transfer APIs |
 | `thumdump` | Preview extractor |

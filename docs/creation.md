@@ -99,13 +99,46 @@ metacreate --format xmp --output photo.xmp XMP-dc:Title-fr=Ciel
 metacreate --input photo.jpg --output copy.jpg --preferred 'Artist=A. Lee' Title=Sky
 ```
 
-For detached output, all assignments must belong to the chosen family.
-EXIF output starts at the TIFF header. The command requires a new path,
-leaves the input file alone and refuses to overwrite an existing output.
+For each of these detached outputs, all assignments must belong to the
+chosen family. EXIF output starts at the TIFF header. The command requires
+a new path and leaves the input file alone.
+
+### Create an EXV sidecar
+
+Use EXV when one file needs EXIF, IPTC IIM, XMP or JPEG comments together.
+The following calls produce complete sidecars. They require no source photo.
+
+```sh
+metacreate --format exv --output photo.exv IFD0:Artist=Lee IPTC:Keywords=lake XMP-dc:Title=Lake JPEG:Comment=Proof
+```
+
+```cpp
+std::vector<std::byte> sidecar;
+const auto saved = openmeta::create_metadata_exv(fields, &sidecar);
+// Publish sidecar only after saved.ok() succeeds.
+```
+
+```python
+import openmeta as om
+
+sidecar = om.create_metadata_exv([("IFD0:Artist", "Lee"), ("XMP-dc:Title", "Lake")])
+```
+
+EXV contains a signature, metadata segments and an end marker. It carries
+no raster. Named input rules, request-local namespaces and serialization
+limits apply. PNG text cannot be included. A failed request leaves the
+C++ vector unchanged and creates no file in the CLI. Python raises a
+`ValueError` for a rejected assignment. Use `--format exv` for creation
+only. The image editor does not accept an EXV as its source.
+
+Use [typed ICC authoring](icc_authoring.md) and `serialize_icc_profile`
+for a standalone profile. That API validates the profile structure.
+The host is responsible for the color data. Named EXV creation does not
+include ICC profiles. MIE, VRD and DR4 output are not supported.
 
 ### Catalog and synchronized creation (0.8.52)
 
-Named creation and create-only editing use contract 3 as of 0.8.57.
+Named creation uses contract 3. EXV support brings the create-only API to contract 4.
 Discovery lists 236 primary names. Rebuild C++ clients with matching
 headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 
@@ -152,8 +185,8 @@ metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee I
   stay independent.
 - Other names stay in the selected native group. Existing mismatched values,
   partial lists and contradictory input groups fail a synchronized edit.
-  Disable synchronization for ordinary create-only preservation. Detached
-  CLI output accepts one family, so `--synchronize` requires `--input`.
+  Disable synchronization for ordinary create-only preservation. In the
+  CLI, use `--synchronize` with `--input` or `--format exv`.
 
 ### What the catalog excludes
 

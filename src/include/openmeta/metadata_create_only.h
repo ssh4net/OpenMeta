@@ -13,13 +13,13 @@
 
 /**
  * \file metadata_create_only.h
- * \brief Create native text frames or add missing JPEG, TIFF and PNG metadata.
+ * \brief Create EXV sidecars and native text frames or add missing image metadata.
  */
 
 OPENMETA_PUBLIC_BEGIN
 namespace openmeta {
 
-inline constexpr uint32_t kMetadataCreateOnlyContractVersion = 3U;
+inline constexpr uint32_t kMetadataCreateOnlyContractVersion = 4U;
 
 enum class MetadataCreateOnlyStatus : uint8_t {
     Ok,
@@ -35,7 +35,7 @@ enum class MetadataCreateOnlyStatus : uint8_t {
 };
 
 /**
- * Transaction result for native text framing or create-only image editing.
+ * Transaction result for EXV, native text framing or create-only image editing.
  *
  * Counts refer to native metadata entries, including generated companion
  * entries. `created` counts entries added to the target. `preserved` counts
@@ -54,6 +54,18 @@ struct MetadataCreateOnlyResult final {
 
     bool ok() const noexcept { return status == MetadataCreateOnlyStatus::Ok; }
 };
+
+/**
+ * Create a complete EXV metadata sidecar without a source image.
+ *
+ * Accepts EXIF, IPTC IIM, XMP and JPEG comments in the same request.
+ * No JPEG frame or pixel data is created. The output vector stays unchanged
+ * if any field cannot be represented.
+ */
+MetadataCreateOnlyResult
+create_metadata_exv(std::span<const MetadataAssignment> fields,
+                    std::vector<std::byte>* output,
+                    const MetadataNamedOptions& options = {}) noexcept;
 
 /**
  * Build an ordered sequence of JPEG COM markers or PNG iTXt chunks.

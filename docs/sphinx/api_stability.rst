@@ -286,11 +286,17 @@ Host-facing API map
      - Transactional detached-store reconciliation by exact source identity,
        unique FlatHost name, or explicit typed key. Removals retain stable
        ``Dirty | Deleted`` tombstones; ambiguous names are rejected.
+   * - Named creation, EXV sidecars, native text frames and create-only image editing
+     - ``openmeta/metadata_named.h``, ``openmeta/metadata_create_only.h``
+     - Experimental
+     - Ordered assignments, bounded per-request schemas and transactional
+       output. The create-only contract reports created, preserved and
+       rejected entries. See :doc:`creation`.
    * - Fresh metadata creation: ``create_metadata(...)`` and typed field
        helpers
      - ``openmeta/metadata_creation.h``
      - Experimental
-     - Transactional v2 contract for bounded host-provided logical fields.
+     - Transactional v3 contract for bounded host-provided logical fields.
        Produces a finalized canonical portable-XMP ``MetaStore``, preserves
        additive creator/keyword order, rejects duplicate singletons, validates
        UTF-8/XML text and typed numeric constraints, and exposes the same C++

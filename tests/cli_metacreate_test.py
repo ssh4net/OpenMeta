@@ -106,6 +106,44 @@ def check_templates(run, work):
     assert (work / "labels.json").read_bytes() == old
 
 
+def check_exv(run, work):
+    template = work / "mixed.json"
+    template.write_bytes(b'{"Artist":"A. Lee","IPTC:Keywords":["sky","blue"],'
+                         b'"XMP-dc:Title":"Afternoon","JPEG:Comment":["A","B"]}')
+    arguments = ("--format", "exv", "--preferred", "--json", template)
+    target = work / "metadata.exv"
+    report = run(*arguments, "--output", target)
+    assert report.strip() == b"created=6 preserved=0 rejected=0"
+    data = target.read_bytes()
+    assert data.startswith(b"\xff\x01Exiv2") and data.endswith(b"\xff\xd9")
+    offset, payloads = 7, {}
+    while offset < len(data) - 2:
+        assert data[offset] == 0xFF
+        marker = data[offset + 1]
+        length, = struct.unpack_from(">H", data, offset + 2)
+        end = offset + 2 + length
+        assert 2 <= length and end <= len(data) - 2
+        payloads.setdefault(marker, []).append(data[offset + 4:end])
+        offset = end
+    assert offset == len(data) - 2 and set(payloads) == {0xE1, 0xED, 0xFE}
+    assert payloads[0xFE] == [b"A", b"B"]
+    assert len(payloads[0xE1]) == 2
+    exif, = (b for b in payloads[0xE1] if b.startswith(b"Exif\0\0"))
+    assert b"A. Lee\0" in exif
+    xml, = (b for b in payloads[0xE1] if b.startswith(b"http://ns.adobe.com/xap/1.0/\0"))
+    assert "Afternoon" in list(ET.fromstring(xml.split(b"\0", 1)[1]).itertext())
+    irb, = payloads[0xED]
+    assert irb.startswith(b"Photoshop 3.0\08BIM\x04\x04")
+    assert b"\x1c\x02\x19\0\x03sky\x1c\x02\x19\0\x04blue" in irb
+    run(*arguments, "--output", target, success=False)
+    assert target.read_bytes() == data
+    run(*arguments, "--output", "bad.exv", "PNG:Title=wrong", success=False)
+    assert not (work / "bad.exv").exists()
+    run("--format", "exv", "--synchronize", "--output", "sync.exv", "IFD0:Artist=Pat")
+    synced = (work / "sync.exv").read_bytes()
+    assert b"Exif\0\0" in synced and b"Photoshop 3.0\0" in synced and b"dc:creator" in synced
+
+
 def check(executable, work, has_expat):
     def run(*args, success=True):
         proc = subprocess.run([executable, *args], cwd=work, capture_output=True)
@@ -115,6 +153,7 @@ def check(executable, work, has_expat):
     catalog = check_catalog(run, work)
     check_custom_arguments(run, work)
     check_templates(run, work)
+    check_exv(run, work)
 
     tags = run("--list")
     assert b"ExifIFD:ISO" in tags and b"XMP-dc:Subject" in tags

@@ -48,9 +48,17 @@ the original frame dimensions against the header before allocating buffers.
     metacreate --format xmp --output photo.xmp XMP-dc:Title-fr=Ciel
     metacreate --input photo.tif --output copy.tif --preferred Artist=Lee Title=Sky
 
-The command requires a new output path. A detached output can contain one
-family of metadata. Use ``--format exif`` for TIFF bytes, ``--format iptc``
+The command requires a new output path. For one metadata family,
+use ``--format exif`` for TIFF bytes, ``--format iptc``
 for IIM or ``--format xmp`` for an XMP packet.
+
+An EXV sidecar combines EXIF, IPTC IIM, XMP and JPEG comments without
+pixel data. Use ``create_metadata_exv`` in C++ or Python. The command
+also accepts ``--preferred``, ``--synchronize`` and assignment templates.
+
+.. code-block:: console
+
+    metacreate --format exv --output photo.exv IFD0:Artist=Lee IPTC:Keywords=lake XMP-dc:Title=Lake
 
 Native comments and PNG text
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~

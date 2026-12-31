@@ -268,7 +268,26 @@ def _native_text_and_templates():
     _expect_status(openmeta.metadata_typed_png_text_key, "latin-1", None, "雪")
 
 
+def _test_exv():
+    create = openmeta.create_metadata_exv
+    fields = [("Artist", "J. Lam"), ("IPTC:Keywords", "lake"),
+              ("JPEG:Comment", "Print"), ("XMP-lab:Status", "Ready")]
+    options = dict(preferred=True, xmp_namespaces={"urn:example:lab": "lab"},
+                   xmp_fields={"XMP-lab:Status": "text"})
+    data = create(fields, **options)
+    assert isinstance(data, bytes) and data.startswith(b"\xff\x01Exiv2")
+    assert data.endswith(b"\xff\xd9") and _jpeg_segment(0xFE, b"Print") in data
+    assert b"J. Lam\0" in data and b"\x1c\x02\x19\0\x04lake" in data
+    assert b"urn:example:lab" in data and b"lab:Status" in data and b"Ready" in data
+    assert create(tuple(fields), **options) == data
+    assert create([("JPEG:Comment", "One")]) == b"\xff\x01Exiv2\xff\xfe\0\x05One\xff\xd9"
+    _expect_status(create, "limit_exceeded", None, fields, max_fields=3, **options)
+    _expect_status(create, "duplicate", 4, fields + [("IFD0:Artist", "Second")], **options)
+    _expect_status(create, "unknown_name", 3, fields, preferred=True)
+
+
 def main():
+    _test_exv()
     tags = openmeta.metadata_creation_tags()
     assert isinstance(tags, list) and tags
     for tag in tags:

@@ -62,7 +62,7 @@ def normalize(source: str) -> str:
             line = line.replace("source_file: object", "source_file: str")
             line = line.replace(" -> tuple:", " -> tuple[tuple[str, str], ...]:")
         if line.startswith(("def create_named_metadata(", "def create_missing_metadata(",
-                            "def create_metadata_text_frames(")):
+                            "def create_metadata_exv(", "def create_metadata_text_frames(")):
             for name in ("xmp_namespaces", "xmp_fields"):
                 line = line.replace(f"{name}: object | None", f"{name}: dict[str, str] | None")
                 line = line.replace(f"{name}: object", f"{name}: dict[str, str] | None")

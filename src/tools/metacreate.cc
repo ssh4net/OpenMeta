@@ -24,11 +24,13 @@ usage(FILE* stream)
     std::fputs(
         "metacreate --list\n"
         "metacreate --format exif|iptc|xmp|jpeg-com|png-text --output NEW [--preferred] FIELDS\n"
+        "metacreate --format exv --output NEW [--preferred] [--synchronize] FIELDS\n"
         "metacreate --input JPEG_TIFF_OR_PNG --output NEW [--preferred] [--synchronize] FIELDS\n"
         "FIELDS accepts NAME=VALUE arguments or one --json FILE or --csv FILE.\n"
         "Use --source-file LABEL to select an exact SourceFile row without opening that path.\n"
         "Template fields precede command-line assignments. Repeating a singleton fails.\n"
         "jpeg-com and png-text emit only COM markers and iTXt chunks, respectively.\n"
+        "exv combines EXIF, IPTC, XMP and JPEG comments in one sidecar.\n"
         "Use qualified names such as IFD0:Artist or XMP-dc:Title-fr.\n"
         "Repeat list fields for multiple items. Append # for numeric enum codes.\n"
         "--preferred also accepts names without a group. --input adds missing fields only.\n"
@@ -152,7 +154,7 @@ parse(int argc, char** argv, Command* command)
             command->format = argv[++i];
             if (command->format != "exif" && command->format != "iptc"
                 && command->format != "xmp" && command->format != "jpeg-com"
-                && command->format != "png-text")
+                && command->format != "png-text" && command->format != "exv")
                 return false;
         } else if (arg == "--preferred")
             command->options.preferred = true;
@@ -196,8 +198,9 @@ parse(int argc, char** argv, Command* command)
     }
     command->options.xmp_namespaces = command->namespaces;
     command->options.xmp_fields     = command->schema;
-    return (!command->options.synchronize || command->input) && command->output
-           && *command->output
+    return (!command->options.synchronize || command->input
+            || command->format == "exv")
+           && command->output && *command->output
            && (!command->source_file
                || (command->template_path && *command->source_file))
            && (command->template_path ? *command->template_path != '\0'
@@ -285,21 +288,26 @@ main(int argc, char** argv)
     uint32_t created   = 0U;
     uint32_t preserved = 0U;
     uint32_t rejected  = 0U;
-    if (command.input || command.format == "jpeg-com"
+    if (command.input || command.format == "exv" || command.format == "jpeg-com"
         || command.format == "png-text") {
-        MappedFile input;
-        if (command.input && input.open(command.input) != MappedFileStatus::Ok)
-            return report_error("cannot open input",
-                                kInvalidMetadataCreationFieldIndex);
-        const auto result
-            = command.input
-                  ? create_missing_metadata(input.bytes(), command.fields,
-                                            &output, command.options)
-                  : create_metadata_text_frames(command.format == "jpeg-com"
-                                                    ? ContainerFormat::Jpeg
-                                                    : ContainerFormat::Png,
-                                                command.fields, &output,
-                                                command.options);
+        MetadataCreateOnlyResult result;
+        if (command.input) {
+            MappedFile input;
+            if (input.open(command.input) != MappedFileStatus::Ok)
+                return report_error("cannot open input",
+                                    kInvalidMetadataCreationFieldIndex);
+            result = create_missing_metadata(input.bytes(), command.fields,
+                                             &output, command.options);
+        } else if (command.format == "exv") {
+            result = create_metadata_exv(command.fields, &output,
+                                         command.options);
+        } else {
+            const auto format = command.format == "jpeg-com"
+                                    ? ContainerFormat::Jpeg
+                                    : ContainerFormat::Png;
+            result = create_metadata_text_frames(format, command.fields,
+                                                 &output, command.options);
+        }
         if (!result.ok())
             return report_error(
                 result.named.ok()

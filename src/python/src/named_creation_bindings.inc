@@ -329,6 +329,38 @@ parse_metadata_template_python(nb::handle data, const std::string& format,
 }
 
 static nb::bytes
+create_metadata_exv_python(nb::handle fields, bool preferred, bool synchronize,
+                           uint32_t max_fields, uint64_t max_text_bytes,
+                           nb::handle xmp_namespaces, nb::handle xmp_fields)
+{
+    PyNamedCreationRequest request;
+    prepare_named_creation_request(fields, preferred, synchronize, max_fields,
+                                   max_text_bytes, xmp_namespaces, xmp_fields,
+                                   &request);
+    std::vector<std::byte> output;
+    MetadataCreateOnlyResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = openmeta::create_metadata_exv(request.assignments, &output,
+                                               request.options);
+    }
+    if (!result.named.ok())
+        named_creation_input_error(result.named.status,
+                                   result.named.failed_field, nullptr);
+    if (!result.ok()) {
+        std::string message = "metadata EXV creation failed: ";
+        message += metadata_create_only_status_name(result.status);
+        if (result.failed_field != kInvalidMetadataCreationFieldIndex) {
+            message += " at field ";
+            message += std::to_string(result.failed_field);
+        }
+        throw std::invalid_argument(message);
+    }
+    return nb::bytes(reinterpret_cast<const char*>(output.data()),
+                     output.size());
+}
+
+static nb::bytes
 create_metadata_text_frames_python(ContainerFormat format, nb::handle fields,
                                    uint32_t max_fields, uint64_t max_text_bytes)
 {
@@ -458,6 +490,12 @@ bind_named_creation(nb::module_& module)
         "format"_a, nb::kw_only(), "source_file"_a = "",
         "Parse UTF-8 JSON or CSV supplied as str or bytes. Return an ordered "
         "tuple of (name, value) pairs. source_file selects an exact SourceFile label.");
+    module.def("create_metadata_exv", &create_metadata_exv_python, "fields"_a,
+               nb::kw_only(), "preferred"_a = false, "synchronize"_a = false,
+               "max_fields"_a     = kMetadataCreationMaxFields,
+               "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+               "xmp_namespaces"_a = nb::none(), "xmp_fields"_a = nb::none(),
+               "Create an EXV sidecar with EXIF, IPTC, XMP and JPEG comments.");
     module.def("create_metadata_text_frames",
                &create_metadata_text_frames_python, "format"_a, "fields"_a,
                nb::kw_only(), "max_fields"_a = kMetadataCreationMaxFields,
