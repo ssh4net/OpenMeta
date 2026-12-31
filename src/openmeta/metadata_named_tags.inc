@@ -90,7 +90,7 @@ constexpr MetadataNamedChoice kDifferential[] = {
     { 0, "No correction" }, { 1, "Differential corrected" }
 };
 
-constexpr Definition kDefinitions[] = {
+constexpr Definition kSimpleDefinitions[] = {
 #include "metadata_named_generated.inc"
     exif("Composite:ISO", 0x8827, Type::Iso),
     xmp("XMP-xmp:CreatorTool", kXmp, "CreatorTool", Type::Text),

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "metadata_exif_text_authoring_internal.h"
 #include "metadata_text_fields_internal.h"
 #include "openmeta/meta_edit.h"
 #include "openmeta/metadata_translation.h"
@@ -206,51 +207,54 @@ namespace {
         out->push_back(static_cast<std::byte>((code >> 8U) & 255U));
     }
 
-    void encode_comment(TextPlan* plan, uint32_t version)
-    {
-        const char* marker = plan->ascii ? "ASCII\0\0\0" : "UNICODE\0";
-        const auto* start  = reinterpret_cast<const std::byte*>(marker);
-        plan->raw.assign(start, start + 8U);
-        if (plan->ascii || version >= 300U) {
-            const auto* text = reinterpret_cast<const std::byte*>(
-                plan->text.data());
-            plan->raw.insert(plan->raw.end(), text, text + plan->text.size());
-            return;
-        }
-        append_u16(&plan->raw, 0xfeffU);
-        size_t offset = 0U;
-        while (offset < plan->text.size()) {
-            uint32_t code = 0U;
-            (void)detail::capture_utf8_next(plan->text, &offset, &code);
-            if (code >= 0x10000U) {
-                code -= 0x10000U;
-                append_u16(&plan->raw, 0xd800U + (code >> 10U));
-                append_u16(&plan->raw, 0xdc00U + (code & 1023U));
-            } else {
-                append_u16(&plan->raw, code);
-            }
-        }
-    }
-
-    bool companion_present(const MetaStore& source, uint16_t tag) noexcept
-    {
-        uint32_t count = 0U;
-        for (const Entry& e : source.entries()) {
-            if (any(e.flags, EntryFlags::Deleted)
-                || e.key.kind != MetaKeyKind::ExifTag
-                || e.key.data.exif_tag.tag != tag
-                || arena_text(source.arena(), e.key.data.exif_tag.ifd)
-                       != "ifd0")
-                continue;
-            std::string_view text;
-            if (++count != 1U
-                || !detail::exif_text_view(source.arena(), e.value, true, &text)
-                || text.empty())
-                return false;
-        }
-        return count == 1U;
-    }
 }  // namespace
+
+void
+detail::encode_exif_user_comment(std::string_view input, bool ascii,
+                                 uint32_t version, std::vector<std::byte>* out)
+{
+    const char* marker = ascii ? "ASCII\0\0\0" : "UNICODE\0";
+    const auto* start  = reinterpret_cast<const std::byte*>(marker);
+    out->assign(start, start + 8U);
+    if (ascii || version >= 300U) {
+        const auto* text = reinterpret_cast<const std::byte*>(input.data());
+        out->insert(out->end(), text, text + input.size());
+        return;
+    }
+    append_u16(out, 0xfeffU);
+    size_t offset = 0U;
+    while (offset < input.size()) {
+        uint32_t code = 0U;
+        (void)detail::capture_utf8_next(input, &offset, &code);
+        if (code >= 0x10000U) {
+            code -= 0x10000U;
+            append_u16(out, 0xd800U + (code >> 10U));
+            append_u16(out, 0xdc00U + (code & 1023U));
+        } else {
+            append_u16(out, code);
+        }
+    }
+}
+
+bool
+detail::exif_text_companion_present(const MetaStore& source,
+                                    uint16_t tag) noexcept
+{
+    uint32_t count = 0U;
+    for (const Entry& e : source.entries()) {
+        if (any(e.flags, EntryFlags::Deleted)
+            || e.key.kind != MetaKeyKind::ExifTag
+            || e.key.data.exif_tag.tag != tag
+            || arena_text(source.arena(), e.key.data.exif_tag.ifd) != "ifd0")
+            continue;
+        std::string_view text;
+        if (++count != 1U
+            || !detail::exif_text_view(source.arena(), e.value, true, &text)
+            || text.empty())
+            return false;
+    }
+    return count == 1U;
+}
 
 MetadataCaptureTranslationResult
 translate_xmp_exif_text_metadata(
@@ -422,16 +426,18 @@ translate_xmp_exif_text_metadata(
             continue;
         if ((!old_valid && !plans[0].apply)
             || (!plan.promote
-                && (detail::exif3_text_tag(kFields[i].tag)
-                    || plan.type == 129U)
+                && (detail::exif3_text_tag(kFields[i].tag) || plan.type == 129U)
                 && version < 300U)
-            || ((i == 4U || i == 5U) && !companion_present(source, 0x013bU))
-            || ((i >= 6U && i <= 9U) && !companion_present(source, 0x0131U))) {
+            || ((i == 4U || i == 5U)
+                && !detail::exif_text_companion_present(source, 0x013bU))
+            || ((i >= 6U && i <= 9U)
+                && !detail::exif_text_companion_present(source, 0x0131U))) {
             result.status = Status::IncompleteSource;
             return result;
         }
         if (i == 2U && !plan.promote)
-            encode_comment(&plan, version);
+            detail::encode_exif_user_comment(plan.text, plan.ascii, version,
+                                             &plan.raw);
     }
     // Changing the declared character set must not reinterpret retained values.
     if (plans[0].apply && (old_version >= 300U) != (version >= 300U)) {

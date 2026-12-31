@@ -28,10 +28,10 @@ ACCEPT = {
     },
     "ExifIFD": {
         0x829A, 0x829D, 0x8822, 0x8824, 0x8827, *range(0x8830, 0x8836),
-        0x9003, 0x9004, 0x9010, 0x9011, 0x9012, *range(0x9201, 0x920B),
-        0x9286, 0x9290, 0x9291, 0x9292, *range(0x9400, 0x9406),
-        0xA20B, 0xA20E, 0xA20F, 0xA210, 0xA215, 0xA217,
-        *range(0xA401, 0xA40B), 0xA40C, 0xA420, *range(0xA430, 0xA436),
+        0x9000, 0x9003, 0x9004, 0x9010, 0x9011, 0x9012, *range(0x9201, 0x920B),
+        0x9214, 0x9286, 0x9287, 0x9290, 0x9291, 0x9292, *range(0x9400, 0x9406),
+        0xA000, 0xA20B, 0xA20E, 0xA20F, 0xA210, 0xA214, 0xA215, 0xA217,
+        *range(0xA401, 0xA40B), *range(0xA40C, 0xA413), 0xA420, *range(0xA430, 0xA43D),
     },
     "GPS": set(range(1, 32)),  # GPSVersionID is a generated companion.
 }
@@ -72,6 +72,18 @@ IIM = {
 
 def input_type(group, name, wire, low, high):
     """Return the input conversion for a reviewed count and TIFF type."""
+    if wire == "kUndefined" and (low, high) == (4, 4) and name in {"ExifVersion", "FlashpixVersion"}:
+        return "Version"
+    if wire == "kUndefined" and (low, high) == (6, 0) and name == "LearningOptOutIn":
+        return "Learning"
+    if wire == "kShort" and (name, low, high) in {("SubjectArea", 2, 4), ("SubjectLocation", 2, 2)}:
+        return "SubjectArea" if name == "SubjectArea" else "SubjectPoint"
+    if wire == "kUtf8" and (low, high) == (1, 0) and name == "DevelopmentTypeDescription":
+        return "Utf8"
+    if wire == "kShort" and (low, high) == (1, 1) and name == "DevelopmentType":
+        return "Development"
+    if wire == "kAscii | kUtf8" and (low, high) == (1, 0):
+        return "ExifText"
     if "kAscii" in wire:
         if name in {"DateTime", "DateTimeOriginal", "DateTimeDigitized"} and (low, high) == (20, 20):
             return "Date"
@@ -87,7 +99,7 @@ def input_type(group, name, wire, low, high):
             return "Subseconds" if name.startswith("SubSecTime") else "Ascii"
     if wire == "kUndefined" and name in {"UserComment", "GPSProcessingMethod", "GPSAreaInformation"}:
         if high == 0 and low <= 8:
-            return "Prefixed"
+            return "UserComment" if name == "UserComment" else "Prefixed"
     if wire == "kShort" and name == "ISOSpeedRatings" and (low, high) == (1, 0):
         return "PositiveShort"
     if wire == "kRational":

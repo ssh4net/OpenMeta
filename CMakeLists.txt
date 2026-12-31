@@ -429,6 +429,8 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_authoring.cc
   src/openmeta/metadata_creation.cc
   src/openmeta/metadata_named.cc
+  src/openmeta/metadata_named_capture.cc
+  src/openmeta/metadata_named_exif.cc
   src/openmeta/metadata_named_xmp.cc
   src/openmeta/metadata_named_regions.cc
   src/openmeta/metadata_template.cc
@@ -1099,6 +1101,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/gps_edit_test.cc
     tests/metadata_creation_test.cc
     tests/metadata_named_test.cc
+    tests/metadata_named_exif_test.cc
     tests/metadata_named_xmp_test.cc
     tests/metadata_named_records_test.cc
     tests/metadata_template_test.cc
@@ -1178,6 +1181,7 @@ if(OPENMETA_BUILD_TESTS)
       tests/jpeg_photoshop_irb_test.cc
       tests/jpeg_xmp_split_test.cc
       tests/metadata_creation_wire_test.cc
+      tests/metadata_named_capture_test.cc
       tests/psd_creation_wire_test.cc
       tests/nikon_capture_decode_test.cc
       tests/quick_exif_test.cc

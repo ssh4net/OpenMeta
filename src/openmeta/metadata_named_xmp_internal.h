@@ -268,11 +268,14 @@ validate_named_regions(std::span<const MetadataAssignment> fields,
                        std::span<const uint32_t> selected,
                        NamedRegionBounds* bounds) noexcept;
 
-/// The image creation route retains the dimensions collected while parsing
-/// fields so it can check them against the actual target before editing.
+struct NamedExifRequirements;
+
+/// The image route retains the requested dimensions and EXIF context so it
+/// can check both against the encoded target before publishing any edits.
 MetadataNamedResult
 build_named_store(std::span<const MetadataAssignment> fields, MetaStore* output,
                   const MetadataNamedOptions& options,
-                  NamedRegionBounds* bounds, bool native_iptc = true) noexcept;
+                  NamedRegionBounds* bounds, bool native_iptc = true,
+                  NamedExifRequirements* requirements = nullptr) noexcept;
 
 }  // namespace openmeta::detail

@@ -170,13 +170,13 @@ include ICC profiles. MIE, VRD and DR4 output are not supported.
 ### Catalog and synchronized creation
 
 Named creation uses contract 3. EXV support brings the create-only API to contract 4.
-Discovery lists 316 primary names. Rebuild C++ clients with matching
+Discovery lists 357 primary names. Rebuild C++ clients with matching
 headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 
 | Group | Names | Coverage and limits |
 | --- | ---: | --- |
 | IFD0 | 11 | Camera, author, software, copyright, description, modification time, print resolution and presentation orientation. |
-| ExifIFD | 60 | Exposure, sensitivity, lens, date, camera identity, flash, rendering, environmental sensors and ASCII UserComment. |
+| ExifIFD | 101 | Exposure, sensitivity, lens, date, identity, rendering, sensors, comments, subject coordinates, processing history and capture measurements. |
 | GPS | 31 | All native GPS fields except the automatically generated GPSVersionID. |
 | Composite | 1 | Composite:ISO generates a sensitivity group. Grouped dates and signed GPS values use the native descriptors and aliases. |
 | IPTC-IIM | 20 | The full descriptive, priority, location and editorial mapping table. |
@@ -192,7 +192,7 @@ maximum aperture order. An unknown aperture may use `0/0`. Use `HH:MM:SS`
 with an optional fraction for UTC GPS time, and `YYYY:MM:DD` for its date.
 Supply speed, distance and direction references with their values. For
 example, `GPS:GPSSpeedRef=K` and `GPS:GPSSpeed=4.5` mean 4.5 km/h.
-Prefixed comments, GPS processing method and area information accept ASCII.
+GPS processing method and area information accept ASCII.
 Use the typed API for already encoded data. A localized XMP property defaults to
 `x-default`. URI inputs need an ASCII scheme and an absolute reference.
 
@@ -219,6 +219,66 @@ metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee I
   Disable synchronization for ordinary create-only preservation. In the
   CLI, use `--synchronize` with `--input` or `--format exv`.
 
+### Versioned EXIF and capture records
+
+The 41 additional ExifIFD names in 0.8.64 write 24 native tags. For example, a document can identify the photographer separately from the
+author. Supply both values explicitly.
+
+```sh
+metacreate --format exif --output camera.exif \
+  IFD0:Artist=Lee ExifIFD:Photographer=Lee ExifIFD:ImageTitle=朝 \
+  'ExifIFD:SubjectArea=300 200 40 20' ExifIFD:ExifVersion=0300
+```
+
+`ExifVersion` takes four digits. `FlashpixVersion` accepts `0100`.
+An image can supply an existing version. A request cannot override it.
+OpenMeta also refuses to add a version if doing so would reinterpret an
+existing Unicode comment. The following checks apply regardless of field
+order.
+
+- EXIF 3 permits UTF-8 for the supported IFD0 description, camera, software,
+  artist and scalar copyright fields and ExifIFD owner and lens text.
+  `ImageTitle`, `Photographer`, `ImageEditor`, `CameraFirmware` and the three
+  processing software names require version `0300` or later even for ASCII.
+  Photographer and editor require IFD0 Artist. Firmware and processing
+  software require IFD0 Software. An image may supply these companions.
+- `UserComment` uses the ASCII identifier for ASCII text. For other text,
+  the UNICODE identifier precedes UTF-8 in EXIF 3 or UTF-16LE with a byte
+  order mark in older or unversioned EXIF. ExifTool 12.76 and 13.68 can
+  display the EXIF 3 case as UTF-16. Use a Unicode XMP description when
+  those readers must display the text. See the [encoding rules](translation.md#exif-text-and-version-metadata-059).
+- Development and learning fields accept an explicit or inherited `0300`
+  or `0310`. See the [published version discrepancy](exif_authoring_inventory.md).
+  `DevelopmentType` takes the packed SHORT or the characteristic and factory
+  setting as two numbers, each 1, 2 or 4. `DevelopmentTypeDescription` is
+  always UTF-8. The three correction flags accept 0 or 1. `NoiseReduction`
+  accepts 0 through 3. `LearningOptOutIn` takes usage and intention pairs.
+  Start with usage 0, then use distinct usage codes from 1 through 4.
+  Intentions range from 0 through 2. The writer counts the pairs.
+
+`SubjectLocation` takes X and Y. `SubjectArea` takes X and Y for a point,
+adds a diameter for a circle, or adds width and height for a rectangle.
+Use space- or comma-separated unsigned 16-bit numbers. Coordinates start
+at zero in the top left before orientation. Sizes must be positive. For
+each axis the first pixel is the center minus half the size rounded down.
+The entire area must fit the encoded image. For detached metadata the host
+checks the right and bottom edges.
+
+`CompositeImage` accepts codes 0 through 3 or a listed label. The count
+pair is total followed by used. Code 3 requires both the count and the
+exposure record. When a version is supplied it must be at least `0232`.
+Submit the complete capture group in one request. Each measurement table
+needs `Columns`, `Rows`, one `Names` value per column and one `Values`
+fraction per cell in row order. Device settings use dimensions and
+repeated strings. The [translation reference](translation.md) describes
+the exposure summaries, fraction limits and device strings.
+
+```sh
+metacreate --format exif --output measurement.exif \
+  ExifIFD:OECF/Columns=1 ExifIFD:OECF/Rows=2 ExifIFD:OECF/Names=Y \
+  ExifIFD:OECF/Values=-3/2 ExifIFD:OECF/Values=1/2
+```
+
 ### What the catalog excludes
 
 The generator admits only reviewed group and tag pairs with compatible
@@ -230,10 +290,7 @@ Generated tables are checked in. Normal library builds do not run the generator.
 | --- | --- |
 | EXIF and GPS links, GPSVersionID | The serializer owns offsets. GPS creation supplies the version. |
 | Width, height, bit depth, compression, channels, photometric/planar layout, ColorSpace, Gamma, FileSource, SceneType, CFAPattern | A name alone cannot establish the encoded image or color profile. |
-| SubjectArea and SubjectLocation | Pixel coordinates need the target geometry. |
 | Interoperability fields and RelatedSoundFile | These describe another directory, image or file whose relationship needs validation. |
-| ExifVersion, FlashpixVersion, LearningOptOutIn, development/correction fields and newer editor, firmware and author names | The corresponding version and processing context must be selected together. |
-| OECF, spatial frequency response, device settings, composite source counts and exposures | Binary structures and correlated capture history require more than an individual string. |
 | RAW storage, calibration, private tags and MakerNotes | These depend on samples, camera layout, existing offsets or vendor semantics. |
 | Other registry names, IPTC records, XMP schemas and structures | No reviewed conversion in this named interface. Use the appropriate typed or structured API where supported. |
 

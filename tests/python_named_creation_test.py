@@ -299,6 +299,19 @@ def _test_exv():
 
 def main():
     _test_exv()
+    capture = runpy.run_path(str(Path(__file__).with_name("creation_capture.py")))
+    capture_fields = capture["capture_fields"]()
+    assert openmeta.create_named_metadata(capture_fields).entry_count == 27
+    for byte_order in ("<", ">"):
+        original = capture["plain_tiff"](byte_order)
+        updated, report = openmeta.create_missing_metadata(original, capture_fields)
+        assert updated[:2] == original[:2] and report["created"] == 27
+        repeat, report = openmeta.create_missing_metadata(updated, capture_fields)
+        assert updated == repeat and report["preserved"] == 27
+    _expect_status(openmeta.create_named_metadata, "conflict", 0,
+                   [("ExifIFD:ImageTitle", "Tokyo"), ("ExifIFD:ExifVersion", "0232")])
+    _expect_status(openmeta.create_named_metadata, "invalid_value", 1,
+                   [("ExifIFD:ExifVersion", "0310"), ("ExifIFD:LearningOptOutIn", "0 1 0 2")])
     ext = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
     extension = openmeta.create_named_metadata([
         ("XMP-iptcExt:Event", "Berlin"),

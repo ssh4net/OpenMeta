@@ -85,15 +85,18 @@ create_metadata_text_frames(ContainerFormat format,
 /**
  * Add missing metadata to JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1.
  *
- * The request is authored and validated before reading image metadata. The
+ * The request is parsed before reading image metadata. A target can supply
+ * an existing EXIF version, Artist or Software required by new EXIF fields.
+ * An explicit conflicting EXIF version fails even in create-only mode. The
  * output is replaced only after the edited bytes pass readback verification.
  * Unsupported containers, unsafe carriers, or preservation failures leave the
  * caller's output unchanged. With synchronize enabled, selected existing
  * native groups must match the complete request. A conflicting value or an
  * incomplete existing list/group returns IncompatibleMetadata. An occupied
  * XMP record or list protects the complete root from partial insertions.
- * New IPTC pixel coordinates and MWG applied dimensions are checked against
- * the encoded canvas or primary TIFF directory before display orientation.
+ * New EXIF subject coordinates, IPTC pixel coordinates and MWG dimensions
+ * are checked against the encoded canvas or primary TIFF directory before
+ * display orientation.
  * When a JPEG edit adds only XMP, the typed editor validates the XMP store
  * and OpenMeta compares all bytes outside the XMP segments. Only the planned
  * size and offset changes in an MPF index are allowed. A decoded EXIF value

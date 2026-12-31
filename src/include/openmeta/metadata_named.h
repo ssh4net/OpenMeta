@@ -110,6 +110,10 @@ struct MetadataNamedResult final {
 /// localized properties. JPEG:Comment and PNG fields require a group prefix.
 /// A bare PNG keyword has no language tag. A suffix adds a language entry
 /// just before the text entry. The reported failure index starts from zero.
+/// Supply the four digits of ExifIFD:ExifVersion for versioned text and
+/// development fields. Subject coordinates describe the encoded image before
+/// orientation. Structured measurements use /Columns, /Rows and repeated
+/// /Values. A detached request cannot check the actual image dimensions.
 MetadataNamedResult
 create_named_metadata(std::span<const MetadataAssignment> fields,
                       MetaStore* output,

@@ -6,10 +6,14 @@
 #include "openmeta/metadata_translation.h"
 
 #include "metadata_capture_fields_internal.h"
+#include "metadata_exif_text_authoring_internal.h"
 #include "metadata_gps_fields_internal.h"
 #include "metadata_logical_field_internal.h"
+#include "metadata_named_capture_internal.h"
+#include "metadata_named_exif_internal.h"
 #include "metadata_named_xmp_internal.h"
 #include "metadata_ratio_internal.h"
+#include "metadata_text_fields_internal.h"
 #include "metadata_translation_iptc_xmp_mapping_internal.h"
 #include "xmp_datetime_internal.h"
 #include "xmp_structure_internal.h"
@@ -40,6 +44,15 @@ namespace {
     enum class Family : uint8_t { Exif, Iptc, Xmp, Jpeg, Png };
     enum class Type : uint8_t {
         Ascii,
+        ExifText,
+        Version,
+        Development,
+        Utf8,
+        UserComment,
+        Learning,
+        SubjectArea,
+        SubjectPoint,
+        Capture,
         U8,
         U16,
         PositiveShort,
@@ -85,6 +98,16 @@ namespace {
     {
         switch (type) {
         case Type::Ascii: return "ascii";
+        case Type::ExifText: return "exif_text";
+        case Type::Version: return "version";
+        case Type::Development: return "development_type";
+        case Type::Utf8: return "utf8";
+        case Type::UserComment: return "user_comment";
+        case Type::Learning: return "learning_pairs";
+        case Type::SubjectArea: return "subject_area";
+        case Type::SubjectPoint: return "ushort2";
+        case Type::Capture:
+            return {};  // The capture leaf defines its own type.
         case Type::U8: return "u8";
         case Type::U16: return "u16";
         case Type::PositiveShort: return "positive_u16";
@@ -207,6 +230,20 @@ namespace {
 
 #include "metadata_named_tags.inc"
 
+    constexpr auto kDefinitions = [] {
+        std::array<Definition, std::size(kSimpleDefinitions)
+                                   + std::size(detail::kNamedCaptureTags)>
+            all {};
+        size_t pos = 0U;
+        for (const auto& def : kSimpleDefinitions)
+            all[pos++] = def;
+        for (const auto& tag : detail::kNamedCaptureTags)
+            all[pos++] = { tag,           Family::Exif,
+                           Type::Capture, detail::named_capture_tag(tag.name),
+                           "exififd",     {} };
+        return all;
+    }();
+
     constexpr size_t kTagCount = std::size(kDefinitions);
     constexpr auto catalog() noexcept
     {
@@ -225,6 +262,7 @@ namespace {
     {
         for (const Definition& def : kDefinitions) {
             if (def.tag.name.find(':') == std::string_view::npos
+                || (def.type == Type::Capture && !def.id)
                 || (def.family != Family::Exif && def.id != 0U
                     && mapping(def.id).iptc_dataset != def.id))
                 return false;
@@ -360,6 +398,11 @@ namespace {
         }
         if (result->numeric) {
             switch (result->def->type) {
+            case Type::Capture:
+                if (result->def->tag.choices.empty())
+                    return Status::InvalidValue;
+                break;
+            case Type::Development:
             case Type::U8:
             case Type::U16:
             case Type::PositiveShort:
@@ -420,6 +463,9 @@ namespace {
         if (def.group == "exififd" && detail::capture_enum_tag(def.id)
             && !detail::capture_enum_code_valid(def.id, number))
             return Status::OutOfRange;
+        if (def.group == "exififd" && def.id >= 0xa40fU && def.id <= 0xa412U
+            && number > (def.id == 0xa412U ? 3U : 1U))
+            return Status::OutOfRange;
         if ((def.group == "ifd0" && def.id == 0x0112U
              && (number < 1U || number > 8U))
             || (def.group == "ifd0" && def.id == 0x0128U
@@ -468,6 +514,8 @@ namespace {
         std::span<const MetadataAssignment> fields;
         std::vector<Resolved> resolved;
         detail::NamedXmpPlan structures;
+        detail::NamedCapturePlan capture;
+        detail::NamedExifRequirements exif;
         std::vector<MetadataAuthoringEntry> entries;
         std::vector<uint32_t> owners;
         size_t count     = 0U;
@@ -733,6 +781,11 @@ namespace {
     {
         Resolved& field       = plan.resolved[index];
         const Definition& def = *field.def;
+        auto& req              = plan.exif;
+        constexpr auto missing = kInvalidMetadataCreationFieldIndex;
+        if (def.group == "exififd" && req.development == missing
+            && (detail::development_correction_tag(def.id) || def.id == 0x9287U))
+            req.development = index;
         if (def.group == "gpsifd") {
             if (!plan.gps_version) {
                 static constexpr std::array<uint8_t, 4> kVersion { 2, 3, 0, 0 };
@@ -790,6 +843,70 @@ namespace {
             return Status::Ok;
         }
         case Type::Lens: status = lens_value(field, text, &value); break;
+        case Type::Development:
+        case Type::Learning:
+            if (field.numeric && text.find_first_of(", ") != text.npos)
+                return Status::InvalidValue;
+            status = detail::named_exif_words(def.id, text, &field.encoded,
+                                              &value, nullptr);
+            break;
+        case Type::SubjectArea:
+        case Type::SubjectPoint: {
+            auto& geometry = def.type == Type::SubjectPoint ? req.location
+                                                            : req.area;
+            geometry.field = index;
+            status = detail::named_exif_words(def.id, text, &field.encoded,
+                                              &value, &geometry);
+            break;
+        }
+        case Type::Version:
+            value = make_value_view_bytes(std::as_bytes(std::span(text)));
+            break;
+        case Type::ExifText:
+        case Type::Utf8:
+        case Type::UserComment: {
+            bool plain = false;
+            if (!detail::exif_text_valid(text, &plain)
+                || text.starts_with("\xef\xbb\xbf"))
+                return Status::InvalidValue;
+            if (def.type == Type::UserComment) {
+                if (!plain)
+                    req.unicode_comment = index;
+                detail::encode_exif_user_comment(text, plain, req.version,
+                                                 &field.encoded);
+                value = make_value_view_bytes(field.encoded);
+                break;
+            }
+            if ((!plain || detail::exif3_text_tag(def.id))
+                && req.version3 == missing) {
+                req.version3                 = index;
+                req.version3_for_legacy_text = !detail::exif3_text_tag(def.id)
+                                               && def.type != Type::Utf8;
+            }
+            if (def.id == 0x013bU)
+                req.supplies_artist = true;
+            if (def.id == 0x0131U)
+                req.supplies_software = true;
+            if ((def.id == 0xa437U || def.id == 0xa438U)
+                && req.artist == missing)
+                req.artist = index;
+            if (def.id >= 0xa439U && def.id <= 0xa43cU
+                && req.software == missing)
+                req.software = index;
+            const bool utf8 = !plain || def.type == Type::Utf8;
+            value = make_value_view_text(text, utf8 ? TextEncoding::Utf8
+                                                    : TextEncoding::Ascii);
+            if (utf8) {
+                MetadataAuthoringEntry authored {
+                    make_exif_tag_key_view(def.group, def.id), value
+                };
+                authored.wire_type  = { WireFamily::Tiff, 129U };
+                authored.wire_count = static_cast<uint32_t>(text.size() + 1U);
+                plan.append(index, authored);
+                return Status::Ok;
+            }
+            break;
+        }
         case Type::GpsTime:
         case Type::GpsDate: status = gps_clock(field, text, &value); break;
         case Type::Prefixed: {
@@ -1043,6 +1160,7 @@ namespace {
             return failure(schema);
         size_t companions = 0U;
         std::vector<uint32_t> structured;
+        std::vector<uint32_t> capture;
         std::array<uint32_t, kTagCount> counts {};
         for (uint32_t i = 0U; i < plan.fields.size(); ++i) {
             const MetadataAssignment input = plan.fields[i];
@@ -1073,7 +1191,7 @@ namespace {
                 ++companions;
             }
             field.ordinal
-                = ++counts[static_cast<size_t>(field.def - kDefinitions)];
+                = ++counts[static_cast<size_t>(field.def - kDefinitions.data())];
             if (field.ordinal > 1U && !field.def->tag.repeatable) {
                 if (!field.def->tag.localized)
                     return failure(Status::Duplicate, i);
@@ -1087,8 +1205,38 @@ namespace {
             if (input.value.empty()
                 || !detail::metadata_logical_text_is_valid(input.value))
                 return failure(Status::InvalidValue, i);
+            if (field.def->type == Type::Version) {
+                uint32_t version = 0U;
+                if (!detail::exif_version(std::as_bytes(std::span(input.value)),
+                                          &version)
+                    || version == 0U
+                    || (field.def->id == 0xa000U && version != 100U))
+                    return failure(Status::InvalidValue, i);
+                if (field.def->id == 0x9000U) {
+                    plan.exif.version       = version;
+                    plan.exif.version_field = i;
+                }
+            } else if (field.def->type == Type::Capture) {
+                if (field.numeric
+                    && input.value.find_first_not_of("0123456789")
+                           != input.value.npos)
+                    return failure(Status::InvalidValue, i);
+                capture.push_back(i);
+            }
         }
 
+        if (!capture.empty()) {
+            // Canonicalize aliases after resolving the whole request. Keep
+            // source indexes intact for errors and first-contributor order.
+            std::vector<MetadataAssignment> canonical(plan.fields.begin(),
+                                                      plan.fields.end());
+            for (uint32_t i : capture)
+                canonical[i].name = plan.resolved[i].def->tag.name;
+            const auto result = detail::plan_named_capture(canonical, capture,
+                                                           &plan.capture);
+            if (!result.ok())
+                return result;
+        }
         if (!structured.empty()) {
             const auto result = detail::plan_named_xmp(plan.fields, structured,
                                                        options,
@@ -1105,6 +1253,7 @@ namespace {
         }
 
         size_t next = 0U;
+        size_t next_capture = 0U;
         for (uint32_t i = 0U; i < plan.fields.size(); ++i) {
             if (!plan.resolved[i].def) {
                 // Each selected field contributes a leaf, preceded by any
@@ -1121,6 +1270,21 @@ namespace {
             }
             const std::string_view value = plan.fields[i].value;
             const auto& def              = *plan.resolved[i].def;
+            if (def.type == Type::Capture) {
+                const auto& entries = plan.capture.entries;
+                if (next_capture < entries.size()
+                    && entries[next_capture].field == i) {
+                    const auto& entry = entries[next_capture++].entry;
+                    plan.append(i, entry);
+                    if (plan.full)
+                        return failure(Status::LimitExceeded, i);
+                    if (detail::composite_tag(entry.key.data.exif_tag.tag)
+                        && plan.exif.composite
+                               == kInvalidMetadataCreationFieldIndex)
+                        plan.exif.composite = i;
+                }
+                continue;
+            }
             if (def.type == Type::XmpDate) {
                 ParsedXmpDateTime date;
                 if (!parse_xmp_datetime(value, &date, true))
@@ -1157,6 +1321,8 @@ namespace {
             if (plan.full)
                 return failure(Status::LimitExceeded, i);
         }
+        if (next_capture != plan.capture.entries.size())
+            return failure(Status::ValidationFailed);
         return check_sensitivity(plan);
     }
 
@@ -1323,7 +1489,8 @@ MetadataNamedResult
 detail::build_named_store(std::span<const MetadataAssignment> fields,
                           MetaStore* output,
                           const MetadataNamedOptions& options,
-                          NamedRegionBounds* bounds, bool native_iptc) noexcept
+                          NamedRegionBounds* bounds, bool native_iptc,
+                          NamedExifRequirements* requirements) noexcept
 {
     if (!output)
         return failure(Status::NullOutput);
@@ -1334,6 +1501,10 @@ detail::build_named_store(std::span<const MetadataAssignment> fields,
         return failure(Status::LimitExceeded, options.max_fields);
     Plan plan(fields);
     MetadataNamedResult result = plan_fields(plan, options, native_iptc);
+    if (!result.ok())
+        return result;
+    result = detail::check_named_exif_request(plan.exif,
+                                              requirements != nullptr);
     if (!result.ok())
         return result;
     MetaStore staged;
@@ -1369,6 +1540,8 @@ detail::build_named_store(std::span<const MetadataAssignment> fields,
     }
     if (bounds)
         *bounds = plan.structures.bounds;
+    if (requirements)
+        *requirements = plan.exif;
     return result;
 }
 

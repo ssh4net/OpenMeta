@@ -132,7 +132,7 @@ singletons fail the request.
 Catalog and synchronization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Contract 3 provides 316 primary names. They include 11 IFD0, 60 ExifIFD,
+Contract 3 provides 357 primary names. They include 11 IFD0, 101 ExifIFD,
 31 GPS, one composite ISO, 20 IPTC, 172 XMP, one JPEG and 20 PNG assignments. Use native
 APEX units for shutter and aperture values. ``LensSpecification`` takes
 four numbers in minimum and maximum focal length order followed by their
@@ -150,10 +150,32 @@ requires existing selected values to agree with the request.
 
     metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee IPTC:City=Rome
 
-Non-ASCII prefixed comments, version-specific tags, image layout,
-calibration, related files and private camera structures need additional
-encoding or image context. The serializer owns directory links and the
-generated GPS version.
+Versioned EXIF and capture records
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Version 0.8.64 adds 41 names covering 24 native EXIF tags. Use the four
+digits of ``ExifVersion`` or an existing image version. OpenMeta rejects
+conflicting versions. EXIF 3 text can use UTF-8. Photographer and editor
+require Artist. Firmware and processing software require Software.
+For non-ASCII ``UserComment`` the UNICODE identifier precedes UTF-8 in
+EXIF 3 or UTF-16LE with a byte order mark in earlier or unversioned files.
+ExifTool 12.76 and 13.68 can display the EXIF 3 form incorrectly.
+
+.. code-block:: console
+
+    metacreate --format exif --output camera.exif IFD0:Artist=Lee ExifIFD:Photographer=Lee 'ExifIFD:SubjectArea=300 200 40 20' ExifIFD:ExifVersion=0300
+
+Use ``0300`` or ``0310`` for the development, correction and learning
+fields. Use usage and intention pairs for ``LearningOptOutIn`` with
+usage zero first. ``SubjectLocation`` takes X and Y. ``SubjectArea``
+also accepts a diameter or a width and height. Image edits check the
+area against the encoded image before orientation.
+
+Submit a complete composite group. For OECF and spatial frequency
+response, supply dimensions, one name per column and one rational per
+cell. Device settings use dimensions and a list of strings. See the
+:doc:`translation` reference for the binary layouts and limits.
+The serializer owns directory links and the generated GPS version.
 
 Structured and custom XMP
 ~~~~~~~~~~~~~~~~~~~~~~~~~

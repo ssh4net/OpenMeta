@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 
 from cli_metacreate_structures import check_structured_catalog
 from creation_iptc_ext import check_extension_catalog
+from creation_capture import capture_fields, capture_values, plain_tiff
 from creation_native_text import itxt, jpeg_comment
 
 
@@ -144,13 +145,15 @@ def parse_exif(data):
         for i in range(count):
             entry = pos + 2 + 12 * i
             tag, kind, items = struct.unpack_from(order + "HHI", data, entry)
-            size = items * {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 10: 8}[kind]
+            size = items * {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 10: 8, 129: 1}[kind]
             at = uint(entry + 8) if size > 4 else entry + 8
             block = data[at:at + size]
             assert tag not in result and len(block) == size
-            if kind == 2:
+            if kind in (2, 129):
                 assert block.endswith(b"\0")
-                value = block[:-1].decode("ascii")
+                value = block[:-1].decode("ascii" if kind == 2 else "utf-8")
+            elif kind == 3 and items > 1:
+                value = struct.unpack(order + str(items) + "H", block)
             elif kind == 7 or (kind == 1 and items > 1):
                 value = block
             elif kind in (5, 10):
@@ -246,6 +249,25 @@ def check_catalog(run, work):
         assert node.text == value, (path, node.text, value)
     names.update(check_structured_catalog(run, work))
     names.update(check_extension_catalog(run, work))
+    captures = capture_fields()
+    native = write("exif", "capture.exif", captures)
+    assert parse_exif(native) == capture_values("<" if native[:2] == b"II" else ">")
+    alternate = [(aliases[key] or key, value) for key, value in captures]
+    assert write("exif", "capture-alias.exif", alternate) == native
+    # Verify big-endian payloads directly rather than normalizing both through
+    # the library. Rational words swap, but each UTF-16 setting keeps its BOM.
+    original = plain_tiff(">")
+    (work / "big.tiff").write_bytes(original)
+    args = [k + "=" + v for k, v in captures]
+    run("--input", "big.tiff", "--output", "big-edited.tiff", *args)
+    updated = (work / "big-edited.tiff").read_bytes()
+    assert updated.startswith(b"MM\0*")
+    actual = parse_exif(updated)
+    assert actual["ExifIFD"] == capture_values(">")["ExifIFD"]
+    at = actual["IFD0"][273][1]
+    assert updated[at:at + 31 * 23] == original[-31 * 23:]
+    run("--input", "big-edited.tiff", "--output", "big-again.tiff", *args)
+    assert (work / "big-again.tiff").read_bytes() == updated
     fields_png = [
         ("Title", "Garden"), ("Author", "A. Lee"), ("Description", "First snow"),
         ("Copyright", "A. Lee 2026"), ("Creation Time", "2026-12-31T02:30:00Z"),

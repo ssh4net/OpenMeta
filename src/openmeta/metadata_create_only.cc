@@ -11,8 +11,11 @@
 
 #include "metadata_create_only_internal.h"
 #include "metadata_creation_wire_internal.h"
+#include "metadata_learning_fields_internal.h"
+#include "metadata_named_exif_internal.h"
 #include "metadata_named_xmp_internal.h"
 #include "metadata_png_creation_internal.h"
+#include "metadata_structured_fields_internal.h"
 #include "psd_edit_internal.h"
 #include "transfer_xmp_internal.h"
 #include "xmp_projection_internal.h"
@@ -177,6 +180,8 @@ namespace {
             if (tag == 0x8827U || (tag >= 0x8830U && tag <= 0x8835U)) {
                 return 0x20004U;
             }
+            if (tag >= 0xa460U && tag <= 0xa462U)
+                return 0x20005U;
         }
         return 0U;
     }
@@ -849,9 +854,38 @@ namespace {
         if (left_bytes && right_bytes) {
             std::span<const std::byte> a;
             std::span<const std::byte> b;
-            return value_byte_view(left_store, left, &a)
-                   && value_byte_view(right_store, right, &b)
-                   && bytes_equal(a, b);
+            if (!value_byte_view(left_store, left, &a)
+                || !value_byte_view(right_store, right, &b)
+                || a.size() != b.size())
+                return false;
+            // Named UNDEFINED structures are authored in little-endian order.
+            // A TIFF rewrite preserves the target's byte order. Compare the
+            // complete representation, including column names and string BOMs.
+            const bool little = !any(left.flags, EntryFlags::ValueBigEndian);
+            const bool other_little = !any(right.flags,
+                                           EntryFlags::ValueBigEndian);
+            if (left.value.kind == MetaValueKind::Bytes
+                && little != other_little
+                && left.key.kind == MetaKeyKind::ExifTag) {
+                const auto tag = left.key.data.exif_tag.tag;
+                if (detail::primary_exif_entry(left_store.arena(), left, tag)
+                    && detail::primary_exif_entry(right_store.arena(), right,
+                                                  tag)
+                    && (detail::structured_capture_tag(tag) || tag == 0xa462U
+                        || tag == detail::kLearningOptOutInTag)) {
+                    std::vector<std::byte> converted(a.begin(), a.end());
+                    const bool ok
+                        = tag == 0xa462U
+                              ? detail::composite_swap_bytes(converted, little)
+                          : tag == detail::kLearningOptOutInTag
+                              ? detail::learning_opt_out_in_swap_words(
+                                    converted, little, other_little)
+                              : detail::structured_capture_swap(converted, tag,
+                                                                little);
+                    return ok && bytes_equal(converted, b);
+                }
+            }
+            return bytes_equal(a, b);
         }
         return left.value.kind == MetaValueKind::Empty
                && xmp_container_kind(left) == xmp_container_kind(right);
@@ -1295,8 +1329,10 @@ create_missing_metadata(std::span<const std::byte> input,
                              || kind == TransferTargetFormat::Psd;
     MetaStore requested;
     detail::NamedRegionBounds region_bounds;
+    detail::NamedExifRequirements exif_requirements;
     result.named = detail::build_named_store(fields, &requested, options,
-                                             &region_bounds, native_iptc);
+                                             &region_bounds, native_iptc,
+                                             &exif_requirements);
     if (!result.named.ok()) {
         result.status       = MetadataCreateOnlyStatus::NamedCreationFailed;
         result.failed_field = result.named.failed_field;
@@ -1343,6 +1379,15 @@ create_missing_metadata(std::span<const std::byte> input,
         return result;
     }
 
+    const auto context = detail::finish_named_exif_request(exif_requirements,
+                                                           read.snapshot.store,
+                                                           fields, &requested);
+    if (!context.ok()) {
+        result.failed_field    = context.failed_field;
+        result.status          = MetadataCreateOnlyStatus::IncompatibleMetadata;
+        result.transfer_status = TransferStatus::Unsupported;
+        return result;
+    }
     bool has_gps_request = false;
     bool has_png_text    = false;
     for (const Entry& entry : requested.entries()) {
@@ -1464,6 +1509,8 @@ create_missing_metadata(std::span<const std::byte> input,
     bool has_xmp            = false;
     bool add_iptc_regions   = false;
     bool add_mwg_regions    = false;
+    bool add_subject_area     = false;
+    bool add_subject_location = false;
     bool has_iptc           = false;
     bool new_non_ascii_iptc = false;
     for (const EntryId id : candidate_entries) {
@@ -1486,6 +1533,8 @@ create_missing_metadata(std::span<const std::byte> input,
         selected_entries.push_back(id);
         if (candidate.key.kind == MetaKeyKind::ExifTag) {
             has_exif = true;
+            add_subject_area |= candidate.key.data.exif_tag.tag == 0x9214U;
+            add_subject_location |= candidate.key.data.exif_tag.tag == 0xa214U;
         } else if (candidate.key.kind == MetaKeyKind::XmpProperty) {
             has_xmp = true;
             const auto& prop = candidate.key.data.xmp_property;
@@ -1505,6 +1554,21 @@ create_missing_metadata(std::span<const std::byte> input,
         }
     }
 
+    if (add_subject_area || add_subject_location) {
+        const auto size = named_canvas(input, kind);
+        for (const auto* subject :
+             { add_subject_area ? &exif_requirements.area : nullptr,
+               add_subject_location ? &exif_requirements.location : nullptr }) {
+            if (subject
+                && (!size.valid() || subject->right > size.width
+                    || subject->bottom > size.height)) {
+                result.failed_field = subject->field;
+                result.status = MetadataCreateOnlyStatus::IncompatibleMetadata;
+                result.transfer_status = TransferStatus::Unsupported;
+                return result;
+            }
+        }
+    }
     if (!region_canvas_matches(input, kind, region_bounds, add_iptc_regions,
                                add_mwg_regions, &result.failed_field)) {
         result.status          = MetadataCreateOnlyStatus::IncompatibleMetadata;
