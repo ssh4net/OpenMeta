@@ -6496,6 +6496,7 @@ namespace {
         const MetaValue* value = nullptr;
         Container container    = Container::Seq;
         bool explicit_index    = false;
+        bool empty_container   = false;
     };
 
     struct PortableLangAltProperty final {
@@ -6545,6 +6546,7 @@ namespace {
         std::string_view child;
         std::string_view grandchild;
         uint32_t order         = 0U;
+        uint32_t child_order   = 0U;
         const MetaValue* value = nullptr;
     };
 
@@ -6555,6 +6557,8 @@ namespace {
         std::string_view grandchild;
         std::string_view lang;
         uint32_t order         = 0U;
+        uint32_t child_order   = 0U;
+        uint32_t array_order   = 0U;
         const MetaValue* value = nullptr;
     };
 
@@ -6565,6 +6569,8 @@ namespace {
         std::string_view grandchild;
         uint32_t index         = 0U;
         uint32_t order         = 0U;
+        uint32_t child_order   = 0U;
+        uint32_t array_order   = 0U;
         const MetaValue* value = nullptr;
         PortableIndexedProperty::Container container
             = PortableIndexedProperty::Container::Seq;
@@ -6768,13 +6774,17 @@ namespace {
             return PortableIndexedProperty::Container::Seq;
         }
 
-        if (prefix == "photoshop" && name == "SupplementalCategories") {
+        if (prefix == "photoshop"
+            && (name == "SupplementalCategories" || name == "DocumentAncestors"
+                || name == "TextLayers")) {
             return PortableIndexedProperty::Container::Bag;
         }
         if (prefix == "plus" && name == "ImageAlterationConstraints") {
             return PortableIndexedProperty::Container::Bag;
         }
-        if (prefix == "lr" && name == "hierarchicalSubject") {
+        if (prefix == "lr"
+            && (name == "hierarchicalSubject"
+                || name == "weightedFlatSubject")) {
             return PortableIndexedProperty::Container::Bag;
         }
 
@@ -6820,7 +6830,8 @@ namespace {
             return name == "SupplementalCategories";
         }
         if (prefix == "lr") {
-            return name == "hierarchicalSubject";
+            return name == "hierarchicalSubject"
+                   || name == "weightedFlatSubject";
         }
         if (prefix == "plus") {
             return name == "ImageAlterationConstraints";
@@ -6919,7 +6930,9 @@ namespace {
             || iptc_extension_bag(prefix, name)
             || iptc_core_code_bag(prefix, name)
             || (prefix == "photoshop" && name == "SupplementalCategories")
-            || (prefix == "lr" && name == "hierarchicalSubject")
+            || (prefix == "lr"
+                && (name == "hierarchicalSubject"
+                    || name == "weightedFlatSubject"))
             || (prefix == "plus" && name == "ImageAlterationConstraints")) {
             *out_shape = PortablePropertyShape::Indexed;
             return true;
@@ -9582,6 +9595,11 @@ namespace {
                 item.index  = 1U;
                 item.order  = order;
                 item.value  = &e.value;
+                // The decoder represents an empty standard array as empty
+                // text at its base path. Only a path with an explicit index
+                // denotes an empty list item.
+                item.empty_container = e.value.kind == MetaValueKind::Text
+                                       && e.value.count == 0U;
                 item.container
                     = portable_existing_xmp_indexed_container(prefix,
                                                               portable_name);
@@ -12066,6 +12084,9 @@ namespace {
                 = arena_string(arena, e.key.data.xmp_property.property_path);
             // The decoder records a nonempty rdf:about as an About key.
             // One generated Description cannot identify two resources.
+            if (preserve && ns == kXmpNsRdf
+                && (path == "ID" || path == "nodeID"))
+                return false;
             if (preserve && ns == kXmpNsRdf && path == "About") {
                 const MetaValue& v = e.value;
                 if (v.kind != MetaValueKind::Text
@@ -13565,6 +13586,9 @@ namespace {
         if (a.base != b.base) {
             return a.base < b.base;
         }
+        if (a.child_order != b.child_order) {
+            return a.child_order < b.child_order;
+        }
         if (a.order != b.order) {
             return a.order < b.order;
         }
@@ -13583,6 +13607,12 @@ namespace {
         }
         if (a.base != b.base) {
             return a.base < b.base;
+        }
+        if (a.child_order != b.child_order) {
+            return a.child_order < b.child_order;
+        }
+        if (a.array_order != b.array_order) {
+            return a.array_order < b.array_order;
         }
         if (a.order != b.order) {
             return a.order < b.order;
@@ -13605,6 +13635,12 @@ namespace {
         }
         if (a.base != b.base) {
             return a.base < b.base;
+        }
+        if (a.child_order != b.child_order) {
+            return a.child_order < b.child_order;
+        }
+        if (a.array_order != b.array_order) {
+            return a.array_order < b.array_order;
         }
         if (a.order != b.order) {
             return a.order < b.order;
@@ -13874,6 +13910,11 @@ namespace {
 
         uint32_t position = 0U;
         for (size_t i = 0; i < items.size(); ++i) {
+            if (items[i].empty_container) {
+                w->record_projection(items[i].order,
+                                     detail::ProjectionOutcome::Emitted);
+                continue;
+            }
             if (!items[i].value
                 || !portable_scalar_like_value_supported(arena,
                                                          *items[i].value)) {
@@ -15116,62 +15157,49 @@ namespace {
                 continue;
             }
 
-            if (nested_order <= idx_order && nested_order <= nested_lang_order
-                && nested_order <= nested_idx_order) {
-                size_t nested_j = nested_i + 1U;
+            uint32_t nested_child_order = nested_order;
+            std::string_view nested_child;
+            if (nested_i < nested_items.size()) {
+                nested_child = nested_items[nested_i].child;
+            }
+            if (nested_lang_order < nested_child_order) {
+                nested_child_order = nested_lang_order;
+                nested_child = nested_lang_alt_items[nested_lang_alt_i].child;
+            }
+            if (nested_idx_order < nested_child_order) {
+                nested_child_order = nested_idx_order;
+                nested_child = nested_indexed_items[nested_indexed_i].child;
+            }
+            if (nested_child_order <= idx_order) {
+                size_t nested_j = nested_i;
                 while (nested_j < nested_items.size()
-                       && nested_items[nested_j].child
-                              == nested_items[nested_i].child) {
+                       && nested_items[nested_j].child == nested_child)
                     nested_j += 1U;
-                }
-                (void)emit_portable_structured_nested_child_group(
-                    w, prefix, nested_items[nested_i].child, arena,
-                    std::span<const PortableStructuredNestedProperty>(
-                        nested_items.data() + nested_i, nested_j - nested_i),
-                    std::span<const PortableStructuredNestedLangAltProperty>(),
-                    std::span<const PortableStructuredNestedIndexedProperty>());
-                nested_i = nested_j;
-                continue;
-            }
 
-            if (nested_lang_order <= idx_order
-                && nested_lang_order <= nested_idx_order) {
-                size_t nested_lang_alt_j = nested_lang_alt_i + 1U;
-                while (
-                    nested_lang_alt_j < nested_lang_alt_items.size()
-                    && nested_lang_alt_items[nested_lang_alt_j].child
-                           == nested_lang_alt_items[nested_lang_alt_i].child) {
+                size_t nested_lang_alt_j = nested_lang_alt_i;
+                while (nested_lang_alt_j < nested_lang_alt_items.size()
+                       && nested_lang_alt_items[nested_lang_alt_j].child
+                              == nested_child)
                     nested_lang_alt_j += 1U;
-                }
-                (void)emit_portable_structured_nested_child_group(
-                    w, prefix, nested_lang_alt_items[nested_lang_alt_i].child,
-                    arena, std::span<const PortableStructuredNestedProperty>(),
-                    std::span<const PortableStructuredNestedLangAltProperty>(
-                        nested_lang_alt_items.data() + nested_lang_alt_i,
-                        nested_lang_alt_j - nested_lang_alt_i),
-                    std::span<const PortableStructuredNestedIndexedProperty>());
-                nested_lang_alt_i = nested_lang_alt_j;
-                continue;
-            }
 
-            if (nested_idx_order <= idx_order) {
-                size_t nested_indexed_j = nested_indexed_i + 1U;
-                while (
-                    nested_indexed_j < nested_indexed_items.size()
-                    && nested_indexed_items[nested_indexed_j].child
-                           == nested_indexed_items[nested_indexed_i].child
-                    && nested_indexed_items[nested_indexed_j].container
-                           == nested_indexed_items[nested_indexed_i].container) {
+                size_t nested_indexed_j = nested_indexed_i;
+                while (nested_indexed_j < nested_indexed_items.size()
+                       && nested_indexed_items[nested_indexed_j].child
+                              == nested_child)
                     nested_indexed_j += 1U;
-                }
+
                 (void)emit_portable_structured_nested_child_group(
-                    w, prefix, nested_indexed_items[nested_indexed_i].child,
-                    arena, std::span<const PortableStructuredNestedProperty>(),
-                    std::span<const PortableStructuredNestedLangAltProperty>(),
-                    std::span<const PortableStructuredNestedIndexedProperty>(
-                        nested_indexed_items.data() + nested_indexed_i,
-                        nested_indexed_j - nested_indexed_i));
-                nested_indexed_i = nested_indexed_j;
+                    w, prefix, nested_child, arena,
+                    nested_items.subspan(nested_i, nested_j - nested_i),
+                    nested_lang_alt_items.subspan(nested_lang_alt_i,
+                                                  nested_lang_alt_j
+                                                      - nested_lang_alt_i),
+                    nested_indexed_items.subspan(nested_indexed_i,
+                                                 nested_indexed_j
+                                                     - nested_indexed_i));
+                nested_i          = nested_j;
+                nested_lang_alt_i = nested_lang_alt_j;
+                nested_indexed_i  = nested_indexed_j;
                 continue;
             }
 
@@ -15205,6 +15233,49 @@ namespace {
         return true;
     }
 
+    // The collector visits entries in source order but separates scalars,
+    // language alternatives and indexed values. Rank each resource across
+    // the three streams, and each array within its own stream. Preserve the
+    // original leaf order for projection reports and for array members.
+    using PortableNestedOrders
+        = std::unordered_map<PortableStructuredNestedClaimKey, uint32_t,
+                             PortableStructuredNestedClaimKeyHash,
+                             PortableStructuredNestedClaimKeyEq>;
+
+    template<class Item>
+    static void
+    collect_nested_resource_order(const std::vector<Item>& items,
+                                  PortableNestedOrders& orders) noexcept
+    {
+        for (const auto& item : items) {
+            // A real leaf has a nonempty name. Reserve the empty name for
+            // its parent, keeping fully qualified components distinct.
+            const PortableStructuredNestedClaimKey key {
+                item.prefix, item.base, item.child, {}
+            };
+            const auto it = orders.try_emplace(key, item.order).first;
+            if (item.order < it->second)
+                it->second = item.order;
+        }
+    }
+
+    template<class Item>
+    static void assign_nested_array_order(std::vector<Item>& items,
+                                          PortableNestedOrders& orders) noexcept
+    {
+        for (auto& item : items) {
+            const PortableStructuredNestedClaimKey parent {
+                item.prefix, item.base, item.child, {}
+            };
+            item.child_order = orders.find(parent)->second;
+            const PortableStructuredNestedClaimKey array {
+                item.prefix, item.base, item.child, item.grandchild
+            };
+            item.array_order
+                = orders.try_emplace(array, item.order).first->second;
+        }
+    }
+
     static void emit_portable_structured_groups(
         SpanWriter* w, const ByteArena& arena,
         std::vector<PortableStructuredProperty>* structured,
@@ -15225,6 +15296,22 @@ namespace {
                 && structured_nested_lang_alt->empty()
                 && structured_nested_indexed->empty())) {
             return;
+        }
+
+        if (!structured_nested->empty() || !structured_nested_lang_alt->empty()
+            || !structured_nested_indexed->empty()) {
+            PortableNestedOrders orders;
+            collect_nested_resource_order(*structured_nested, orders);
+            collect_nested_resource_order(*structured_nested_lang_alt, orders);
+            collect_nested_resource_order(*structured_nested_indexed, orders);
+            for (auto& item : *structured_nested) {
+                const PortableStructuredNestedClaimKey parent {
+                    item.prefix, item.base, item.child, {}
+                };
+                item.child_order = orders.find(parent)->second;
+            }
+            assign_nested_array_order(*structured_nested_lang_alt, orders);
+            assign_nested_array_order(*structured_nested_indexed, orders);
         }
 
         std::stable_sort(structured->begin(), structured->end(),

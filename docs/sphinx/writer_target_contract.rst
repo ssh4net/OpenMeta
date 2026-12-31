@@ -437,6 +437,10 @@ Target Summary
        movie offsets and primary ICC properties for supported HEIF and AVIF
        layouts.
      - Does not rewrite arbitrary BMFF scene/property graphs.
+   * - ``PSD``
+     - EXIF, XMP, IPTC IIM and ICC image resources
+     - Preserve unselected resources and all bytes after the resource section.
+     - Existing PSD v1 only. Bitmap and indexed modes reject ICC replacement.
    * - ``EXR``
      - flat text or typed per-part metadata through the EXR emitter or
        adapter batch
@@ -746,7 +750,8 @@ contains a TIFF header and its data. The XMP UUID
 ``be7acfcb-97a9-42e8-9c71-999491e3afac`` contains the complete packet.
 OpenMeta replaces matching UUIDs and native ``Exif`` or XMP ``xml`` boxes
 for the selected family. It leaves unrelated XML, unknown UUIDs, IPTC
-and GeoTIFF boxes in place.
+and GeoTIFF boxes in place. A photographic EXIF overlay excludes the
+mapping TIFF inside the GeoJP2 UUID, even if the map has matching tags.
 
 Use ``prepare_metadata_for_target`` to build typed blocks. If you construct a
 ``TransferBlockKind::Exif`` block for ``jp2:box-exif`` directly, start its
@@ -978,6 +983,28 @@ foreign top-level ``meta`` item graphs that satisfy the same bounded
 primary-item contract. Foreign graphs without ``pitm``, with unsupported
 ``iloc``, with multiple competing item tables, or otherwise outside that
 bounded shape are reported as unsupported instead of being guessed.
+
+Photoshop PSD v1
+----------------
+
+Use ``TransferTargetFormat::Psd`` with an existing PSD v1 document.
+Supply the actual dimensions, channel count, depth and sample format
+when known. For a manually prepared bundle, call
+``validate_transfer_target_image_spec_for_edit`` with the target bytes
+and the same specification before execution. OpenMeta does not create a
+new PSD image or edit PSB documents.
+
+Grayscale and RGB documents accept 8-bit or 16-bit unsigned samples or
+32-bit floating-point samples and at most one extra channel. Bitmap mode
+requires one 1-bit channel with no color mode data. Indexed mode requires
+one 8-bit channel and a 768-byte palette. Both modes reject replacement
+ICC profiles.
+
+The editor checks the resource section, layer and mask extent and
+composite framing. It verifies raw extents and RLE row lengths. ZIP and
+ZIP prediction payloads must be nonempty and remain opaque. Color mode
+data, layers, masks and composite bytes stay unchanged. EXIF edits clear
+the alternate EXIF resource. IIM edits clear the stale IPTC digest.
 
 EXR
 ---

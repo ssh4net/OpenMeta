@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <span>
@@ -96,7 +97,8 @@ namespace {
     static std::vector<std::byte>
     make_psd(std::span<const std::byte> resources, uint16_t channels = 4U,
              uint32_t width = 3U, uint32_t height = 2U, uint16_t depth = 16U,
-             uint16_t mode = 3U, uint16_t compression = 0U)
+             uint16_t mode = 3U, uint16_t compression = 0U,
+             std::span<const std::byte> color_mode_data = {})
     {
         std::vector<std::byte> bytes;
         append_text(&bytes, "8BPS");
@@ -109,7 +111,9 @@ namespace {
         append_u32be(&bytes, width);
         append_u16be(&bytes, depth);
         append_u16be(&bytes, mode);
-        append_u32be(&bytes, 0U);
+        append_u32be(&bytes, static_cast<uint32_t>(color_mode_data.size()));
+        bytes.insert(bytes.end(), color_mode_data.begin(),
+                     color_mode_data.end());
         append_u32be(&bytes, static_cast<uint32_t>(resources.size()));
         bytes.insert(bytes.end(), resources.begin(), resources.end());
         append_u32be(&bytes, 2U);
@@ -126,11 +130,25 @@ namespace {
             }
         } else if (compression == 1U) {
             const uint64_t row_count = static_cast<uint64_t>(channels) * height;
+            const uint64_t row_bytes
+                = (static_cast<uint64_t>(width) * depth + 7U) / 8U;
             for (uint64_t row = 0U; row < row_count; ++row) {
-                append_u16be(&bytes, 1U);
+                const uint64_t encoded_size = row_bytes
+                                              + (row_bytes + 127U) / 128U;
+                append_u16be(&bytes, static_cast<uint16_t>(encoded_size));
             }
             for (uint64_t row = 0U; row < row_count; ++row) {
-                bytes.push_back(std::byte { 0xC3U });
+                uint64_t remaining = row_bytes;
+                uint64_t value     = row * row_bytes;
+                while (remaining > 0U) {
+                    const uint64_t chunk = remaining < 128U ? remaining : 128U;
+                    bytes.push_back(static_cast<std::byte>(chunk - 1U));
+                    for (uint64_t index = 0U; index < chunk; ++index) {
+                        bytes.push_back(static_cast<std::byte>(value & 0xFFU));
+                        ++value;
+                    }
+                    remaining -= chunk;
+                }
             }
         } else {
             bytes.push_back(std::byte { 0xC3U });
@@ -143,8 +161,10 @@ namespace {
     parse_resources(std::span<const std::byte> psd)
     {
         std::vector<ParsedResource> resources;
-        const uint32_t resource_size = read_u32be(psd, 30U);
-        const size_t resource_start  = 34U;
+        const size_t resource_length_offset
+            = 30U + static_cast<size_t>(read_u32be(psd, 26U));
+        const uint32_t resource_size = read_u32be(psd, resource_length_offset);
+        const size_t resource_start  = resource_length_offset + 4U;
         const size_t resource_end    = resource_start + resource_size;
         size_t offset                = resource_start;
         while (offset + 12U <= resource_end
@@ -175,6 +195,48 @@ namespace {
             offset = record_end;
         }
         return resources;
+    }
+
+
+    static void
+    expect_non_resource_sections_preserved(std::span<const std::byte> before,
+                                           std::span<const std::byte> after)
+    {
+        const uint32_t before_color_size = read_u32be(before, 26U);
+        ASSERT_EQ(before_color_size, read_u32be(after, 26U));
+        const size_t resource_length_offset
+            = 30U + static_cast<size_t>(before_color_size);
+        ASSERT_LE(resource_length_offset + 4U, before.size());
+        ASSERT_LE(resource_length_offset + 4U, after.size());
+        const size_t before_resource_end
+            = resource_length_offset + 4U
+              + static_cast<size_t>(read_u32be(before, resource_length_offset));
+        const size_t after_resource_end
+            = resource_length_offset + 4U
+              + static_cast<size_t>(read_u32be(after, resource_length_offset));
+        ASSERT_LE(before_resource_end, before.size());
+        ASSERT_LE(after_resource_end, after.size());
+        EXPECT_TRUE(std::ranges::equal(before.first(resource_length_offset),
+                                       after.first(resource_length_offset)));
+        EXPECT_TRUE(std::ranges::equal(before.subspan(before_resource_end),
+                                       after.subspan(after_resource_end)));
+    }
+
+
+    static TransferTargetImageSpec
+    one_channel_spec(uint32_t width, uint32_t height, uint16_t depth) noexcept
+    {
+        TransferTargetImageSpec spec;
+        spec.has_dimensions        = true;
+        spec.width                 = width;
+        spec.height                = height;
+        spec.has_samples_per_pixel = true;
+        spec.samples_per_pixel     = 1U;
+        spec.bits_per_sample_count = 1U;
+        spec.bits_per_sample[0U]   = depth;
+        spec.sample_format_count   = 1U;
+        spec.sample_format[0U]     = 1U;
+        return spec;
     }
 
 
@@ -370,6 +432,132 @@ namespace {
         EXPECT_EQ(psd_edit_internal::validate(gray32, spec, &message),
                   TransferStatus::Ok)
             << message;
+    }
+
+
+    TEST(PsdEdit, EditsBitmapAndIndexedRastersWithoutChangingImageBytes)
+    {
+        const std::vector<std::byte> indexed_palette(768U, std::byte { 0x5AU });
+        const std::vector<std::byte> bitmap  = make_psd({}, 1U, 9U, 2U, 1U, 0U);
+        const std::vector<std::byte> indexed = make_psd({}, 1U, 9U, 2U, 8U, 2U,
+                                                        0U, indexed_palette);
+        TransferTargetImageSpec spec         = one_channel_spec(9U, 2U, 1U);
+        std::string message;
+        ASSERT_EQ(psd_edit_internal::validate(bitmap, spec, &message),
+                  TransferStatus::Ok)
+            << message;
+
+        const std::array<std::byte, 3U> exif { std::byte { 'I' },
+                                               std::byte { 'I' },
+                                               std::byte { 42U } };
+        psd_edit_internal::Edits edits;
+        edits.exif.payload = exif;
+        std::vector<std::byte> output;
+        ASSERT_EQ(psd_edit_internal::rewrite(bitmap, edits, &output, &message),
+                  TransferStatus::Ok)
+            << message;
+        expect_non_resource_sections_preserved(bitmap, output);
+
+        spec.bits_per_sample[0U] = 8U;
+        EXPECT_EQ(psd_edit_internal::validate(bitmap, spec, &message),
+                  TransferStatus::InvalidArgument);
+        spec.bits_per_sample[0U] = 1U;
+        spec.has_orientation     = true;
+        EXPECT_EQ(psd_edit_internal::validate(bitmap, spec, &message),
+                  TransferStatus::Unsupported);
+
+        spec = one_channel_spec(9U, 2U, 8U);
+        ASSERT_EQ(psd_edit_internal::validate(indexed, spec, &message),
+                  TransferStatus::Ok)
+            << message;
+        spec.bits_per_sample[0U] = 1U;
+        EXPECT_EQ(psd_edit_internal::validate(indexed, spec, &message),
+                  TransferStatus::InvalidArgument);
+        spec                                = one_channel_spec(9U, 2U, 8U);
+        spec.has_photometric_interpretation = true;
+        EXPECT_EQ(psd_edit_internal::validate(indexed, spec, &message),
+                  TransferStatus::Unsupported);
+        edits             = psd_edit_internal::Edits {};
+        edits.xmp.payload = exif;
+        ASSERT_EQ(psd_edit_internal::rewrite(indexed, edits, &output, &message),
+                  TransferStatus::Ok)
+            << message;
+        expect_non_resource_sections_preserved(indexed, output);
+        const std::vector<ParsedResource> resources = parse_resources(output);
+        EXPECT_EQ(count_resource(resources, 0x0424U), 1U);
+
+        const std::vector<std::byte> indexed_rle
+            = make_psd({}, 1U, 9U, 2U, 8U, 2U, 1U, indexed_palette);
+        ASSERT_EQ(psd_edit_internal::validate(indexed_rle,
+                                              TransferTargetImageSpec {},
+                                              &message),
+                  TransferStatus::Ok)
+            << message;
+        ASSERT_EQ(psd_edit_internal::rewrite(indexed_rle, edits, &output,
+                                             &message),
+                  TransferStatus::Ok)
+            << message;
+        expect_non_resource_sections_preserved(indexed_rle, output);
+
+        std::vector<std::byte> truncated_bitmap(bitmap);
+        truncated_bitmap.pop_back();
+        EXPECT_EQ(psd_edit_internal::validate(truncated_bitmap,
+                                              TransferTargetImageSpec {},
+                                              &message),
+                  TransferStatus::Malformed);
+    }
+
+
+    TEST(PsdEdit, RejectsUnsupportedBitmapIndexedLayoutsAndIccReplacements)
+    {
+        const std::array<std::byte, 1U> color_data { std::byte { 0x01U } };
+        const std::vector<std::byte> bitmap_color_data
+            = make_psd({}, 1U, 9U, 2U, 1U, 0U, 0U, color_data);
+        const std::vector<std::byte> bitmap_extra_channel
+            = make_psd({}, 2U, 9U, 2U, 1U, 0U);
+        const std::vector<std::byte> bitmap_wrong_depth = make_psd({}, 1U, 9U,
+                                                                   2U, 8U, 0U);
+        const std::vector<std::byte> short_palette
+            = make_psd({}, 1U, 9U, 2U, 8U, 2U, 0U,
+                       std::vector<std::byte>(767U, std::byte { 0U }));
+        const std::vector<std::byte> long_palette
+            = make_psd({}, 1U, 9U, 2U, 8U, 2U, 0U,
+                       std::vector<std::byte>(769U, std::byte { 0U }));
+        const std::vector<std::byte> indexed_wrong_depth
+            = make_psd({}, 1U, 9U, 2U, 16U, 2U, 0U,
+                       std::vector<std::byte>(768U, std::byte { 0U }));
+        const std::vector<std::byte> indexed_extra_channel
+            = make_psd({}, 2U, 9U, 2U, 8U, 2U, 0U,
+                       std::vector<std::byte>(768U, std::byte { 0U }));
+        std::string message;
+        const std::vector<std::byte>* invalid_layouts[] = {
+            &bitmap_color_data,    &bitmap_extra_channel, &bitmap_wrong_depth,
+            &short_palette,        &long_palette,         &indexed_wrong_depth,
+            &indexed_extra_channel
+        };
+        for (const std::vector<std::byte>* input : invalid_layouts) {
+            EXPECT_EQ(psd_edit_internal::validate(*input,
+                                                  TransferTargetImageSpec {},
+                                                  &message),
+                      TransferStatus::Unsupported)
+                << message;
+        }
+
+        const std::vector<std::byte> bitmap = make_psd({}, 1U, 9U, 2U, 1U, 0U);
+        const std::vector<std::byte> indexed
+            = make_psd({}, 1U, 9U, 2U, 8U, 2U, 0U,
+                       std::vector<std::byte>(768U, std::byte { 0U }));
+        const std::vector<std::byte> icc = make_rgb_icc();
+        for (const std::vector<std::byte>* input : { &bitmap, &indexed }) {
+            psd_edit_internal::Edits edits;
+            edits.icc.payload = icc;
+            std::vector<std::byte> output { std::byte { 0xEEU } };
+            const std::vector<std::byte> original_output = output;
+            EXPECT_EQ(psd_edit_internal::rewrite(*input, edits, &output,
+                                                 &message),
+                      TransferStatus::Unsupported);
+            EXPECT_EQ(output, original_output);
+        }
     }
 
 

@@ -39,17 +39,6 @@ namespace {
         std::byte { 0x38 },
     };
 
-    // GeoJP2 / GeoTIFF UUID box (OGC GeoJP2). Payload is a classic TIFF stream.
-    // UUID: B14BF8BD-083D-4B43-A5AE-8CD7D5A6CE03
-    static constexpr std::array<std::byte, 16> kJp2UuidGeoTiff = {
-        std::byte { 0xb1 }, std::byte { 0x4b }, std::byte { 0xf8 },
-        std::byte { 0xbd }, std::byte { 0x08 }, std::byte { 0x3d },
-        std::byte { 0x4b }, std::byte { 0x43 }, std::byte { 0xa5 },
-        std::byte { 0xae }, std::byte { 0x8c }, std::byte { 0xd7 },
-        std::byte { 0xd5 }, std::byte { 0xa6 }, std::byte { 0xce },
-        std::byte { 0x03 },
-    };
-
     struct BlockSink final {
         ContainerBlockRef* out = nullptr;
         uint32_t cap           = 0;
@@ -3028,7 +3017,7 @@ namespace {
             } else if (box.uuid == kJp2UuidIptc) {
                 block.kind = ContainerBlockKind::IptcIim;
                 sink_emit(sink, block);
-            } else if (box.uuid == kJp2UuidGeoTiff) {
+            } else if (box.uuid == detail::kJp2UuidGeoTiff) {
                 // GeoJP2 uses a UUID box that stores a TIFF stream containing
                 // GeoTIFF tags (ModelPixelScale, ModelTiepoint, GeoKeyDirectory...).
                 // Expose it as an EXIF/TIFF payload for unified decode.
@@ -5292,7 +5281,7 @@ namespace {
             sink_emit(sink, block);
             return true;
         }
-        if (box.uuid == kJp2UuidGeoTiff) {
+        if (box.uuid == detail::kJp2UuidGeoTiff) {
             block.kind = ContainerBlockKind::Exif;
             sink_emit(sink, block);
             return true;
@@ -5586,7 +5575,7 @@ namespace {
                            && bmff_emit_jp2_uuid_payload(bytes, box, sink)) {
                     // handled
                 } else if (box.uuid == detail::kJp2UuidExif
-                           || box.uuid == kJp2UuidGeoTiff) {
+                           || box.uuid == detail::kJp2UuidGeoTiff) {
                     ContainerBlockRef block;
                     block.format       = format;
                     block.kind         = ContainerBlockKind::Exif;

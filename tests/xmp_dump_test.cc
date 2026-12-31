@@ -8044,6 +8044,173 @@ TEST(XmpDump, PortableGroupsMixedNestedChildrenByStructuredBase)
               std::string_view::npos);
 }
 
+TEST(XmpDump, PortableGroupsInterleavedNestedScalarsAndArrays)
+{
+    static constexpr std::string_view kCrs
+        = "http://ns.adobe.com/camera-raw-settings/1.0/";
+
+    MetaStore store;
+    const BlockId block = store.add_block(BlockInfo {});
+    ASSERT_NE(block, kInvalidBlockId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs, "Look/Name", "Portrait"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs, "Look/Amount", "1.0"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs, "Look/Parameters/Version",
+                                 "1.0"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Parameters/Label[@xml:lang=x-default]",
+                                 "Curve"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Parameters/ToneCurvePV2012[1]", "0,0"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs, "Look/Calibration/Mode",
+                                 "Linear"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Calibration/Label[@xml:lang=x-default]",
+                                 "Base calibration"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Parameters/ProcessVersion", "11.0"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Calibration/Level[1]", "C0"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Parameters/ToneCurvePV2012Red[1]",
+                                 "0,8"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Parameters/ToneCurvePV2012[2]",
+                                 "255,255"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Calibration/Level[2]", "C1"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Parameters/Label[@xml:lang=fr]",
+                                 "Courbe"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Parameters/ToneCurvePV2012Red[2]",
+                                 "255,245"),
+              kInvalidEntryId);
+    ASSERT_NE(add_xmp_text_entry(store, block, kCrs,
+                                 "Look/Calibration/Description", "Base"),
+              kInvalidEntryId);
+    store.finalize();
+
+    XmpPortableOptions options;
+    options.include_exif         = false;
+    options.include_iptc         = false;
+    options.include_existing_xmp = true;
+    std::vector<std::byte> output(4096U);
+    const XmpDumpResult result = dump_xmp_portable(store, output, options);
+    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+
+    const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                               static_cast<size_t>(result.written));
+    const std::string_view parameters
+        = "<crs:Parameters rdf:parseType=\"Resource\">";
+    const size_t parameters_pos = xml.find(parameters);
+    ASSERT_NE(parameters_pos, std::string_view::npos);
+    EXPECT_EQ(xml.find(parameters, parameters_pos + parameters.size()),
+              std::string_view::npos);
+    const std::string_view parameters_close = "</crs:Parameters>";
+    const size_t parameters_end = xml.find(parameters_close, parameters_pos);
+    ASSERT_NE(parameters_end, std::string_view::npos);
+    const std::string_view parameters_xml
+        = xml.substr(parameters_pos,
+                     parameters_end + parameters_close.size() - parameters_pos);
+    EXPECT_NE(parameters_xml.find("<crs:Version>1.0</crs:Version>"),
+              std::string_view::npos);
+    EXPECT_EQ(count_substring(parameters_xml, "<crs:Label>"), 1U);
+    EXPECT_EQ(count_substring(parameters_xml, "<rdf:Alt>"), 1U);
+    EXPECT_NE(parameters_xml.find("xml:lang=\"x-default\">Curve</rdf:li>"),
+              std::string_view::npos);
+    EXPECT_NE(parameters_xml.find("xml:lang=\"fr\">Courbe</rdf:li>"),
+              std::string_view::npos);
+    EXPECT_NE(parameters_xml.find(
+                  "<crs:ProcessVersion>11.0</crs:ProcessVersion>"),
+              std::string_view::npos);
+    EXPECT_EQ(count_substring(parameters_xml, "<crs:ToneCurvePV2012>\n"), 1U);
+    EXPECT_EQ(count_substring(parameters_xml, "<crs:ToneCurvePV2012Red>\n"),
+              1U);
+
+    const std::string_view curve_open  = "<crs:ToneCurvePV2012>\n";
+    const std::string_view curve_close = "</crs:ToneCurvePV2012>";
+    const size_t curve_pos             = parameters_xml.find(curve_open);
+    ASSERT_NE(curve_pos, std::string_view::npos);
+    const size_t curve_end = parameters_xml.find(curve_close, curve_pos);
+    ASSERT_NE(curve_end, std::string_view::npos);
+    const std::string_view curve_xml
+        = parameters_xml.substr(curve_pos,
+                                curve_end + curve_close.size() - curve_pos);
+    EXPECT_NE(curve_xml.find("<rdf:Seq>"), std::string_view::npos);
+    EXPECT_EQ(count_substring(curve_xml, "<rdf:li>"), 2U);
+    ASSERT_NE(curve_xml.find("<rdf:li>255,255</rdf:li>"),
+              std::string_view::npos);
+    EXPECT_LT(curve_xml.find("<rdf:li>0,0</rdf:li>"),
+              curve_xml.find("<rdf:li>255,255</rdf:li>"));
+
+    const std::string_view red_open  = "<crs:ToneCurvePV2012Red>\n";
+    const std::string_view red_close = "</crs:ToneCurvePV2012Red>";
+    const size_t red_pos             = parameters_xml.find(red_open);
+    ASSERT_NE(red_pos, std::string_view::npos);
+    const size_t red_end = parameters_xml.find(red_close, red_pos);
+    ASSERT_NE(red_end, std::string_view::npos);
+    const std::string_view red_xml
+        = parameters_xml.substr(red_pos, red_end + red_close.size() - red_pos);
+    EXPECT_EQ(count_substring(red_xml, "<rdf:li>"), 2U);
+    EXPECT_NE(red_xml.find("<rdf:Seq>"), std::string_view::npos);
+    ASSERT_NE(red_xml.find("<rdf:li>255,245</rdf:li>"), std::string_view::npos);
+    EXPECT_LT(red_xml.find("<rdf:li>0,8</rdf:li>"),
+              red_xml.find("<rdf:li>255,245</rdf:li>"));
+
+    const std::string_view calibration
+        = "<crs:Calibration rdf:parseType=\"Resource\">";
+    const size_t calibration_pos = xml.find(calibration);
+    ASSERT_NE(calibration_pos, std::string_view::npos);
+    EXPECT_EQ(xml.find(calibration, calibration_pos + calibration.size()),
+              std::string_view::npos);
+    EXPECT_LT(parameters_end, calibration_pos);
+    const std::string_view calibration_close = "</crs:Calibration>";
+    const size_t calibration_end = xml.find(calibration_close, calibration_pos);
+    ASSERT_NE(calibration_end, std::string_view::npos);
+    const std::string_view calibration_xml
+        = xml.substr(calibration_pos, calibration_end + calibration_close.size()
+                                          - calibration_pos);
+    EXPECT_NE(calibration_xml.find("<crs:Mode>Linear</crs:Mode>"),
+              std::string_view::npos);
+    EXPECT_NE(calibration_xml.find(
+                  "xml:lang=\"x-default\">Base calibration</rdf:li>"),
+              std::string_view::npos);
+    EXPECT_NE(calibration_xml.find("<crs:Description>Base</crs:Description>"),
+              std::string_view::npos);
+    EXPECT_EQ(count_substring(calibration_xml, "<crs:Level>\n"), 1U);
+    const std::string_view level_open  = "<crs:Level>\n";
+    const std::string_view level_close = "</crs:Level>";
+    const size_t level_pos             = calibration_xml.find(level_open);
+    ASSERT_NE(level_pos, std::string_view::npos);
+    const size_t level_end = calibration_xml.find(level_close, level_pos);
+    ASSERT_NE(level_end, std::string_view::npos);
+    const std::string_view level_xml
+        = calibration_xml.substr(level_pos,
+                                 level_end + level_close.size() - level_pos);
+    EXPECT_EQ(count_substring(level_xml, "<rdf:li>"), 2U);
+    EXPECT_NE(level_xml.find("<rdf:li>C0</rdf:li>"), std::string_view::npos);
+    EXPECT_NE(level_xml.find("<rdf:li>C1</rdf:li>"), std::string_view::npos);
+    EXPECT_LT(level_xml.find("<rdf:li>C0</rdf:li>"),
+              level_xml.find("<rdf:li>C1</rdf:li>"));
+
+    EXPECT_NE(xml.find("<crs:Name>Portrait</crs:Name>"),
+              std::string_view::npos);
+    EXPECT_NE(xml.find("<crs:Amount>1.0</crs:Amount>"), std::string_view::npos);
+}
+
 TEST(XmpDump, PortableCanonicalizesIndexedNestedStructuredAddressAliases)
 {
     MetaStore store;
@@ -10232,6 +10399,37 @@ TEST(XmpDump, PortablePromotesXmpRightsUsageTermsScalarToLangAlt)
     EXPECT_EQ(
         s.find("<xmpRights:UsageTerms>Licensed use only</xmpRights:UsageTerms>"),
         std::string_view::npos);
+}
+
+TEST(XmpDump, DistinguishesVacantStandardArraysFromEmptyItems)
+{
+    constexpr std::string_view dc = "http://purl.org/dc/elements/1.1/";
+    for (const bool indexed : { false, true }) {
+        SCOPED_TRACE(indexed);
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        ASSERT_NE(add_xmp_text_entry(store, block, dc,
+                                     indexed ? "subject[1]" : "subject", ""),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text_entry(store, block, dc,
+                                     indexed ? "creator[1]" : "creator", ""),
+                  kInvalidEntryId);
+        store.finalize();
+
+        XmpPortableOptions options;
+        options.include_exif         = false;
+        options.include_iptc         = false;
+        options.include_existing_xmp = true;
+        std::array<std::byte, 4096U> output {};
+        const auto result = dump_xmp_portable(store, output, options);
+        ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+        const std::string_view xml(reinterpret_cast<const char*>(output.data()),
+                                   static_cast<size_t>(result.written));
+        EXPECT_EQ(count_substring(xml, "<rdf:Bag>"), 1U);
+        EXPECT_EQ(count_substring(xml, "<rdf:Seq>"), 1U);
+        EXPECT_EQ(count_substring(xml, "<rdf:li>"), indexed ? 2U : 0U);
+    }
 }
 
 TEST(XmpDump, PortablePromotesStandardFlatBaseScalarsToIndexedShapes)
@@ -12445,6 +12643,10 @@ TEST(XmpDump, PortableExistingLrHierarchicalSubjectEmitsBag)
     item2.origin.block          = block;
     item2.origin.order_in_block = 1;
     (void)store.add_entry(item2);
+    ASSERT_NE(add_xmp_text_entry(store, block,
+                                 "http://ns.adobe.com/lightroom/1.0/",
+                                 "weightedFlatSubject[1]", "Museum"),
+              kInvalidEntryId);
 
     store.finalize();
 
@@ -12453,7 +12655,7 @@ TEST(XmpDump, PortableExistingLrHierarchicalSubjectEmitsBag)
     opts.include_iptc         = false;
     opts.include_existing_xmp = true;
 
-    std::vector<std::byte> out(1024);
+    std::vector<std::byte> out(4096);
     const XmpDumpResult r
         = dump_xmp_portable(store, std::span<std::byte>(out.data(), out.size()),
                             opts);
@@ -12462,7 +12664,10 @@ TEST(XmpDump, PortableExistingLrHierarchicalSubjectEmitsBag)
     const std::string_view s(reinterpret_cast<const char*>(out.data()),
                              static_cast<size_t>(r.written));
     EXPECT_NE(s.find("<lr:hierarchicalSubject>"), std::string_view::npos);
-    EXPECT_NE(s.find("<rdf:Bag>"), std::string_view::npos);
+    EXPECT_NE(s.find("<lr:weightedFlatSubject>"), std::string_view::npos);
+    EXPECT_EQ(count_substring(s, "<rdf:Bag>"), 2U);
+    EXPECT_EQ(s.find("<rdf:Seq>"), std::string_view::npos);
+    EXPECT_NE(s.find("<rdf:li>Museum</rdf:li>"), std::string_view::npos);
     EXPECT_NE(s.find("<rdf:li>Places|Japan|Tokyo</rdf:li>"),
               std::string_view::npos);
     EXPECT_NE(s.find("<rdf:li>Travel|Spring</rdf:li>"),

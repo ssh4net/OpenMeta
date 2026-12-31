@@ -369,9 +369,23 @@ namespace {
                                                 std::string_view path,
                                                 std::string_view value) noexcept
     {
+        // Cameras can pad these text fields to a fixed width. Older
+        // packets also use lower-case names. Preserve the spelling and
+        // the text without extending this exception to numeric fields.
+        if (ns == kXmpNsXmp && (path == "CreatorTool" || path == "creatortool"))
+            return value;
+        if (ns == kXmpNsTiff
+            && (path == "Make" || path == "Model" || path == "Software"
+                || path == "make" || path == "model" || path == "software"))
+            return value;
+        if (ns == kXmpNsDc) {
+            const auto name = path.substr(0, path.find("[@xml:lang="));
+            if (name == "title" || name == "description" || name == "rights")
+                return value;
+        }
         if (ns == kXmpNsExif
             && (path == "ExifVersion" || path == "FlashpixVersion"
-                || path == "UserComment"
+                || path == "RelatedSoundFile" || path == "UserComment"
                 || path.starts_with("UserComment[@xml:lang=")))
             return value;
         if (ns == "http://cipa.jp/exif/1.0/"
@@ -1889,18 +1903,20 @@ namespace {
                 return;
             frame.path_len_after = static_cast<uint32_t>(ctx->path.size());
         }
-        // ExifTool exposes the `x:xmptk` attribute on the `<x:xmpmeta>` root as
-        // XMP-x:XMPToolkit. This is outside `rdf:RDF`, but is still useful
-        // metadata, and some files contain only this attribute.
+        // Older Adobe packets use x:xapmeta and x:xaptk. Both spellings
+        // identify the packet serializer outside rdf:RDF.
         if (!ctx->skip_xmp_toolkit && parts.uri == kXmpMetaNs
-            && parts.local == "xmpmeta" && !atts.empty()) {
+            && (parts.local == "xmpmeta" || parts.local == "xapmeta")
+            && !atts.empty()) {
+            const std::string_view toolkit = parts.local == "xapmeta" ? "xaptk"
+                                                                      : "xmptk";
             for (const AttributeView& attr : atts) {
                 const NameParts& ap = attr.name;
                 std::string_view av;
                 if (!cstr_view(ctx, attr.value, &av)) {
                     return;
                 }
-                if (ap.uri == kXmpMetaNs && ap.local == "xmptk") {
+                if (ap.uri == kXmpMetaNs && ap.local == toolkit) {
                     const std::string_view trimmed = trim_ascii_ws(av);
                     (void)emit_property_text(ctx, kXmpMetaNs, "XMPToolkit",
                                              trimmed);
@@ -2127,21 +2143,33 @@ namespace {
                 if (!cstr_view(ctx, attr.value, &av)) {
                     return;
                 }
-                if (ap.uri.empty() || ap.local.empty()) {
-                    continue;
-                }
-                const std::string_view trimmed
-                    = property_text_value(ap.uri, ap.local, av);
-                if (ap.uri == kRdfNs) {
-                    if (ap.local == "about" && !trimmed.empty()) {
+                // RDF/XML also allows the original unqualified spelling
+                // of about. Both name the subject of this description.
+                if ((ap.uri.empty() || ap.uri == kRdfNs)
+                    && ap.local == "about") {
+                    const auto trimmed = property_text_value(kRdfNs, ap.local,
+                                                             av);
+                    if (!trimmed.empty()) {
                         (void)emit_property_text(ctx, kRdfNs, "About", trimmed);
                     }
                     continue;
                 }
-                if (ap.uri == kXmlNs) {
+                // A flattened description cannot carry a separate resource
+                // identifier on reserialization. Keep it visible to callers
+                // that request structural preservation, including named edits.
+                if (ctx->options.preserve_custom_structures
+                    && (ap.uri.empty() || ap.uri == kRdfNs)
+                    && (ap.local == "ID" || ap.local == "nodeID")) {
+                    (void)emit_property_text(ctx, kRdfNs, ap.local, av);
                     continue;
                 }
-                (void)emit_property_text(ctx, ap.uri, ap.local, trimmed);
+                if (ap.uri.empty() || ap.local.empty() || ap.uri == kRdfNs
+                    || ap.uri == kXmlNs) {
+                    continue;
+                }
+                (void)emit_property_text(ctx, ap.uri, ap.local,
+                                         property_text_value(ap.uri, ap.local,
+                                                             av));
             }
         }
     }
@@ -2434,6 +2462,152 @@ namespace {
 #endif  // OPENMETA_HAS_EXPAT
 
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    static constexpr size_t kJpegApp1PayloadMaxBytes        = 65533U;
+    static constexpr size_t kJpegStandardXmpIdentifierBytes = sizeof(
+        "http://ns.adobe.com/xap/1.0/");
+    static constexpr size_t kEmptyJpegXmpMaxBytes
+        = kJpegApp1PayloadMaxBytes - kJpegStandardXmpIdentifierBytes;
+    static constexpr uint64_t kEmptyJpegXmpMaxExpatMemoryBytes = 256ULL
+                                                                 * 1024ULL;
+
+    struct EmptyJpegXmpProbe final {
+        XML_Parser parser      = nullptr;
+        uint8_t depth          = 0U;
+        bool valid             = true;
+        bool wrapped           = false;
+        bool root_closed       = false;
+        bool rdf_seen          = false;
+        bool description_seen  = false;
+        bool packet_begin_seen = false;
+        bool packet_end_seen   = false;
+    };
+
+    static void stop_empty_xmp_probe(EmptyJpegXmpProbe* probe) noexcept
+    {
+        probe->valid = false;
+        XML_StopParser(probe->parser, XML_FALSE);
+    }
+
+    static bool empty_xml_attributes(const XML_Char** attributes) noexcept
+    {
+        return !attributes || !attributes[0];
+    }
+
+    static bool
+    empty_description_attributes(const XML_Char** attributes) noexcept
+    {
+        if (empty_xml_attributes(attributes))
+            return true;
+        const NameParts parts = split_name(attributes[0]);
+        return attributes[1] && !attributes[2] && parts.uri == kRdfNs
+               && parts.local == "about" && attributes[1][0] == '\0';
+    }
+
+    static void XMLCALL empty_xmp_start_element(void* user_data,
+                                                const XML_Char* name,
+                                                const XML_Char** attributes)
+    {
+        EmptyJpegXmpProbe* probe  = static_cast<EmptyJpegXmpProbe*>(user_data);
+        const NameParts parts     = split_name(name);
+        const bool is_rdf         = parts.uri == kRdfNs;
+        const bool is_rdf_root    = is_rdf && parts.local == "RDF";
+        const bool is_description = is_rdf && parts.local == "Description";
+        const bool is_xmpmeta     = parts.uri == kXmpMetaNs
+                                && parts.local == "xmpmeta";
+        if (probe->root_closed || probe->depth >= 3U) {
+            stop_empty_xmp_probe(probe);
+            return;
+        }
+
+        if (probe->depth == 0U) {
+            if (empty_xml_attributes(attributes) && is_rdf_root) {
+                probe->rdf_seen = true;
+            } else if (empty_xml_attributes(attributes) && is_xmpmeta) {
+                probe->wrapped = true;
+            } else {
+                stop_empty_xmp_probe(probe);
+                return;
+            }
+        } else if (probe->wrapped && probe->depth == 1U && !probe->rdf_seen
+                   && is_rdf_root && empty_xml_attributes(attributes)) {
+            probe->rdf_seen = true;
+        } else if (((probe->wrapped && probe->depth == 2U)
+                    || (!probe->wrapped && probe->depth == 1U))
+                   && !probe->description_seen && is_description
+                   && empty_description_attributes(attributes)) {
+            probe->description_seen = true;
+        } else {
+            stop_empty_xmp_probe(probe);
+            return;
+        }
+        ++probe->depth;
+    }
+
+    static void XMLCALL empty_xmp_end_element(void* user_data, const XML_Char*)
+    {
+        EmptyJpegXmpProbe* probe = static_cast<EmptyJpegXmpProbe*>(user_data);
+        if (probe->valid && --probe->depth == 0U)
+            probe->root_closed = true;
+    }
+
+    static void XMLCALL empty_xmp_default_handler(void* user_data,
+                                                  const XML_Char* text,
+                                                  int length)
+    {
+        EmptyJpegXmpProbe* probe = static_cast<EmptyJpegXmpProbe*>(user_data);
+        if (length < 0
+            || (length != 0
+                && !xml_whitespace_only(
+                    std::string_view(text, static_cast<size_t>(length))))) {
+            stop_empty_xmp_probe(probe);
+        }
+    }
+
+    static void XMLCALL empty_xmp_xml_decl(void*, const XML_Char*,
+                                           const XML_Char*, int)
+    {
+    }
+
+    static void XMLCALL empty_xmp_processing_instruction(void* user_data,
+                                                         const XML_Char* target,
+                                                         const XML_Char* data)
+    {
+        EmptyJpegXmpProbe* probe = static_cast<EmptyJpegXmpProbe*>(user_data);
+        if (std::string_view(target) != "xpacket") {
+            stop_empty_xmp_probe(probe);
+            return;
+        }
+        // Limit the exception to ordinary, writable XMP wrappers. Any
+        // unrecognized instruction must survive or prevent the edit.
+        const auto contents = trim_ascii_ws(data ? data : "");
+        const bool begin
+            = contents == "begin='' id='W5M0MpCehiHzreSzNTczkc9d'"
+              || contents == "begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\""
+              || contents
+                     == "begin='\xEF\xBB\xBF' id='W5M0MpCehiHzreSzNTczkc9d'"
+              || contents
+                     == "begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"";
+        if (probe->depth == 0U && !probe->root_closed
+            && !probe->packet_begin_seen && begin) {
+            probe->packet_begin_seen = true;
+            return;
+        }
+        if (probe->depth == 0U && probe->root_closed && probe->packet_begin_seen
+            && !probe->packet_end_seen
+            && (contents == "end='w'" || contents == "end=\"w\"")) {
+            probe->packet_end_seen = true;
+            return;
+        }
+        stop_empty_xmp_probe(probe);
+    }
+
+    static void XMLCALL empty_xmp_reject_doctype(void* user_data,
+                                                 const XML_Char*,
+                                                 const XML_Char*,
+                                                 const XML_Char*, int)
+    {
+        stop_empty_xmp_probe(static_cast<EmptyJpegXmpProbe*>(user_data));
+    }
     struct XmpRootProbe final {
         XML_Parser parser = nullptr;
         bool recognized   = false;
@@ -2506,6 +2680,50 @@ detail::looks_like_xmp_packet(std::span<const std::byte> bytes,
     (void)limited;
 #endif
     return false;
+}
+
+
+bool
+detail::is_empty_jpeg_xmp_packet(std::span<const std::byte> packet) noexcept
+{
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    if (packet.empty() || packet.size() > kEmptyJpegXmpMaxBytes)
+        return false;
+
+    ExpatAllocationScope scope(kEmptyJpegXmpMaxExpatMemoryBytes);
+    EmptyJpegXmpProbe probe;
+    probe.parser = XML_ParserCreate_MM(nullptr, &kExpatMemorySuite, "|");
+    if (!probe.parser)
+        return false;
+
+    XML_SetUserData(probe.parser, &probe);
+    XML_SetElementHandler(probe.parser, &empty_xmp_start_element,
+                          &empty_xmp_end_element);
+    // The default handler receives unclaimed content, including comments
+    // and CDATA delimiters. Only XML whitespace is allowed there.
+    XML_SetDefaultHandler(probe.parser, &empty_xmp_default_handler);
+    XML_SetXmlDeclHandler(probe.parser, &empty_xmp_xml_decl);
+    XML_SetProcessingInstructionHandler(probe.parser,
+                                        &empty_xmp_processing_instruction);
+    XML_SetStartDoctypeDeclHandler(probe.parser, &empty_xmp_reject_doctype);
+    (void)XML_SetParamEntityParsing(probe.parser,
+                                    XML_PARAM_ENTITY_PARSING_NEVER);
+
+    const XML_Status status
+        = XML_Parse(probe.parser, reinterpret_cast<const char*>(packet.data()),
+                    static_cast<int>(packet.size()), XML_TRUE);
+    const bool parsed = status == XML_STATUS_OK && probe.valid
+                        && probe.root_closed && probe.rdf_seen
+                        && probe.depth == 0U
+                        && (probe.packet_begin_seen == probe.packet_end_seen);
+    XML_ParserFree(probe.parser);
+
+    return parsed && !scope.limit_exceeded && !scope.allocation_failed
+           && !scope.ownership_violation && scope.allocated_bytes == 0U;
+#else
+    (void)packet;
+    return false;
+#endif
 }
 
 

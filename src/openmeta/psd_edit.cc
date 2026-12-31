@@ -30,6 +30,7 @@ namespace {
         uint16_t channels               = 0U;
         uint16_t depth                  = 0U;
         uint16_t color_mode             = 0U;
+        uint32_t color_mode_data_size   = 0U;
         uint32_t width                  = 0U;
         uint32_t height                 = 0U;
     };
@@ -333,6 +334,7 @@ namespace {
         parsed.channels               = channels;
         parsed.depth                  = depth;
         parsed.color_mode             = color_mode;
+        parsed.color_mode_data_size   = color_mode_size;
         parsed.width                  = width;
         parsed.height                 = height;
         const TransferStatus section_status
@@ -617,25 +619,44 @@ namespace {
             }
         }
 
-        if (document.color_mode != 1U && document.color_mode != 3U) {
-            set_message(
-                message,
-                "PSD raster validation supports grayscale and RGB documents");
-            return TransferStatus::Unsupported;
-        }
-        if (document.depth != 8U && document.depth != 16U
-            && document.depth != 32U) {
-            set_message(
-                message,
-                "PSD raster validation supports 8, 16, or 32 bits per sample");
-            return TransferStatus::Unsupported;
-        }
-        const uint16_t color_channels = document.color_mode == 1U ? 1U : 3U;
-        if (document.channels < color_channels
-            || document.channels > color_channels + 1U) {
-            set_message(message,
-                        "PSD channel count includes unsupported extra channels");
-            return TransferStatus::Unsupported;
+        if (document.color_mode == 0U) {
+            if (document.depth != 1U || document.channels != 1U
+                || document.color_mode_data_size != 0U) {
+                set_message(
+                    message,
+                    "PSD bitmap mode requires one 1-bit channel and no color data");
+                return TransferStatus::Unsupported;
+            }
+        } else if (document.color_mode == 2U) {
+            if (document.depth != 8U || document.channels != 1U
+                || document.color_mode_data_size != 768U) {
+                set_message(
+                    message,
+                    "PSD indexed mode requires one 8-bit channel and a 768-byte palette");
+                return TransferStatus::Unsupported;
+            }
+        } else {
+            if (document.color_mode != 1U && document.color_mode != 3U) {
+                set_message(
+                    message,
+                    "PSD raster validation supports bitmap, grayscale, indexed, and RGB documents");
+                return TransferStatus::Unsupported;
+            }
+            if (document.depth != 8U && document.depth != 16U
+                && document.depth != 32U) {
+                set_message(
+                    message,
+                    "PSD grayscale and RGB validation supports 8, 16, or 32 bits per sample");
+                return TransferStatus::Unsupported;
+            }
+            const uint16_t color_channels = document.color_mode == 1U ? 1U : 3U;
+            if (document.channels < color_channels
+                || document.channels > color_channels + 1U) {
+                set_message(
+                    message,
+                    "PSD channel count includes unsupported extra channels");
+                return TransferStatus::Unsupported;
+            }
         }
 
         if (spec.has_dimensions
@@ -1089,6 +1110,12 @@ rewrite(std::span<const std::byte> input, const Edits& edits,
         return status;
     }
     if (edit_has_replacement(edits.icc)) {
+        if (document.color_mode == 0U || document.color_mode == 2U) {
+            set_message(
+                message,
+                "PSD bitmap and indexed modes do not accept ICC profile replacement");
+            return TransferStatus::Unsupported;
+        }
         status = validate_icc_profile(edits.icc.payload, document.color_mode,
                                       message);
         if (status != TransferStatus::Ok) {

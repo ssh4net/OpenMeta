@@ -450,10 +450,27 @@ def main():
                    [("IFD0:Artist", "Lee"), ("XMP-plus:DataMining", "guess")])
     # Wheel tests run with -I and no source tree on the module search path.
     documents = runpy.run_path(str(Path(__file__).with_name("creation_documents.py")))
-    for image in (documents["jp2_image"](), documents["psd_image"]()):
+    for image in (documents["jp2_image"](), documents["psd_image"](),
+                  documents["geojp2_image"](), documents["geojp2_image"](extended=True)):
         case = [("IFD0:Artist", "Owner")]
         output, counts = openmeta.create_missing_metadata(image, case)
         assert counts == {"created": 1, "preserved": 0, "rejected": 0}
+        if documents["GEO_UUID"] in image:
+            boxes = list(documents["jp2_boxes"](output))
+            exif, = (payload[16:] for kind, payload, _ in boxes
+                     if kind == b"uuid" and payload.startswith(documents["EXIF_UUID"]))
+            assert b"Owner\0" in exif and b"Map\0" not in exif
+            assert b"".join(box for kind, payload, box in boxes
+                            if kind != b"uuid" or not payload.startswith(documents["EXIF_UUID"])) == image
+            # The ordinary reader still reports both TIFF payloads.
+            full = openmeta.read_bytes(output)
+            entries = [full[i] for i in range(full.entry_count)]
+            assert [e.geotiff_key_id for e in entries
+                    if e.key_kind == openmeta.MetaKeyKind.GeotiffKey] == [1025]
+            assert sorted(_text(e) for e in entries
+                          if e.key_kind == openmeta.MetaKeyKind.ExifTag and e.tag == 0x013B) == ["Map", "Owner"]
+            replay, counts = openmeta.create_missing_metadata(output, case)
+            assert counts == {"created": 0, "preserved": 1, "rejected": 0} and replay == output
         changed = [("IFD0:Artist", "New"), ("IFD0:Copyright", "Team")]
         new, counts = openmeta.create_missing_metadata(output, changed)
         assert counts == {"created": 1, "preserved": 1, "rejected": 0}

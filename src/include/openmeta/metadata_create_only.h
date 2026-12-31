@@ -97,11 +97,11 @@ create_metadata_text_frames(ContainerFormat format,
  * New EXIF subject coordinates, IPTC pixel coordinates and MWG dimensions
  * are checked against the encoded canvas or primary TIFF directory before
  * display orientation.
- * When a JPEG edit adds only XMP, the typed editor validates the XMP store
- * and OpenMeta compares all bytes outside the XMP segments. Only the planned
- * size and offset changes in an MPF index are allowed. A decoded EXIF value
- * that cannot be authored may remain untouched. Source read errors still
- * fail the request.
+ * When a JPEG request selects only XMP or comments, the reader validates
+ * the outer EXIF without interpreting private MakerNote fields. OpenMeta
+ * compares all bytes outside the selected segments. Only the planned
+ * size and offset changes in an MPF index are allowed. A single standard
+ * XMP packet with verified empty RDF may receive new properties.
  * JPEG comments form a single ordered group, including any markers between
  * scans. PNG and WebP accept EXIF and XMP. A WebP with one bare VP8 or
  * VP8L frame receives a VP8X header on the first addition. Neither has
@@ -111,8 +111,10 @@ create_metadata_text_frames(ContainerFormat format,
  * separate group. New PNG text uses uncompressed UTF-8 iTXt.
  *
  * JP2 writes EXIF and XMP UUID boxes and uses the same group selection as
- * WebP. PSD v1 supports EXIF, XMP and IPTC IIM image resources but cannot
- * add EXIF Orientation. The original image and layer bytes must survive.
+ * WebP. Named JP2 edits treat a geographic TIFF UUID as a separate,
+ * unselected box. PSD v1 supports EXIF, XMP and IPTC IIM image resources
+ * but cannot add EXIF Orientation. The original image and layer bytes must
+ * survive.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

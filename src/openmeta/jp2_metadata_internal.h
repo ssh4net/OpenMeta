@@ -7,6 +7,16 @@
 #include <string_view>
 
 namespace openmeta::detail {
+// GeoJP2 / GeoTIFF UUID box (OGC GeoJP2). Payload is a classic TIFF stream.
+// UUID: B14BF8BD-083D-4B43-A5AE-8CD7D5A6CE03
+inline constexpr std::array<std::byte, 16> kJp2UuidGeoTiff = {
+    std::byte { 0xb1 }, std::byte { 0x4b }, std::byte { 0xf8 },
+    std::byte { 0xbd }, std::byte { 0x08 }, std::byte { 0x3d },
+    std::byte { 0x4b }, std::byte { 0x43 }, std::byte { 0xa5 },
+    std::byte { 0xae }, std::byte { 0x8c }, std::byte { 0xd7 },
+    std::byte { 0xd5 }, std::byte { 0xa6 }, std::byte { 0xce },
+    std::byte { 0x03 },
+};
 inline constexpr std::array<std::byte, 16> kJp2UuidExif = {
     std::byte { 0x4a }, std::byte { 0x70 }, std::byte { 0x67 },
     std::byte { 0x54 }, std::byte { 0x69 }, std::byte { 0x66 },

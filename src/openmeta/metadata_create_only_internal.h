@@ -6,6 +6,13 @@
 
 namespace openmeta::detail {
 
+// GeoJP2 boxes carry an independent mapping TIFF. The editor preserves
+// them byte-for-byte and reads the photographic metadata separately.
+ReadTransferSourceSnapshotBytesResult
+read_named_edit_snapshot(std::span<const std::byte> bytes,
+                         const ReadTransferSourceSnapshotOptions& options,
+                         TransferTargetFormat format) noexcept;
+
 // Borrow every COM payload of the primary image, including empty markers
 // and markers between scans. The ordinary metadata reader stops at SOS.
 TransferStatus

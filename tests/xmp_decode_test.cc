@@ -2,6 +2,7 @@
 
 #include "openmeta/xmp_decode.h"
 
+#include "../src/openmeta/xmp_probe_internal.h"
 #include "openmeta/metadata_concepts.h"
 
 #include <gtest/gtest.h>
@@ -13,6 +14,16 @@
 #include <vector>
 
 namespace openmeta {
+
+namespace {
+
+    static bool probe_empty_jpeg_xmp_packet(std::string_view packet)
+    {
+        const std::span<const char> chars(packet.data(), packet.size());
+        return detail::is_empty_jpeg_xmp_packet(std::as_bytes(chars));
+    }
+
+}  // namespace
 
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
 
@@ -64,7 +75,18 @@ TEST(XmpDecodeTest, DecodesAttributesArraysAndRdfResource)
           "xmlns:dc='http://purl.org/dc/elements/1.1/' "
           "xmlns:xmp='http://ns.adobe.com/xap/1.0/' "
           "xmlns:xmpMM='http://ns.adobe.com/xap/1.0/mm/' "
-          "xmp:CreatorTool='OpenMeta'>"
+          "xmlns:t='http://ns.adobe.com/tiff/1.0/' "
+          "xmlns:e='http://ns.adobe.com/exif/1.0/' "
+          "xmp:CreatorTool=' OpenMeta   '>"
+          "<t:Make>Make  </t:Make><t:model> Model  </t:model>"
+          "<t:software>Tool   </t:software><xmp:creatortool> Tool </xmp:creatortool>"
+          "<e:RelatedSoundFile>            </e:RelatedSoundFile>"
+          "<dc:rights><rdf:Alt><rdf:li xml:lang='x-default'>\t\n  "
+          "</rdf:li></rdf:Alt></dc:rights>"
+          "<dc:description><rdf:Alt>"
+          "<rdf:li xml:lang='x-default'>Caption      </rdf:li>"
+          "<rdf:li xml:lang='fr'> Légende </rdf:li>"
+          "</rdf:Alt></dc:description>"
           "<dc:creator><rdf:Seq>"
           "<rdf:li>John</rdf:li><rdf:li>Jane</rdf:li>"
           "</rdf:Seq></dc:creator>"
@@ -82,7 +104,7 @@ TEST(XmpDecodeTest, DecodesAttributesArraysAndRdfResource)
     MetaStore store;
     const XmpDecodeResult r = decode_xmp_packet(bytes, store);
     EXPECT_EQ(r.status, XmpDecodeStatus::Ok);
-    EXPECT_EQ(r.entries_decoded, 5U);
+    EXPECT_EQ(r.entries_decoded, 13U);
 
     store.finalize();
 
@@ -104,7 +126,19 @@ TEST(XmpDecodeTest, DecodesAttributesArraysAndRdfResource)
         EXPECT_EQ(val, expected);
     };
 
-    expect_text("http://ns.adobe.com/xap/1.0/", "CreatorTool", "OpenMeta");
+    expect_text("http://ns.adobe.com/xap/1.0/", "CreatorTool", " OpenMeta   ");
+    expect_text("http://ns.adobe.com/xap/1.0/", "creatortool", " Tool ");
+    expect_text("http://ns.adobe.com/tiff/1.0/", "Make", "Make  ");
+    expect_text("http://ns.adobe.com/tiff/1.0/", "model", " Model  ");
+    expect_text("http://ns.adobe.com/tiff/1.0/", "software", "Tool   ");
+    expect_text("http://ns.adobe.com/exif/1.0/", "RelatedSoundFile",
+                "            ");
+    expect_text("http://purl.org/dc/elements/1.1/",
+                "rights[@xml:lang=x-default]", "\t\n  ");
+    expect_text("http://purl.org/dc/elements/1.1/",
+                "description[@xml:lang=x-default]", "Caption      ");
+    expect_text("http://purl.org/dc/elements/1.1/", "description[@xml:lang=fr]",
+                " Légende ");
     expect_text("http://purl.org/dc/elements/1.1/", "creator[1]", "John");
     expect_text("http://purl.org/dc/elements/1.1/", "creator[2]", "Jane");
     expect_text("http://ns.adobe.com/xap/1.0/", "Rating", "5");
@@ -2464,15 +2498,20 @@ TEST(XmpDecodeTest, DecodesXmpToolkitOnXmpMetaRoot)
 
     store.finalize();
 
-    MetaKeyView key;
-    key.kind                            = MetaKeyKind::XmpProperty;
-    key.data.xmp_property.schema_ns     = "adobe:ns:meta/";
-    key.data.xmp_property.property_path = "XMPToolkit";
+    expect_xmp_text_value(
+        store, "adobe:ns:meta/", "XMPToolkit",
+        "Adobe XMP Core 5.2-c004 1.136881, 2010/06/10-18:11:35");
 
-    const std::span<const EntryId> ids = store.find_all(key);
-    ASSERT_EQ(ids.size(), 1U);
-    const Entry& e = store.entry(ids[0]);
-    ASSERT_EQ(e.value.kind, MetaValueKind::Text);
+    constexpr std::string_view legacy
+        = "<m:xapmeta xmlns:m='adobe:ns:meta/' xmlns:q='urn:other' "
+          "q:xaptk='other' m:xaptk=' Old toolkit '/>";
+    MetaStore older;
+    const auto result = decode_xmp_packet(
+        std::as_bytes(std::span(legacy.data(), legacy.size())), older);
+    ASSERT_EQ(result.status, XmpDecodeStatus::Ok);
+    ASSERT_EQ(result.entries_decoded, 1U);
+    older.finalize();
+    expect_xmp_text_value(older, "adobe:ns:meta/", "XMPToolkit", "Old toolkit");
 }
 
 TEST(XmpDecodeTest, RejectsDoctypeAndEntityDeclarations)
@@ -2537,12 +2576,88 @@ TEST(XmpDecodeTest, MalformedCanBeReportedAsOutputTruncated)
     EXPECT_EQ(safe.entries_decoded, strict.entries_decoded);
 }
 
+TEST(XmpDecodeTest, RecognizesOnlyEmptyJpegXmpRdfDocuments)
+{
+    constexpr std::string_view accepted[]
+        = { "<?xml version='1.0'?>"
+            "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+            "<m:xmpmeta xmlns:m='adobe:ns:meta/'>"
+            " \n<z:RDF xmlns:z='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+            "<z:Description z:about=''/>"
+            "</z:RDF>"
+            "</m:xmpmeta>"
+            "<?xpacket end='w'?>",
+            "<?xpacket begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>"
+            "<?xpacket end=\"w\"?>",
+            "<meta:xmpmeta xmlns:meta='adobe:ns:meta/'>"
+            "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>"
+            "</meta:xmpmeta>",
+            "<RDF xmlns='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+            " \n<Description/>\n</RDF>" };
+    for (const std::string_view packet : accepted) {
+        SCOPED_TRACE(packet);
+        EXPECT_TRUE(probe_empty_jpeg_xmp_packet(packet));
+    }
+
+    constexpr std::string_view rejected[] = {
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description><x:Property xmlns:x='urn:test'/></rdf:Description>"
+        "</rdf:RDF>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description rdf:about='urn:subject'/>"
+        "</rdf:RDF>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description extra='value'/>"
+        "</rdf:RDF>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description/><rdf:Description/>"
+        "</rdf:RDF>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<!-- empty -->"
+        "</rdf:RDF>",
+        "<?other data?>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/> ",
+        "<!DOCTYPE rdf:RDF>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<![CDATA[]]>"
+        "</rdf:RDF>",
+        "<x:xmpmeta xmlns:x='adobe:ns:meta/'/>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>text"
+        "</rdf:RDF>",
+        "<?xpacket begin=''?>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>",
+        "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d' extra='bad'?>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>"
+        "<?xpacket end='w'?>",
+        "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>"
+        "<?xpacket end='r'?>",
+        "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        "<rdf:Description/>",
+    };
+    for (const std::string_view packet : rejected) {
+        SCOPED_TRACE(packet);
+        EXPECT_FALSE(probe_empty_jpeg_xmp_packet(packet));
+    }
+}
+
 #else
 
 TEST(XmpDecodeTest, ExpatNotEnabled)
 {
     GTEST_SKIP()
         << "OPENMETA_HAS_EXPAT is not enabled; XMP decode is unavailable.";
+}
+
+TEST(XmpDecodeTest, EmptyJpegXmpProbeWithoutExpat)
+{
+    constexpr std::string_view packet
+        = "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>";
+    EXPECT_FALSE(probe_empty_jpeg_xmp_packet(packet));
 }
 
 #endif

@@ -74,6 +74,12 @@ UUID boxes. It verifies every unselected box in order, including unrelated
 XML, unknown UUIDs and the compressed image. A bare codestream, JPH and
 JPX are outside this named creation route.
 
+In a GeoJP2 file the mapping UUID contains its own TIFF directory.
+The general reader exposes that directory, including its geographic
+keys. Named image edits read and change photographic EXIF separately.
+For example, a map creator recorded as `Artist` does not occupy the
+photograph's `IFD0:Artist` field. The map box must stay byte-identical.
+
 PNG, WebP and JP2 have no native IIM route here. With `preferred`, an
 unqualified `Keywords` selects `XMP-dc:Subject` and `Headline` selects
 `XMP-photoshop:Headline`. Synchronization uses the supported EXIF and XMP
@@ -83,6 +89,11 @@ For an existing PSD v1 document, OpenMeta adds EXIF, XMP and native IIM
 image resources. It keeps the header, color mode data, unrelated resources,
 layers, masks and composite image intact. An IIM edit removes the stale
 IPTC digest. Adding EXIF Orientation and editing PSB files are unsupported.
+
+In addition to grayscale and RGB, the PSD v1 editor accepts single-channel
+1-bit bitmaps with no color mode data and single-channel 8-bit indexed
+images with a 768-byte palette. Both modes retain their original color
+data and do not support ICC profile replacement.
 
 ```sh
 metacreate --input photo.png --output copy.png PNG:Title=Lake IFD0:Artist=Lee XMP-dc:Title=Lake
@@ -97,16 +108,38 @@ only the primary image size and secondary image offsets in the MPF index
 may change. OpenMeta checks the updated index against the planned values
 and requires identical image data through the end of the file.
 
-Existing EXIF can remain intact even if the typed editor would reject one
-of its values. An edit that also adds EXIF still validates the combined
-store. A failed source read stops either edit.
+JPEG XMP and comment edits leave the MakerNote bytes inside EXIF and
+skip the vendor decoder. A private directory that the decoder cannot
+interpret therefore need not block the edit. The outer EXIF must still
+be readable. Requests that select EXIF or IPTC, including synchronized
+peers and removals, still use the full read and validation path.
+
+OpenMeta can populate a single standard JPEG APP1 XMP packet containing
+an empty RDF document, optionally with one empty description. It checks
+the XML structure and accepts only a recognized writable wrapper when
+present. A zero decoded property count alone does not establish that a
+packet is empty. Extended XMP, unknown content in an otherwise empty
+packet and malformed XML still stop the edit. During serialization,
+an empty standard list stays empty. An explicitly indexed empty item
+remains one item. A nested resource can contain both simple fields and
+arrays. For example, the version and tone curves of a Camera Raw look
+stay under one `crs:Parameters` element.
 
 OpenMeta retains the original RDF subject and supported frame properties
-on the same JPEG. Several descriptions of one subject can share a single
-output description. Conflicting subjects or properties that cannot be
-preserved stop the edit. The library preserves existing frame values without
-certifying their accuracy. Check the image header before using dimensions
-to allocate a buffer.
+on the same JPEG. The reader recognizes both `rdf:about` and the older
+`about` attribute on a description. Several descriptions of one subject
+can share a single output description. If the subject URI is absent, the
+writer emits `rdf:about=""` as specified in [XMP Part 1, section 7.4](https://github.com/adobe/XMP-Toolkit-SDK/blob/main/docs/XMPSpecificationPart1.pdf).
+Conflicting subjects or properties that cannot be preserved stop the edit.
+For instance, a top-level description with `ID` or `nodeID` needs its own
+identity. OpenMeta refuses to rewrite that packet. It can still add a JPEG
+comment while keeping the packet intact.
+
+The library retains whitespace in `xmp:CreatorTool`, `exif:RelatedSoundFile`,
+the TIFF make, model and software properties, and Dublin Core titles,
+descriptions and rights statements, including translations. Retaining
+existing frame values does not establish their accuracy.
+Check the image header before using dimensions to allocate a buffer.
 
 ```python
 import openmeta

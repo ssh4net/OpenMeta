@@ -19,6 +19,7 @@
 #include "metadata_structured_fields_internal.h"
 #include "psd_edit_internal.h"
 #include "transfer_xmp_internal.h"
+#include "xmp_probe_internal.h"
 #include "xmp_projection_internal.h"
 #include "xmp_structure_internal.h"
 
@@ -458,10 +459,41 @@ namespace detail {
         return false;
     }
 
+    // An empty RDF document has no entry IDs. Prove that it is the only
+    // standard APP1 packet before treating it as a vacant XMP carrier.
+    static bool vacant_jpeg_xmp(const TransferSourceSnapshot& source,
+                                const TransferSourceRawCarrier& carrier) noexcept
+    {
+        const auto& block       = carrier.block;
+        constexpr size_t header = 4U + sizeof("http://ns.adobe.com/xap/1.0/");
+        if (block.format != ContainerFormat::Jpeg
+            || block.kind != ContainerBlockKind::Xmp || block.id != 0xFFE1U
+            || block.outer_size != header + block.data_size)
+            return false;
+        for (const auto& other : source.raw_carriers) {
+            if (&other != &carrier
+                && other.semantic_kind == TransferBlockKind::Xmp)
+                return false;
+        }
+        return is_empty_jpeg_xmp_packet(carrier.payload);
+    }
+
     static bool selected_raw_carriers_are_complete(
         const TransferSourceSnapshot& source, const SimpleMetaResult& read,
         bool check_exif, bool check_xmp, bool check_iptc) noexcept
     {
+        if (check_xmp) {
+            // The writer can share an About URI, but cannot reproduce the
+            // scope of an ID on one of several source descriptions.
+            constexpr std::string_view rdf
+                = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+            if (!source.store.find_all(make_xmp_property_key_view(rdf, "ID"))
+                     .empty()
+                || !source.store
+                        .find_all(make_xmp_property_key_view(rdf, "nodeID"))
+                        .empty())
+                return false;
+        }
         for (const TransferSourceRawCarrier& carrier : source.raw_carriers) {
             const bool selected
                 = (check_exif
@@ -473,8 +505,7 @@ namespace detail {
             if (!selected) {
                 continue;
             }
-            if (!carrier.payload_preserved || carrier.payload.empty()
-                || carrier.decoded_entry_ids.empty()) {
+            if (!carrier.payload_preserved || carrier.payload.empty()) {
                 return false;
             }
             if (carrier.semantic_kind == TransferBlockKind::Exif
@@ -485,6 +516,11 @@ namespace detail {
                 && read.xmp.status != XmpDecodeStatus::Ok) {
                 return false;
             }
+            if (carrier.decoded_entry_ids.empty()
+                && !(carrier.semantic_kind == TransferBlockKind::Xmp
+                     && read.xmp.entries_decoded == 0U
+                     && vacant_jpeg_xmp(source, carrier)))
+                return false;
         }
         return true;
     }
@@ -1243,6 +1279,27 @@ namespace detail {
         return true;
     }
 
+    // A JPEG packet or comment edit verifies the complete EXIF segment by
+    // byte comparison. Removal has selectors but no requested values, and
+    // synchronization may select native peers as well as the named field.
+    static bool jpeg_text_only_request(const NamedEditPlan& work) noexcept
+    {
+        if (!work.png.empty())
+            return false;
+        for (const auto& field : work.fields) {
+            for (const auto& target : field.targets) {
+                if (target.kind != MetaKeyKind::XmpProperty)
+                    return false;
+            }
+        }
+        for (const auto& entry : work.requested.entries()) {
+            if (entry.key.kind != MetaKeyKind::XmpProperty
+                && entry.key.kind != MetaKeyKind::Comment)
+                return false;
+        }
+        return true;
+    }
+
     // Skip just the markers created or reserialized by this operation. The
     // remaining byte runs can have different lengths on the two sides.
     struct JpegOutsideEdits final {
@@ -1590,11 +1647,12 @@ change_image(std::span<const std::byte> input,
     }
 
     ReadTransferSourceSnapshotOptions read_options;
-    read_options.decode_makernote               = true;
+    read_options.decode_makernote = kind != TransferTargetFormat::Jpeg
+                                    || !jpeg_text_only_request(work);
     read_options.preserve_custom_xmp_structures = true;
     read_options.preserve_raw_carriers          = true;
     ReadTransferSourceSnapshotBytesResult read
-        = read_transfer_source_snapshot_bytes(input, read_options);
+        = read_named_edit_snapshot(input, read_options, kind);
     if (read.status != TransferStatus::Ok) {
         result.status          = MetadataCreateOnlyStatus::InputReadFailed;
         result.transfer_status = read.status;
@@ -1987,7 +2045,7 @@ change_image(std::span<const std::byte> input,
 
     ReadTransferSourceSnapshotOptions verify_options = read_options;
     const ReadTransferSourceSnapshotBytesResult verified
-        = read_transfer_source_snapshot_bytes(staged, verify_options);
+        = read_named_edit_snapshot(staged, verify_options, kind);
     if (verified.status != TransferStatus::Ok
         || verified.snapshot.raw_carrier_bytes_truncated
         || (!edit

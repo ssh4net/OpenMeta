@@ -72,6 +72,7 @@
 #include "transfer_report_internal.h"
 #include "transfer_xmp_internal.h"
 #include "x3f_decode_internal.h"
+#include "xmp_packet_read_internal.h"
 #include "xmp_prefix_internal.h"
 #include "xmp_projection_internal.h"
 #include "xmp_structure_internal.h"
@@ -24975,7 +24976,8 @@ namespace {
     static ReadTransferSourceSnapshotDecodeCommonResult
     read_transfer_source_snapshot_bytes_common(
         std::span<const std::byte> bytes,
-        const ReadTransferSourceSnapshotOptions& options) noexcept
+        const ReadTransferSourceSnapshotOptions& options,
+        detail::ExcludeMetadataBlock exclude) noexcept
     {
         ReadTransferSourceSnapshotDecodeCommonResult out;
         SimpleMetaDecodeOptions decode_options;
@@ -24986,9 +24988,9 @@ namespace {
         std::vector<std::byte> payload(1024U * 1024U);
         std::vector<uint32_t> payload_parts(16384U);
 
-        out.read = simple_meta_read_growing(bytes, out.snapshot.store, blocks,
-                                            ifds, payload, payload_parts,
-                                            decode_options);
+        out.read = detail::simple_meta_read_growing_selected(
+            bytes, out.snapshot.store, blocks, ifds, payload, payload_parts,
+            decode_options, nullptr, exclude);
         if (out.read.payload.needed > static_cast<uint64_t>(SIZE_MAX)) {
             out.payload_buffer_platform_limit = true;
             return out;
@@ -26795,16 +26797,16 @@ raw_carrier_passthrough_audit_from_snapshot(
     return audit;
 }
 
-ReadTransferSourceSnapshotBytesResult
-read_transfer_source_snapshot_bytes(
-    std::span<const std::byte> bytes,
-    const ReadTransferSourceSnapshotOptions& options) noexcept
+static ReadTransferSourceSnapshotBytesResult
+read_snapshot_bytes(std::span<const std::byte> bytes,
+                    const ReadTransferSourceSnapshotOptions& options,
+                    detail::ExcludeMetadataBlock exclude) noexcept
 {
     ReadTransferSourceSnapshotBytesResult out;
     out.input_size = static_cast<uint64_t>(bytes.size());
 
     ReadTransferSourceSnapshotDecodeCommonResult common
-        = read_transfer_source_snapshot_bytes_common(bytes, options);
+        = read_transfer_source_snapshot_bytes_common(bytes, options, exclude);
     out.read              = std::move(common.read);
     out.snapshot          = std::move(common.snapshot);
     out.entry_count       = common.entry_count;
@@ -26827,6 +26829,45 @@ read_transfer_source_snapshot_bytes(
     return out;
 }
 
+
+ReadTransferSourceSnapshotBytesResult
+read_transfer_source_snapshot_bytes(
+    std::span<const std::byte> bytes,
+    const ReadTransferSourceSnapshotOptions& options) noexcept
+{
+    return read_snapshot_bytes(bytes, options, nullptr);
+}
+
+static bool
+is_geojp2_box(std::span<const std::byte> bytes,
+              const ContainerBlockRef& block) noexcept
+{
+    // The unified reader marks both UUIDs as TIFF/EXIF. Only the GeoJP2
+    // payload starts immediately after this exact 16-byte UUID. The final
+    // JP2 comparison covers the whole box, including either header width.
+    constexpr auto& uuid = detail::kJp2UuidGeoTiff;
+    return block.format == ContainerFormat::Jp2
+           && block.kind == ContainerBlockKind::Exif
+           && block.chunking == BlockChunking::Jp2UuidPayload
+           && block.data_offset >= uuid.size()
+           && block.data_offset <= bytes.size()
+           && std::memcmp(bytes.data() + static_cast<size_t>(block.data_offset)
+                              - uuid.size(),
+                          uuid.data(), uuid.size())
+                  == 0;
+}
+
+ReadTransferSourceSnapshotBytesResult
+detail::read_named_edit_snapshot(
+    std::span<const std::byte> bytes,
+    const ReadTransferSourceSnapshotOptions& options,
+    TransferTargetFormat format) noexcept
+{
+    return read_snapshot_bytes(bytes, options,
+                               format == TransferTargetFormat::Jp2
+                                   ? is_geojp2_box
+                                   : nullptr);
+}
 
 ReadTransferSourceSnapshotRandomAccessResult
 read_transfer_source_snapshot_random_access(
@@ -29805,7 +29846,9 @@ bind_partial_exif(std::span<const std::byte> input,
     uint32_t index = scan.written;
     for (uint32_t i = 0U; i < scan.written; ++i) {
         const auto& ref = blocks[i];
-        if (ref.kind != ContainerBlockKind::Exif)
+        // GeoJP2 uses TIFF too, but its tags belong to the map UUID.
+        // Only overlay a photographic payload from the destination.
+        if (ref.kind != ContainerBlockKind::Exif || is_geojp2_box(input, ref))
             continue;
         if (index != scan.written)
             return reject(TransferStatus::Unsupported,

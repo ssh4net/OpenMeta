@@ -682,7 +682,8 @@ contains a TIFF header and its data. The XMP UUID
 `be7acfcb-97a9-42e8-9c71-999491e3afac` contains the complete packet.
 OpenMeta replaces matching UUIDs and native `Exif` or XMP `xml` boxes
 for the selected family. It leaves unrelated XML, unknown UUIDs, IPTC
-and GeoTIFF boxes in place.
+and GeoTIFF boxes in place. A photographic EXIF overlay excludes the
+mapping TIFF inside the GeoJP2 UUID, even if the map has matching tags.
 
 Use `prepare_metadata_for_target` to build typed blocks. If you construct a
 `TransferBlockKind::Exif` block for `jp2:box-exif` directly, start its
@@ -943,8 +944,13 @@ validate these facts before the edit. For a manually prepared bundle, call
 and the same specification before execution. A plan reports the final size.
 Fresh emission, compiled emit plans and PSB files are outside this path.
 
-The bounded profile covers grayscale and RGB at 8 or 16 bits per channel
-(unsigned) and 32 bits per channel (float), with at most one extra channel.
+Grayscale and RGB documents can use 8 or 16 bits per channel (unsigned)
+or 32 bits per channel (float), with at most one extra channel. Bitmap
+documents require a single 1-bit channel and no color mode data. Indexed
+documents require a single 8-bit channel and a 768-byte palette. The writer
+preserves the color mode data and rejects ICC replacements for bitmap and
+indexed documents.
+
 The writer checks resource framing, the extent of the layer and mask section
 and composite framing. It checks raw image extents and RLE row lengths.
 ZIP and ZIP prediction data are opaque and must be nonempty. It copies the

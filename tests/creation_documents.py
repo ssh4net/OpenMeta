@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 
 EXIF_UUID = bytes.fromhex("4a706754696666457869662d3e4a5032")
 XMP_UUID = bytes.fromhex("be7acfcb97a942e89c71999491e3afac")
+GEO_UUID = bytes.fromhex("b14bf8bd083d4b43a5ae8cd7d5a6ce03")
 
 
 def jp2_image():
@@ -22,6 +23,20 @@ def jp2_image():
     )
     extra = b'<gml:Point xmlns:gml="http://www.opengis.net/gml"/>'
     return image[:77] + struct.pack(">I4s", len(extra) + 8, b"xml ") + extra + image[77:]
+
+
+def geojp2_image(extended=False):
+    # A GeoTIFF with its own Artist and one raster-type key. These belong
+    # to the embedded map, independent of the photographic EXIF UUID.
+    tiff = (b"II*\0" + struct.pack("<IH", 8, 2)
+            + struct.pack("<HHI4s", 0x013B, 2, 4, b"Map\0")
+            + struct.pack("<HHII", 0x87AF, 3, 8, 38)
+            + struct.pack("<I8H", 0, 1, 1, 0, 1, 1025, 0, 1, 1))
+    payload = GEO_UUID + tiff
+    header = (struct.pack(">I4sQ", 1, b"uuid", 16 + len(payload)) if extended
+              else struct.pack(">I4s", 8 + len(payload), b"uuid"))
+    image = jp2_image()
+    return image[:77] + header + payload + image[77:]
 
 
 def jp2_boxes(data):
@@ -134,10 +149,16 @@ def check_frame_facts(run, work, ext):
     packet = (
         '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
         '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
-        '<rdf:Description rdf:about="" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" '
+        '<rdf:Description about="urn:document:original" xmlns:tiff="http://ns.adobe.com/tiff/1.0/" '
         'xmlns:dc="http://purl.org/dc/elements/1.1/" '
         'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" '
-        f'tiff:Orientation="1" photoshop:ColorMode="3" dc:format="{media_type}"/>'
+        f'tiff:Orientation="1" photoshop:ColorMode="3" dc:format="{media_type}">'
+        '<photoshop:DocumentAncestors><rdf:Bag><rdf:li>urn:parent</rdf:li>'
+        '</rdf:Bag></photoshop:DocumentAncestors>'
+        '<photoshop:TextLayers><rdf:Bag><rdf:li rdf:parseType="Resource">'
+        '<photoshop:LayerName>Type</photoshop:LayerName>'
+        '<photoshop:LayerText>Caption</photoshop:LayerText>'
+        '</rdf:li></rdf:Bag></photoshop:TextLayers></rdf:Description>'
         '</rdf:RDF></x:xmpmeta>'
     ).encode()
     if ext == "jp2":
@@ -158,6 +179,14 @@ def check_frame_facts(run, work, ext):
             xml, = (body for key, body, raw in records
                     if key == 0x424 and raw[6:10] == b"\003abc")
         root = ET.fromstring(xml)
+        ns = {"rdf": "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+              "ps": "http://ns.adobe.com/photoshop/1.0/"}
+        description, = root.findall(".//rdf:RDF/rdf:Description", ns)
+        assert description.get("{" + ns["rdf"] + "}about") == "urn:document:original"
+        assert description.findtext("ps:DocumentAncestors/rdf:Bag/rdf:li", namespaces=ns) == "urn:parent"
+        layer, = description.findall("ps:TextLayers/rdf:Bag/rdf:li", ns)
+        assert layer.findtext("ps:LayerName", namespaces=ns) == "Type"
+        assert layer.findtext("ps:LayerText", namespaces=ns) == "Caption"
         for uri, name, value in (
             ("http://ns.adobe.com/tiff/1.0/", "Orientation", "1"),
             ("http://ns.adobe.com/photoshop/1.0/", "ColorMode", "3"),

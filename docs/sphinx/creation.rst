@@ -73,10 +73,17 @@ JP2 accepts EXIF and XMP in UUID boxes with the same preferred groups
 as WebP. OpenMeta preserves all unselected boxes, including unrelated
 XML and codestream bytes. Supply a boxed JP2 file with a matching
 codestream header. Raw codestreams, JPX and JPH are outside this API.
+In a GeoJP2 file, the mapping UUID contains its own TIFF directory. The
+general reader exposes its keys. Named edits keep this UUID byte-identical
+and read photographic EXIF separately.
 
 An existing PSD v1 document accepts EXIF, XMP and native IIM resources.
 The header, color mode data, other resources, layer and mask data and
 composite image stay unchanged. An IIM edit removes the stale IPTC digest.
+The editor accepts single-channel 1-bit bitmaps without color mode data
+and single-channel 8-bit indexed images with a 768-byte palette. These
+two modes retain their color data and cannot accept a replacement ICC
+profile.
 The API cannot add EXIF Orientation to PSD or edit PSB documents.
 
 Edit named fields
@@ -111,6 +118,21 @@ leaves the output unchanged. Rewriting embedded EXIF on the same image
 preserves existing frame properties such as ``YCbCrPositioning`` without
 certifying their accuracy. A logical deletion can leave unreferenced
 bytes in the image. Use a separate workflow for secure erasure.
+
+JPEG edits that select only XMP or comments leave MakerNotes opaque.
+OpenMeta still checks the outer EXIF and verifies the original bytes.
+Selecting EXIF or IPTC through a field or a synchronized peer requires
+the full read. A single standard APP1 XMP packet with an empty RDF
+document can accept new properties after structural validation. A
+packet with no decoded fields can still contain material that cannot be
+rewritten. Such a packet blocks the XMP change.
+
+The writer preserves empty standard lists and groups scalar fields and
+arrays of a nested resource under one element, such as ``crs:Parameters``.
+It recognizes both ``rdf:about`` and legacy ``about`` on a description.
+Conflicting subjects or an ``ID`` or ``nodeID`` on a top-level description
+prevent an XMP rewrite. A JPEG comment edit can still leave that packet
+untouched.
 
 .. code-block:: console
 

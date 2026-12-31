@@ -4,6 +4,7 @@
 #include "metadata_container_test_fixture.h"
 
 #include "openmeta/metadata_create_only.h"
+#include "openmeta/metadata_named_editing.h"
 #include "openmeta/metadata_transfer.h"
 
 #include <gtest/gtest.h>
@@ -13,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -93,18 +95,32 @@ namespace {
                  std::byte { 0U },  std::byte { 0U } };
     }
 
-    static Bytes jpeg_with_exif(std::span<const std::byte> tiff)
+    static Bytes
+    jpeg_with_app1(std::span<const std::byte> signature,
+                   std::span<const std::byte> data,
+                   Bytes jpeg = container_test::make_jpeg_fixture().bytes)
     {
-        Bytes jpeg            = container_test::make_jpeg_fixture().bytes;
         Bytes app1            = { std::byte { 0xFFU }, std::byte { 0xE1U } };
-        const uint16_t length = static_cast<uint16_t>(tiff.size() + 8U);
+        const uint16_t length = static_cast<uint16_t>(signature.size()
+                                                      + data.size() + 2U);
         app1.push_back(static_cast<std::byte>(length >> 8U));
         app1.push_back(static_cast<std::byte>(length & 0xFFU));
-        const auto signature = std::as_bytes(std::span("Exif\0\0", 6U));
         app1.insert(app1.end(), signature.begin(), signature.end());
-        app1.insert(app1.end(), tiff.begin(), tiff.end());
+        app1.insert(app1.end(), data.begin(), data.end());
         jpeg.insert(jpeg.begin() + 2, app1.begin(), app1.end());
         return jpeg;
+    }
+
+    static Bytes jpeg_with_exif(std::span<const std::byte> tiff)
+    {
+        return jpeg_with_app1(std::as_bytes(std::span("Exif\0\0", 6U)), tiff);
+    }
+
+    static Bytes jpeg_with_xmp(std::string_view packet)
+    {
+        return jpeg_with_app1(std::as_bytes(
+                                  std::span("http://ns.adobe.com/xap/1.0/")),
+                              std::as_bytes(std::span(packet)));
     }
 
     static Bytes jpeg_with_zero_denominator_rational()
@@ -117,6 +133,28 @@ namespace {
         container_test::append_tiff_entry(&tiff, {}, 0x829DU, 5U, 1U, {}, 44U);
         container_test::append_tiff_uint(&tiff, 4U, 0U, false);
         container_test::append_tiff_uint(&tiff, 4U, 28U, false);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        return jpeg_with_exif(tiff);
+    }
+
+    static Bytes jpeg_with_incomplete_maker_text()
+    {
+        // The outer TIFF and opaque note are complete. The vendor directory
+        // refers to text that the camera did not include after the note.
+        Bytes tiff = little_endian_tiff_header();
+        container_test::append_tiff_uint(&tiff, 2U, 2U, false);
+        container_test::append_tiff_entry(&tiff, {}, 0x010FU, 2U, 6U, {}, 38U);
+        container_test::append_tiff_scalar_entry(&tiff, {}, 0x8769U, 4U, 44U);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        const auto make = std::as_bytes(std::span("SIGMA", 6U));
+        tiff.insert(tiff.end(), make.begin(), make.end());
+        container_test::append_tiff_uint(&tiff, 2U, 1U, false);
+        container_test::append_tiff_entry(&tiff, {}, 0x927CU, 7U, 28U, {}, 62U);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        const auto signature = std::as_bytes(std::span("SIGMA\0\0\0\0\1", 10U));
+        tiff.insert(tiff.end(), signature.begin(), signature.end());
+        container_test::append_tiff_uint(&tiff, 2U, 1U, false);
+        container_test::append_tiff_entry(&tiff, {}, 0x0002U, 2U, 8U, {}, 90U);
         container_test::append_tiff_uint(&tiff, 4U, 0U, false);
         return jpeg_with_exif(tiff);
     }
@@ -377,6 +415,165 @@ namespace {
         const auto truncated = std::span(jpeg).first(jpeg.size() - 2U);
         EXPECT_FALSE(create_missing_metadata(truncated, comment, &output).ok());
         EXPECT_EQ(output, before);
+    }
+
+    TEST(MetadataCreateOnly, ChangesJpegTextWithoutInterpretingMakerFields)
+    {
+        const Bytes input = jpeg_with_incomplete_maker_text();
+        ReadTransferSourceSnapshotOptions inspect;
+        inspect.decode_makernote = true;
+        ASSERT_EQ(read_transfer_source_snapshot_bytes(input, inspect)
+                      .read.exif.status,
+                  ExifDecodeStatus::Malformed);
+        ASSERT_EQ(read_transfer_source_snapshot_bytes(input).status,
+                  TransferStatus::Ok);
+        const MetadataAssignment comment[]
+            = { { "JPEG:Comment", "Keep existing" } };
+        Bytes output;
+        const auto kept = create_missing_metadata(input, comment, &output);
+        ASSERT_TRUE(kept.ok()) << metadata_create_only_status_name(kept.status);
+        EXPECT_EQ(kept.preserved, 1U);
+        EXPECT_EQ(output, input);
+
+        using Mode                        = MetadataNamedEditMode;
+        const MetadataAssignment artist[] = { { "IFD0:Artist", "" } };
+        const auto failed = edit_named_metadata(input, Mode::Remove, artist,
+                                                &output);
+        EXPECT_EQ(failed.status, MetadataNamedEditStatus::InputReadFailed);
+        EXPECT_EQ(output, input);
+        const MetadataAssignment mixed[]
+            = { { "IFD0:Artist", "Lee" }, { "JPEG:Comment", "Keep existing" } };
+        EXPECT_EQ(create_missing_metadata(input, mixed, &output).status,
+                  MetadataCreateOnlyStatus::InputReadFailed);
+        EXPECT_EQ(output, input);
+
+        const Bytes broken = jpeg_with_exif(little_endian_tiff_header());
+        EXPECT_EQ(create_missing_metadata(broken, comment, &output).status,
+                  MetadataCreateOnlyStatus::InputReadFailed);
+        EXPECT_EQ(output, input);
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+        MetadataNamedOptions sync;
+        sync.synchronize                   = true;
+        const MetadataAssignment creator[] = { { "XMP-dc:Creator", "Lee" } };
+        EXPECT_EQ(create_missing_metadata(input, creator, &output, sync).status,
+                  MetadataCreateOnlyStatus::InputReadFailed);
+        const MetadataAssignment drop[] = { { "XMP-dc:Creator", "" } };
+        EXPECT_EQ(edit_named_metadata(input, Mode::Remove, drop, &output, sync)
+                      .status,
+                  MetadataNamedEditStatus::InputReadFailed);
+        EXPECT_EQ(output, input);
+        const MetadataAssignment rating { "XMP-xmp:Rating", "3" };
+        ASSERT_TRUE(
+            create_xmp_and_replay(input, input, rating,
+                                  make_xmp_property_key_view(
+                                      "http://ns.adobe.com/xap/1.0/", "Rating"),
+                                  &output)
+                .ok());
+        const MetadataAssignment replace[] = { { "XMP-xmp:Rating", "4" } };
+        ASSERT_TRUE(
+            edit_named_metadata(output, Mode::Replace, replace, &output).ok());
+        EXPECT_TRUE(jpeg_without_single_xmp_matches(output, input));
+        const MetadataAssignment remove[] = { { "XMP-xmp:Rating", "" } };
+        ASSERT_TRUE(
+            edit_named_metadata(output, Mode::Remove, remove, &output).ok());
+        EXPECT_EQ(output, input);
+#endif
+    }
+
+    TEST(MetadataCreateOnly, PopulatesOnlyProvenVacantJpegPackets)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        constexpr std::string_view blank
+            = "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+              "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>"
+              "</x:xmpmeta>";
+        constexpr std::string_view wrapped
+            = "<?xpacket begin='\xEF\xBB\xBF' id='W5M0MpCehiHzreSzNTczkc9d'?>"
+              "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+              "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+              "<r:Description r:about=''/></r:RDF></x:xmpmeta>"
+              "  \n  <?xpacket end='w'?>";
+        const auto original = container_test::make_jpeg_fixture().bytes;
+        const MetadataAssignment rating { "XMP-xmp:Rating", "3" };
+        const auto key
+            = make_xmp_property_key_view("http://ns.adobe.com/xap/1.0/",
+                                         "Rating");
+        Bytes output;
+        for (const auto packet : { blank, wrapped }) {
+            const auto source = jpeg_with_xmp(packet);
+            const auto result = create_xmp_and_replay(source, original, rating,
+                                                      key, &output);
+            ASSERT_TRUE(result.ok())
+                << metadata_create_only_status_name(result.status);
+            const MetadataAssignment remove[] = { { "XMP-xmp:Rating", "" } };
+            ASSERT_TRUE(edit_named_metadata(output,
+                                            MetadataNamedEditMode::Remove,
+                                            remove, &output)
+                            .ok());
+            EXPECT_EQ(output, original);
+        }
+
+        const auto signature = std::as_bytes(
+            std::span("http://ns.adobe.com/xap/1.0/"));
+        const auto two     = jpeg_with_app1(signature,
+                                            std::as_bytes(std::span(blank)),
+                                            jpeg_with_xmp(wrapped));
+        const auto comment = jpeg_with_xmp(
+            "<!-- keep -->"
+            "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'/>");
+        const auto bare = jpeg_with_app1({}, std::as_bytes(std::span(wrapped)));
+        const auto fields = std::span(&rating, 1U);
+        for (const auto* source : { &two, &comment, &bare }) {
+            EXPECT_FALSE(
+                create_missing_metadata(*source, fields, &output).ok());
+            EXPECT_EQ(output, original);
+        }
+    }
+
+    TEST(MetadataCreateOnly, RefusesToDiscardDescriptionIds)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        const MetadataAssignment add[]     = { { "XMP-xmp:Label", "Keep" } };
+        const MetadataAssignment rating[]  = { { "XMP-xmp:Rating", "4" } };
+        const MetadataAssignment comment[] = { { "JPEG:Comment", "Proof" } };
+        for (const std::string_view id :
+             { "ID='urn:old:tag'", "r:ID='first'", "r:nodeID='next'",
+               "custom:ID='allowed'" }) {
+            SCOPED_TRACE(id);
+            std::string packet
+                = "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'"
+                  " xmlns:xmp='http://ns.adobe.com/xap/1.0/' xmlns:custom='urn:studio'>"
+                  "<r:Description xmp:Rating='3'/><r:Description ";
+            packet.append(id);
+            packet += " xmp:CreatorTool='Camera   '/></r:RDF>";
+            const Bytes input = jpeg_with_xmp(packet);
+            Bytes output;
+            const auto replay = create_missing_metadata(input, rating, &output);
+            ASSERT_TRUE(replay.ok());
+            EXPECT_EQ(replay.preserved, 1U);
+            EXPECT_EQ(output, input);
+            const auto created = create_missing_metadata(input, add, &output);
+            if (id.starts_with("custom:")) {
+                EXPECT_TRUE(created.ok());
+                continue;
+            }
+            EXPECT_EQ(created.status, MetadataCreateOnlyStatus::UnsafeCarrier);
+            EXPECT_EQ(output, input);
+            const auto replaced
+                = edit_named_metadata(input, MetadataNamedEditMode::Replace,
+                                      rating, &output);
+            EXPECT_EQ(replaced.status, MetadataNamedEditStatus::UnsafeCarrier);
+            EXPECT_EQ(output, input);
+            ASSERT_TRUE(create_missing_metadata(input, comment, &output).ok());
+            const auto bytes = std::as_bytes(std::span(packet));
+            EXPECT_NE(std::search(output.begin(), output.end(), bytes.begin(),
+                                  bytes.end()),
+                      output.end());
+        }
     }
 
     TEST(MetadataCreateOnly, AddsLocalizedXmpBesideDecodedInvalidExif)

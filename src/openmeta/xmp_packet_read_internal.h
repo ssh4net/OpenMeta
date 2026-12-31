@@ -162,6 +162,22 @@ struct XmpPacketReadState final {
     }
 };
 
+// Leave the public read and tracked sidecar paths inclusive. An editor can
+// select its own carriers after the complete, budgeted container scan.
+using ExcludeMetadataBlock = bool (*)(std::span<const std::byte>,
+                                      const ContainerBlockRef&) noexcept;
+
+SimpleMetaResult
+simple_meta_read_growing_selected(std::span<const std::byte> file_bytes,
+                                  MetaStore& store,
+                                  std::vector<ContainerBlockRef>& blocks,
+                                  std::vector<ExifIfdRef>& ifds,
+                                  std::vector<std::byte>& payload,
+                                  std::span<uint32_t> payload_scratch_indices,
+                                  const SimpleMetaDecodeOptions& options,
+                                  XmpPacketReadState* sidecars,
+                                  ExcludeMetadataBlock exclude);
+
 // File readers that also accept sidecars share the successful decode pass
 // until the last sidecar. The input file and the returned store must stay
 // alive for that interval. Normal reads keep their state inside the library.

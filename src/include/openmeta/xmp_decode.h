@@ -97,12 +97,14 @@ struct XmpDecodeResult final {
  * When `preserve_custom_structures` is enabled, custom RDF container nodes
  * also produce persistent declarations. Validation during decode applies to
  * the appended packet. Check the finalized store before combining providers.
- * Standard namespace roots keep the existing flattened behavior.
+ * Standard namespace roots keep the existing flattened behavior. In this
+ * mode top-level description IDs also appear as `ID` or `nodeID` in the RDF
+ * namespace. They indicate that merging descriptions would lose identity.
  *
- * Duplicate properties are preserved. The six camera/lens/spectral ASCII
- * writeback properties retain leading/trailing XML-decoded whitespace in their
- * exact standard or supported legacy namespaces. Other text retains the
- * existing ASCII-whitespace trimming behavior.
+ * Duplicate properties are preserved. Leading and trailing whitespace is
+ * retained for `xmp:CreatorTool`, the TIFF make, model and software, Dublin
+ * Core titles, descriptions and rights statements, and selected EXIF text.
+ * Most other scalar values have surrounding ASCII whitespace removed.
  */
 XmpDecodeResult
 decode_xmp_packet(std::span<const std::byte> xmp_bytes, MetaStore& store,

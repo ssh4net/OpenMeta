@@ -2321,6 +2321,20 @@ detail::simple_meta_read_growing_tracked(
     const SimpleMetaDecodeOptions& options,
     detail::XmpPacketReadState* sidecars)
 {
+    return simple_meta_read_growing_selected(file_bytes, store, blocks, ifds,
+                                             payload, payload_scratch_indices,
+                                             options, sidecars, nullptr);
+}
+
+SimpleMetaResult
+detail::simple_meta_read_growing_selected(
+    std::span<const std::byte> file_bytes, MetaStore& store,
+    std::vector<ContainerBlockRef>& blocks, std::vector<ExifIfdRef>& ifds,
+    std::vector<std::byte>& payload,
+    std::span<uint32_t> payload_scratch_indices,
+    const SimpleMetaDecodeOptions& options,
+    detail::XmpPacketReadState* sidecars, ExcludeMetadataBlock exclude)
+{
     constexpr uint32_t kMaxDecodePasses = 4U;
     const PayloadLimits& limits         = options.payload.limits;
     const uint32_t max_blocks           = detail::block_limit(limits);
@@ -2347,6 +2361,18 @@ detail::simple_meta_read_growing_tracked(
         result.scan.status    = ScanStatus::LimitExceeded;
         result.payload.status = PayloadStatus::LimitExceeded;
         return result;
+    }
+    if (exclude && scan.status == ScanStatus::Ok) {
+        uint32_t kept = 0U;
+        for (uint32_t i = 0U; i < scan.written; ++i) {
+            if (exclude(file_bytes, blocks[i]))
+                continue;
+            if (kept != i)
+                blocks[kept] = blocks[i];
+            ++kept;
+        }
+        scan.written = kept;
+        scan.needed  = kept;
     }
     for (uint32_t pass = 1U; pass <= kMaxDecodePasses; ++pass) {
         MetaStore trial = store;

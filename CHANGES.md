@@ -1,5 +1,24 @@
 # OpenMeta Changes
 
+## 0.8.66 - 2027-01-01
+
+- Keep camera MakerNotes opaque when a named JPEG edit changes only XMP
+  or comments. Validate the outer EXIF and compare the original segment
+  bytes on readback. Allow a single, verifiably empty standard XMP packet.
+- Keep empty standard XMP bags and sequences distinct from arrays with
+  one empty item. Preserve Photoshop text layers and document ancestors
+  as bags, along with Lightroom weighted keywords. Keep scalar values
+  and arrays of a nested resource together in the output XML.
+- Preserve padding in `xmp:CreatorTool`, `exif:RelatedSoundFile`, TIFF
+  camera and software names, and localized Dublin Core text.
+  Read unqualified `about` attributes
+  and the `x:xaptk` toolkit label in older Adobe packets. Refuse named
+  XMP rewrites that would discard a description ID.
+- Keep GeoJP2 map TIFFs separate from photographic EXIF in named edits.
+  Preserve the original geographic UUID box and the codestream.
+- Support PSD v1 metadata edits on one-channel bitmap and indexed images.
+  Check the channel depth and color mode data and keep the palette intact.
+
 ## 0.8.65 - 2026-12-31
 
 - Add [named editing](docs/creation.md#edit-named-fields-0865) in C++,
