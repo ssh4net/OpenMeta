@@ -111,8 +111,8 @@ stable prepare-once typed codec handoff.
   status and roadmap
 - [docs/fuzzy_search.md](docs/fuzzy_search.md): optional ranked metadata-name
   search contract, quality gates, and benchmark
-- [docs/creation.md](docs/creation.md): bounded fresh metadata construction,
-  field mapping, validation, and Python use
+- [Create and edit metadata by name](docs/creation.md) in C++, Python or
+  the CLI. Choose how to handle existing fields and synchronize related values.
 - [Edit a camera position](docs/gps_editing.md) in JPEG, PNG or TIFF bytes
   and files from C++ or Python. Choose how to handle embedded XMP.
 - [docs/editing.md](docs/editing.md): transactional logical add, set, remove,
@@ -272,7 +272,7 @@ OpenMeta ships a small set of CLI tools:
 | --- | --- |
 | `metaread` | Human-readable metadata dump |
 | `metavalidate` | Metadata validation and issue reporting |
-| `metacreate` | List writable names, import JSON or CSV, create detached metadata including EXV or add missing fields to JPEG, TIFF, PNG, still WebP, JP2 and PSD v1 |
+| `metacreate` | List names, import JSON or CSV, create detached metadata including EXV or edit JPEG, TIFF, PNG, still WebP, JP2 and PSD v1. Use `--edit` for explicit add, replace, remove or append operations. |
 | `metadump` | Sidecar and preview dump tool |
 | `metatransfer` | Transfer/edit smoke tool over the core transfer APIs |
 | `thumdump` | Preview extractor |

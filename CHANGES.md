@@ -1,5 +1,58 @@
 # OpenMeta Changes
 
+## 0.8.65 - 2026-12-31
+
+- Add [named editing](docs/creation.md#edit-named-fields-0865) in C++,
+  Python and `metacreate --edit`. Select add, replace, remove or append
+  for a whole request. Check existing groups and optional synchronized
+  peers before publishing the result. The default CLI still adds only
+  missing fields and requires a new output file.
+- Retain unselected translations, image dimensions and other frame
+  properties. Update JPEG MPF offsets and remove empty metadata packets.
+  A logical removal can leave old bytes in unreferenced storage.
+- Accept Unicode paths and field values in `metacreate` on Windows.
+  Expose pending deletions and changes on Python document entries.
+
+## 0.8.64 - 2026-12-31
+
+- Add 41 names for 24 EXIF tags, including subject coordinates, composite
+  image details and measurement tables. Validate coordinates against the
+  image dimensions and resolve version requirements before encoding text.
+- Update catalog type labels for version-aware input. Nine fields now
+  report `exif_text` instead of `ascii`. `ExifIFD:UserComment` reports
+  `user_comment` instead of `ascii_comment`.
+- Follow the EXIF 3 UTF-8 rule for non-ASCII `UserComment` values. Some
+  readers interpret these bytes as UTF-16. See the
+  [version and encoding rules](docs/creation.md#versioned-exif-and-capture-records).
+
+## 0.8.63 - 2026-12-31
+
+- Add 80 IPTC Extension and PLUS names for events, people, organizations,
+  artwork, products, licensing, AI source information and related fields.
+  Check required members within each record and preserve localized text.
+  Use an ordered sequence for PLUS licensors.
+
+## 0.8.62 - 2026-12-31
+
+- Add missing EXIF and XMP to existing JP2 images in UUID boxes.
+  Preserve unrelated boxes and the codestream.
+- Add missing EXIF, XMP and IPTC IIM to existing PSD v1 documents.
+  Preserve layers, masks and the composite image. Remove a stale IPTC
+  digest when IIM changes. PSB and new EXIF Orientation values are excluded.
+
+## 0.8.61 - 2026-12-31
+
+- Add missing EXIF and XMP to PNG and still WebP images. Combine PNG
+  text and metadata in one request. For simple WebP images, derive the
+  extended header from the VP8 or VP8L frame and preserve the compressed
+  image.
+
+## 0.8.60 - 2026-12-31
+
+- Create [EXV sidecars](docs/creation.md#create-an-exv-sidecar) from
+  EXIF, IPTC IIM, XMP and JPEG comments without a source image. Use
+  `create_metadata_exv` in C++ or Python, or `metacreate --format exv`.
+
 ## 0.8.59 - 2026-12-31
 
 - Add `JPEG:Comment` and 20 PNG text names in C++, Python and `metacreate`.
