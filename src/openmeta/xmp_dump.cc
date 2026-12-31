@@ -3470,31 +3470,31 @@ namespace {
     static bool bytes_are_ascii_text(std::span<const std::byte> raw) noexcept;
 
     // Standard IPTC fields have no declaration entries. Build implicit
-    // containers only for selected ImageRegion records. Their path views
+    // containers for regions and nested person records. Their path views
     // borrow from the source arena for this dump, just like custom nodes.
-    constexpr XmpStructureLimits kImageRegionLimits {};
+    constexpr XmpStructureLimits kIptcRecordLimits {};
 
-    struct PortableImageRegionDuplicate final {
+    struct PortableIptcRecordDuplicate final {
         EntryId entry                = kInvalidEntryId;
         EntryId representative_entry = kInvalidEntryId;
     };
 
-    struct PortableImageRegionTree final {
+    struct PortableIptcRecordTree final {
         detail::XmpStructureTree tree;
         std::vector<EntryId> source_entries;
-        std::vector<PortableImageRegionDuplicate> duplicates;
+        std::vector<PortableIptcRecordDuplicate> duplicates;
         std::vector<EntryId> filtered;
         std::map<std::string_view, uint32_t> node_indices;
     };
 
-    static bool add_portable_image_region_node(
-        PortableImageRegionTree* output, std::string_view path,
+    static bool add_portable_iptc_record_node(
+        PortableIptcRecordTree* output, std::string_view path,
         XmpContainerKind kind, EntryId entry, uint8_t depth,
         const detail::XmpStructurePathSegment& segment,
         uint32_t field_namespace_index) noexcept
     {
         if (!output || path.empty()
-            || path.size() > kImageRegionLimits.max_path_bytes
+            || path.size() > kIptcRecordLimits.max_path_bytes
             || entry == kInvalidEntryId)
             return false;
         const auto existing_it = output->node_indices.find(path);
@@ -3510,7 +3510,7 @@ namespace {
             }
             return true;
         }
-        if (output->tree.nodes.size() >= kImageRegionLimits.max_nodes)
+        if (output->tree.nodes.size() >= kIptcRecordLimits.max_nodes)
             return false;
 
         detail::XmpStructureNode node;
@@ -3528,10 +3528,11 @@ namespace {
         return true;
     }
 
-    static bool region_has_selector(const detail::XmpStructurePathSegment& field,
-                                    std::string_view name,
-                                    detail::XmpStructureSelectorKind kind,
-                                    std::string_view prefix = {}) noexcept
+    static bool
+    iptc_field_has_selector(const detail::XmpStructurePathSegment& field,
+                            std::string_view name,
+                            detail::XmpStructureSelectorKind kind,
+                            std::string_view prefix = {}) noexcept
     {
         return field.local_name == name && field.prefix == prefix
                && field.selector_count == 1U && field.selectors[0].kind == kind;
@@ -3543,13 +3544,14 @@ namespace {
         using Selector     = detail::XmpStructureSelectorKind;
         const auto& fields = parsed.segments;
         if (parsed.depth < 2U || parsed.depth > 4U
-            || !region_has_selector(fields[0], "ImageRegion", Selector::Index))
+            || !iptc_field_has_selector(fields[0], "ImageRegion",
+                                        Selector::Index))
             return false;
 
         const auto& child = fields[1];
         if (parsed.depth == 2U) {
             if (child.token == "rId"
-                || region_has_selector(child, "Name", Selector::Language))
+                || iptc_field_has_selector(child, "Name", Selector::Language))
                 return true;
             // A foreign localized field on an IPTC region is a separate
             // property even if its local name also happens to be Name.
@@ -3567,7 +3569,8 @@ namespace {
         if (child.token == "RegionBoundary") {
             if (parsed.depth == 4U) {
                 const auto coordinate = fields[3].token;
-                return region_has_selector(field, "rbVertices", Selector::Index)
+                return iptc_field_has_selector(field, "rbVertices",
+                                               Selector::Index)
                        && (coordinate == "rbX" || coordinate == "rbY");
             }
             const auto token = field.token;
@@ -3576,15 +3579,62 @@ namespace {
                    || token == "rbRx";
         }
         return parsed.depth == 3U
-               && (region_has_selector(child, "rRole", Selector::Index)
-                   || region_has_selector(child, "rCtype", Selector::Index))
-               && (region_has_selector(field, "Name", Selector::Language)
-                   || region_has_selector(field, "Identifier", Selector::Index,
-                                          "xmp"));
+               && (iptc_field_has_selector(child, "rRole", Selector::Index)
+                   || iptc_field_has_selector(child, "rCtype", Selector::Index))
+               && (iptc_field_has_selector(field, "Name", Selector::Language)
+                   || iptc_field_has_selector(field, "Identifier",
+                                              Selector::Index, "xmp"));
     }
 
-    static bool append_portable_image_region_path_nodes(
-        PortableImageRegionTree* output, std::string_view path,
+    static bool portable_person_leaf_path_is_supported(
+        const detail::XmpStructurePath& parsed) noexcept
+    {
+        using Selector     = detail::XmpStructureSelectorKind;
+        const auto& fields = parsed.segments;
+        if (parsed.depth < 2U || parsed.depth > 3U
+            || !iptc_field_has_selector(fields[0], "PersonInImageWDetails",
+                                        Selector::Index))
+            return false;
+        const auto& child = fields[1];
+        if (parsed.depth == 2U) {
+            return iptc_field_has_selector(child, "PersonName",
+                                           Selector::Language)
+                   || iptc_field_has_selector(child, "PersonDescription",
+                                              Selector::Language)
+                   || iptc_field_has_selector(child, "PersonId",
+                                              Selector::Index);
+        }
+        const auto& term = fields[2];
+        return iptc_field_has_selector(child, "PersonCharacteristic",
+                                       Selector::Index)
+               && (iptc_field_has_selector(term, "CvTermName",
+                                           Selector::Language)
+                   || term.token == "CvTermId" || term.token == "CvId"
+                   || term.token == "CvTermRefinedAbout");
+    }
+
+    // Keep the legacy scalar and duplicate handling of simple person records.
+    // When a nested CV term is present, serialize the entire array together.
+    static bool
+    has_nested_person_records(const ByteArena& arena,
+                              std::span<const Entry> entries) noexcept
+    {
+        for (const Entry& entry : entries) {
+            if (any(entry.flags, EntryFlags::Deleted)
+                || entry.key.kind != MetaKeyKind::XmpProperty)
+                continue;
+            const auto& key = entry.key.data.xmp_property;
+            const auto path = arena_string(arena, key.property_path);
+            if (path.starts_with("PersonInImageWDetails[")
+                && path.find("]/PersonCharacteristic[") != path.npos
+                && arena_string(arena, key.schema_ns) == kXmpNsIptc4xmpExt)
+                return true;
+        }
+        return false;
+    }
+
+    static bool append_portable_iptc_record_path_nodes(
+        PortableIptcRecordTree* output, std::string_view path,
         const detail::XmpStructurePath& parsed, EntryId entry,
         uint32_t custom_namespace_index) noexcept
     {
@@ -3610,14 +3660,14 @@ namespace {
                 base.selector_count = 0U;
                 base.size           = selector.start - segment.start;
                 base.token          = segment.token.substr(0U, base.size);
-                if (!add_portable_image_region_node(
+                if (!add_portable_iptc_record_node(
                         output, path.substr(0U, selector.start), container,
                         entry, ++depth, base, ns))
                     return false;
             }
             const auto kind = i + 1U == parsed.depth ? XmpContainerKind::None
                                                      : XmpContainerKind::Struct;
-            if (!add_portable_image_region_node(
+            if (!add_portable_iptc_record_node(
                     output, path.substr(0U, segment.start + segment.size), kind,
                     entry, ++depth, segment, ns))
                 return false;
@@ -3625,9 +3675,9 @@ namespace {
         return true;
     }
 
-    static bool portable_image_region_value_bytes(const ByteArena& arena,
-                                                  const MetaValue& value,
-                                                  uint64_t* out_bytes) noexcept
+    static bool portable_iptc_record_value_bytes(const ByteArena& arena,
+                                                 const MetaValue& value,
+                                                 uint64_t* out_bytes) noexcept
     {
         if (!out_bytes)
             return false;
@@ -3665,10 +3715,10 @@ namespace {
         return true;
     }
 
-    static XmpDumpStatus prepare_portable_image_region_tree(
+    static XmpDumpStatus prepare_portable_iptc_record_tree(
         const ByteArena& arena, std::span<const Entry> entries,
         std::span<const EntryId> aliases, const XmpPortableOptions& options,
-        PortableImageRegionTree* output) noexcept
+        PortableIptcRecordTree* output) noexcept
     {
         if (!output || (!aliases.empty() && aliases.size() != entries.size()))
             return XmpDumpStatus::InvalidOptions;
@@ -3680,6 +3730,7 @@ namespace {
         if (!options.include_existing_xmp)
             return XmpDumpStatus::Ok;
 
+        const bool nested_people = has_nested_person_records(arena, entries);
         uint64_t request_bytes = 0U;
         bool initialized       = false;
         for (size_t i = 0U; i < entries.size(); ++i) {
@@ -3695,7 +3746,9 @@ namespace {
                                entry.key.data.xmp_property.property_path);
             const std::string_view root = path.substr(0U,
                                                       path.find_first_of("/["));
-            if (root != "ImageRegion")
+            const bool person           = nested_people
+                                && root == "PersonInImageWDetails";
+            if (root != "ImageRegion" && !person)
                 continue;
             if (!initialized) {
                 output->tree.namespaces.push_back(
@@ -3706,18 +3759,20 @@ namespace {
                 output->tree.nodes.reserve(16U);
                 initialized = true;
             }
-            if (output->source_entries.size() >= kImageRegionLimits.max_nodes)
+            if (output->source_entries.size() >= kIptcRecordLimits.max_nodes)
                 return XmpDumpStatus::LimitExceeded;
             const EntryId id = static_cast<EntryId>(i);
             output->source_entries.push_back(id);
 
-            if (path.size() > kImageRegionLimits.max_path_bytes)
+            if (path.size() > kIptcRecordLimits.max_path_bytes)
                 return XmpDumpStatus::LimitExceeded;
             detail::XmpStructurePath parsed;
             if (!detail::xmp_structure_parse_path(
                     path, detail::kXmpStructureMaxDepth,
-                    kImageRegionLimits.max_array_index, &parsed)
-                || !portable_image_region_leaf_path_is_supported(parsed)) {
+                    kIptcRecordLimits.max_array_index, &parsed)
+                || !(person ? portable_person_leaf_path_is_supported(parsed)
+                            : portable_image_region_leaf_path_is_supported(
+                                  parsed))) {
                 return XmpDumpStatus::InvalidMetadata;
             }
             if (any(entry.flags,
@@ -3725,17 +3780,17 @@ namespace {
                 return XmpDumpStatus::InvalidMetadata;
             }
             uint64_t value_bytes = 0U;
-            if (!portable_image_region_value_bytes(arena, entry.value,
-                                                   &value_bytes)) {
+            if (!portable_iptc_record_value_bytes(arena, entry.value,
+                                                  &value_bytes)) {
                 return XmpDumpStatus::InvalidMetadata;
             }
             const uint64_t bytes = static_cast<uint64_t>(path.size())
                                    + static_cast<uint64_t>(
                                        kXmpNsIptc4xmpExt.size())
                                    + value_bytes;
-            if (bytes > kImageRegionLimits.max_request_bytes
+            if (bytes > kIptcRecordLimits.max_request_bytes
                 || request_bytes
-                       > kImageRegionLimits.max_request_bytes - bytes) {
+                       > kIptcRecordLimits.max_request_bytes - bytes) {
                 return XmpDumpStatus::LimitExceeded;
             }
             request_bytes += bytes;
@@ -3762,9 +3817,9 @@ namespace {
                     namespaces.push_back({ ref });
                 }
             }
-            if (!append_portable_image_region_path_nodes(output, path, parsed,
-                                                         id, custom_index)) {
-                return output->tree.nodes.size() >= kImageRegionLimits.max_nodes
+            if (!append_portable_iptc_record_path_nodes(output, path, parsed,
+                                                        id, custom_index)) {
+                return output->tree.nodes.size() >= kIptcRecordLimits.max_nodes
                            ? XmpDumpStatus::LimitExceeded
                            : XmpDumpStatus::InvalidMetadata;
             }
@@ -6523,8 +6578,6 @@ namespace {
         std::string_view child;
         uint32_t order         = 0U;
         const MetaValue* value = nullptr;
-        PortableIndexedProperty::Container container
-            = PortableIndexedProperty::Container::Seq;
     };
 
     struct PortableIndexedStructuredLangAltProperty final {
@@ -6627,6 +6680,24 @@ namespace {
                    || name == "ExtDescrAccessibility");
     }
 
+    static bool iptc_extension_bag(std::string_view prefix,
+                                   std::string_view name) noexcept
+    {
+        if (prefix == "plus")
+            return name == "ModelReleaseID" || name == "PropertyReleaseID";
+        return prefix == "Iptc4xmpExt"
+               && (name == "EventId" || name == "ModelAge"
+                   || name == "OrganisationInImageCode"
+                   || name == "OrganisationInImageName");
+    }
+
+    static bool iptc_extension_lang_alt(std::string_view prefix,
+                                        std::string_view name) noexcept
+    {
+        return (prefix == "Iptc4xmpExt" && name == "Event")
+               || (prefix == "plus" && name == "OtherConstraints");
+    }
+
     static PortableIndexedProperty::Container
     portable_existing_xmp_indexed_container(std::string_view prefix,
                                             std::string_view name) noexcept
@@ -6651,6 +6722,7 @@ namespace {
             return PortableIndexedProperty::Container::Bag;
         }
         if ((prefix == "xmpRights" && name == "Owner")
+            || iptc_extension_bag(prefix, name)
             || iptc_core_code_bag(prefix, name)) {
             return PortableIndexedProperty::Container::Bag;
         }
@@ -6677,7 +6749,13 @@ namespace {
         }
         if (prefix == "Iptc4xmpExt"
             && (name == "LocationId" || name == "LocationShown"
-                || name == "LocationCreated" || name == "PersonInImage")) {
+                || name == "LocationCreated" || name == "PersonInImage"
+                || name == "ArtworkOrObject" || name == "PersonInImageWDetails"
+                || name == "ProductInImage" || name == "ProductId"
+                || name == "AboutCvTerm" || name == "Genre"
+                || name == "Contributor" || name == "RegistryId"
+                || name == "EmbdEncRightsExpr"
+                || name == "LinkedEncRightsExpr")) {
             return PortableIndexedProperty::Container::Bag;
         }
         if (prefix == "Iptc4xmpExt"
@@ -6711,6 +6789,7 @@ namespace {
                 && (name == "title" || name == "description"
                     || name == "rights"))
                || iptc_core_accessibility_text(prefix, name)
+               || iptc_extension_lang_alt(prefix, name)
                || (prefix == "exif" && name == "UserComment");
     }
 
@@ -6724,6 +6803,8 @@ namespace {
     static bool portable_existing_xmp_promotes_scalar_to_indexed(
         std::string_view prefix, std::string_view name) noexcept
     {
+        if (iptc_extension_bag(prefix, name))
+            return true;
         if (prefix == "dc") {
             return name == "subject" || name == "creator" || name == "language"
                    || name == "contributor" || name == "publisher"
@@ -6823,6 +6904,7 @@ namespace {
         }
 
         if ((prefix == "xmpRights" && name == "UsageTerms")
+            || iptc_extension_lang_alt(prefix, name)
             || iptc_core_accessibility_text(prefix, name)) {
             *out_shape = PortablePropertyShape::LangAlt;
             return true;
@@ -6834,6 +6916,7 @@ namespace {
                  || name == "relation" || name == "type" || name == "date"))
             || (prefix == "xmp" && (name == "Identifier" || name == "Advisory"))
             || (prefix == "xmpRights" && name == "Owner")
+            || iptc_extension_bag(prefix, name)
             || iptc_core_code_bag(prefix, name)
             || (prefix == "photoshop" && name == "SupplementalCategories")
             || (prefix == "lr" && name == "hierarchicalSubject")
@@ -10010,9 +10093,6 @@ namespace {
                 item.child        = flattened_child;
                 item.order        = order;
                 item.value        = &e.value;
-                item.container
-                    = portable_existing_xmp_indexed_container(prefix,
-                                                              portable_base);
                 indexed_structured->push_back(item);
                 return false;
             }
@@ -11114,8 +11194,6 @@ namespace {
                     item.child        = portable_child;
                     item.order        = order;
                     item.value        = &e.value;
-                    item.container    = portable_existing_xmp_indexed_container(
-                        prefix, portable_base);
                     indexed_structured->push_back(item);
                 } else if (
                     has_required_child_shape
@@ -11428,8 +11506,6 @@ namespace {
                     item.child        = portable_child;
                     item.order        = order;
                     item.value        = &e.value;
-                    item.container    = portable_existing_xmp_indexed_container(
-                        prefix, portable_base);
                     indexed_structured->push_back(item);
                 } else if (has_required_child_shape
                            && required_child_shape
@@ -11685,9 +11761,6 @@ namespace {
             item.child        = portable_child;
             item.order        = order;
             item.value        = &e.value;
-            item.container
-                = portable_existing_xmp_indexed_container(prefix,
-                                                          portable_base);
             indexed_structured->push_back(item);
             return false;
         }
@@ -11966,7 +12039,7 @@ namespace {
         const ByteArena& arena, std::span<const Entry> entries,
         const XmpPortableOptions& options,
         const detail::XmpStructureTree& structure_tree,
-        const detail::XmpStructureTree& region_tree,
+        const detail::XmpStructureTree& iptc_tree,
         std::span<const EntryId> declared_entries, PortableNamespaceUse* use,
         std::vector<PortableCustomNsDecl>* out) noexcept
     {
@@ -12152,7 +12225,7 @@ namespace {
                     { i, filtered ? std::string {} : std::string(path) });
         }
 
-        for (const auto* tree : { &structure_tree, &region_tree }) {
+        for (const auto* tree : { &structure_tree, &iptc_tree }) {
             for (const auto& name_space : tree->namespaces) {
                 char storage[detail::kXmpStructureMaxUriBytes + 1U];
                 std::string_view uri;
@@ -15428,15 +15501,10 @@ namespace {
         w->append(":");
         w->append(name);
         w->append(">\n");
-        PortableIndexedProperty::Container container
-            = PortableIndexedProperty::Container::Seq;
-        if (!items.empty()) {
-            container = items[0].container;
-        } else if (!indexed_items.empty()) {
-            container = indexed_items[0].container;
-        } else if (!nested_indexed_items.empty()) {
-            container = nested_indexed_items[0].container;
-        }
+        // The root and its list-valued children are independent. A bag of
+        // artworks can start with an ordered list of creators or just a title.
+        const auto container = portable_existing_xmp_indexed_container(prefix,
+                                                                       name);
 
         w->append(kIndent4);
         w->append(container == PortableIndexedProperty::Container::Bag
@@ -17331,10 +17399,10 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
                                            &structure_tree);
     if (r.status != XmpDumpStatus::Ok)
         return r;
-    PortableImageRegionTree image_region_tree;
-    r.status = prepare_portable_image_region_tree(store.arena(),
-                                                  store.entries(), aliases,
-                                                  options, &image_region_tree);
+    PortableIptcRecordTree iptc_record_tree;
+    r.status = prepare_portable_iptc_record_tree(store.arena(), store.entries(),
+                                                 aliases, options,
+                                                 &iptc_record_tree);
     if (r.status != XmpDumpStatus::Ok)
         return r;
 
@@ -17345,10 +17413,10 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
 
     std::vector<EntryId> structure_entry_ids;
     structure_entry_ids.reserve(structure_tree.nodes.size()
-                                + image_region_tree.source_entries.size());
+                                + iptc_record_tree.source_entries.size());
     for (const detail::XmpStructureNode& node : structure_tree.nodes)
         structure_entry_ids.push_back(node.entry);
-    for (const EntryId id : image_region_tree.source_entries)
+    for (const EntryId id : iptc_record_tree.source_entries)
         structure_entry_ids.push_back(id);
     // The flat writer skips both declaration-owned entries and equivalent
     // copies of a complete packet. Neither affects the source store.
@@ -17389,13 +17457,12 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
     std::vector<PortableCustomNsDecl> custom_decls;
     PortableNamespaceUse namespace_use;
     if (!collect_portable_namespaces(arena, es, options, structure_tree,
-                                     image_region_tree.tree,
-                                     structure_entry_ids, &namespace_use,
-                                     &custom_decls)) {
+                                     iptc_record_tree.tree, structure_entry_ids,
+                                     &namespace_use, &custom_decls)) {
         r.status = XmpDumpStatus::InvalidMetadata;
         return r;
     }
-    if (!image_region_tree.tree.nodes.empty())
+    if (!iptc_record_tree.tree.nodes.empty())
         namespace_use.mark("Iptc4xmpExt");
     w.path_overrides = namespace_use.overrides;
 
@@ -17430,14 +17497,14 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
         r.status = XmpDumpStatus::InvalidMetadata;
         return r;
     }
-    std::vector<std::string> image_region_uris;
-    std::vector<std::string> image_region_prefixes;
-    if (!image_region_tree.tree.nodes.empty()
+    std::vector<std::string> iptc_record_uris;
+    std::vector<std::string> iptc_record_prefixes;
+    if (!iptc_record_tree.tree.nodes.empty()
         && !build_structure_namespace_prefixes(
-            image_region_tree.tree,
+            iptc_record_tree.tree,
             std::span<const PortableCustomNsDecl>(custom_decls.data(),
                                                   custom_decls.size()),
-            &image_region_uris, &image_region_prefixes)) {
+            &iptc_record_uris, &iptc_record_prefixes)) {
         r.status = XmpDumpStatus::InvalidMetadata;
         return r;
     }
@@ -17934,24 +18001,24 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
         options.limits.max_entries, &emitted);
 
     if (!w.projection_outcomes.empty()) {
-        for (const EntryId id : image_region_tree.filtered)
+        for (const EntryId id : iptc_record_tree.filtered)
             w.record_projection(id, detail::ProjectionOutcome::Filtered);
     }
-    if (!image_region_tree.tree.nodes.empty() && !w.limit_hit) {
+    if (!iptc_record_tree.tree.nodes.empty() && !w.limit_hit) {
         if (!emit_structure_roots(
-                store, image_region_tree.tree,
-                std::span<const std::string>(image_region_prefixes.data(),
-                                             image_region_prefixes.size()),
+                store, iptc_record_tree.tree,
+                std::span<const std::string>(iptc_record_prefixes.data(),
+                                             iptc_record_prefixes.size()),
                 options.limits.max_entries, &emitted, &w, true)) {
             w.limit_hit = true;
         } else if (!w.projection_outcomes.empty()) {
             for (const detail::XmpStructureNode& node :
-                 image_region_tree.tree.nodes) {
+                 iptc_record_tree.tree.nodes) {
                 w.record_projection(node.entry,
                                     detail::ProjectionOutcome::Emitted);
             }
-            for (const PortableImageRegionDuplicate& duplicate :
-                 image_region_tree.duplicates) {
+            for (const PortableIptcRecordDuplicate& duplicate :
+                 iptc_record_tree.duplicates) {
                 if (duplicate.entry < es.size()
                     && duplicate.representative_entry < es.size()) {
                     w.record_projection(

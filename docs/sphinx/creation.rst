@@ -132,8 +132,8 @@ singletons fail the request.
 Catalog and synchronization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Contract 3 provides 236 primary names. They include 11 IFD0, 60 ExifIFD,
-31 GPS, one composite ISO, 20 IPTC, 92 XMP, one JPEG and 20 PNG assignments. Use native
+Contract 3 provides 316 primary names. They include 11 IFD0, 60 ExifIFD,
+31 GPS, one composite ISO, 20 IPTC, 172 XMP, one JPEG and 20 PNG assignments. Use native
 APEX units for shutter and aperture values. ``LensSpecification`` takes
 four numbers in minimum and maximum focal length order followed by their
 maximum apertures. Speed, distance and direction require their unit or
@@ -178,6 +178,24 @@ language suffixes. ``IntellectualGenre`` is plain text. Repeat ``Scene``
 and ``SubjectCode`` for each code. Supply six and eight ASCII digits,
 respectively, including leading zeros. The caller checks vocabulary
 membership. These properties use XMP only.
+
+OpenMeta 0.8.63 adds 80 names for IPTC Extension and PLUS, including
+event translations, organizations, AI source details, people, products,
+artwork, registry entries, licenses and release status. Each property in
+section 11 of the IPTC Photo Metadata Standard 2025.1 has at least one
+named path. Check ``metacreate --list`` for the supported members.
+
+.. code-block:: console
+
+    metacreate --format xmp --output exhibit.xmp XMP-iptcExt:Event=Show 'XMP-iptcExt:ArtworkOrObject[1]/AOTitle=Bridge' 'XMP-plus:Licensor[1]/LicensorName=Studio'
+
+Supply ``CvTermId`` for each controlled term, ``xmp:Identifier`` for
+each contributor and both ``RegOrgId`` and ``RegItemId`` for each
+registry entry. Supply the expression or its link in each rights record.
+PLUS controlled choices take full vocabulary URIs. Use at most three
+creators, copyright owners and licensors per list and one supplier.
+Licensors are ordered as in the PLUS XMP schema and ExifTool. IPTC
+section 11.24 lists an unordered bag.
 
 ``LocationCreated`` accepts one record. ``LocationShown`` accepts multiple
 records. Each ``ImageRegion[n]/RegionBoundary`` needs ``rbShape`` and

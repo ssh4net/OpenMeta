@@ -6,6 +6,7 @@ import struct
 import xml.etree.ElementTree as ET
 
 from cli_metacreate_structures import check_structured_catalog
+from creation_iptc_ext import check_extension_catalog
 from creation_native_text import itxt, jpeg_comment
 
 
@@ -244,6 +245,7 @@ def check_catalog(run, work):
                 assert node.get("{http://www.w3.org/XML/1998/namespace}lang") == "x-default"
         assert node.text == value, (path, node.text, value)
     names.update(check_structured_catalog(run, work))
+    names.update(check_extension_catalog(run, work))
     fields_png = [
         ("Title", "Garden"), ("Author", "A. Lee"), ("Description", "First snow"),
         ("Copyright", "A. Lee 2026"), ("Creation Time", "2026-12-31T02:30:00Z"),

@@ -3,6 +3,7 @@
 #include "metadata_named_xmp_internal.h"
 
 #include "metadata_logical_field_internal.h"
+#include "xmp_datetime_internal.h"
 #include "xmp_prefix_internal.h"
 #include "xmp_structure_internal.h"
 
@@ -186,6 +187,15 @@ namespace detail {
         static Status lookup(const MetadataNamedOptions& options, View pattern,
                              Matched* match) noexcept
         {
+            for (const auto& shape : kNamedXmpShapes) {
+                if (!matches(pattern, shape.name, shape.kind, match))
+                    continue;
+                match->type = shape.value_type;
+                match->uri  = shape.name.starts_with("XMP-iptcExt:")
+                                  ? kNamedIptcExt
+                                  : kNamedPlus;
+                return Status::Ok;
+            }
             for (const auto& tag : kNamedStructuredTags) {
                 const Kind kind = tag.repeatable  ? Kind::Bag
                                   : tag.localized ? Kind::LangAlt
@@ -315,6 +325,7 @@ namespace detail {
         struct Record final {
             View uri;
             View path;
+            View member;
             uint32_t index;
             uint32_t field;
         };
@@ -343,6 +354,53 @@ namespace detail {
                 if (record.index > (same ? prev->index + 1U : 1U))
                     return { Status::InvalidValue, record.field };
                 prev = &record;
+            }
+            return {};
+        }
+
+        static bool record_named(const Record& record, View uri,
+                                 View name) noexcept
+        {
+            if (record.uri != uri)
+                return false;
+            const size_t slash = record.path.rfind('/');
+            return record.path.substr(slash == View::npos ? 0U : slash + 1U)
+                   == name;
+        }
+
+        static MetadataNamedResult
+        check_record_limits(const std::vector<Record>& records) noexcept
+        {
+            for (const auto& record : records)
+                for (const auto& limit : kNamedRecordLimits)
+                    if (record_named(record, limit.uri, limit.record)
+                        && record.index > limit.maximum)
+                        return { Status::OutOfRange, record.field };
+            return {};
+        }
+
+        static MetadataNamedResult
+        check_record_requirements(const std::vector<Record>& records) noexcept
+        {
+            size_t begin = 0U;
+            while (begin < records.size()) {
+                size_t end = begin + 1U;
+                while (end < records.size()
+                       && records[end].uri == records[begin].uri
+                       && records[end].path == records[begin].path
+                       && records[end].index == records[begin].index)
+                    ++end;
+                for (const auto& requirement : kNamedRequiredRecordMembers) {
+                    if (!record_named(records[begin], requirement.uri,
+                                      requirement.record))
+                        continue;
+                    bool present = false;
+                    for (size_t i = begin; i < end; ++i)
+                        present |= records[i].member == requirement.member;
+                    if (!present)
+                        return { Status::InvalidValue, records[begin].field };
+                }
+                begin = end;
             }
             return {};
         }
@@ -411,9 +469,14 @@ namespace detail {
                 const View base
                     = path.substr(0U,
                                   indexed ? segment.selectors[0].start : end);
-                if (indexed && !last)
-                    records->push_back(
-                        { match.uri, base, segment.selectors[0].index, owner });
+                if (indexed && !last) {
+                    View member           = parsed.segments[n + 1U].token;
+                    const size_t selector = member.find('[');
+                    if (selector != View::npos)
+                        member = member.substr(0U, selector);
+                    records->push_back({ match.uri, base, member,
+                                         segment.selectors[0].index, owner });
+                }
                 if (!match.declared)
                     continue;
                 if (!last || match.kind != Kind::None)
@@ -558,6 +621,12 @@ namespace detail {
                 || (match.type == "uri" && !named_absolute_uri(field.value))
                 || (match.type == "country_code" && !country_code(field.value)))
                 return { Status::InvalidValue, owner };
+            if (match.type == "xmp_date") {
+                xmp_datetime::ParsedXmpDateTime parsed;
+                if (!xmp_datetime::parse_xmp_datetime(field.value, &parsed,
+                                                      true))
+                    return { Status::InvalidValue, owner };
+            }
             const View base = field.name.substr(
                 0U,
                 field.name.size() - (pattern.name.size() - match.name.size()));
@@ -596,9 +665,15 @@ namespace detail {
                   { make_xmp_property_key_view(match.uri, path),
                     make_value_view_text(field.value, TextEncoding::Utf8) } });
         }
+        const auto limited = check_record_limits(records);
+        if (!limited.ok())
+            return limited;
         const auto ordered = check_record_order(&records);
         if (!ordered.ok())
             return ordered;
+        const auto complete = check_record_requirements(records);
+        if (!complete.ok())
+            return complete;
         const auto region = validate_named_regions(fields, selected,
                                                    &plan->bounds);
         if (!region.ok())

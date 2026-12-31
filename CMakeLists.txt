@@ -1100,6 +1100,7 @@ if(OPENMETA_BUILD_TESTS)
     tests/metadata_creation_test.cc
     tests/metadata_named_test.cc
     tests/metadata_named_xmp_test.cc
+    tests/metadata_named_records_test.cc
     tests/metadata_template_test.cc
     tests/metadata_png_creation_test.cc
     tests/metadata_packet_creation_test.cc

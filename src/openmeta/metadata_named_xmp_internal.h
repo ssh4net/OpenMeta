@@ -67,6 +67,145 @@ inline constexpr MetadataNamedTag kNamedStructuredTags[] = {
     { "XMP-mwg-rs:Regions/RegionList[]/Area/stArea:unit",
       {},
       "normalized_unit" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCircaDateCreated", {}, "text" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCopyrightNotice", {}, "text" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCurrentCopyrightOwnerName", {}, "text" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCurrentLicensorName", {}, "text" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOSource", {}, "text" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOSourceInvNo", {}, "text" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOTitle", {}, "lang_alt", false, true },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOContentDescription",
+      {},
+      "lang_alt",
+      false,
+      true },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOContributionDescription",
+      {},
+      "lang_alt",
+      false,
+      true },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOPhysicalDescription",
+      {},
+      "lang_alt",
+      false,
+      true },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCreator", {}, "seq", true },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCreatorId", {}, "seq", true },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCurrentCopyrightOwnerId", {}, "uri" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCurrentLicensorId", {}, "uri" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOSourceInvURL", {}, "uri" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AODateCreated", {}, "xmp_date" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOStylePeriod", {}, "text", true },
+    { "XMP-iptcExt:PersonInImageWDetails[]/PersonName",
+      {},
+      "lang_alt",
+      false,
+      true },
+    { "XMP-iptcExt:PersonInImageWDetails[]/PersonDescription",
+      {},
+      "lang_alt",
+      false,
+      true },
+    { "XMP-iptcExt:PersonInImageWDetails[]/PersonId", {}, "uri", true },
+    { "XMP-iptcExt:PersonInImageWDetails[]/PersonCharacteristic[]/CvTermId",
+      {},
+      "uri" },
+    { "XMP-iptcExt:PersonInImageWDetails[]/PersonCharacteristic[]/CvId",
+      {},
+      "uri" },
+    { "XMP-iptcExt:PersonInImageWDetails[]/PersonCharacteristic[]/CvTermName",
+      {},
+      "lang_alt",
+      false,
+      true },
+    { "XMP-iptcExt:PersonInImageWDetails[]/PersonCharacteristic[]/CvTermRefinedAbout",
+      {},
+      "uri" },
+    { "XMP-iptcExt:ProductInImage[]/ProductName", {}, "lang_alt", false, true },
+    { "XMP-iptcExt:ProductInImage[]/ProductDescription",
+      {},
+      "lang_alt",
+      false,
+      true },
+    { "XMP-iptcExt:ProductInImage[]/ProductId", {}, "uri", true },
+    { "XMP-iptcExt:ProductInImage[]/ProductGTIN", {}, "text" },
+    { "XMP-iptcExt:AboutCvTerm[]/CvTermId", {}, "uri" },
+    { "XMP-iptcExt:AboutCvTerm[]/CvId", {}, "uri" },
+    { "XMP-iptcExt:AboutCvTerm[]/CvTermName", {}, "lang_alt", false, true },
+    { "XMP-iptcExt:AboutCvTerm[]/CvTermRefinedAbout", {}, "uri" },
+    { "XMP-iptcExt:Genre[]/CvTermId", {}, "uri" },
+    { "XMP-iptcExt:Genre[]/CvId", {}, "uri" },
+    { "XMP-iptcExt:Genre[]/CvTermName", {}, "lang_alt", false, true },
+    { "XMP-iptcExt:Genre[]/CvTermRefinedAbout", {}, "uri" },
+    { "XMP-iptcExt:Contributor[]/xmp:Identifier", {}, "uri", true },
+    { "XMP-iptcExt:Contributor[]/Name", {}, "lang_alt", false, true },
+    { "XMP-iptcExt:Contributor[]/Role", {}, "text", true },
+    { "XMP-iptcExt:EmbdEncRightsExpr[]/EncRightsExpr", {}, "text" },
+    { "XMP-iptcExt:EmbdEncRightsExpr[]/RightsExprEncType", {}, "text" },
+    { "XMP-iptcExt:EmbdEncRightsExpr[]/RightsExprLangId", {}, "uri" },
+    { "XMP-iptcExt:LinkedEncRightsExpr[]/LinkedRightsExpr", {}, "uri" },
+    { "XMP-iptcExt:LinkedEncRightsExpr[]/RightsExprEncType", {}, "text" },
+    { "XMP-iptcExt:LinkedEncRightsExpr[]/RightsExprLangId", {}, "uri" },
+    { "XMP-iptcExt:RegistryId[]/RegOrgId", {}, "text" },
+    { "XMP-iptcExt:RegistryId[]/RegItemId", {}, "text" },
+    { "XMP-iptcExt:RegistryId[]/RegEntryRole", {}, "uri" },
+    { "XMP-plus:CopyrightOwner[]/CopyrightOwnerName", {}, "text" },
+    { "XMP-plus:CopyrightOwner[]/CopyrightOwnerID", {}, "text" },
+    { "XMP-plus:ImageCreator[]/ImageCreatorName", {}, "text" },
+    { "XMP-plus:ImageCreator[]/ImageCreatorID", {}, "text" },
+    { "XMP-plus:ImageSupplier[]/ImageSupplierName", {}, "text" },
+    { "XMP-plus:ImageSupplier[]/ImageSupplierID", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorName", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorID", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorEmail", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorURL", {}, "uri" },
+};
+
+/// Container and value types that cannot both fit in MetadataNamedTag::type.
+/// The public descriptor says "seq" while this table preserves each leaf's
+/// scalar type for value validation.
+struct NamedXmpShape final {
+    std::string_view name;
+    XmpContainerKind kind;
+    std::string_view value_type;
+};
+
+inline constexpr NamedXmpShape kNamedXmpShapes[] = {
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCreator", XmpContainerKind::Seq, "text" },
+    { "XMP-iptcExt:ArtworkOrObject[]/AOCreatorId", XmpContainerKind::Seq,
+      "uri" },
+};
+
+/// Every concrete structured record must carry these members. Indexed
+/// members require at least one value; scalar members require the exact leaf.
+struct NamedRequiredRecordMember final {
+    std::string_view uri;
+    std::string_view record;
+    std::string_view member;
+};
+
+inline constexpr NamedRequiredRecordMember kNamedRequiredRecordMembers[] = {
+    { kNamedIptcExt, "AboutCvTerm", "CvTermId" },
+    { kNamedIptcExt, "Genre", "CvTermId" },
+    { kNamedIptcExt, "PersonCharacteristic", "CvTermId" },
+    { kNamedIptcExt, "Contributor", "xmp:Identifier" },
+    { kNamedIptcExt, "EmbdEncRightsExpr", "EncRightsExpr" },
+    { kNamedIptcExt, "LinkedEncRightsExpr", "LinkedRightsExpr" },
+    { kNamedIptcExt, "RegistryId", "RegOrgId" },
+    { kNamedIptcExt, "RegistryId", "RegItemId" },
+};
+
+struct NamedRecordLimit final {
+    std::string_view uri;
+    std::string_view record;
+    uint32_t maximum;
+};
+
+inline constexpr NamedRecordLimit kNamedRecordLimits[] = {
+    { kNamedPlus, "CopyrightOwner", 3U },
+    { kNamedPlus, "ImageCreator", 3U },
+    { kNamedPlus, "ImageSupplier", 1U },
+    { kNamedPlus, "Licensor", 3U },
 };
 
 inline bool

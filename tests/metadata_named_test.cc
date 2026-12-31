@@ -32,6 +32,60 @@ namespace {
 
     static constexpr std::string_view kDc = "http://purl.org/dc/elements/1.1/";
 
+    TEST(NamedMetadata, ValidatesExtensionNumbersAndClosedPlusTerms)
+    {
+        constexpr std::string_view ns
+            = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/";
+        const Field fields[] = {
+            { "Event-de", "Eröffnung" },
+            { "Event", "Opening" },
+            { "ModelAge", "0" },
+            { "ModelAge", "22" },
+            { "MaxAvailWidth", "2000" },
+            { "DigImageGUID", "urn:item:7" },
+            { "ModelReleaseStatus", "http://ns.useplus.org/ldf/vocab/MR-UMR" },
+            { "MinorModelAgeDisclosure",
+              "http://ns.useplus.org/ldf/vocab/AG-A25" },
+        };
+        MetadataNamedOptions opts;
+        opts.preferred = true;
+        MetaStore store;
+        auto made = create_named_metadata(fields, &store, opts);
+        ASSERT_TRUE(made.ok()) << made.failed_field;
+        EXPECT_EQ(text(store,
+                       make_xmp_property_key_view(ns, "Event[@xml:lang=de]")),
+                  "Eröffnung");
+        EXPECT_EQ(text(store, make_xmp_property_key_view(ns, "ModelAge[1]")),
+                  "0");
+        EXPECT_EQ(text(store, make_xmp_property_key_view(ns, "ModelAge[2]")),
+                  "22");
+        EXPECT_EQ(text(store, make_xmp_property_key_view(ns, "DigImageGUID")),
+                  "urn:item:7");
+        const Field bad[] = {
+            { "ModelAge", "-1" },
+            { "ModelAge", "12.5" },
+            { "MaxAvailHeight", "0" },
+            { "MaxAvailWidth", "4294967296" },
+            { "DigitalSourceType", "not a URI" },
+            { "ModelReleaseStatus", "http://ns.useplus.org/ldf/vocab/PR-UPR" },
+            { "PropertyReleaseStatus", "http://ns.useplus.org/ldf/vocab/PR-X" },
+            { "DataMining", "https://example.org/DMI-PROHIBITED" },
+            { "MinorModelAgeDisclosure",
+              "http://ns.useplus.org/ldf/vocab/AG-A14" },
+            { "MinorModelAgeDisclosure",
+              "http://ns.useplus.org/ldf/vocab/AG-A26" },
+        };
+        for (const auto& last : bad) {
+            const Field broken[] = { { "Event", "Changed" }, last };
+            const auto failure   = create_named_metadata(broken, &store, opts);
+            EXPECT_FALSE(failure.ok()) << last.name;
+            EXPECT_EQ(failure.failed_field, 1U);
+            EXPECT_EQ(text(store, make_xmp_property_key_view(
+                                      ns, "Event[@xml:lang=x-default]")),
+                      "Opening");
+        }
+    }
+
     TEST(NamedMetadata, NativeTextUsesExactKeysAndKeepsOrder)
     {
         const Field fields[] = {

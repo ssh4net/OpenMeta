@@ -167,10 +167,10 @@ for a standalone profile. That API validates the profile structure.
 The host is responsible for the color data. Named EXV creation does not
 include ICC profiles. MIE, VRD and DR4 output are not supported.
 
-### Catalog and synchronized creation (0.8.52)
+### Catalog and synchronized creation
 
 Named creation uses contract 3. EXV support brings the create-only API to contract 4.
-Discovery lists 236 primary names. Rebuild C++ clients with matching
+Discovery lists 316 primary names. Rebuild C++ clients with matching
 headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 
 | Group | Names | Coverage and limits |
@@ -180,7 +180,7 @@ headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 | GPS | 31 | All native GPS fields except the automatically generated GPSVersionID. |
 | Composite | 1 | Composite:ISO generates a sensitivity group. Grouped dates and signed GPS values use the native descriptors and aliases. |
 | IPTC-IIM | 20 | The full descriptive, priority, location and editorial mapping table. |
-| XMP | 92 | The same 20 property families, dates, rights, creator tool, document identifiers, labels, ratings, people and the 58 additional names below. |
+| XMP | 172 | The 20 shared property families, dates, rights, identifiers, labels, ratings, people and the additional fields below. |
 | JPEG | 1 | Ordered native comments in the primary image. |
 | PNG | 20 | Descriptive text, collections and language variants in native text chunks. |
 
@@ -368,6 +368,41 @@ alternative. The default language is `x-default`.
 | PLUS and XMP Rights | 3 | Licensee names and IDs in an ordered list, plus a bag of owners. |
 | IPTC Extension | 15 | Image regions, including boundaries, names, identifiers, roles and content types. |
 | Metadata Working Group | 11 | Image dimensions, named regions, types, descriptions and normalized rectangular areas. |
+| IPTC Extension | 62 | Events, organizations, AI source information, model and availability details, artwork, people, products, contributors, terms, registry entries and rights expressions. |
+| PLUS | 18 | Release information, restrictions, creators, suppliers, owners and licensors. |
+
+#### IPTC Extension and PLUS records
+
+OpenMeta 0.8.63 adds 80 XMP names across 35 properties. Each property in
+section 11 of the [IPTC Photo Metadata Standard 2025.1](https://iptc.org/std/photometadata/specification/IPTC-PhotoMetadata-2025.1.html)
+now has at least one named path. Use `metacreate --list` for the available
+members. A property may have other members outside this catalog.
+
+```sh
+metacreate --format xmp --output exhibit.xmp \
+  XMP-iptcExt:Event=Exhibition XMP-iptcExt:Event-de=Ausstellung \
+  'XMP-iptcExt:ArtworkOrObject[1]/AOTitle=Bridge' \
+  'XMP-iptcExt:ArtworkOrObject[1]/AOCreator=J. Lee' \
+  'XMP-plus:Licensor[1]/LicensorName=Studio'
+```
+
+Supply a `CvTermId` URI in every `AboutCvTerm`, `Genre` and nested
+`PersonCharacteristic` record. Contributors require `xmp:Identifier`.
+A `RegistryId` needs both `RegOrgId` and `RegItemId`. A rights expression
+needs `EncRightsExpr` or `LinkedRightsExpr` in its respective record.
+Use an XMP date for `AODateCreated`. Repeat `AOCreator` and `AOCreatorId`
+in matching order when both are available. The host checks vocabulary
+membership, the content of rights expressions and the accuracy of claims.
+
+The PLUS model and property release status, minor age disclosure and
+data mining fields take complete vocabulary URIs, for example
+`http://ns.useplus.org/ldf/vocab/MR-UMR`. Use at most three image
+creators, copyright owners and licensors per list, and one image supplier.
+For `Licensor` the writer follows the [PLUS XMP schema](https://ns.useplus.org/LDF/ldf-XMPSpecification)
+and ExifTool and writes an ordered `rdf:Seq`. IPTC section 11.24 lists
+`rdf:Bag` for the same property.
+
+#### Core and location fields
 
 Use `XMP-iptcCore:AltTextAccessibility` and `XMP-iptcCore:ExtDescrAccessibility`
 with a language suffix for translations. Use plain text for

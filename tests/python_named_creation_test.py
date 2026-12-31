@@ -299,6 +299,23 @@ def _test_exv():
 
 def main():
     _test_exv()
+    ext = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+    extension = openmeta.create_named_metadata([
+        ("XMP-iptcExt:Event", "Berlin"),
+        ("XMP-iptcExt:Event-de", "Schau"),
+        ("XMP-iptcExt:OrganisationInImageName", "Group A"),
+        ("XMP-iptcExt:OrganisationInImageName", "Group B"),
+        ("XMP-iptcExt:ArtworkOrObject[1]/AOCreator", "A. Lee"),
+        ("XMP-iptcExt:ArtworkOrObject[1]/AOCreator", "J. Sun"),
+        ("XMP-plus:Licensor[1]/LicensorName", "Agency"),
+    ])
+    values = {entry.xmp_path: _text(entry) for entry in _entry_values(extension)
+              if entry.xmp_schema_ns == ext and entry.xmp_path.endswith("]")}
+    assert values["Event[@xml:lang=de]"] == "Schau"
+    assert values["OrganisationInImageName[2]"] == "Group B"
+    assert values["ArtworkOrObject[1]/AOCreator[2]"] == "J. Sun"
+    _expect_status(openmeta.create_named_metadata, "invalid_value", 1,
+                   [("IFD0:Artist", "Lee"), ("XMP-plus:DataMining", "guess")])
     # Wheel tests run with -I and no source tree on the module search path.
     documents = runpy.run_path(str(Path(__file__).with_name("creation_documents.py")))
     for image in (documents["jp2_image"](), documents["psd_image"]()):

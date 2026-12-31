@@ -66,6 +66,8 @@ namespace {
         Lang,
         SceneCode,
         SubjectCode,
+        ModelAge,
+        PlusTerm,
         Bag,
         Seq
     };
@@ -109,6 +111,8 @@ namespace {
         case Type::Lang: return "lang_alt";
         case Type::SceneCode: return "scene_code";
         case Type::SubjectCode: return "subject_code";
+        case Type::ModelAge: return "nonnegative_integer";
+        case Type::PlusTerm: return "plus_uri";
         case Type::Bag: return "bag";
         case Type::Seq: return "seq";
         }
@@ -153,13 +157,13 @@ namespace {
 
     constexpr Definition xmp(std::string_view name, std::string_view uri,
                              std::string_view path, Type type,
-                             uint16_t dataset = 0U) noexcept
+                             uint16_t dataset       = 0U,
+                             std::string_view alias = {}) noexcept
     {
-        return { { name,
-                   {},
-                   type_name(type),
+        return { { name, alias, type_name(type),
                    type == Type::Seq || type == Type::Bag
-                       || type == Type::SceneCode || type == Type::SubjectCode,
+                       || type == Type::ModelAge || type == Type::SceneCode
+                       || type == Type::SubjectCode,
                    type == Type::Lang },
                  Family::Xmp,
                  type,
@@ -364,6 +368,7 @@ namespace {
             case Type::PositiveRatio:
             case Type::URational:
             case Type::SRational:
+            case Type::ModelAge:
             case Type::Rating: break;
             default: return Status::InvalidValue;
             }
@@ -892,12 +897,53 @@ namespace {
         return Status::Ok;
     }
 
+    static bool plus_term(std::string_view property,
+                          std::string_view input) noexcept
+    {
+        // PLUS closed choices are stored as complete vocabulary URIs.
+        constexpr std::string_view prefix = "http://ns.useplus.org/ldf/vocab/";
+        if (!input.starts_with(prefix))
+            return false;
+        input.remove_prefix(prefix.size());
+        if (property == "ModelReleaseStatus")
+            return input == "MR-NON" || input == "MR-NAP" || input == "MR-UMR"
+                   || input == "MR-LMR";
+        if (property == "PropertyReleaseStatus")
+            return input == "PR-NON" || input == "PR-NAP" || input == "PR-UPR"
+                   || input == "PR-LPR";
+        if (property == "MinorModelAgeDisclosure")
+            return input == "AG-UNK" || input == "AG-U14"
+                   || (input.size() == 6U && input.starts_with("AG-A")
+                       && input[5] >= '0' && input[5] <= '9'
+                       && input >= "AG-A15" && input <= "AG-A25");
+        return property == "DataMining"
+               && (input == "DMI-UNSPECIFIED" || input == "DMI-ALLOWED"
+                   || input == "DMI-PROHIBITED"
+                   || input == "DMI-PROHIBITED-AIMLTRAINING"
+                   || input == "DMI-PROHIBITED-GENAIMLTRAINING"
+                   || input == "DMI-PROHIBITED-EXCEPTSEARCHENGINEINDEXING"
+                   || input == "DMI-PROHIBITED-SEECONSTRAINT"
+                   || input == "DMI-PROHIBITED-SEEEMBEDDEDRIGHTSEXPR"
+                   || input == "DMI-PROHIBITED-SEELINKEDRIGHTSEXPR");
+    }
+
     static Status xmp_value(Plan& plan, uint32_t index,
                             std::string_view text) noexcept
     {
         Resolved& field       = plan.resolved[index];
         const Definition& def = *field.def;
-        if (def.type == Type::SceneCode || def.type == Type::SubjectCode) {
+        if (def.type == Type::ModelAge || def.type == Type::U32) {
+            uint64_t value    = 0U;
+            const auto status = parse_digits(text, &value);
+            if (status != NumericParseStatus::Ok)
+                return number_status(status);
+            if (value > UINT32_MAX || (def.type == Type::U32 && value == 0U))
+                return Status::OutOfRange;
+        } else if (def.type == Type::PlusTerm) {
+            if (!plus_term(def.path, text))
+                return Status::InvalidValue;
+        } else if (def.type == Type::SceneCode
+                   || def.type == Type::SubjectCode) {
             // NewsCodes are fixed-width strings. Keep leading zeroes and
             // leave membership in the caller's vocabulary to the caller.
             const size_t width = def.type == Type::SceneCode ? 6U : 8U;
