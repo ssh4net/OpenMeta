@@ -99,6 +99,26 @@ make_exif_tag_key_view(std::string_view ifd, uint16_t tag) noexcept
 
 
 MetaKeyView
+make_comment_key_view() noexcept
+{
+    MetaKeyView key;
+    key.kind = MetaKeyKind::Comment;
+    std::construct_at(&key.data.comment);
+    return key;
+}
+
+MetaKeyView
+make_png_text_key_view(std::string_view keyword,
+                       std::string_view field) noexcept
+{
+    MetaKeyView key;
+    key.kind = MetaKeyKind::PngText;
+    std::construct_at(&key.data.png_text,
+                      MetaKeyView::Data::PngText { keyword, field });
+    return key;
+}
+
+MetaKeyView
 make_exr_attribute_key_view(uint32_t part_index, std::string_view name) noexcept
 {
     MetaKeyView key;

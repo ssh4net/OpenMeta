@@ -6,6 +6,7 @@ import struct
 import xml.etree.ElementTree as ET
 
 from cli_metacreate_structures import check_structured_catalog
+from creation_native_text import itxt, jpeg_comment
 
 
 # (name, tag, TIFF type, input[, decoded value]). Counts are checked by
@@ -243,6 +244,25 @@ def check_catalog(run, work):
                 assert node.get("{http://www.w3.org/XML/1998/namespace}lang") == "x-default"
         assert node.text == value, (path, node.text, value)
     names.update(check_structured_catalog(run, work))
+    fields_png = [
+        ("Title", "Garden"), ("Author", "A. Lee"), ("Description", "First snow"),
+        ("Copyright", "A. Lee 2026"), ("Creation Time", "2026-12-31T02:30:00Z"),
+        ("Software", "Export"), ("Disclaimer", "Draft"), ("Warning", "Proof only"),
+        ("Source", "Film"), ("Comment", "Scan"), ("Collection", "Winter"),
+        ("Artist", "Painter"), ("create-date", "2026-12-29T10:11:12Z"),
+        ("Document", "Master"), ("Label", "Select"), ("Make", "Example"),
+        ("modify-date", "2026-12-30T13:14:15Z"), ("Model", "Example 9"),
+        ("TimeStamp", "2026-12-31T02:00:00Z"), ("URL", "https://example.org/"),
+    ]
+    canonical = {"Creation Time": "CreationTime", "create-date": "CreateDate",
+                 "modify-date": "ModDate"}
+    png = [("PNG:" + canonical.get(keyword, keyword), text) for keyword, text in fields_png]
+    expected = b"".join(itxt(keyword, text) for keyword, text in fields_png)
+    assert write("png-text", "all.itxt", png) == expected
+    alternate = [(aliases[tag] or tag, text) for tag, text in png]
+    assert write("png-text", "alias.itxt", alternate) == expected
+    for tag in ("JPEG:Comment", "File:Comment"):
+        assert write("jpeg-com", tag[:4] + ".com", [(tag, "My comment")]) == jpeg_comment("My comment")
     assert len(aliases) == len(table)
     assert {key.lower() for key in names} == {
         key.lower() for pair in aliases.items() for key in pair if key

@@ -27,8 +27,9 @@ const auto result = openmeta::create_named_metadata(fields, &store);
 The call borrows the input strings until it returns. It replaces the output
 only on success. Names include their group by default. For an enum, use
 a listed label or append `#` to the name for a numeric code. Repeat a list
-field for each item. Omitting the language on a localized field selects
-`x-default`. Two assignments to one singleton, including aliases, fail.
+field for each item. A localized XMP field defaults to `x-default`. PNG
+text defaults to an empty language tag. Two assignments to one singleton,
+including aliases, fail.
 
 For signed coordinates and heights use `GPS:GPSLatitude=-33.75`,
 `GPS:GPSLongitude=151.5` and `GPS:GPSAltitude=-8.5`. Creation adds the
@@ -46,7 +47,8 @@ schema validation still apply.
 ### Add missing fields to an existing image
 
 Use `create_missing_metadata(input, fields, &output, options)` with the
-original bytes of a JPEG or classic TIFF. Supply a separate output vector.
+original bytes of a JPEG, classic TIFF or PNG. PNG accepts native text
+assignments only. Supply a separate output vector.
 OpenMeta checks the result by reading the edited bytes before it replaces the
 vector. An unsupported layout, unreadable carrier or incomplete preservation
 fails the request. XMP edits require Expat for readback. Rewriting a packet
@@ -58,8 +60,8 @@ The report counts native entries, including companions.
 before using the counts. Repeating a completed request leaves the bytes
 unchanged.
 
-For a JPEG edit that adds only XMP, OpenMeta validates the XMP packet and
-compares every byte outside the XMP segments. In multi-picture JPEGs,
+For a JPEG edit that adds only XMP, comments or both, OpenMeta validates the
+changed metadata and compares every byte outside those segments. In multi-picture JPEGs,
 only the primary image size and secondary image offsets in the MPF index
 may change. OpenMeta checks the updated index against the planned values
 and requires identical image data through the end of the file.
@@ -104,7 +106,7 @@ leaves the input file alone and refuses to overwrite an existing output.
 ### Catalog and synchronized creation (0.8.52)
 
 Named creation and create-only editing use contract 3 as of 0.8.57.
-Discovery lists 215 primary names. Rebuild C++ clients with matching
+Discovery lists 236 primary names. Rebuild C++ clients with matching
 headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 
 | Group | Names | Coverage and limits |
@@ -115,6 +117,8 @@ headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 | Composite | 1 | Composite:ISO generates a sensitivity group. Grouped dates and signed GPS values use the native descriptors and aliases. |
 | IPTC-IIM | 20 | The full descriptive, priority, location and editorial mapping table. |
 | XMP | 92 | The same 20 property families, dates, rights, creator tool, document identifiers, labels, ratings, people and the 58 additional names below. |
+| JPEG | 1 | Ordered native comments in the primary image. |
+| PNG | 20 | Descriptive text, collections and language variants in native text chunks. |
 
 Use native units. `ShutterSpeedValue`, `ApertureValue` and
 `MaxApertureValue` accept APEX values. `ExposureTime` accepts seconds.
@@ -125,7 +129,7 @@ with an optional fraction for UTC GPS time, and `YYYY:MM:DD` for its date.
 Supply speed, distance and direction references with their values. For
 example, `GPS:GPSSpeedRef=K` and `GPS:GPSSpeed=4.5` mean 4.5 km/h.
 Prefixed comments, GPS processing method and area information accept ASCII.
-Use the typed API for already encoded data. A localized property defaults to
+Use the typed API for already encoded data. A localized XMP property defaults to
 `x-default`. URI inputs need an ASCII scheme and an absolute reference.
 
 Set `MetadataNamedOptions::synchronize` or pass `synchronize=True` in Python
@@ -169,10 +173,120 @@ Generated tables are checked in. Normal library builds do not run the generator.
 | RAW storage, calibration, private tags and MakerNotes | These depend on samples, camera layout, existing offsets or vendor semantics. |
 | Other registry names, IPTC records, XMP schemas and structures | No reviewed conversion in this named interface. Use the appropriate typed or structured API where supported. |
 
-The catalog test creates detached outputs, parses TIFF fields, IIM datasets
-and RDF containers independently, and compares every advertised name and
-alias. With Expat enabled, it also repeats complete JPEG and TIFF edits and
-checks that a second pass leaves all bytes unchanged.
+The catalog test checks detached TIFF fields, IIM datasets, RDF containers,
+JPEG markers and PNG chunks independently. It covers all names and aliases.
+Image tests also check that replay leaves the output byte-identical.
+
+### Native image text (0.8.59)
+
+Always include the group for JPEG and PNG, even with `--preferred`. These
+fields stay in their own containers. They do not generate equivalent EXIF,
+IPTC or XMP fields. `create_named_metadata` can construct a detached store
+with several families. Each file or encoder output must support every
+requested family.
+
+```sh
+metacreate --input photo.jpg --output print.jpg JPEG:Comment=Proof IFD0:Artist=Lee
+metacreate --input photo.png --output print.png PNG:Title=Sky PNG:Title-fr=Ciel
+metacreate --format jpeg-com --output labels.com JPEG:Comment=Proof JPEG:Comment=Final
+metacreate --format png-text --output labels.itxt PNG:Collection=Travel PNG:Collection=Summer
+```
+
+**JPEG.** `JPEG:Comment` and `File:Comment` select the same key. Each
+assignment writes one UTF-8 COM payload of at most 65,533 bytes. JPEG has
+no character-set flag for COM. A reader may interpret non-ASCII bytes
+differently. Even an empty existing COM marker protects the complete ordered
+list, including comments between scans of the primary image. A synchronized
+request must match every existing payload byte for byte and in order.
+
+**PNG.** New text uses uncompressed UTF-8 iTXt before the first IDAT.
+Existing tEXt, zTXt and iTXt chunks stay in place, including translated
+keywords and text after IDAT. Each exact wire keyword and language forms
+one group. Language comparisons ignore ASCII case. `PNG:Title` and
+`PNG:Title-fr` select different groups. The latter creates two store entries
+for one chunk, the language followed by the text. `PNG:Collection` accepts
+repeated values in order. Existing values protect the complete group.
+Synchronization requires equal text in order for each occupied group.
+OpenMeta checks framing and CRCs. It does not decode the pixels. A credential
+carrier, unreadable text or an unsupported combination stops the edit.
+
+| PNG name after `PNG:` | Keyword and input |
+| --- | --- |
+| Title, Author, Description, Copyright, Software, Disclaimer, Source, Comment, Collection | The keyword matches the name. |
+| Warning | `PNGWarning` is an alias. Both write `Warning`. |
+| CreationTime | `Creation Time` is the keyword and an alias. Prefer RFC 3339 text. |
+| Artist, Document, Label, Make, Model, TimeStamp | The keyword matches the name. |
+| CreateDate, ModDate | ISO dates use the same parser as named XMP dates. The wire keywords `create-date` and `modify-date` are aliases. The binary `tIME` chunk is outside this interface. |
+| URL | Use an absolute URI. |
+
+The detached formats contain complete markers or chunks with lengths and
+PNG CRCs. The encoder supplies the image headers and pixels. Insert PNG
+chunks before IDAT. Use `create_metadata_text_frames` in C++ or Python.
+
+### Reusable JSON and CSV templates (0.8.59)
+
+Parse once and reuse the ordered assignments for each image. The parser
+checks the input structure. The selected creation call resolves the names,
+types, options and target, just as it does for direct assignments.
+
+```cpp
+#include "openmeta/metadata_create_only.h"
+#include "openmeta/metadata_template.h"
+
+openmeta::MetadataTemplate fields;
+const auto parsed = openmeta::parse_metadata_template(
+    R"({"JPEG:Comment":["proof","summer"]})",
+    openmeta::MetadataTemplateFormat::Json, &fields);
+if (!parsed.ok())
+    return 1;
+std::vector<std::byte> markers;
+const auto made = openmeta::create_metadata_text_frames(
+    openmeta::ContainerFormat::Jpeg, fields.assignments(), &markers);
+if (!made.ok())
+    return 2;
+```
+
+The C++ template owns its text. A span borrowed from `assignments()` stays
+valid across a move. Keep the new owner alive and do not replace its contents
+while using the span. A failed parse leaves the previous template intact.
+Python returns an immutable tuple of string pairs.
+
+```python
+import openmeta as om
+
+table = "SourceFile,PNG:Title,PNG:Title-fr\nwest.png,Sky,Ciel\neast.png,Sea,Mer\n"
+fields = om.parse_metadata_template(table, "csv", source_file="west.png")
+chunks = om.create_metadata_text_frames(om.ContainerFormat.Png, fields)
+document = om.create_named_metadata(fields)
+```
+
+```sh
+metacreate --input west.png --output tagged.png --csv titles.csv --source-file west.png
+metacreate --format xmp --output photo.xmp --json fields.json XMP-xmp:Rating=4
+```
+
+- JSON accepts one flat object or an array of objects. Each value is a
+  string, a number or a nonempty array of strings. Numbers retain their
+  original spelling. Use strings for exact fractions, leading zeroes and
+  enum labels. A string array repeats the name in order. Duplicate keys,
+  nested objects, booleans and null are rejected.
+- CSV accepts the header `name,value` followed by pairs in order. Repeat
+  rows for lists. A wide table instead uses distinct field names as headers
+  with one record per row. Empty wide cells omit that assignment. An empty
+  pair value or JSON string remains an explicit empty value and fails named
+  creation. Quote a CSV cell that contains a comma, newline or double quote.
+  Double an embedded quote.
+- In a JSON object or a wide CSV table, `SourceFile` is an optional label.
+  OpenMeta never opens or normalizes this label. Without a selector there
+  must be one record. Otherwise exactly one record must match. The parser
+  checks all records before returning the selection.
+- Use UTF-8 with an optional initial BOM. The file limit is 16 MiB.
+  Each record must fit the named creation limits. Parse diagnostics include
+  a zero-based byte offset in the original source and a field index when
+  available. Named creation indexes the expanded assignment list.
+- The CLI accepts one `--json` or `--csv` file. Its assignments precede
+  command-line fields regardless of option order. Direct fields cannot
+  overwrite an imported singleton. The output path must be new.
 
 ### Structured and custom XMP (0.8.57)
 

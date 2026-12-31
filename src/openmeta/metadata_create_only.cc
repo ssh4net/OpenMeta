@@ -11,6 +11,7 @@
 
 #include "metadata_create_only_internal.h"
 #include "metadata_named_xmp_internal.h"
+#include "metadata_png_creation_internal.h"
 #include "transfer_xmp_internal.h"
 #include "xmp_projection_internal.h"
 #include "xmp_structure_internal.h"
@@ -27,7 +28,7 @@
 namespace openmeta {
 namespace {
 
-    enum class InputKind : uint8_t { Unsupported, Jpeg, Tiff };
+    enum class InputKind : uint8_t { Unsupported, Jpeg, Tiff, Png };
 
     static std::string_view arena_string(const ByteArena& arena,
                                          ByteSpan span) noexcept
@@ -41,6 +42,9 @@ namespace {
 
     static InputKind input_kind(std::span<const std::byte> input) noexcept
     {
+        if (input.size() >= 8U
+            && std::memcmp(input.data(), "\x89PNG\r\n\x1A\n", 8U) == 0)
+            return InputKind::Png;
         if (input.size() >= 2U && input[0U] == std::byte { 0xFFU }
             && input[1U] == std::byte { 0xD8U }) {
             return InputKind::Jpeg;
@@ -1004,12 +1008,61 @@ namespace {
         return true;
     }
 
-    // Compare the original stream in order, excluding only the APP1 ranges
-    // identified by the two independent container scans. XMP can move or
-    // split into multiple segments, so the runs need not have equal lengths.
-    struct JpegOutsideXmp final {
+    using CommentList = std::vector<std::span<const std::byte>>;
+
+    static CommentList comment_payloads(const MetaStore& store)
+    {
+        CommentList payloads;
+        const auto ids = store.find_all(make_comment_key_view());
+        payloads.reserve(ids.size());
+        for (const auto id : ids)
+            payloads.push_back(
+                store.arena().span(store.entry(id).value.data.span));
+        return payloads;
+    }
+
+    static bool same_comments(const CommentList& a,
+                              const CommentList& b) noexcept
+    {
+        if (a.size() != b.size())
+            return false;
+        for (size_t i = 0U; i < a.size(); ++i)
+            if (!bytes_equal(a[i], b[i]))
+                return false;
+        return true;
+    }
+
+    static size_t append_comments(const CommentList& comments,
+                                  PreparedTransferBundle* bundle)
+    {
+        size_t bytes = 0U;
+        bundle->blocks.reserve(bundle->blocks.size() + comments.size());
+        for (const auto payload : comments) {
+            PreparedTransferBlock block;
+            block.order = static_cast<uint32_t>(bundle->blocks.size());
+            block.route = "jpeg:com";
+            block.payload.assign(payload.begin(), payload.end());
+            bytes += payload.size() + 4U;
+            bundle->blocks.push_back(std::move(block));
+        }
+        return bytes;
+    }
+
+    static bool only_keys(const MetaStore& store, MetaKeyKind kind) noexcept
+    {
+        for (const auto& entry : store.entries())
+            if (entry.key.kind != kind)
+                return false;
+        return true;
+    }
+
+    // Skip just the markers created or reserialized by this operation. The
+    // remaining byte runs can have different lengths on the two sides.
+    struct JpegOutsideEdits final {
         std::span<const std::byte> bytes;
         std::span<const TransferSourceRawCarrier> carriers;
+        bool skip_xmp;
+        bool skip_comments;
         size_t position = 0U;
 
         bool next(std::span<const std::byte>* run) noexcept
@@ -1017,11 +1070,14 @@ namespace {
             while (!carriers.empty()) {
                 const ContainerBlockRef& block = carriers.front().block;
                 carriers                       = carriers.subspan(1U);
-                if (block.kind != ContainerBlockKind::Xmp
-                    && block.kind != ContainerBlockKind::XmpExtended) {
+                const bool comment = block.kind == ContainerBlockKind::Comment;
+                const bool xmp     = block.kind == ContainerBlockKind::Xmp
+                                 || block.kind
+                                        == ContainerBlockKind::XmpExtended;
+                if (!(skip_xmp && xmp) && !(skip_comments && comment))
                     continue;
-                }
-                if (block.format != ContainerFormat::Jpeg || block.id != 0xFFE1U
+                if (block.format != ContainerFormat::Jpeg
+                    || block.id != (comment ? 0xFFFEU : 0xFFE1U)
                     || block.outer_offset < position
                     || block.outer_offset > bytes.size()
                     || block.outer_size < 4U
@@ -1041,8 +1097,8 @@ namespace {
         }
     };
 
-    static bool jpeg_bytes_preserved(JpegOutsideXmp before,
-                                     JpegOutsideXmp after, bool xmp_only,
+    static bool jpeg_bytes_preserved(JpegOutsideEdits before,
+                                     JpegOutsideEdits after, bool check_prefix,
                                      const detail::JpegMpfRewrite& mpf) noexcept
     {
         size_t before_scan = 0U;
@@ -1053,7 +1109,7 @@ namespace {
                             after.bytes.subspan(after_scan))) {
             return false;
         }
-        if (!xmp_only)
+        if (!check_prefix)
             return true;
 
         before.bytes     = before.bytes.first(before_scan);
@@ -1095,6 +1151,61 @@ namespace {
 }  // namespace
 
 MetadataCreateOnlyResult
+create_metadata_text_frames(ContainerFormat format,
+                            std::span<const MetadataAssignment> fields,
+                            std::vector<std::byte>* output,
+                            const MetadataNamedOptions& options) noexcept
+{
+    MetadataCreateOnlyResult result;
+    if (!output) {
+        result.status = MetadataCreateOnlyStatus::NullOutput;
+        return result;
+    }
+    MetaStore requested;
+    result.named = create_named_metadata(fields, &requested, options);
+    if (!result.named.ok()) {
+        result.status       = MetadataCreateOnlyStatus::NamedCreationFailed;
+        result.failed_field = result.named.failed_field;
+        return result;
+    }
+    if (format != ContainerFormat::Jpeg && format != ContainerFormat::Png) {
+        result.status          = MetadataCreateOnlyStatus::UnsupportedFormat;
+        result.transfer_status = TransferStatus::Unsupported;
+        return result;
+    }
+    const bool jpeg = format == ContainerFormat::Jpeg;
+    if (!only_keys(requested,
+                   jpeg ? MetaKeyKind::Comment : MetaKeyKind::PngText)) {
+        result.status          = MetadataCreateOnlyStatus::IncompatibleMetadata;
+        result.transfer_status = TransferStatus::Unsupported;
+        return result;
+    }
+    std::vector<std::byte> staged;
+    if (jpeg) {
+        PreparedTransferBundle bundle;
+        staged.resize(append_comments(comment_payloads(requested), &bundle));
+        SpanTransferByteWriter writer(staged);
+        const auto written = write_prepared_bundle_jpeg(bundle, writer);
+        if (written.status != TransferStatus::Ok || written.errors != 0U
+            || written.emitted != bundle.blocks.size()
+            || writer.bytes_written() != staged.size()) {
+            result.status = MetadataCreateOnlyStatus::PreparationFailed;
+            result.transfer_status = written.status == TransferStatus::Ok
+                                         ? TransferStatus::InternalError
+                                         : written.status;
+            return result;
+        }
+    } else if (!detail::serialize_png_text_chunks(requested, &staged)) {
+        result.status          = MetadataCreateOnlyStatus::PreparationFailed;
+        result.transfer_status = TransferStatus::InternalError;
+        return result;
+    }
+    *output        = std::move(staged);
+    result.created = result.named.entries_created;
+    return result;
+}
+
+MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,
                         std::span<const MetadataAssignment> fields,
                         std::vector<std::byte>* output,
@@ -1123,6 +1234,18 @@ create_missing_metadata(std::span<const std::byte> input,
         return result;
     }
 
+    if (kind == InputKind::Png) {
+        if (!only_keys(requested, MetaKeyKind::PngText)) {
+            result.status = MetadataCreateOnlyStatus::IncompatibleMetadata;
+            result.transfer_status = TransferStatus::Unsupported;
+            return result;
+        }
+        auto edited  = detail::create_png_text_only(input, requested,
+                                                    options.synchronize, output);
+        edited.named = result.named;
+        return edited;
+    }
+
     ReadTransferSourceSnapshotOptions read_options;
     read_options.decode_makernote               = true;
     read_options.preserve_custom_xmp_structures = true;
@@ -1142,6 +1265,8 @@ create_missing_metadata(std::span<const std::byte> input,
 
     bool has_gps_request = false;
     for (const Entry& entry : requested.entries()) {
+        if (kind == InputKind::Jpeg && entry.key.kind == MetaKeyKind::Comment)
+            continue;
         if (!key_is_supported(entry.key)) {
             result.status = MetadataCreateOnlyStatus::IncompatibleMetadata;
             result.transfer_status = TransferStatus::Unsupported;
@@ -1174,6 +1299,27 @@ create_missing_metadata(std::span<const std::byte> input,
         }
     }
 
+    // A desired COM route replaces all original comments, including those
+    // after SOS. Only request that route when the primary image has none.
+    const auto comments = comment_payloads(requested);
+    CommentList original_comments;
+    if (!comments.empty()) {
+        result.transfer_status
+            = detail::collect_jpeg_comments(input, &original_comments);
+        if (result.transfer_status != TransferStatus::Ok) {
+            result.status = MetadataCreateOnlyStatus::InputReadFailed;
+            return result;
+        }
+        if (options.synchronize && !original_comments.empty()
+            && !same_comments(comments, original_comments)) {
+            result.status = MetadataCreateOnlyStatus::IncompatibleMetadata;
+            result.transfer_status = TransferStatus::Unsupported;
+            return result;
+        }
+        result.preserved = static_cast<uint32_t>(original_comments.size());
+    }
+    const bool add_comments = !comments.empty() && original_comments.empty();
+
     bool existing_iptc = false;
     for (const Entry& entry : read.snapshot.store.entries()) {
         if (entry.key.kind == MetaKeyKind::IptcDataset
@@ -1191,6 +1337,8 @@ create_missing_metadata(std::span<const std::byte> input,
     selected_entries.reserve(requested_entry_count);
     for (size_t index = 0U; index < requested_entry_count; ++index) {
         const Entry& candidate          = requested.entries()[index];
+        if (candidate.key.kind == MetaKeyKind::Comment)
+            continue;
         const MetaKeyView candidate_key = key_view(candidate.key,
                                                    requested.arena());
         const bool exact_key_present
@@ -1300,6 +1448,8 @@ create_missing_metadata(std::span<const std::byte> input,
 
     for (const Entry& old_entry : read.snapshot.store.entries()) {
         for (const Entry& candidate : requested.entries()) {
+            if (candidate.key.kind == MetaKeyKind::Comment)
+                continue;
             if (candidate_key_or_group_matches(candidate.key, requested.arena(),
                                                old_entry,
                                                read.snapshot.store.arena())) {
@@ -1339,7 +1489,7 @@ create_missing_metadata(std::span<const std::byte> input,
         }
     }
 
-    if (add_ops.empty()) {
+    if (add_ops.empty() && !add_comments) {
         std::vector<std::byte> staged(input.begin(), input.end());
         *output = std::move(staged);
         return result;
@@ -1360,93 +1510,97 @@ create_missing_metadata(std::span<const std::byte> input,
         return result;
     }
 
-    // The typed editor validates its entire candidate. When only JPEG XMP
-    // changes, camera EXIF, PrintIM and other carriers need no re-authoring.
-    // Validate the full XMP store and verify the other bytes separately.
-    const bool jpeg_xmp_only = kind == InputKind::Jpeg && has_xmp && !has_exif
-                               && !has_iptc;
+    // With only XMP and/or COM additions, verify unaffected JPEG bytes
+    // directly. Camera EXIF and PrintIM need no re-authoring.
+    const bool jpeg_text_only = kind == InputKind::Jpeg && !has_exif
+                                && !has_iptc;
     TransferSourceSnapshot existing_xmp;
-    if (jpeg_xmp_only
+    if (jpeg_text_only && has_xmp
         && !extract_xmp_store(read.snapshot.store, &existing_xmp.store).ok()) {
         result.status          = MetadataCreateOnlyStatus::UnsafeCarrier;
         result.transfer_status = TransferStatus::UnsafeData;
         return result;
     }
-    const auto& base = jpeg_xmp_only ? existing_xmp : read.snapshot;
-    MetadataTypedEditingOptions edit_options;
-    edit_options.add_policy = MetadataTypedEditingAddPolicy::Append;
-    MetaStore merged_store;
-    const MetadataTypedEditingResult edited
-        = edit_metadata_typed(base.store, add_ops, &merged_store, edit_options);
-    if (!edited.ok() || edited.entries_added != add_ops.size()) {
-        result.status          = MetadataCreateOnlyStatus::EditFailed;
-        result.transfer_status = TransferStatus::InternalError;
-        return result;
-    }
+    const auto& base = jpeg_text_only ? existing_xmp : read.snapshot;
+    PreparedTransferBundle bundle;
+    if (!add_ops.empty()) {
+        MetadataTypedEditingOptions edit_options;
+        edit_options.add_policy = MetadataTypedEditingAddPolicy::Append;
+        MetaStore merged_store;
+        const MetadataTypedEditingResult edited
+            = edit_metadata_typed(base.store, add_ops, &merged_store,
+                                  edit_options);
+        if (!edited.ok() || edited.entries_added != add_ops.size()) {
+            result.status          = MetadataCreateOnlyStatus::EditFailed;
+            result.transfer_status = TransferStatus::InternalError;
+            return result;
+        }
 
-    TransferSourceSnapshot merged_snapshot;
-    merged_snapshot.store             = std::move(merged_store);
-    PrepareTransferRequest request;
-    request.target_format = kind == InputKind::Jpeg
-                                ? TransferTargetFormat::Jpeg
-                                : TransferTargetFormat::Tiff;
-    // Orientation describes how to present these unchanged pixels. The
-    // transfer serializer accepts it only as a fact of the target image.
-    for (const auto id : selected_entries) {
-        const auto& entry = requested.entry(id);
-        if (entry.key.kind == MetaKeyKind::ExifTag
-            && entry.key.data.exif_tag.tag == 0x0112U
-            && arena_string(requested.arena(), entry.key.data.exif_tag.ifd)
-                   == "ifd0") {
-            request.target_image_spec.has_orientation = true;
-            request.target_image_spec.orientation     = static_cast<uint16_t>(
-                entry.value.data.u64);
+        TransferSourceSnapshot merged_snapshot;
+        merged_snapshot.store = std::move(merged_store);
+        PrepareTransferRequest request;
+        request.target_format = kind == InputKind::Jpeg
+                                    ? TransferTargetFormat::Jpeg
+                                    : TransferTargetFormat::Tiff;
+        // Orientation describes how to present these unchanged pixels. The
+        // transfer serializer accepts it only as a fact of the target image.
+        for (const auto id : selected_entries) {
+            const auto& entry = requested.entry(id);
+            if (entry.key.kind == MetaKeyKind::ExifTag
+                && entry.key.data.exif_tag.tag == 0x0112U
+                && arena_string(requested.arena(), entry.key.data.exif_tag.ifd)
+                       == "ifd0") {
+                request.target_image_spec.has_orientation = true;
+                request.target_image_spec.orientation = static_cast<uint16_t>(
+                    entry.value.data.u64);
+            }
+        }
+        request.include_exif_app1    = has_exif;
+        request.include_xmp_app1     = has_xmp;
+        request.include_iptc_app13   = has_iptc;
+        request.include_icc_app2     = false;
+        request.xmp_project_exif     = false;
+        request.xmp_project_iptc     = false;
+        request.xmp_include_existing = true;
+        if (jpeg_text_only) {
+            request.xmp_portable_profile
+                = detail::xmp_profile_for_existing_names(base.store);
+        }
+        if (has_xmp && !options.xmp_namespaces.empty())
+            request.xmp_preferred_prefixes.assign(options.xmp_namespaces.begin(),
+                                                  options.xmp_namespaces.end());
+        request.xmp_existing_namespace_policy
+            = XmpExistingNamespacePolicy::PreserveCustom;
+        request.xmp_existing_standard_namespace_policy
+            = XmpExistingStandardNamespacePolicy::PreserveAll;
+        request.loss_policy = TransferLossPolicy::Preserve;
+        // This is the same image. Leave APP11 in place instead of preparing a
+        // second copy of the target's own boxes as donor metadata.
+        request.raw_carrier_passthrough_mode
+            = TransferRawCarrierPassthroughMode::Disabled;
+
+        const PrepareTransferResult prepared
+            = detail::prepare_create_only_snapshot(merged_snapshot, request,
+                                                   &bundle);
+        if (prepared.status != TransferStatus::Ok || prepared.errors != 0U
+            || prepared.property_report.truncated) {
+            result.status = MetadataCreateOnlyStatus::PreparationFailed;
+            result.transfer_status = prepared.status == TransferStatus::Ok
+                                         ? TransferStatus::Unsupported
+                                         : prepared.status;
+            return result;
+        }
+        if (kind == InputKind::Tiff) {
+            bundle.tiff_merge_existing_exif = true;
+            bundle.tiff_merge_existing_gps  = true;
+        } else if (has_exif) {
+            // JPEG creation edits the same image. Preserve existing camera
+            // fields that a cross-image transfer would deliberately omit.
+            bundle.overlay_existing_exif = true;
         }
     }
-    request.include_exif_app1    = has_exif;
-    request.include_xmp_app1     = has_xmp;
-    request.include_iptc_app13   = has_iptc;
-    request.include_icc_app2     = false;
-    request.xmp_project_exif     = false;
-    request.xmp_project_iptc     = false;
-    request.xmp_include_existing = true;
-    if (jpeg_xmp_only) {
-        request.xmp_portable_profile = detail::xmp_profile_for_existing_names(
-            base.store);
-    }
-    if (has_xmp && !options.xmp_namespaces.empty())
-        request.xmp_preferred_prefixes.assign(options.xmp_namespaces.begin(),
-                                              options.xmp_namespaces.end());
-    request.xmp_existing_namespace_policy
-        = XmpExistingNamespacePolicy::PreserveCustom;
-    request.xmp_existing_standard_namespace_policy
-        = XmpExistingStandardNamespacePolicy::PreserveAll;
-    request.loss_policy = TransferLossPolicy::Preserve;
-    // This is the same image. Leave APP11 in place instead of preparing a
-    // second copy of the target's own boxes as donor metadata.
-    request.raw_carrier_passthrough_mode
-        = TransferRawCarrierPassthroughMode::Disabled;
-
-    PreparedTransferBundle bundle;
-    const PrepareTransferResult prepared
-        = detail::prepare_create_only_snapshot(merged_snapshot, request,
-                                               &bundle);
-    if (prepared.status != TransferStatus::Ok || prepared.errors != 0U
-        || prepared.property_report.truncated) {
-        result.status          = MetadataCreateOnlyStatus::PreparationFailed;
-        result.transfer_status = prepared.status == TransferStatus::Ok
-                                     ? TransferStatus::Unsupported
-                                     : prepared.status;
-        return result;
-    }
-    if (kind == InputKind::Tiff) {
-        bundle.tiff_merge_existing_exif = true;
-        bundle.tiff_merge_existing_gps  = true;
-    } else if (has_exif) {
-        // JPEG creation edits the same image. Preserve existing camera
-        // fields that a cross-image transfer would deliberately omit.
-        bundle.overlay_existing_exif = true;
-    }
+    if (add_comments)
+        append_comments(comments, &bundle);
 
     std::vector<std::byte> staged;
     detail::JpegMpfRewrite mpf;
@@ -1459,7 +1613,7 @@ create_missing_metadata(std::span<const std::byte> input,
         }
         const EmitTransferResult applied
             = detail::apply_jpeg_edit_with_mpf(input, bundle, plan, &staged,
-                                               jpeg_xmp_only ? &mpf : nullptr);
+                                               jpeg_text_only ? &mpf : nullptr);
         if (applied.status != TransferStatus::Ok) {
             result.status          = MetadataCreateOnlyStatus::EditFailed;
             result.transfer_status = applied.status;
@@ -1498,9 +1652,17 @@ create_missing_metadata(std::span<const std::byte> input,
         return result;
     }
     if (kind == InputKind::Jpeg) {
-        if (!jpeg_bytes_preserved({ input, read.snapshot.raw_carriers },
-                                  { staged, verified.snapshot.raw_carriers },
-                                  jpeg_xmp_only, mpf)) {
+        CommentList after;
+        if ((!comments.empty()
+             && (detail::collect_jpeg_comments(staged, &after)
+                     != TransferStatus::Ok
+                 || !same_comments(add_comments ? comments : original_comments,
+                                   after)))
+            || !jpeg_bytes_preserved({ input, read.snapshot.raw_carriers,
+                                       has_xmp, false },
+                                     { staged, verified.snapshot.raw_carriers,
+                                       has_xmp, add_comments },
+                                     jpeg_text_only, mpf)) {
             result.status = MetadataCreateOnlyStatus::VerificationFailed;
             result.transfer_status = TransferStatus::UnsafeData;
             return result;
@@ -1515,7 +1677,8 @@ create_missing_metadata(std::span<const std::byte> input,
     }
 
     *output        = std::move(staged);
-    result.created = edited.entries_added;
+    result.created = static_cast<uint32_t>(
+        add_ops.size() + (add_comments ? comments.size() : 0U));
     return result;
 }
 

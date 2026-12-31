@@ -5,6 +5,13 @@
 
 namespace openmeta::detail {
 
+// Borrow every COM payload of the primary image, including empty markers
+// and markers between scans. The ordinary metadata reader stops at SOS.
+TransferStatus
+collect_jpeg_comments(
+    std::span<const std::byte> input,
+    std::vector<std::span<const std::byte>>* comments) noexcept;
+
 // Only the create-only editor may select this path. It validates new region
 // coordinates against the input and checks the raster and metadata on readback.
 // Keep the image's own RDF subject, frame properties and JPEG APP11 data.

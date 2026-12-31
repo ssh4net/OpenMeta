@@ -55,10 +55,20 @@ The API currently authors these writable families:
 - IPTC-IIM datasets by record plus dataset number
 - ICC header fields by byte offset and opaque typed tags by signature
 - EXR metadata attributes by part index and exact name
+- Native JPEG comments and PNG text fields by keyword and field
 
 Unknown/private EXIF tags and custom XMP namespace URIs do not require an
 OpenMeta registry update. Inputs are borrowed for the call and copied into a
 new finalized `MetaStore`.
+
+Use `make_comment_key_view()` or `make_png_text_key_view(keyword, field)`
+for a detached native text entry. Python exposes `metadata_typed_comment_key()`
+and `metadata_typed_png_text_key(keyword, field="text")`. PNG accepts
+`text`, `language` and `translated_keyword`. The keyword is 1 to 79
+printable Latin-1 bytes with single internal spaces. Python converts a
+Unicode keyword to Latin-1. Values use ASCII or UTF-8. These typed
+constructors validate individual entries. Use [named creation](creation.md)
+to group languages, emit native text frames or add missing text to images.
 
 ## Transactional Construction
 

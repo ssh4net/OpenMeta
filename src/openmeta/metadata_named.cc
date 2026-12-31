@@ -37,7 +37,7 @@ namespace {
 
     constexpr std::string_view kXmpMm = "http://ns.adobe.com/xap/1.0/mm/";
 
-    enum class Family : uint8_t { Exif, Iptc, Xmp };
+    enum class Family : uint8_t { Exif, Iptc, Xmp, Jpeg, Png };
     enum class Type : uint8_t {
         Ascii,
         U8,
@@ -188,6 +188,19 @@ namespace {
         return def;
     }
 
+    constexpr Definition png(std::string_view name, std::string_view keyword,
+                             std::string_view alias = {},
+                             Type type              = Type::Text) noexcept
+    {
+        const auto label = type == Type::XmpDate ? "iso_date" : type_name(type);
+        return { { name, alias, label, keyword == "Collection", true },
+                 Family::Png,
+                 type,
+                 0U,
+                 {},
+                 keyword };
+    }
+
 #include "metadata_named_tags.inc"
 
     constexpr size_t kTagCount = std::size(kDefinitions);
@@ -265,14 +278,12 @@ namespace {
             return false;
         input.remove_prefix(name.size());
         if (input.empty()) {
-            *language = localized ? "x-default" : "";
+            *language = {};
             return true;
         }
         if (!localized || input.size() < 2U || input.front() != '-')
             return false;
         *language = input.substr(1U);
-        if (detail::xmp_structure_language_is_default(*language))
-            *language = "x-default";
         return true;
     }
 
@@ -296,7 +307,9 @@ namespace {
         const bool short_name = unqualified || exif_group || xmp_group;
         bool ambiguous        = false;
         for (const Definition& def : kDefinitions) {
-            if (short_name && def.type == Type::Iso)
+            if (short_name
+                && (def.type == Type::Iso || def.family == Family::Jpeg
+                    || def.family == Family::Png))
                 continue;
             if ((exif_group && def.family != Family::Exif)
                 || (xmp_group && def.family != Family::Xmp))
@@ -317,6 +330,10 @@ namespace {
             }
             ambiguous        = false;
             result->def      = &def;
+            if (def.family == Family::Xmp && def.tag.localized
+                && (language.empty()
+                    || detail::xmp_structure_language_is_default(language)))
+                language = "x-default";
             result->language = language;
         }
         if (!result->def)
@@ -866,12 +883,7 @@ namespace {
     {
         Resolved& field       = plan.resolved[index];
         const Definition& def = *field.def;
-        if (def.type == Type::XmpDate) {
-            ParsedXmpDateTime date;
-            if (!parse_xmp_datetime(text, &date, true))
-                return Status::InvalidValue;
-        } else if (def.type == Type::SceneCode
-                   || def.type == Type::SubjectCode) {
+        if (def.type == Type::SceneCode || def.type == Type::SubjectCode) {
             // NewsCodes are fixed-width strings. Keep leading zeroes and
             // leave membership in the caller's vocabulary to the caller.
             const size_t width = def.type == Type::SceneCode ? 6U : 8U;
@@ -886,8 +898,6 @@ namespace {
                 text = "False";
             else
                 return Status::InvalidValue;
-        } else if (def.type == Type::Uri && !detail::named_absolute_uri(text)) {
-            return Status::InvalidValue;
         }
         if (def.type == Type::Rating && text != "-1"
             && (text.size() != 1U || text[0] < '0' || text[0] > '5'))
@@ -970,6 +980,7 @@ namespace {
                                                                  &remaining);
         if (schema != Status::Ok)
             return failure(schema);
+        size_t companions = 0U;
         std::vector<uint32_t> structured;
         std::array<uint32_t, kTagCount> counts {};
         for (uint32_t i = 0U; i < plan.fields.size(); ++i) {
@@ -992,6 +1003,14 @@ namespace {
             }
             if (status != Status::Ok)
                 return failure(status, i);
+            if (field.def->family == Family::Jpeg
+                && input.value.size() > kMetadataJpegCommentMaxBytes)
+                return failure(Status::LimitExceeded, i);
+            if (field.def->family == Family::Png && !field.language.empty()) {
+                if (!detail::xmp_structure_language_valid(field.language))
+                    return failure(Status::InvalidValue, i);
+                ++companions;
+            }
             field.ordinal
                 = ++counts[static_cast<size_t>(field.def - kDefinitions)];
             if (field.ordinal > 1U && !field.def->tag.repeatable) {
@@ -1017,9 +1036,10 @@ namespace {
                 return result;
             if (plan.structures.entries.size() < structured.size())
                 return failure(Status::ValidationFailed);
-            const size_t extra = plan.structures.entries.size()
-                                 - structured.size();
-            plan.entries.resize(plan.entries.size() + extra);
+            companions += plan.structures.entries.size() - structured.size();
+        }
+        if (companions != 0U) {
+            plan.entries.resize(plan.entries.size() + companions);
             plan.owners.resize(plan.entries.size());
         }
 
@@ -1039,11 +1059,37 @@ namespace {
                 continue;
             }
             const std::string_view value = plan.fields[i].value;
+            const auto& def              = *plan.resolved[i].def;
+            if (def.type == Type::XmpDate) {
+                ParsedXmpDateTime date;
+                if (!parse_xmp_datetime(value, &date, true))
+                    return failure(Status::InvalidValue, i);
+            } else if (def.type == Type::Uri
+                       && !detail::named_absolute_uri(value)) {
+                return failure(Status::InvalidValue, i);
+            }
             Status status                = Status::Unsupported;
-            switch (plan.resolved[i].def->family) {
+            switch (def.family) {
             case Family::Exif: status = exif_value(plan, i, value); break;
             case Family::Iptc: status = iptc_value(plan, i, value); break;
             case Family::Xmp: status = xmp_value(plan, i, value); break;
+            case Family::Jpeg:
+                plan.append(i, make_comment_key_view(),
+                            make_value_view_text(value, TextEncoding::Utf8));
+                status = Status::Ok;
+                break;
+            case Family::Png: {
+                const auto& field  = plan.resolved[i];
+                const auto keyword = def.path;
+                if (!field.language.empty())
+                    plan.append(i, make_png_text_key_view(keyword, "language"),
+                                make_value_view_text(field.language,
+                                                     TextEncoding::Ascii));
+                plan.append(i, make_png_text_key_view(keyword, "text"),
+                            make_value_view_text(value, TextEncoding::Utf8));
+                status = Status::Ok;
+                break;
+            }
             }
             if (status != Status::Ok)
                 return failure(status, i);

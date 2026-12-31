@@ -13,7 +13,7 @@
 
 /**
  * \file metadata_create_only.h
- * \brief Add named metadata that is absent from an existing JPEG or TIFF.
+ * \brief Create native text frames or add missing JPEG, TIFF and PNG metadata.
  */
 
 OPENMETA_PUBLIC_BEGIN
@@ -35,7 +35,7 @@ enum class MetadataCreateOnlyStatus : uint8_t {
 };
 
 /**
- * Transaction result for create-only JPEG/TIFF byte editing.
+ * Transaction result for native text framing or create-only image editing.
  *
  * Counts refer to native metadata entries, including generated companion
  * entries. `created` counts entries added to the target. `preserved` counts
@@ -56,7 +56,22 @@ struct MetadataCreateOnlyResult final {
 };
 
 /**
- * Add absent named metadata to an existing JPEG or classic TIFF byte stream.
+ * Build an ordered sequence of JPEG COM markers or PNG iTXt chunks.
+ *
+ * Select ContainerFormat::Jpeg with only JPEG:Comment fields, or
+ * ContainerFormat::Png with only PNG text fields. The result includes
+ * lengths, type or marker bytes and applicable CRCs. It has no file
+ * signature, pixel data or end marker. Place PNG chunks before IDAT.
+ * On failure the output vector is unchanged.
+ */
+MetadataCreateOnlyResult
+create_metadata_text_frames(ContainerFormat format,
+                            std::span<const MetadataAssignment> fields,
+                            std::vector<std::byte>* output,
+                            const MetadataNamedOptions& options = {}) noexcept;
+
+/**
+ * Add absent named metadata to JPEG, classic TIFF or PNG bytes.
  *
  * The request is authored and validated before the input is classified. The
  * output is replaced only after the edited bytes pass readback verification.
@@ -72,6 +87,9 @@ struct MetadataCreateOnlyResult final {
  * size and offset changes in an MPF index are allowed. A decoded EXIF value
  * that cannot be authored may remain untouched. Source read errors still
  * fail the request.
+ * JPEG comments form a single ordered group, including any markers between
+ * scans. PNG accepts only native PNG text. Each keyword and language pair
+ * forms a separate group. New PNG text uses uncompressed UTF-8 iTXt.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

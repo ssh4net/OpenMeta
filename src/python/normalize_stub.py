@@ -19,6 +19,7 @@ def normalize(source: str) -> str:
         "ifd": "str", "tag": "int", "schema_ns": "str", "property_path": "str",
         "numer": "int", "denom": "int", "part_index": "int", "name": "str",
         "record": "int", "dataset": "int", "offset": "int",
+        "keyword": "str", "field": "str",
         "signature": "int", "kind": "XmpContainerKind",
         "max_output_bytes": "int",
         "values": "list[_Any] | tuple[_Any, ...]",
@@ -56,7 +57,12 @@ def normalize(source: str) -> str:
             line = line.replace("value: object", "value: int")
         if line.startswith("def metadata_typed_bytes("):
             line = line.replace("value: object", "value: bytes")
-        if line.startswith(("def create_named_metadata(", "def create_missing_metadata(")):
+        if line.startswith("def parse_metadata_template("):
+            line = line.replace("data: object", "data: str | bytes")
+            line = line.replace("source_file: object", "source_file: str")
+            line = line.replace(" -> tuple:", " -> tuple[tuple[str, str], ...]:")
+        if line.startswith(("def create_named_metadata(", "def create_missing_metadata(",
+                            "def create_metadata_text_frames(")):
             for name in ("xmp_namespaces", "xmp_fields"):
                 line = line.replace(f"{name}: object | None", f"{name}: dict[str, str] | None")
                 line = line.replace(f"{name}: object", f"{name}: dict[str, str] | None")

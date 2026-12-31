@@ -7,6 +7,7 @@
 
 #include "exr_attribute_rules_internal.h"
 #include "icc_serialize_internal.h"
+#include "metadata_logical_field_internal.h"
 #include "metadata_validation_options_internal.h"
 #include "xmp_structure_internal.h"
 
@@ -174,6 +175,10 @@ namespace {
         case MetaKeyKind::XmpProperty:
             return static_cast<uint64_t>(key.data.xmp_property.schema_ns.size())
                    + key.data.xmp_property.property_path.size();
+        case MetaKeyKind::PngText:
+            return key.data.png_text.keyword.size()
+                   + key.data.png_text.field.size();
+        case MetaKeyKind::Comment:
         case MetaKeyKind::IptcDataset:
         case MetaKeyKind::IccHeaderField:
         case MetaKeyKind::IccTag: return 0U;
@@ -181,10 +186,59 @@ namespace {
         }
     }
 
+    static bool png_keyword_valid(std::string_view keyword) noexcept
+    {
+        if (keyword.empty() || keyword.size() > 79U || keyword.back() == ' ')
+            return false;
+        bool space = true;
+        for (const char ch : keyword) {
+            const auto c = static_cast<unsigned char>(ch);
+            if (c < 32U || (c > 126U && c < 161U) || (space && c == 32U))
+                return false;
+            space = c == 32U;
+        }
+        return true;
+    }
+
+    static bool native_text_valid(const MetadataAuthoringEntry& item) noexcept
+    {
+        const auto kind = item.key.kind;
+        if (kind != MetaKeyKind::Comment && kind != MetaKeyKind::PngText)
+            return true;
+        const auto& value = item.value;
+        if (value.kind != MetaValueKind::Text || value.payload.empty()
+            || (value.text_encoding != TextEncoding::Ascii
+                && value.text_encoding != TextEncoding::Utf8)
+            || (kind == MetaKeyKind::Comment
+                && value.payload.size() > kMetadataJpegCommentMaxBytes))
+            return false;
+        const std::string_view text(reinterpret_cast<const char*>(
+                                        value.payload.data()),
+                                    value.payload.size());
+        if (value.text_encoding == TextEncoding::Ascii) {
+            for (const char ch : text)
+                if (static_cast<unsigned char>(ch) > 0x7FU)
+                    return false;
+        }
+        if (kind == MetaKeyKind::PngText
+            && item.key.data.png_text.field == "language")
+            return detail::xmp_structure_language_valid(text);
+        return detail::metadata_logical_text_is_valid(text);
+    }
+
     static bool key_is_valid(const MetaKeyView& key,
                              uint32_t max_key_bytes) noexcept
     {
         switch (key.kind) {
+        case MetaKeyKind::Comment: return true;
+        case MetaKeyKind::PngText: {
+            const auto& png = key.data.png_text;
+            return png.keyword.size() <= max_key_bytes
+                   && png.field.size() <= max_key_bytes
+                   && png_keyword_valid(png.keyword)
+                   && (png.field == "text" || png.field == "language"
+                       || png.field == "translated_keyword");
+        }
         case MetaKeyKind::ExrAttribute:
             return key.data.exr_attribute.name.size() <= max_key_bytes
                    && detail::exr_metadata_name_allowed(
@@ -211,6 +265,10 @@ namespace {
                             ByteArena* arena) noexcept
     {
         switch (source.kind) {
+        case MetaKeyKind::Comment: return make_comment_key();
+        case MetaKeyKind::PngText:
+            return make_png_text_key(*arena, source.data.png_text.keyword,
+                                     source.data.png_text.field);
         case MetaKeyKind::ExrAttribute:
             return make_exr_attribute_key(*arena,
                                           source.data.exr_attribute.part_index,
@@ -304,6 +362,8 @@ create_metadata_store(std::span<const MetadataAuthoringEntry> entries,
     for (size_t i = 0U; i < entries.size(); ++i) {
         const MetadataAuthoringEntry& item = entries[i];
         if (item.key.kind != MetaKeyKind::ExifTag
+            && item.key.kind != MetaKeyKind::Comment
+            && item.key.kind != MetaKeyKind::PngText
             && item.key.kind != MetaKeyKind::ExrAttribute
             && item.key.kind != MetaKeyKind::XmpProperty
             && item.key.kind != MetaKeyKind::IptcDataset
@@ -319,7 +379,7 @@ create_metadata_store(std::span<const MetadataAuthoringEntry> entries,
         if (!value_view_is_valid(item.value)
             || !xmp_container_view_is_valid(item)
             || item.value.payload.size() > options.max_value_bytes
-            || !exr_authoring_value_valid(item)
+            || !native_text_valid(item) || !exr_authoring_value_valid(item)
             || ((item.key.kind == MetaKeyKind::IccHeaderField
                  || item.key.kind == MetaKeyKind::IccTag)
                 && !detail::icc_authoring_value_valid(item.key, item.value))) {

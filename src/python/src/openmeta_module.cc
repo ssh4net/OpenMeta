@@ -29,6 +29,7 @@
 #include "openmeta/metadata_interpretation.h"
 #include "openmeta/metadata_named.h"
 #include "openmeta/metadata_query.h"
+#include "openmeta/metadata_template.h"
 #include "openmeta/metadata_transfer.h"
 #include "openmeta/metadata_translation.h"
 #include "openmeta/metadata_xmp_editing.h"

@@ -8,7 +8,8 @@ Use ``metadata_creation_tags()`` or ``metacreate --list`` to discover supported
 names, aliases, types, enum choices, lists and language alternatives.
 ``openmeta/metadata_named.h`` accepts ordered pairs of names and values.
 Use ``openmeta/metadata_create_only.h`` to add missing fields to an existing
-JPEG or classic TIFF. The C++ output changes only after a successful call.
+JPEG or classic TIFF, or native text to a PNG. The C++ output changes only
+after a successful call.
 
 .. code-block:: python
 
@@ -27,7 +28,7 @@ The input budget is 1,024 assignments and 8 MiB of names and values.
 A failed assignment has a zero-based index. A successful edit reports
 created, preserved and rejected native entries, including companions.
 
-When an edit adds only JPEG XMP, OpenMeta validates the XMP packet and
+When an edit adds only JPEG XMP, comments or both, OpenMeta checks the new metadata and
 compares all bytes outside its segments. Only the primary image size and
 secondary image offsets in a multi-picture (MPF) index may change. OpenMeta
 checks the updated index against the planned values and requires identical
@@ -51,11 +52,61 @@ The command requires a new output path. A detached output can contain one
 family of metadata. Use ``--format exif`` for TIFF bytes, ``--format iptc``
 for IIM or ``--format xmp`` for an XMP packet.
 
+Native comments and PNG text
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Use ``JPEG:Comment`` for ordered UTF-8 comments up to 65,533 bytes each.
+An existing COM protects the complete list, even between scans. For PNG,
+use explicit names such as ``PNG:Title``, ``PNG:Title-fr`` or repeated
+``PNG:Collection``. Only native PNG text is accepted for PNG edits. Each
+keyword and language forms a group. An omitted language means untagged
+text. A language suffix adds a language entry before its text entry.
+Existing text remains in place. Synchronization checks the complete
+requested sequence in each occupied group.
+
+``create_metadata_text_frames`` supplies complete markers or chunks to
+an encoder. It emits JPEG COM or uncompressed PNG iTXt in request order.
+Place PNG chunks before IDAT. The command-line equivalents are
+``--format jpeg-com`` and ``--format png-text``.
+
+Input templates
+~~~~~~~~~~~~~~~
+
+In C++ include ``openmeta/metadata_template.h`` and call
+``parse_metadata_template`` with ``MetadataTemplateFormat::Json`` or
+``MetadataTemplateFormat::Csv``. The move-only ``MetadataTemplate`` owns
+the strings borrowed by ``assignments()``. A parse failure preserves the
+previous contents. Python returns an immutable tuple of pairs.
+
+.. code-block:: python
+
+    import openmeta as om
+
+    fields = om.parse_metadata_template('{"JPEG:Comment":["proof","summer"]}', "json")
+    markers = om.create_metadata_text_frames(om.ContainerFormat.Jpeg, fields)
+
+JSON accepts a flat object or an array of records. A string array expands
+to repeated assignments. Numeric spelling is preserved. CSV accepts ordered
+``name,value`` pairs or a table with names in the first row. Only the
+wide table omits empty cells. An optional ``SourceFile`` label selects
+exactly one record. Without a selector the input must have one record.
+The input limit is 16 MiB of UTF-8. Each record must fit the named limits.
+Field names and values are checked by the selected creation call.
+
+.. code-block:: console
+
+    metacreate --input photo.png --output tagged.png --csv table.csv --source-file photo.png
+    metacreate --format jpeg-com --output proof.com --json comments.json
+
+The CLI reads one template and adds any direct assignments after its
+fields. The selector is a label and never opens a file. Duplicate
+singletons fail the request.
+
 Catalog and synchronization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Contract 3 provides 215 primary names. They include 11 IFD0, 60 ExifIFD,
-31 GPS, one composite ISO, 20 IPTC and 92 XMP assignments. Use native
+Contract 3 provides 236 primary names. They include 11 IFD0, 60 ExifIFD,
+31 GPS, one composite ISO, 20 IPTC, 92 XMP, one JPEG and 20 PNG assignments. Use native
 APEX units for shutter and aperture values. ``LensSpecification`` takes
 four numbers in minimum and maximum focal length order followed by their
 maximum apertures. Speed, distance and direction require their unit or

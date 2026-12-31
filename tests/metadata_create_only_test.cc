@@ -203,6 +203,182 @@ namespace {
         return created;
     }
 
+    static Bytes without_comment(Bytes input)
+    {
+        const auto fixture = container_test::make_jpeg_fixture();
+        const auto begin   = fixture.bytes.begin() + 2;
+        const auto end     = fixture.bytes.begin()
+                         + static_cast<std::ptrdiff_t>(fixture.scan_offset);
+        const auto marker = std::search(input.begin(), input.end(), begin, end);
+        if (marker != input.end())
+            input.erase(marker, marker + (end - begin));
+        return input;
+    }
+
+    TEST(MetadataCreateOnly, JpegCommentsProtectTheWholeSequence)
+    {
+        const MetadataAssignment fields[] = {
+            { "JPEG:Comment", "one" },
+            { "File:Comment", "two" },
+        };
+        Bytes markers;
+        const auto made = create_metadata_text_frames(ContainerFormat::Jpeg,
+                                                      fields, &markers);
+        ASSERT_TRUE(made.ok());
+        EXPECT_EQ(made.created, 2U);
+        const Bytes expected {
+            std::byte { 0xff }, std::byte { 0xfe }, std::byte { 0 },
+            std::byte { 5 },    std::byte { 'o' },  std::byte { 'n' },
+            std::byte { 'e' },  std::byte { 0xff }, std::byte { 0xfe },
+            std::byte { 0 },    std::byte { 5 },    std::byte { 't' },
+            std::byte { 'w' },  std::byte { 'o' },
+        };
+        EXPECT_EQ(markers, expected);
+        const auto input = without_comment(
+            container_test::make_jpeg_fixture().bytes);
+        Bytes edited     = input;
+        const auto added = create_missing_metadata(edited, fields, &edited);
+        ASSERT_TRUE(added.ok())
+            << metadata_create_only_status_name(added.status);
+        EXPECT_EQ(added.created, 2U);
+        Bytes wanted = input;
+        wanted.insert(wanted.begin() + 2, markers.begin(), markers.end());
+        EXPECT_EQ(edited, wanted);
+        MetadataNamedOptions strict;
+        strict.synchronize = true;
+        const auto same    = create_missing_metadata(edited, fields, &edited,
+                                                     strict);
+        ASSERT_TRUE(same.ok());
+        EXPECT_EQ(same.created, 0U);
+        EXPECT_EQ(same.preserved, 2U);
+        EXPECT_EQ(edited, wanted);
+        const MetadataAssignment reversed[] = { fields[1], fields[0] };
+        EXPECT_EQ(
+            create_missing_metadata(edited, reversed, &edited, strict).status,
+            MetadataCreateOnlyStatus::IncompatibleMetadata);
+        EXPECT_EQ(edited, wanted);
+
+        Bytes late = input;
+        late.insert(late.end() - 2, markers.begin(), markers.end());
+        const auto kept = create_missing_metadata(late, reversed, &edited);
+        ASSERT_TRUE(kept.ok());
+        EXPECT_EQ(kept.created, 0U);
+        EXPECT_EQ(kept.preserved, 2U);
+        EXPECT_EQ(edited, late);
+        const auto late_match = create_missing_metadata(late, fields, &edited,
+                                                        strict);
+        ASSERT_TRUE(late_match.ok());
+        EXPECT_EQ(late_match.preserved, 2U);
+        const MetadataAssignment also_artist[]
+            = { fields[0], { "IFD0:Artist", "Author" } };
+        const auto mixed = create_missing_metadata(late, also_artist, &edited);
+        ASSERT_TRUE(mixed.ok());
+        EXPECT_EQ(mixed.preserved, 2U);
+        EXPECT_EQ(mixed.created, 1U);
+        ASSERT_GE(edited.size(), late.size());
+        EXPECT_TRUE(
+            std::equal(late.begin() + 2, late.end(),
+                       edited.end()
+                           - static_cast<std::ptrdiff_t>(late.size() - 2U)));
+        ASSERT_TRUE(create_missing_metadata(input, also_artist, &edited).ok());
+        const auto read = read_transfer_source_snapshot_bytes(edited);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        EXPECT_EQ(text_value(read.snapshot.store, make_comment_key_view()),
+                  "one");
+        EXPECT_EQ(text_value(read.snapshot.store,
+                             make_exif_tag_key_view("ifd0", 0x013BU)),
+                  "Author");
+    }
+
+    TEST(MetadataCreateOnly, EmptyExistingCommentProtectsMaximumLengthRequest)
+    {
+        const std::string full(kMetadataJpegCommentMaxBytes, 'x');
+        const MetadataAssignment fields[] = { { "JPEG:Comment", full } };
+        Bytes frames;
+        ASSERT_TRUE(
+            create_metadata_text_frames(ContainerFormat::Jpeg, fields, &frames)
+                .ok());
+        ASSERT_EQ(frames.size(), full.size() + 4U);
+        EXPECT_EQ(frames[2], std::byte { 0xff });
+        EXPECT_EQ(frames[3], std::byte { 0xff });
+        Bytes input = without_comment(
+            container_test::make_jpeg_fixture().bytes);
+        Bytes edited;
+        ASSERT_TRUE(create_missing_metadata(input, fields, &edited).ok());
+        input.insert(input.begin() + 2, frames.begin(), frames.end());
+        EXPECT_EQ(edited, input);
+        input.erase(input.begin() + 6,
+                    input.begin() + 6
+                        + static_cast<std::ptrdiff_t>(full.size()));
+        input[4]          = std::byte { 0 };
+        input[5]          = std::byte { 2 };
+        const auto result = create_missing_metadata(input, fields, &edited);
+        ASSERT_TRUE(result.ok())
+            << metadata_create_only_status_name(result.status);
+        EXPECT_EQ(result.created, 0U);
+        EXPECT_EQ(result.preserved, 1U);
+        EXPECT_EQ(edited, input);
+        MetadataNamedOptions strict;
+        strict.synchronize = true;
+        EXPECT_EQ(create_missing_metadata(input, fields, &edited, strict).status,
+                  MetadataCreateOnlyStatus::IncompatibleMetadata);
+        EXPECT_EQ(edited, input);
+    }
+
+    TEST(MetadataCreateOnly, CommentOnlyKeepsUnrelatedCameraBytes)
+    {
+        const auto source = without_comment(
+            jpeg_with_zero_denominator_rational());
+        const MetadataAssignment field[] = { { "JPEG:Comment", "keep" } };
+        Bytes edited;
+        const auto result = create_missing_metadata(source, field, &edited);
+        ASSERT_TRUE(result.ok())
+            << metadata_create_only_status_name(result.status);
+        EXPECT_EQ(result.created, 1U);
+        EXPECT_EQ(without_comment(edited), source);
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+        const MetadataAssignment both[] = { field[0],
+                                            { "XMP-dc:Title", "Source" } };
+        const auto added = create_missing_metadata(source, both, &edited);
+        ASSERT_TRUE(added.ok());
+        EXPECT_EQ(added.created, 2U);
+        EXPECT_TRUE(
+            jpeg_without_single_xmp_matches(without_comment(edited), source));
+#endif
+    }
+
+    TEST(MetadataCreateOnly, NativeTextCannotPublishTheWrongCarrier)
+    {
+        const auto jpeg = container_test::make_jpeg_fixture().bytes;
+        const auto tiff = container_test::make_tiff_fixture({});
+        const MetadataAssignment both[] = { { "JPEG:Comment", "comment" },
+                                            { "PNG:Title", "text" } };
+        const Bytes before              = { std::byte { 0x55 } };
+        Bytes output                    = before;
+        for (const auto format :
+             { ContainerFormat::Jpeg, ContainerFormat::Png }) {
+            EXPECT_EQ(create_metadata_text_frames(format, both, &output).status,
+                      MetadataCreateOnlyStatus::IncompatibleMetadata);
+            EXPECT_EQ(output, before);
+        }
+        EXPECT_EQ(create_metadata_text_frames(ContainerFormat::Tiff, both,
+                                              &output)
+                      .status,
+                  MetadataCreateOnlyStatus::UnsupportedFormat);
+        EXPECT_EQ(create_missing_metadata(jpeg, both, &output).status,
+                  MetadataCreateOnlyStatus::IncompatibleMetadata);
+        const auto comment = std::span(both).first(1U);
+        EXPECT_EQ(create_missing_metadata(tiff, comment, &output).status,
+                  MetadataCreateOnlyStatus::IncompatibleMetadata);
+        EXPECT_EQ(create_missing_metadata(jpeg_with_jumbf("c2pa"), comment,
+                                          &output)
+                      .status,
+                  MetadataCreateOnlyStatus::UnsafeCarrier);
+        const auto truncated = std::span(jpeg).first(jpeg.size() - 2U);
+        EXPECT_FALSE(create_missing_metadata(truncated, comment, &output).ok());
+        EXPECT_EQ(output, before);
+    }
+
     TEST(MetadataCreateOnly, AddsLocalizedXmpBesideDecodedInvalidExif)
     {
 #if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT

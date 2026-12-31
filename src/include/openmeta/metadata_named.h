@@ -106,7 +106,9 @@ struct MetadataNamedResult final {
 
 /// Construct a finalized store. On failure the original output is unchanged.
 /// Use a trailing '#' for numeric enum input and '-fr' or '-x-default' on
-/// localized properties. The reported failing assignment is indexed from zero.
+/// localized properties. JPEG:Comment and PNG fields require a group prefix.
+/// A bare PNG keyword has no language tag. A suffix adds a language entry
+/// just before the text entry. The reported failure index starts from zero.
 MetadataNamedResult
 create_named_metadata(std::span<const MetadataAssignment> fields,
                       MetaStore* output,

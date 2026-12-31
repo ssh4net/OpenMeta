@@ -18,6 +18,8 @@ struct PyMetadataTypedKey final {
     uint32_t icc_tag_signature = 0U;
     std::string schema_ns;
     std::string property_path;
+    std::string png_keyword;
+    std::string png_field;
 };
 
 struct PyMetadataTypedValue final {
@@ -45,6 +47,22 @@ struct PyMetadataTypedEditOperation final {
     PyMetadataTypedEntry entry;
     uint32_t occurrence = kMetadataTypedEditingUniqueOccurrence;
 };
+
+static nb::object
+metadata_typed_key_png_keyword(const PyMetadataTypedKey& key)
+{
+    if (key.kind != MetaKeyKind::PngText)
+        return nb::none();
+    return png_keyword_to_py(key.png_keyword);
+}
+
+static nb::object
+metadata_typed_key_png_field(const PyMetadataTypedKey& key)
+{
+    if (key.kind != MetaKeyKind::PngText)
+        return nb::none();
+    return sv_to_py(key.png_field);
+}
 
 static nb::object
 metadata_typed_key_iptc_record(const PyMetadataTypedKey& key)
@@ -261,6 +279,37 @@ metadata_typed_xmp_key(nb::handle schema_ns, nb::handle property_path,
         throw std::invalid_argument(
             "XMP namespace URI and property path must not be empty");
     }
+    return key;
+}
+
+static std::shared_ptr<PyMetadataTypedKey>
+metadata_typed_comment_key()
+{
+    auto key  = std::make_shared<PyMetadataTypedKey>();
+    key->kind = MetaKeyKind::Comment;
+    return key;
+}
+
+static std::shared_ptr<PyMetadataTypedKey>
+metadata_typed_png_text_key(nb::handle keyword, nb::handle field)
+{
+    if (!PyUnicode_Check(keyword.ptr()))
+        throw std::invalid_argument("PNG keyword must be a string");
+    const auto count = PyUnicode_GetLength(keyword.ptr());
+    if (count < 0)
+        throw nb::python_error();
+    if (count == 0 || count > 79)
+        throw std::invalid_argument(
+            "PNG keyword must contain 1 to 79 Latin-1 characters");
+    // The native key must compare equal to the original PNG keyword bytes.
+    PyObject* latin1 = PyUnicode_AsLatin1String(keyword.ptr());
+    if (!latin1)
+        throw nb::python_error();
+    const auto bytes = nb::steal<nb::bytes>(nb::handle(latin1));
+    auto key         = std::make_shared<PyMetadataTypedKey>();
+    key->kind        = MetaKeyKind::PngText;
+    key->png_keyword.assign(bytes.c_str(), bytes.size());
+    key->png_field = python_bounded_utf8(field, 18U, "PNG field");
     return key;
 }
 
@@ -571,6 +620,10 @@ metadata_typed_key_view(const PyMetadataTypedKey& key)
     }
     if (key.kind == MetaKeyKind::ExrAttribute)
         return make_exr_attribute_key_view(key.part_index, key.name);
+    if (key.kind == MetaKeyKind::Comment)
+        return make_comment_key_view();
+    if (key.kind == MetaKeyKind::PngText)
+        return make_png_text_key_view(key.png_keyword, key.png_field);
     if (key.kind == MetaKeyKind::IptcDataset)
         return make_iptc_dataset_key_view(key.iptc_record, key.iptc_dataset);
     if (key.kind == MetaKeyKind::IccHeaderField)
@@ -1039,6 +1092,8 @@ bind_typed_metadata(nb::module_& module)
                              return nb::none();
                          return nb::str(key.name.c_str(), key.name.size());
                      })
+        .def_prop_ro("png_text_keyword", &metadata_typed_key_png_keyword)
+        .def_prop_ro("png_text_field", &metadata_typed_key_png_field)
         .def_prop_ro("iptc_record", &metadata_typed_key_iptc_record)
         .def_prop_ro("iptc_dataset", &metadata_typed_key_iptc_dataset)
         .def_prop_ro("icc_header_offset", &metadata_typed_key_icc_header_offset)
@@ -1113,6 +1168,11 @@ bind_typed_metadata(nb::module_& module)
     module.def("metadata_typed_exr_key", &metadata_typed_exr_key,
                "part_index"_a, "name"_a, "max_key_bytes"_a = 255U,
                "Create a part-specific EXR attribute key.");
+    module.def("metadata_typed_comment_key", &metadata_typed_comment_key,
+               "Create a native comment key for a detached store.");
+    module.def("metadata_typed_png_text_key", &metadata_typed_png_text_key,
+               "keyword"_a, "field"_a = "text",
+               "Create a detached PNG text key with a Latin-1 keyword.");
     module.def("metadata_typed_iptc_key", &metadata_typed_iptc_key, "record"_a,
                "dataset"_a, "Create an 8-bit IPTC-IIM record and dataset key.");
     module.def("metadata_typed_icc_header_key", &metadata_typed_icc_header_key,

@@ -204,6 +204,13 @@ struct MetaKeyView final {
 /// Creates a borrowed key for an EXIF/TIFF tag within a named IFD token.
 MetaKeyView
 make_exif_tag_key_view(std::string_view ifd, uint16_t tag) noexcept;
+/// Matches native comments, including all JPEG COM occurrences.
+MetaKeyView
+make_comment_key_view() noexcept;
+/// Borrows the exact PNG keyword and text, language or translated_keyword field.
+MetaKeyView
+make_png_text_key_view(std::string_view keyword,
+                       std::string_view field) noexcept;
 /// Borrows the exact name of an EXR attribute in a particular part.
 MetaKeyView
 make_exr_attribute_key_view(uint32_t part_index,

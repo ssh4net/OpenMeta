@@ -11,6 +11,7 @@ import xml.etree.ElementTree as ET
 from cli_jpeg_extended_xmp_test import gray_frame
 from cli_metacreate_catalog import check_catalog
 from cli_metacreate_structures import check_custom_arguments, custom_arguments, structured_fields
+from creation_native_text import itxt, jpeg_comment, png_chunk, png_image
 
 
 def tiff_frame():
@@ -39,6 +40,72 @@ def strip(data):
     return data[start:start + size]
 
 
+def check_templates(run, work):
+    # SourceFile labels are selectors. Neither filename exists in the work directory.
+    (work / "labels.json").write_text(
+        '[{"SourceFile":"other.jpg","JPEG:Comment":"ignored"},'
+        '{"SourceFile":"ref.jpg","JPEG:Comment":["Photo","Café"]}]',
+        encoding="utf-8",
+    )
+    selected = ("--json", "labels.json", "--source-file", "ref.jpg")
+    original = gray_frame(False)
+    (work / "plain.jpg").write_bytes(original)
+    comments = b"".join(jpeg_comment(text) for text in ("Photo", "Café", "Print"))
+    run("--format", "jpeg-com", "--output", "labels.com", "JPEG:Comment=Print", *selected)
+    assert (work / "labels.com").read_bytes() == comments
+    run("--input", "plain.jpg", "--output", "labels.jpg", *selected, "JPEG:Comment=Print")
+    assert (work / "labels.jpg").read_bytes() == original[:2] + comments + original[2:]
+    assert (work / "plain.jpg").read_bytes() == original
+    assert not (work / "ref.jpg").exists()
+
+    (work / "inventory.csv").write_bytes(
+        'SourceFile,PNG:Title,PNG:Title-fr,PNG:Comment\r\n'
+        'other.png,Other,,\r\n'
+        'ref.png,Wrong,Été,"Clouds, rain"\r\n'.encode()
+    )
+    before = png_chunk(b"tEXt", b"Title\0Existing")
+    (work / "source.png").write_bytes(png_image(after=before))
+    fields = ("--csv", "inventory.csv", "--source-file", "ref.png")
+    report = run("--input", "source.png", "--output", "created.png", *fields)
+    assert report.strip() == b"created=3 preserved=1 rejected=0"
+    expected = png_image(itxt("Title", "Été", "fr") + itxt("Comment", "Clouds, rain"), before)
+    assert (work / "created.png").read_bytes() == expected
+    run("--input", "created.png", "--output", "again.png", *fields)
+    assert (work / "again.png").read_bytes() == expected
+    (work / "pairs.csv").write_bytes(
+        b'name,value\r\nIPTC:Keywords,"sky, blue"\r\nIPTC:Keywords,sun\r\n'
+    )
+    run("--format", "iptc", "--csv", "pairs.csv", "--output", "pairs.iim")
+    run("--format", "iptc", "--output", "direct.iim",
+        "IPTC:Keywords=sky, blue", "IPTC:Keywords=sun")
+    assert (work / "pairs.iim").read_bytes() == (work / "direct.iim").read_bytes()
+
+    (work / "trailing.json").write_bytes(b'{"IFD0:Make":"Camera"}!')
+    failures = [
+        ("--format", "exif", "--json", "trailing.json"),
+        ("--format", "jpeg-com", "--json", "labels.json"),
+        ("--format", "jpeg-com", "--json", "labels.json", "--source-file", "absent"),
+        ("--format", "jpeg-com", "--source-file", "ref.jpg", "JPEG:Comment=A"),
+        ("--format", "jpeg-com", *selected, "--csv", "pairs.csv"),
+        ("--format", "jpeg-com", "--json", "missing.json"),
+        ("--format", "png-text", *fields, "PNG:Title=Conflict"),
+        ("--input", "source.png", *fields, "--synchronize"),
+        ("--input", "source.png", *fields, "IFD0:Artist=A"),
+        ("--input", "plain.jpg", "PNG:Comment=B"),
+        ("--format", "png-text", "PNG:ModDate=2026-02-29"),
+        ("--format", "png-text", "PNG:URL=relative/path"),
+        ("--format", "png-text", "PNG:ModifyDate=2026-12-31T00:00:00Z"),
+    ]
+    for args in failures:
+        run("--output", "invalid", *args, success=False)
+        assert not (work / "invalid").exists()
+    assert b"byte 22" in run("--output", "invalid", *failures[0], success=False)
+    assert b"field 3" in run("--output", "invalid", *failures[6], success=False)
+    old = (work / "labels.json").read_bytes()
+    run("--format", "jpeg-com", "--output", "labels.json", *selected, success=False)
+    assert (work / "labels.json").read_bytes() == old
+
+
 def check(executable, work, has_expat):
     def run(*args, success=True):
         proc = subprocess.run([executable, *args], cwd=work, capture_output=True)
@@ -47,6 +114,7 @@ def check(executable, work, has_expat):
 
     catalog = check_catalog(run, work)
     check_custom_arguments(run, work)
+    check_templates(run, work)
 
     tags = run("--list")
     assert b"ExifIFD:ISO" in tags and b"XMP-dc:Subject" in tags

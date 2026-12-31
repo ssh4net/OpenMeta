@@ -1338,6 +1338,12 @@ xmp_structure_namespace_equal(const XmpStructureNamespaceRef& a,
 }
 
 bool
+xmp_structure_language_valid(std::string_view language) noexcept
+{
+    return canonical_language(language);
+}
+
+bool
 xmp_structure_language_equal(std::string_view a, std::string_view b) noexcept
 {
     return language_equal_impl(a, b);

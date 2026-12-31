@@ -196,6 +196,78 @@ def _test_custom_named_xmp():
                        max_text_bytes=len(namespace_uri), **schema)
 
 
+def _native_text_and_templates():
+    parse = openmeta.parse_metadata_template
+    frames = openmeta.create_metadata_text_frames
+    jpeg = openmeta.ContainerFormat.Jpeg
+    png = openmeta.ContainerFormat.Png
+    comments = parse('{"JPEG:Comment":["one","été"]}', "json")
+    assert comments == (("JPEG:Comment", "one"), ("JPEG:Comment", "été"))
+    assert parse(b"name,value\r\nJPEG:Comment,one\r\nJPEG:Comment,\xc3\xa9t\xc3\xa9", "csv") == comments
+    wire = b"".join(_jpeg_segment(0xFE, value.encode()) for _, value in comments)
+    assert frames(jpeg, comments) == wire
+    original = _jpeg_1x1()
+    both, counts = openmeta.create_missing_metadata(
+        original, comments + (("ExifIFD:ISO", "200"),)
+    )
+    assert counts == {"created": 3, "preserved": 0, "rejected": 0}
+    assert wire in both
+    assert openmeta.read_bytes(both).find_exif("exififd", 0x8827)[0].value() == 200
+    same, counts = openmeta.create_missing_metadata(both, comments, synchronize=True)
+    assert same == both and counts == {"created": 0, "preserved": 2, "rejected": 0}
+
+    fields = parse(
+        'SourceFile,PNG:Title,PNG:Title-fr,PNG:Description\r\n'
+        'other.png,Other,,\r\n'
+        'album/photo.png,Summer,Été,"Coast, sea"\r\n',
+        "csv", source_file="album/photo.png",
+    )
+    assert fields == (("PNG:Title", "Summer"), ("PNG:Title-fr", "Été"),
+                      ("PNG:Description", "Coast, sea"))
+    # Two grayscale samples. Compare the complete file including the IDAT bytes.
+    source = bytes.fromhex(
+        "89504e470d0a1a0a0000000d4948445200000002000000010800000000d1492056"
+        "0000000b49444154789c6330df0b00012e00f5638882fc0000000049454e44ae426082"
+    )
+    result, counts = openmeta.create_missing_metadata(source, fields)
+    assert counts == {"created": 4, "preserved": 0, "rejected": 0}
+    assert result == source[:33] + frames(png, fields) + source[33:]
+    for document in (openmeta.create_named_metadata(fields), openmeta.read_bytes(result)):
+        assert [(e.png_text_keyword, e.png_text_field, _text(e)) for e in document] == [
+            ("Title", "text", "Summer"), ("Title", "language", "fr"),
+            ("Title", "text", "Été"), ("Description", "text", "Coast, sea"),
+        ]
+    same, counts = openmeta.create_missing_metadata(result, fields, synchronize=True)
+    assert same == result and counts == {"created": 0, "preserved": 4, "rejected": 0}
+    photographic = parse(b'{"ExifIFD:ISO":200,"ExifIFD:ExposureTime":"1/250"}', "json")
+    assert photographic == (("ExifIFD:ISO", "200"), ("ExifIFD:ExposureTime", "1/250"))
+    assert openmeta.create_named_metadata(photographic).find_exif("exififd", 0x8827)[0].value() == 200
+    _expect_status(parse, "ambiguous_selection", None, '[{"a":"1"},{"a":"2"}]', "json")
+    _expect_status(parse, "selection_not_found", None, '{"a":"1"}', "json", source_file="x")
+    _expect_status(parse, "invalid_format", None, "a=b", "ini")
+    _expect_status(parse, "invalid_utf8", None, b'{"a":"\xff"}', "json")
+    _expect_status(parse, "str or bytes", None, bytearray(b"{}"), "json")
+    _expect_status(frames, "limit_exceeded", 1, jpeg, comments, max_fields=1)
+    _expect_status(frames, "incompatible_metadata", None, jpeg, fields)
+    _expect_status(frames, "incompatible_metadata", None, png, comments)
+    _expect_status(openmeta.create_missing_metadata, "incompatible_metadata", None,
+                   source, photographic)
+
+    key = openmeta.metadata_typed_png_text_key("Café")
+    comment = openmeta.metadata_typed_comment_key()
+    assert (key.png_text_keyword, key.png_text_field) == ("Café", "text")
+    assert comment.png_text_keyword is None and comment.kind == openmeta.MetaKeyKind.Comment
+    entry = openmeta.metadata_typed_entry
+    document = openmeta.create_metadata_store([
+        entry(comment, openmeta.metadata_typed_text("caption")),
+        entry(key, openmeta.metadata_typed_text("Paris")),
+    ])
+    assert _text(document[0]) == "caption"
+    assert document[1].png_text_keyword == "Café" and _text(document[1]) == "Paris"
+    _expect_status(openmeta.metadata_typed_png_text_key, "Latin-1", None, "x" * 80)
+    _expect_status(openmeta.metadata_typed_png_text_key, "latin-1", None, "雪")
+
+
 def main():
     tags = openmeta.metadata_creation_tags()
     assert isinstance(tags, list) and tags
@@ -217,6 +289,10 @@ def main():
         )
 
     assert _find_tag(tags, "IPTC:Keywords")["repeatable"]
+    assert _find_tag(tags, "JPEG:Comment")["repeatable"]
+    assert _find_tag(tags, "PNG:Collection")["repeatable"]
+    assert _find_tag(tags, "PNG:Title")["localized"]
+    _native_text_and_templates()
     assert _find_tag(tags, "XMP-dc:Creator")["repeatable"]
     for name in ("AltTextAccessibility", "ExtDescrAccessibility"):
         assert _find_tag(tags, "XMP-iptcCore:" + name)["localized"]

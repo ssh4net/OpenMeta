@@ -23,6 +23,8 @@ namespace openmeta {
 /// Stable generic typed authoring contract version.
 inline constexpr uint32_t kMetadataAuthoringContractVersion = 4U;
 inline constexpr uint32_t kInvalidMetadataAuthoringEntry    = 0xffffffffU;
+/// A JPEG segment length includes two length bytes and excludes the marker.
+inline constexpr uint32_t kMetadataJpegCommentMaxBytes = 65533U;
 
 /// Handling of repeated explicit keys during generic store construction.
 enum class MetadataAuthoringDuplicatePolicy : uint8_t {
@@ -88,7 +90,11 @@ struct MetadataAuthoringResult final {
  * \brief Build a finalized detached store from borrowed typed entries.
  *
  * Authorable key families are EXIF/TIFF tags, XMP properties, IPTC-IIM
- * datasets, ICC header fields/tags and per-part EXR metadata attributes.
+ * datasets, ICC header fields/tags, per-part EXR metadata attributes,
+ * JPEG comments and PNG text fields. Native comments and PNG text accept
+ * ASCII or UTF-8. PNG keywords use the one-byte Latin-1 wire encoding.
+ * The typed API validates individual entries. Use named creation for
+ * language grouping and complete sequences of JPEG markers or PNG chunks.
  * EXR metadata accepts UTF-8 or ASCII text, I32, F32, F64 and SRational.
  * The host EXR writer owns structural attributes. ICC entry shapes are
  * checked here. serialize_icc_profile() checks the complete profile.

@@ -7,6 +7,7 @@
 #include "openmeta/mapped_file.h"
 #include "openmeta/metadata_create_only.h"
 #include "openmeta/metadata_named.h"
+#include "openmeta/metadata_template.h"
 #include "openmeta/xmp_dump.h"
 
 #include <cstdio>
@@ -22,8 +23,12 @@ usage(FILE* stream)
 {
     std::fputs(
         "metacreate --list\n"
-        "metacreate --format exif|iptc|xmp --output NEW [--preferred] NAME=VALUE ...\n"
-        "metacreate --input JPEG_OR_TIFF --output NEW [--preferred] [--synchronize] NAME=VALUE ...\n"
+        "metacreate --format exif|iptc|xmp|jpeg-com|png-text --output NEW [--preferred] FIELDS\n"
+        "metacreate --input JPEG_TIFF_OR_PNG --output NEW [--preferred] [--synchronize] FIELDS\n"
+        "FIELDS accepts NAME=VALUE arguments or one --json FILE or --csv FILE.\n"
+        "Use --source-file LABEL to select an exact SourceFile row without opening that path.\n"
+        "Template fields precede command-line assignments. Repeating a singleton fails.\n"
+        "jpeg-com and png-text emit only COM markers and iTXt chunks, respectively.\n"
         "Use qualified names such as IFD0:Artist or XMP-dc:Title-fr.\n"
         "Repeat list fields for multiple items. Append # for numeric enum codes.\n"
         "--preferred also accepts names without a group. --input adds missing fields only.\n"
@@ -113,6 +118,10 @@ serialize(const MetaStore& store, std::string_view format,
 struct Command final {
     const char* input  = nullptr;
     const char* output = nullptr;
+    const char* template_path              = nullptr;
+    const char* source_file                = nullptr;
+    MetadataTemplateFormat template_format = MetadataTemplateFormat::Json;
+    MetadataTemplate imported;
     std::string_view format;
     MetadataNamedOptions options;
     std::vector<MetadataAssignment> fields;
@@ -130,10 +139,20 @@ parse(int argc, char** argv, Command* command)
             command->input = argv[++i];
         else if (arg == "--output" && i + 1 < argc && !command->output)
             command->output = argv[++i];
+        else if ((arg == "--json" || arg == "--csv") && i + 1 < argc
+                 && !command->template_path) {
+            command->template_path   = argv[++i];
+            command->template_format = arg == "--json"
+                                           ? MetadataTemplateFormat::Json
+                                           : MetadataTemplateFormat::Csv;
+        } else if (arg == "--source-file" && i + 1 < argc
+                   && !command->source_file)
+            command->source_file = argv[++i];
         else if (arg == "--format" && i + 1 < argc && command->format.empty()) {
             command->format = argv[++i];
             if (command->format != "exif" && command->format != "iptc"
-                && command->format != "xmp")
+                && command->format != "xmp" && command->format != "jpeg-com"
+                && command->format != "png-text")
                 return false;
         } else if (arg == "--preferred")
             command->options.preferred = true;
@@ -178,7 +197,11 @@ parse(int argc, char** argv, Command* command)
     command->options.xmp_namespaces = command->namespaces;
     command->options.xmp_fields     = command->schema;
     return (!command->options.synchronize || command->input) && command->output
-           && *command->output && !command->fields.empty()
+           && *command->output
+           && (!command->source_file
+               || (command->template_path && *command->source_file))
+           && (command->template_path ? *command->template_path != '\0'
+                                      : !command->fields.empty())
            && (command->input ? (*command->input && command->format.empty())
                               : !command->format.empty());
 }
@@ -191,6 +214,42 @@ report_error(const char* message, uint32_t index)
         std::fprintf(stderr, " at field %u", static_cast<unsigned>(index));
     std::fputc('\n', stderr);
     return 1;
+}
+
+int
+load_template(Command* command)
+{
+    MappedFile file;
+    const auto opened = file.open(command->template_path,
+                                  kMetadataTemplateMaxInputBytes);
+    if (opened != MappedFileStatus::Ok)
+        return report_error(opened == MappedFileStatus::TooLarge
+                                ? "template limit_exceeded"
+                                : "cannot open template",
+                            kInvalidMetadataCreationFieldIndex);
+    const auto bytes  = file.bytes();
+    const auto* text  = bytes.empty()
+                            ? ""
+                            : reinterpret_cast<const char*>(bytes.data());
+    const auto result = parse_metadata_template(
+        { text, bytes.size() }, command->template_format, &command->imported,
+        command->source_file ? command->source_file : "");
+    if (!result.ok()) {
+        std::fprintf(stderr, "metacreate: template %s at byte %zu",
+                     metadata_template_status_name(result.status),
+                     result.offset);
+        if (result.failed_field != kInvalidMetadataCreationFieldIndex)
+            std::fprintf(stderr, " at field %u",
+                         static_cast<unsigned>(result.failed_field));
+        std::fputc('\n', stderr);
+        return 1;
+    }
+    const auto imported = command->imported.assignments();
+    if (imported.size() > kMetadataCreationMaxFields - command->fields.size())
+        return report_error("limit_exceeded", kMetadataCreationMaxFields);
+    command->fields.insert(command->fields.begin(), imported.begin(),
+                           imported.end());
+    return 0;
 }
 
 }  // namespace
@@ -220,18 +279,27 @@ main(int argc, char** argv)
         usage(stderr);
         return 2;
     }
+    if (command.template_path && load_template(&command) != 0)
+        return 1;
     std::vector<std::byte> output;
     uint32_t created   = 0U;
     uint32_t preserved = 0U;
     uint32_t rejected  = 0U;
-    if (command.input) {
+    if (command.input || command.format == "jpeg-com"
+        || command.format == "png-text") {
         MappedFile input;
-        if (input.open(command.input) != MappedFileStatus::Ok)
+        if (command.input && input.open(command.input) != MappedFileStatus::Ok)
             return report_error("cannot open input",
                                 kInvalidMetadataCreationFieldIndex);
-        const auto result = create_missing_metadata(input.bytes(),
-                                                    command.fields, &output,
-                                                    command.options);
+        const auto result
+            = command.input
+                  ? create_missing_metadata(input.bytes(), command.fields,
+                                            &output, command.options)
+                  : create_metadata_text_frames(command.format == "jpeg-com"
+                                                    ? ContainerFormat::Jpeg
+                                                    : ContainerFormat::Png,
+                                                command.fields, &output,
+                                                command.options);
         if (!result.ok())
             return report_error(
                 result.named.ok()

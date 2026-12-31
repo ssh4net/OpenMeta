@@ -275,6 +275,88 @@ create_named_metadata_document(nb::handle fields, bool preferred,
     return document;
 }
 
+static nb::tuple
+parse_metadata_template_python(nb::handle data, const std::string& format,
+                               nb::handle source_file)
+{
+    if (format != "json" && format != "csv")
+        throw std::invalid_argument(
+            "metadata template invalid_format, expected json or csv");
+    const auto kind  = format == "json" ? MetadataTemplateFormat::Json
+                                        : MetadataTemplateFormat::Csv;
+    const auto label = named_python_text(source_file,
+                                         kInvalidMetadataCreationFieldIndex,
+                                         kMetadataTemplateMaxInputBytes,
+                                         "source_file must be a string");
+    std::string_view source;
+    if (PyBytes_Check(data.ptr())) {
+        char* bytes     = nullptr;
+        Py_ssize_t size = 0;
+        if (PyBytes_AsStringAndSize(data.ptr(), &bytes, &size) < 0)
+            throw nb::python_error();
+        source = { bytes, static_cast<size_t>(size) };
+    } else {
+        const auto text
+            = named_python_text(data, kInvalidMetadataCreationFieldIndex,
+                                kMetadataTemplateMaxInputBytes,
+                                "template data must be str or bytes");
+        source = { text.data, text.size };
+    }
+    // The Python arguments own immutable strings/bytes until this call returns.
+    MetadataTemplate parsed;
+    MetadataTemplateResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = openmeta::parse_metadata_template(source, kind, &parsed,
+                                                   { label.data, label.size });
+    }
+    if (!result.ok()) {
+        std::string message = "metadata template ";
+        message += metadata_template_status_name(result.status);
+        message += " at byte ";
+        message += std::to_string(result.offset);
+        if (result.failed_field != kInvalidMetadataCreationFieldIndex) {
+            message += " at field ";
+            message += std::to_string(result.failed_field);
+        }
+        throw std::invalid_argument(message);
+    }
+    nb::list pairs;
+    for (const auto& field : parsed.assignments())
+        pairs.append(
+            nb::make_tuple(sv_to_py(field.name), sv_to_py(field.value)));
+    return nb::tuple(pairs);
+}
+
+static nb::bytes
+create_metadata_text_frames_python(ContainerFormat format, nb::handle fields,
+                                   uint32_t max_fields, uint64_t max_text_bytes)
+{
+    PyNamedCreationRequest request;
+    prepare_named_creation_request(fields, false, false, max_fields,
+                                   max_text_bytes, nb::none(), nb::none(),
+                                   &request);
+    std::vector<std::byte> output;
+    MetadataCreateOnlyResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result
+            = openmeta::create_metadata_text_frames(format, request.assignments,
+                                                    &output, request.options);
+    }
+    if (!result.named.ok())
+        named_creation_input_error(result.named.status,
+                                   result.named.failed_field, nullptr);
+    if (!result.ok())
+        throw std::invalid_argument(
+            std::string("metadata text frames failed: ")
+            + metadata_create_only_status_name(result.status));
+    return nb::bytes(output.empty()
+                         ? ""
+                         : reinterpret_cast<const char*>(output.data()),
+                     output.size());
+}
+
 static std::pair<nb::bytes, nb::dict>
 create_missing_metadata_document(nb::handle data, nb::handle fields,
                                  bool preferred, bool synchronize,
@@ -372,6 +454,16 @@ static void
 bind_named_creation(nb::module_& module)
 {
     module.def(
+        "parse_metadata_template", &parse_metadata_template_python, "data"_a,
+        "format"_a, nb::kw_only(), "source_file"_a = "",
+        "Parse UTF-8 JSON or CSV supplied as str or bytes. Return an ordered "
+        "tuple of (name, value) pairs. source_file selects an exact SourceFile label.");
+    module.def("create_metadata_text_frames",
+               &create_metadata_text_frames_python, "format"_a, "fields"_a,
+               nb::kw_only(), "max_fields"_a = kMetadataCreationMaxFields,
+               "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
+               "Build JPEG COM markers or PNG iTXt chunks for an encoder.");
+    module.def(
         "create_named_metadata", &create_named_metadata_document, "fields"_a,
         nb::kw_only(), "preferred"_a = false, "synchronize"_a = false,
         "max_fields"_a     = kMetadataCreationMaxFields,
@@ -385,7 +477,7 @@ bind_named_creation(nb::module_& module)
         "synchronize"_a = false, "max_fields"_a = kMetadataCreationMaxFields,
         "max_text_bytes"_a = kMetadataCreationMaxTotalTextBytes,
         "xmp_namespaces"_a = nb::none(), "xmp_fields"_a = nb::none(),
-        "Create missing metadata in a JPEG or TIFF without replacing existing values.");
+        "Add missing JPEG or TIFF metadata or native PNG text. Preserve existing values.");
     module.def("metadata_creation_tags", &metadata_creation_tags_python,
                "Return supported named metadata fields and their choices.");
 }

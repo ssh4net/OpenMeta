@@ -28,10 +28,16 @@ def test_wheel(path):
     names = {node.name: node for node in tree.body
              if isinstance(node, (ast.ClassDef, ast.FunctionDef))}
     for name in ("read_bytes", "create_metadata_store", "metadata_typed_exif_key",
+                 "parse_metadata_template", "create_metadata_text_frames",
+                 "metadata_typed_comment_key", "metadata_typed_png_text_key",
                  "metadata_creation_angle", "GpsPositionEditResult", "GpsXmpPolicy",
                  "edit_gps_position_file", "edit_gps_position_bytes", "Document",
                  "XmpContainerKind", "TransferProjectionOptions", "Entry"):
         assert name in names and hasattr(openmeta, name), name
+    template = names["parse_metadata_template"]
+    assert ast.unparse(template.args.args[0].annotation) == "str | bytes"
+    assert ast.unparse(template.returns) == "tuple[tuple[str, str], ...]"
+    assert ast.unparse(names["create_metadata_text_frames"].returns) == "bytes"
     for name in ("edit_gps_position_file", "edit_gps_position_bytes"):
         function = names[name]
         keywords = {arg.arg for arg in function.args.kwonlyargs}

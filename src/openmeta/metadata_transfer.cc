@@ -23015,6 +23015,29 @@ prepare_metadata_for_target_snapshot(const TransferSourceSnapshot& snapshot,
                                                      out_bundle, false);
 }
 
+TransferStatus
+detail::collect_jpeg_comments(
+    std::span<const std::byte> input,
+    std::vector<std::span<const std::byte>>* comments) noexcept
+{
+    JpegScanResult scan = scan_leading_jpeg_segments(input);
+    if (scan.status != TransferStatus::Ok)
+        return scan.status;
+    // Always walk to the primary EOI. A second image may follow an MP Index.
+    scan_later_jpeg_metadata(input, &scan);
+    if (scan.status != TransferStatus::Ok)
+        return scan.status;
+    comments->clear();
+    for (const auto* group : { &scan.leading_segments, &scan.later_segments }) {
+        for (const auto& segment : *group) {
+            if (segment.marker == 0xFEU)
+                comments->push_back(
+                    input.subspan(segment.payload_off, segment.payload_len));
+        }
+    }
+    return TransferStatus::Ok;
+}
+
 PrepareTransferResult
 detail::prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
                                      const PrepareTransferRequest& request,

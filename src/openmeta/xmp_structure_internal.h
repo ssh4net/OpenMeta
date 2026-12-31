@@ -164,6 +164,8 @@ bool
 xmp_structure_namespace_equal(const XmpStructureNamespaceRef& a,
                               const XmpStructureNamespaceRef& b) noexcept;
 bool
+xmp_structure_language_valid(std::string_view language) noexcept;
+bool
 xmp_structure_language_equal(std::string_view a, std::string_view b) noexcept;
 bool
 xmp_structure_language_is_default(std::string_view language) noexcept;

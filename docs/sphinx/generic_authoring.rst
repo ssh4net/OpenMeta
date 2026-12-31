@@ -35,6 +35,13 @@ It is empty if the document has no IIM datasets. Use
 Struct, Bag, Seq or LangAlt. See :doc:`creation` to create the same shapes
 by name.
 
+Use ``metadata_typed_comment_key()`` or
+``metadata_typed_png_text_key(keyword, field="text")`` for detached
+native text. The C++ equivalents are ``make_comment_key_view()`` and
+``make_png_text_key_view(keyword, field)``. PNG keyword bytes are Latin-1.
+The allowed fields are ``text``, ``language`` and ``translated_keyword``.
+For ordered encoder frames and create-only edits use :doc:`creation`.
+
 Custom structured XMP (0.8.26)
 ------------------------------
 

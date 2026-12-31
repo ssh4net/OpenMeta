@@ -32,6 +32,108 @@ namespace {
 
     static constexpr std::string_view kDc = "http://purl.org/dc/elements/1.1/";
 
+    TEST(NamedMetadata, NativeTextUsesExactKeysAndKeepsOrder)
+    {
+        const Field fields[] = {
+            { "JPEG:Comment", "first" },
+            { "File:Comment", "café" },
+            { "PNG:CreationTime", "2026-12-31T03:00:00Z" },
+            { "PNG:Title", "Light" },
+            { "png:title-fr-CA", "Lumière" },
+            { "PNG:Collection", "Travel" },
+            { "PNG:Collection", "Nature" },
+        };
+        MetaStore store;
+        const auto result = create_named_metadata(fields, &store);
+        ASSERT_TRUE(result.ok()) << result.failed_field;
+        EXPECT_EQ(result.entries_created, 8U);
+        const auto comments = store.find_all(make_comment_key_view());
+        ASSERT_EQ(comments.size(), 2U);
+        EXPECT_EQ(comments.front(), 0U);
+        EXPECT_EQ(comments.back(), 1U);
+        EXPECT_EQ(text(store, make_png_text_key_view("Creation Time", "text")),
+                  fields[2].value);
+        EXPECT_EQ(text(store, make_png_text_key_view("Title", "language")),
+                  "fr-CA");
+        EXPECT_EQ(store.find_all(make_png_text_key_view("Title", "text")).size(),
+                  2U);
+        EXPECT_EQ(
+            store.find_all(make_png_text_key_view("Collection", "text")).size(),
+            2U);
+        EXPECT_TRUE(
+            store.find_all(make_png_text_key_view("title", "text")).empty());
+        const Field duplicate[] = { fields[4], { "PNG:Title-FR-ca", "Other" } };
+        const auto failed       = create_named_metadata(duplicate, &store);
+        EXPECT_EQ(failed.status, Status::Duplicate);
+        EXPECT_EQ(failed.failed_field, 1U);
+        const Field invalid[] = { { "PNG:Title-en--US", "bad" } };
+        EXPECT_EQ(create_named_metadata(invalid, &store).status,
+                  Status::InvalidValue);
+        MetadataNamedOptions preferred;
+        preferred.preferred      = true;
+        const Field short_name[] = { { "Comment", "ambiguous" } };
+        EXPECT_EQ(create_named_metadata(short_name, &store, preferred).status,
+                  Status::UnknownName);
+        EXPECT_EQ(store.entries().size(), 8U);
+    }
+
+    TEST(NamedMetadata, NativeTextHonorsByteLimitsAndCompanionBudget)
+    {
+        MetaStore store;
+        const std::string full(kMetadataJpegCommentMaxBytes, 'A');
+        const Field maximum[] = { { "JPEG:Comment", full } };
+        ASSERT_TRUE(create_named_metadata(maximum, &store).ok());
+        const std::string over  = full + "a";
+        const Field oversized[] = { { "JPEG:Comment", over } };
+        EXPECT_EQ(create_named_metadata(oversized, &store).status,
+                  Status::LimitExceeded);
+        EXPECT_EQ(text(store, make_comment_key_view()), full);
+
+        const std::vector<Field> many(kMetadataCreationMaxFields,
+                                      { "PNG:Collection-ja", "光" });
+        const auto made = create_named_metadata(many, &store);
+        ASSERT_TRUE(made.ok());
+        EXPECT_EQ(made.entries_created, 2U * many.size());
+        for (size_t i = 0U; i < many.size(); ++i) {
+            EXPECT_EQ(store.entries()[2U * i].value.text_encoding,
+                      TextEncoding::Ascii);
+            EXPECT_EQ(store.entries()[2U * i + 1U].value.text_encoding,
+                      TextEncoding::Utf8);
+        }
+    }
+
+    TEST(NamedMetadata, TypedNativeTextValidatesKeysEncodingAndOwnership)
+    {
+        std::string keyword  = "Custom field";
+        std::string original = "UTF-8 value";
+        const auto value = make_value_view_text(original, TextEncoding::Utf8);
+        const MetadataAuthoringEntry fields[] = {
+            { make_comment_key_view(), value },
+            { make_png_text_key_view(keyword, "text"), value },
+        };
+        MetaStore store;
+        ASSERT_TRUE(create_metadata_store(fields, &store).ok());
+        keyword[0]  = 'x';
+        original[0] = 'x';
+        EXPECT_EQ(text(store, make_comment_key_view()), "UTF-8 value");
+        EXPECT_EQ(text(store, make_png_text_key_view("Custom field", "text")),
+                  "UTF-8 value");
+        for (const auto* name : { "", " leading", "trailing ", "two  spaces",
+                                  "line\nfeed", "\xA0" }) {
+            const MetadataAuthoringEntry bad[]
+                = { { make_png_text_key_view(name, "text"), value } };
+            EXPECT_EQ(create_metadata_store(bad, &store).status,
+                      MetadataAuthoringStatus::InvalidKey);
+        }
+        const MetadataAuthoringEntry bad_text[] = {
+            { make_png_text_key_view("Title", "text"),
+              make_value_view_text("é", TextEncoding::Ascii) },
+        };
+        EXPECT_EQ(create_metadata_store(bad_text, &store).status,
+                  MetadataAuthoringStatus::InvalidValue);
+        EXPECT_EQ(store.entries().size(), 2U);
+    }
+
     TEST(NamedMetadata, DiscoveryAndTypedValues)
     {
         const auto tags = metadata_creation_tags();

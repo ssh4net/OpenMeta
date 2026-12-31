@@ -18,8 +18,9 @@ bounded transfer/edit building blocks for export workflows.
   JP2, JXL, ISO-BMFF (HEIF/AVIF/CR3), CRW/CIFF, RAF, and X3F files.
 - Reassemble chunked payloads and optionally decompress supported carriers.
 - Decode metadata into a normalized `MetaStore`.
-- Create EXIF, IPTC and XMP by name, add missing JPEG or TIFF fields, or
-  construct a portable store from logical fields.
+- Create EXIF, IPTC, XMP, JPEG comments and PNG text by name. Load ordered
+  assignments from JSON or CSV, add missing values to images, or construct a
+  portable store from logical fields.
 - Edit logical portable fields transactionally without mutating the source
   store.
 - Export sidecars and previews.
@@ -271,7 +272,7 @@ OpenMeta ships a small set of CLI tools:
 | --- | --- |
 | `metaread` | Human-readable metadata dump |
 | `metavalidate` | Metadata validation and issue reporting |
-| `metacreate` | List writable names, create detached metadata or add missing JPEG and TIFF fields |
+| `metacreate` | List writable names, import JSON or CSV, emit detached metadata or add missing fields to JPEG, TIFF and PNG |
 | `metadump` | Sidecar and preview dump tool |
 | `metatransfer` | Transfer/edit smoke tool over the core transfer APIs |
 | `thumdump` | Preview extractor |

@@ -1,5 +1,15 @@
 # OpenMeta Changes
 
+## 0.8.59 - 2026-12-31
+
+- Add `JPEG:Comment` and 20 PNG text names in C++, Python and `metacreate`.
+  Emit complete COM markers and iTXt chunks for encoders. Add missing text
+  to existing images while preserving existing comments and translations.
+  Support native text keys in detached typed stores.
+- Parse bounded UTF-8 JSON and CSV into reusable ordered assignments. Select
+  one record by an exact `SourceFile` label. Apply the same field validation
+  and output transaction as direct assignments.
+
 ## 0.8.58 - 2026-12-31
 
 - Add missing JPEG XMP fields without re-authoring unrelated camera EXIF or
