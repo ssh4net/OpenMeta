@@ -2,9 +2,10 @@
 
 #include "openmeta/xmp_decode.h"
 
+#include "jpeg_xmp_layout_internal.h"
 #include "jpeg_xmp_read_internal.h"
-#include "xmp_structure_internal.h"
 #include "xmp_probe_internal.h"
+#include "xmp_structure_internal.h"
 
 #include <algorithm>
 #include <array>
@@ -16,6 +17,7 @@
 #include <limits>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
@@ -2568,6 +2570,23 @@ namespace {
     {
     }
 
+    static bool is_writable_xpacket_begin(const XML_Char* data) noexcept
+    {
+        const std::string_view contents = trim_ascii_ws(data ? data : "");
+        return contents == "begin='' id='W5M0MpCehiHzreSzNTczkc9d'"
+               || contents == "begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\""
+               || contents
+                      == "begin='\xEF\xBB\xBF' id='W5M0MpCehiHzreSzNTczkc9d'"
+               || contents
+                      == "begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"";
+    }
+
+    static bool is_writable_xpacket_end(const XML_Char* data) noexcept
+    {
+        const std::string_view contents = trim_ascii_ws(data ? data : "");
+        return contents == "end='w'" || contents == "end=\"w\"";
+    }
+
     static void XMLCALL empty_xmp_processing_instruction(void* user_data,
                                                          const XML_Char* target,
                                                          const XML_Char* data)
@@ -2579,22 +2598,13 @@ namespace {
         }
         // Limit the exception to ordinary, writable XMP wrappers. Any
         // unrecognized instruction must survive or prevent the edit.
-        const auto contents = trim_ascii_ws(data ? data : "");
-        const bool begin
-            = contents == "begin='' id='W5M0MpCehiHzreSzNTczkc9d'"
-              || contents == "begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\""
-              || contents
-                     == "begin='\xEF\xBB\xBF' id='W5M0MpCehiHzreSzNTczkc9d'"
-              || contents
-                     == "begin=\"\xEF\xBB\xBF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"";
         if (probe->depth == 0U && !probe->root_closed
-            && !probe->packet_begin_seen && begin) {
+            && !probe->packet_begin_seen && is_writable_xpacket_begin(data)) {
             probe->packet_begin_seen = true;
             return;
         }
         if (probe->depth == 0U && probe->root_closed && probe->packet_begin_seen
-            && !probe->packet_end_seen
-            && (contents == "end='w'" || contents == "end=\"w\"")) {
+            && !probe->packet_end_seen && is_writable_xpacket_end(data)) {
             probe->packet_end_seen = true;
             return;
         }
@@ -2629,6 +2639,649 @@ namespace {
                                              int)
     {
         XML_StopParser(static_cast<XmpRootProbe*>(user)->parser, XML_FALSE);
+    }
+
+    // A linked JPEG edit only needs the byte ranges of top-level roots.
+    // Keep nested values opaque. Expat supplies the expanded names, order
+    // and element boundaries, even with arbitrary namespace prefixes.
+    static constexpr XmpDecodeLimits kXmpIndexLimits {};
+    static_assert(kXmpIndexLimits.max_input_bytes
+                  <= std::numeric_limits<int>::max());
+
+    enum class XmpIndexKind : uint8_t {
+        Wrapper,
+        Rdf,
+        Description,
+        Property,
+        Nested,
+    };
+
+    struct XmpIndexFrame final {
+        XmpIndexKind kind = XmpIndexKind::Nested;
+        uint32_t index    = 0U;
+        uint32_t open_end = 0U;
+        bool self_closing = false;
+    };
+
+    struct XmpIndex final {
+        XML_Parser parser = nullptr;
+        std::span<const std::byte> packet;
+        detail::JpegXmpLayout* layout = nullptr;
+        std::array<XmpIndexFrame, kXmpIndexLimits.max_depth> stack {};
+        uint32_t depth                      = 0U;
+        uint64_t name_storage_bytes         = 0U;
+        bool valid                          = true;
+        bool root_seen                      = false;
+        bool root_closed                    = false;
+        bool rdf_closed                     = false;
+        bool current_description_about_seen = false;
+        bool packet_begin_seen              = false;
+        bool packet_end_seen                = false;
+    };
+
+    static bool xmp_index_add_name_bytes(XmpIndex* index,
+                                         uint64_t amount) noexcept
+    {
+        if (amount
+            > kXmpIndexLimits.max_arena_bytes - index->name_storage_bytes) {
+            return false;
+        }
+        index->name_storage_bytes += amount;
+        return true;
+    }
+
+    static bool xmp_index_xml_view(const XML_Char* value, size_t limit,
+                                   std::string_view* out) noexcept
+    {
+        if (!value) {
+            *out = {};
+            return true;
+        }
+        size_t length = 0U;
+        while (length <= limit && value[length] != '\0')
+            ++length;
+        if (length > limit)
+            return false;
+        *out = std::string_view(reinterpret_cast<const char*>(value), length);
+        return true;
+    }
+
+    static bool xmp_index_name_parts(const XML_Char* value,
+                                     NameParts* out) noexcept
+    {
+        std::string_view name;
+        const size_t max_name
+            = static_cast<size_t>(kXmpIndexLimits.max_namespace_bytes)
+              + static_cast<size_t>(kXmpIndexLimits.max_path_bytes) + 1U;
+        if (!xmp_index_xml_view(value, max_name, &name))
+            return false;
+        const NameParts parts = split_name(name);
+        if (parts.uri.size() > kXmpIndexLimits.max_namespace_bytes
+            || parts.local.empty()
+            || parts.local.size() > kXmpIndexLimits.max_path_bytes) {
+            return false;
+        }
+        *out = parts;
+        return true;
+    }
+
+    static bool xmp_index_event_range(XmpIndex* index, uint32_t* begin,
+                                      uint32_t* end) noexcept
+    {
+#    if XML_MAJOR_VERSION > 2 \
+        || (XML_MAJOR_VERSION == 2 && XML_MINOR_VERSION >= 9)
+        const int64_t byte_index  = XML_GetCurrentByteIndex64(index->parser);
+        const uint64_t byte_count = XML_GetCurrentByteCount64(index->parser);
+#    else
+        const XML_Index byte_index = XML_GetCurrentByteIndex(index->parser);
+        const int byte_count       = XML_GetCurrentByteCount(index->parser);
+#    endif
+        if (byte_index < 0 || byte_count == 0)
+            return false;
+        const uint64_t first = static_cast<uint64_t>(byte_index);
+        const uint64_t count = static_cast<uint64_t>(byte_count);
+        if (first > index->packet.size()
+            || count > index->packet.size() - static_cast<size_t>(first)) {
+            return false;
+        }
+        *begin = static_cast<uint32_t>(first);
+        *end   = static_cast<uint32_t>(first + count);
+        return true;
+    }
+
+    static bool xmp_index_open_event(XmpIndex* index, uint32_t* begin,
+                                     uint32_t* end, bool* self_closing) noexcept
+    {
+        if (!xmp_index_event_range(index, begin, end) || *end <= *begin + 1U) {
+            return false;
+        }
+        const char* data = reinterpret_cast<const char*>(index->packet.data());
+        if (data[*begin] != '<' || data[*end - 1U] != '>')
+            return false;
+        *self_closing = data[*end - 2U] == '/';
+        return true;
+    }
+
+    static bool
+    xmp_index_context_attributes(XmpIndexKind kind,
+                                 const XML_Char** attributes) noexcept
+    {
+        if (!attributes || !attributes[0])
+            return true;
+        NameParts parts;
+        return kind == XmpIndexKind::Wrapper && !attributes[2]
+               && xmp_index_name_parts(attributes[0], &parts)
+               && parts.uri == kXmpMetaNs
+               && (parts.local == "xmptk" || parts.local == "xaptk");
+    }
+
+    static bool xmp_index_add_property(XmpIndex* index, std::string_view uri,
+                                       std::string_view local, uint32_t begin,
+                                       uint32_t end,
+                                       uint32_t* property_index) noexcept
+    {
+        if (uri.empty() || uri == kRdfNs || uri == kXmlNs || uri == kXmpMetaNs
+            || begin >= end || end > index->packet.size()
+            || index->layout->properties.size()
+                   >= kXmpIndexLimits.max_properties
+            || !xmp_index_add_name_bytes(
+                index, static_cast<uint64_t>(uri.size())
+                           + static_cast<uint64_t>(local.size()))) {
+            return false;
+        }
+        detail::JpegXmpProperty property;
+        property.uri.assign(uri.data(), uri.size());
+        property.local.assign(local.data(), local.size());
+        property.begin = begin;
+        property.end   = end;
+        if (property_index) {
+            *property_index = static_cast<uint32_t>(
+                index->layout->properties.size());
+        }
+        index->layout->properties.push_back(std::move(property));
+        return true;
+    }
+
+    static bool xmp_index_add_description_attribute(
+        XmpIndex* index, const XML_Char* name, const XML_Char* attribute_value,
+        uint32_t attribute_begin, uint32_t attribute_end,
+        uint32_t description_index) noexcept
+    {
+        NameParts parts;
+        if (!xmp_index_name_parts(name, &parts))
+            return false;
+        if ((parts.uri.empty() || parts.uri == kRdfNs)
+            && parts.local == "about") {
+            if (index->current_description_about_seen)
+                return false;
+            std::string_view about;
+            if (!xmp_index_xml_view(attribute_value,
+                                    kXmpIndexLimits.max_namespace_bytes,
+                                    &about)) {
+                return false;
+            }
+            if (trim_ascii_ws(about) != about)
+                return false;
+            index->current_description_about_seen = true;
+            if (description_index == 0U) {
+                if (!xmp_index_add_name_bytes(index, static_cast<uint64_t>(
+                                                         about.size()))) {
+                    return false;
+                }
+                index->layout->about.assign(about.data(), about.size());
+            } else if (index->layout->about != about) {
+                return false;
+            }
+            return true;
+        }
+        if (!xmp_index_add_property(index, parts.uri, parts.local,
+                                    attribute_begin, attribute_end, nullptr)) {
+            return false;
+        }
+        detail::JpegXmpDescription& description
+            = index->layout->descriptions[description_index];
+        ++description.count;
+        return true;
+    }
+
+    // Namespace declarations are absent from Expat's attribute array.
+    // Match its ordered name/value pairs to the quoted byte ranges only
+    // within the already validated opening tag. DTDs are forbidden, so
+    // there are no defaulted attributes to account for.
+    static bool xmp_index_map_description_attributes(
+        XmpIndex* index, const XML_Char** attributes, uint32_t tag_begin,
+        uint32_t event_end, uint32_t description_index) noexcept
+    {
+        const char* data = reinterpret_cast<const char*>(index->packet.data());
+        size_t cursor    = static_cast<size_t>(tag_begin) + 1U;
+        const size_t limit = event_end;
+        while (cursor < limit && !is_ascii_ws(data[cursor])
+               && data[cursor] != '/' && data[cursor] != '>')
+            ++cursor;
+        while (cursor < limit) {
+            while (cursor < limit && is_ascii_ws(data[cursor]))
+                ++cursor;
+            if (cursor == limit)
+                return false;
+            if (data[cursor] == '>' || data[cursor] == '/')
+                return !attributes || !attributes[0];
+            const size_t name_begin = cursor;
+            while (cursor < limit && !is_ascii_ws(data[cursor])
+                   && data[cursor] != '=')
+                ++cursor;
+            const std::string_view name(data + name_begin, cursor - name_begin);
+            while (cursor < limit && is_ascii_ws(data[cursor]))
+                ++cursor;
+            if (cursor == limit || data[cursor++] != '=')
+                return false;
+            while (cursor < limit && is_ascii_ws(data[cursor]))
+                ++cursor;
+            if (cursor == limit
+                || (data[cursor] != '\'' && data[cursor] != '"'))
+                return false;
+            const char quote = data[cursor++];
+            while (cursor < limit && data[cursor] != quote)
+                ++cursor;
+            if (cursor == limit)
+                return false;
+            ++cursor;
+            if (name == "xmlns" || name.starts_with("xmlns:"))
+                continue;
+            if (!attributes || !attributes[0] || !attributes[1]
+                || !xmp_index_add_description_attribute(
+                    index, attributes[0], attributes[1],
+                    static_cast<uint32_t>(name_begin),
+                    static_cast<uint32_t>(cursor), description_index))
+                return false;
+            attributes += 2U;
+        }
+        return false;
+    }
+
+    static void xmp_index_reject(XmpIndex* index) noexcept
+    {
+        if (!index)
+            return;
+        index->valid = false;
+        if (index->parser)
+            XML_StopParser(index->parser, XML_FALSE);
+    }
+
+    static void XMLCALL xmp_index_namespace(void* user_data,
+                                            const XML_Char* prefix,
+                                            const XML_Char* uri)
+    {
+        XmpIndex* index = static_cast<XmpIndex*>(user_data);
+        std::string_view prefix_view;
+        std::string_view uri_view;
+        if (!index->valid
+            || !xmp_index_xml_view(prefix, kXmpIndexLimits.max_path_bytes,
+                                   &prefix_view)
+            || !xmp_index_xml_view(uri, kXmpIndexLimits.max_namespace_bytes,
+                                   &uri_view)) {
+            xmp_index_reject(index);
+        }
+    }
+
+    static void XMLCALL xmp_index_start_element(void* user_data,
+                                                const XML_Char* name,
+                                                const XML_Char** attributes)
+    {
+        XmpIndex* index = static_cast<XmpIndex*>(user_data);
+        if (!index || !index->valid)
+            return;
+        NameParts parts;
+        if (!xmp_index_name_parts(name, &parts)
+            || index->depth >= kXmpIndexLimits.max_depth) {
+            xmp_index_reject(index);
+            return;
+        }
+        uint32_t tag_begin = 0U;
+        uint32_t event_end = 0U;
+        bool self_closing  = false;
+        if (!xmp_index_open_event(index, &tag_begin, &event_end,
+                                  &self_closing)) {
+            xmp_index_reject(index);
+            return;
+        }
+
+        XmpIndexKind kind          = XmpIndexKind::Nested;
+        uint32_t description_index = 0U;
+        uint32_t property_index    = 0U;
+        if (index->depth == 0U) {
+            if (index->root_seen) {
+                xmp_index_reject(index);
+                return;
+            }
+            index->root_seen = true;
+            if (parts.uri == kRdfNs && parts.local == "RDF") {
+                kind = XmpIndexKind::Rdf;
+            } else if (parts.uri == kXmpMetaNs
+                       && (parts.local == "xmpmeta"
+                           || parts.local == "xapmeta")) {
+                kind = XmpIndexKind::Wrapper;
+            } else {
+                xmp_index_reject(index);
+                return;
+            }
+        } else {
+            const XmpIndexFrame& parent = index->stack[index->depth - 1U];
+            if (parent.kind == XmpIndexKind::Wrapper) {
+                if (index->rdf_closed || parts.uri != kRdfNs
+                    || parts.local != "RDF") {
+                    xmp_index_reject(index);
+                    return;
+                }
+                kind = XmpIndexKind::Rdf;
+            } else if (parent.kind == XmpIndexKind::Rdf) {
+                if (parts.uri != kRdfNs || parts.local != "Description"
+                    || index->layout->descriptions.size()
+                           >= kXmpIndexLimits.max_properties) {
+                    xmp_index_reject(index);
+                    return;
+                }
+                kind              = XmpIndexKind::Description;
+                description_index = static_cast<uint32_t>(
+                    index->layout->descriptions.size());
+                detail::JpegXmpDescription description;
+                description.begin = tag_begin;
+                description.first = static_cast<uint32_t>(
+                    index->layout->properties.size());
+                index->layout->descriptions.push_back(description);
+                index->current_description_about_seen = false;
+            } else if (parent.kind == XmpIndexKind::Description) {
+                kind              = XmpIndexKind::Property;
+                description_index = parent.index;
+                if (!xmp_index_add_property(index, parts.uri, parts.local,
+                                            tag_begin, event_end,
+                                            &property_index)) {
+                    xmp_index_reject(index);
+                    return;
+                }
+                detail::JpegXmpDescription& description
+                    = index->layout->descriptions[description_index];
+                ++description.count;
+            } else {
+                kind           = XmpIndexKind::Nested;
+                property_index = parent.index;
+            }
+        }
+
+        const uint32_t open_end = event_end;
+        if ((kind == XmpIndexKind::Wrapper || kind == XmpIndexKind::Rdf)
+            && !xmp_index_context_attributes(kind, attributes)) {
+            xmp_index_reject(index);
+            return;
+        }
+        if (kind == XmpIndexKind::Description
+            && !xmp_index_map_description_attributes(index, attributes,
+                                                     tag_begin, event_end,
+                                                     description_index)) {
+            xmp_index_reject(index);
+            return;
+        }
+        if (kind == XmpIndexKind::Description) {
+            if (description_index != 0U
+                && !index->current_description_about_seen
+                && !index->layout->about.empty()) {
+                xmp_index_reject(index);
+                return;
+            }
+            detail::JpegXmpDescription& description
+                = index->layout->descriptions[description_index];
+            description.open_end = open_end;
+            if (self_closing) {
+                description.close_begin = open_end;
+                description.end         = open_end;
+            }
+        }
+        const uint32_t frame_index = kind == XmpIndexKind::Description
+                                         ? description_index
+                                         : property_index;
+        index->stack[index->depth] = XmpIndexFrame { kind, frame_index,
+                                                     open_end, self_closing };
+        ++index->depth;
+    }
+
+    static void XMLCALL xmp_index_end_element(void* user_data, const XML_Char*)
+    {
+        XmpIndex* index = static_cast<XmpIndex*>(user_data);
+        if (!index || !index->valid || index->depth == 0U) {
+            xmp_index_reject(index);
+            return;
+        }
+        XmpIndexFrame frame = index->stack[index->depth - 1U];
+        if (!frame.self_closing) {
+            uint32_t close_begin = 0U;
+            uint32_t end         = 0U;
+            if (!xmp_index_event_range(index, &close_begin, &end)
+                || close_begin < frame.open_end) {
+                xmp_index_reject(index);
+                return;
+            }
+            if (frame.kind == XmpIndexKind::Description) {
+                detail::JpegXmpDescription& description
+                    = index->layout->descriptions[frame.index];
+                description.close_begin = close_begin;
+                description.end         = end;
+            } else if (frame.kind == XmpIndexKind::Property) {
+                index->layout->properties[frame.index].end = end;
+            } else if (frame.kind == XmpIndexKind::Rdf) {
+                index->layout->rdf_close = close_begin;
+                index->rdf_closed        = true;
+            }
+        } else if (frame.kind == XmpIndexKind::Rdf) {
+            index->layout->rdf_close = frame.open_end;
+            index->rdf_closed        = true;
+        }
+        if (--index->depth == 0U) {
+            index->root_closed = true;
+        }
+    }
+
+    static bool xmp_index_inside_property(const XmpIndex& index) noexcept
+    {
+        if (index.depth == 0U)
+            return false;
+        const auto kind = index.stack[index.depth - 1U].kind;
+        return kind == XmpIndexKind::Property || kind == XmpIndexKind::Nested;
+    }
+
+    static void XMLCALL xmp_index_other_markup(void* user_data,
+                                               const XML_Char* text, int length)
+    {
+        XmpIndex& index = *static_cast<XmpIndex*>(user_data);
+        if (length > 0 && !xmp_index_inside_property(index)
+            && !xml_whitespace_only(
+                std::string_view(text, static_cast<size_t>(length))))
+            index.layout->has_other_markup = true;
+    }
+
+    static void XMLCALL xmp_index_character_data(void* user_data,
+                                                 const XML_Char* text,
+                                                 int length)
+    {
+        XmpIndex* index = static_cast<XmpIndex*>(user_data);
+        if (!index || !index->valid || length < 0) {
+            xmp_index_reject(index);
+            return;
+        }
+        if (xmp_index_inside_property(*index))
+            return;
+        if (length
+            && !xml_whitespace_only(
+                std::string_view(text, static_cast<size_t>(length))))
+            xmp_index_reject(index);
+    }
+
+    static void XMLCALL xmp_index_xml_decl(void* user_data,
+                                           const XML_Char* version,
+                                           const XML_Char* encoding, int)
+    {
+        XmpIndex* index = static_cast<XmpIndex*>(user_data);
+        std::string_view version_view;
+        std::string_view encoding_view;
+        if (!index || !index->valid
+            || !xmp_index_xml_view(version, 16U, &version_view)
+            || (!version_view.empty() && version_view != "1.0")
+            || !xmp_index_xml_view(encoding, 16U, &encoding_view)) {
+            xmp_index_reject(index);
+            return;
+        }
+        if (encoding_view.empty())
+            return;
+        if (encoding_view.size() != 5U || encoding_view[3] != '-'
+            || encoding_view[4] != '8') {
+            xmp_index_reject(index);
+            return;
+        }
+        const char first  = encoding_view[0];
+        const char second = encoding_view[1];
+        const char third  = encoding_view[2];
+        if ((first != 'U' && first != 'u') || (second != 'T' && second != 't')
+            || (third != 'F' && third != 'f')) {
+            xmp_index_reject(index);
+        }
+    }
+
+    static void XMLCALL xmp_index_processing_instruction(void* user_data,
+                                                         const XML_Char* target,
+                                                         const XML_Char* data)
+    {
+        XmpIndex* index = static_cast<XmpIndex*>(user_data);
+        if (!index || !index->valid)
+            return;
+        if (xmp_index_inside_property(*index))
+            return;
+        if (index->depth != 0U || !target
+            || std::string_view(target) != "xpacket") {
+            xmp_index_reject(index);
+            return;
+        }
+        if (!index->root_seen && !index->packet_begin_seen
+            && is_writable_xpacket_begin(data)) {
+            index->packet_begin_seen = true;
+            return;
+        }
+        if (index->root_closed && index->packet_begin_seen
+            && !index->packet_end_seen && is_writable_xpacket_end(data)) {
+            index->packet_end_seen = true;
+            return;
+        }
+        xmp_index_reject(index);
+    }
+
+    static void XMLCALL xmp_index_reject_doctype(void* user_data,
+                                                 const XML_Char*,
+                                                 const XML_Char*,
+                                                 const XML_Char*, int)
+    {
+        xmp_index_reject(static_cast<XmpIndex*>(user_data));
+    }
+
+    static void XMLCALL xmp_index_reject_entity(
+        void* user_data, const XML_Char*, int, const XML_Char*, int,
+        const XML_Char*, const XML_Char*, const XML_Char*, const XML_Char*)
+    {
+        xmp_index_reject(static_cast<XmpIndex*>(user_data));
+    }
+
+    static int XMLCALL xmp_index_reject_external_entity(XML_Parser parser,
+                                                        const XML_Char*,
+                                                        const XML_Char*,
+                                                        const XML_Char*,
+                                                        const XML_Char*)
+    {
+        xmp_index_reject(static_cast<XmpIndex*>(XML_GetUserData(parser)));
+        return XML_STATUS_ERROR;
+    }
+
+    static bool xmp_index_utf8_packet(std::span<const std::byte> packet) noexcept
+    {
+        for (const std::byte value : packet) {
+            if (value == std::byte { 0 })
+                return false;
+        }
+        if (packet.size() >= 2U
+            && ((packet[0] == std::byte { 0xfe }
+                 && packet[1] == std::byte { 0xff })
+                || (packet[0] == std::byte { 0xff }
+                    && packet[1] == std::byte { 0xfe }))) {
+            return false;
+        }
+        return true;
+    }
+
+    static bool
+    xmp_index_output_within_budget(const XmpIndex& index,
+                                   const ExpatAllocationScope& scope) noexcept
+    {
+        uint64_t output_bytes
+            = static_cast<uint64_t>(index.layout->properties.capacity())
+                  * static_cast<uint64_t>(sizeof(detail::JpegXmpProperty))
+              + static_cast<uint64_t>(index.layout->descriptions.capacity())
+                    * static_cast<uint64_t>(sizeof(detail::JpegXmpDescription))
+              + static_cast<uint64_t>(index.layout->about.capacity());
+        for (const detail::JpegXmpProperty& property :
+             index.layout->properties) {
+            const uint64_t string_bytes
+                = static_cast<uint64_t>(property.uri.capacity())
+                  + static_cast<uint64_t>(property.local.capacity());
+            if (string_bytes > UINT64_MAX - output_bytes)
+                return false;
+            output_bytes += string_bytes;
+        }
+        if (scope.allocated_bytes > kDefaultDecodeWorkBytes
+            || output_bytes > kDefaultDecodeWorkBytes - scope.allocated_bytes) {
+            return false;
+        }
+        return index.name_storage_bytes <= kXmpIndexLimits.max_arena_bytes;
+    }
+
+    static bool
+    xmp_index_layout_ranges_valid(const detail::JpegXmpLayout& layout,
+                                  size_t packet_size) noexcept
+    {
+        if (layout.descriptions.empty() || layout.rdf_close > packet_size)
+            return false;
+        size_t next_property              = 0U;
+        uint32_t previous_description_end = 0U;
+        for (const detail::JpegXmpDescription& description :
+             layout.descriptions) {
+            if (description.begin >= description.open_end
+                || description.open_end > description.close_begin
+                || description.close_begin > description.end
+                || description.end > packet_size
+                || description.begin < previous_description_end
+                || description.first != next_property
+                || description.first > layout.properties.size()
+                || description.count
+                       > layout.properties.size() - description.first) {
+                return false;
+            }
+            uint32_t previous_property_end = description.begin;
+            for (uint32_t i = 0U; i < description.count; ++i) {
+                const detail::JpegXmpProperty& property
+                    = layout.properties[description.first + i];
+                if (property.begin < description.begin
+                    || property.begin < previous_property_end
+                    || property.begin >= property.end
+                    || property.end > description.end) {
+                    return false;
+                }
+                if (property.begin < description.open_end) {
+                    if (property.end > description.open_end)
+                        return false;
+                } else if (property.end > description.close_begin) {
+                    return false;
+                }
+                previous_property_end = property.end;
+            }
+            next_property += description.count;
+            previous_description_end = description.end;
+        }
+        return next_property == layout.properties.size()
+               && layout.descriptions.back().end <= layout.rdf_close;
     }
 #endif
 
@@ -2722,6 +3375,81 @@ detail::is_empty_jpeg_xmp_packet(std::span<const std::byte> packet) noexcept
            && !scope.ownership_violation && scope.allocated_bytes == 0U;
 #else
     (void)packet;
+    return false;
+#endif
+}
+
+
+bool
+detail::index_jpeg_xmp_packet(std::span<const std::byte> packet,
+                              JpegXmpLayout* out) noexcept
+{
+#if defined(OPENMETA_HAS_EXPAT) && OPENMETA_HAS_EXPAT
+    // Reserve room for names and both tables even at the default cap of
+    // 200,000 properties and descriptions. Check actual capacities below.
+    constexpr uint64_t kIndexExpatWorkBytes = kDefaultDecodeWorkBytes
+                                              - kXmpIndexLimits.max_arena_bytes
+                                              - 32ULL * 1024ULL * 1024ULL;
+    if (!out || packet.empty()
+        || packet.size() > kXmpIndexLimits.max_input_bytes
+        || !xmp_index_utf8_packet(packet)) {
+        return false;
+    }
+
+    JpegXmpLayout layout;
+    XmpIndex index;
+    index.packet = packet;
+    index.layout = &layout;
+
+    ExpatAllocationScope allocation_scope(
+        effective_expat_memory_limit(kIndexExpatWorkBytes,
+                                     static_cast<uint64_t>(packet.size())));
+    index.parser = XML_ParserCreate_MM(nullptr, &kExpatMemorySuite, "|");
+    if (!index.parser)
+        return false;
+
+    XML_SetUserData(index.parser, &index);
+    XML_SetNamespaceDeclHandler(index.parser, &xmp_index_namespace, nullptr);
+    XML_SetElementHandler(index.parser, &xmp_index_start_element,
+                          &xmp_index_end_element);
+    XML_SetCharacterDataHandler(index.parser, &xmp_index_character_data);
+    XML_SetDefaultHandler(index.parser, &xmp_index_other_markup);
+    XML_SetXmlDeclHandler(index.parser, &xmp_index_xml_decl);
+    XML_SetProcessingInstructionHandler(index.parser,
+                                        &xmp_index_processing_instruction);
+    XML_SetStartDoctypeDeclHandler(index.parser, &xmp_index_reject_doctype);
+    XML_SetEntityDeclHandler(index.parser, &xmp_index_reject_entity);
+    XML_SetExternalEntityRefHandler(index.parser,
+                                    &xmp_index_reject_external_entity);
+    (void)XML_SetParamEntityParsing(index.parser,
+                                    XML_PARAM_ENTITY_PARSING_NEVER);
+#    if OPENMETA_EXPAT_HAS_REPARSE_DEFERRAL
+    (void)XML_SetReparseDeferralEnabled(index.parser, XML_TRUE);
+#    endif
+
+    const XML_Status status
+        = XML_Parse(index.parser, reinterpret_cast<const char*>(packet.data()),
+                    static_cast<int>(packet.size()), XML_TRUE);
+    const bool shape_ok
+        = status == XML_STATUS_OK && index.valid && index.root_seen
+          && index.root_closed && index.rdf_closed
+          && !layout.descriptions.empty() && index.depth == 0U
+          && (index.packet_begin_seen == index.packet_end_seen)
+          && xmp_index_layout_ranges_valid(layout, packet.size())
+          && xmp_index_output_within_budget(index, allocation_scope);
+    XML_ParserFree(index.parser);
+    index.parser = nullptr;
+    if (!shape_ok || allocation_scope.limit_exceeded
+        || allocation_scope.allocation_failed
+        || allocation_scope.ownership_violation
+        || allocation_scope.allocated_bytes != 0U) {
+        return false;
+    }
+    *out = std::move(layout);
+    return true;
+#else
+    (void)packet;
+    (void)out;
     return false;
 #endif
 }

@@ -480,7 +480,7 @@ namespace detail {
 
     static bool selected_raw_carriers_are_complete(
         const TransferSourceSnapshot& source, const SimpleMetaResult& read,
-        bool check_exif, bool check_xmp, bool check_iptc) noexcept
+        bool check_exif, bool check_xmp, bool check_iptc, bool linked) noexcept
     {
         if (check_xmp) {
             // The writer can share an About URI, but cannot reproduce the
@@ -516,6 +516,11 @@ namespace detail {
                 && read.xmp.status != XmpDecodeStatus::Ok) {
                 return false;
             }
+            // Entries belong to the logical packet. A link-only main
+            // packet and individual chunks have no independent entry IDs.
+            // prepare_named_extended_xmp verifies the entire group.
+            if (linked && carrier.semantic_kind == TransferBlockKind::Xmp)
+                continue;
             if (carrier.decoded_entry_ids.empty()
                 && !(carrier.semantic_kind == TransferBlockKind::Xmp
                      && read.xmp.entries_decoded == 0U
@@ -981,7 +986,8 @@ namespace detail {
                                          const TransferSourceSnapshot& after,
                                          bool tiff, bool changed_xmp,
                                          bool changed_iptc, bool explicit_edit,
-                                         NamedCarrierRemovals removed) noexcept
+                                         NamedCarrierRemovals removed,
+                                         bool linked) noexcept
     {
         for (EntryId id = 0U; id < before.store.entries().size(); ++id) {
             const Entry& old_entry = before.store.entry(id);
@@ -1022,15 +1028,21 @@ namespace detail {
                 return false;
             if (old_matches.front() != id)
                 continue;
-            // Separate rdf:Description elements may name the same resource.
-            // A single output description must retain that exact subject.
-            // Keep strict occurrence counts for every authored property.
+            // A packet rewrite can merge descriptions. A linked edit can
+            // instead add one. All must name the exact same subject.
             const bool shared_subject
                 = changed_xmp && old_key.kind == MetaKeyKind::XmpProperty
-                  && new_matches.size() == 1U
+                  && (new_matches.size() == 1U
+                      || (linked && !new_matches.empty()))
                   && detail::xmp_rdf_subject(
                       old_key.data.xmp_property.schema_ns,
                       old_key.data.xmp_property.property_path);
+            if (shared_subject) {
+                for (const auto match : new_matches.subspan(1U))
+                    if (!named_value_equal(before.store, old_entry, after.store,
+                                           after.store.entry(match)))
+                        return false;
+            }
             // A last-field removal can retire a directory link or TIFF
             // packet tag along with its last native value. Every logical
             // entry and every explicit deletion is checked separately.
@@ -1817,13 +1829,13 @@ change_image(std::span<const std::byte> input,
         result.transfer_status = TransferStatus::UnsafeData;
         return result;
     }
+    bool linked_xmp = false;
     if (has_xmp && kind == TransferTargetFormat::Jpeg) {
         for (const TransferSourceRawCarrier& carrier :
              read.snapshot.raw_carriers) {
             if (carrier.block.kind == ContainerBlockKind::XmpExtended) {
-                result.status = MetadataCreateOnlyStatus::UnsafeCarrier;
-                result.transfer_status = TransferStatus::Unsupported;
-                return result;
+                linked_xmp = true;
+                break;
             }
         }
     }
@@ -1847,7 +1859,10 @@ change_image(std::span<const std::byte> input,
     }
 
     if (!selected_raw_carriers_are_complete(read.snapshot, read.read, has_exif,
-                                            has_xmp, has_iptc)) {
+                                            has_xmp, has_iptc, linked_xmp)
+        || (linked_xmp
+            && (read.read.scan.status != ScanStatus::Ok
+                || read.read.payload.status != PayloadStatus::Ok))) {
         result.status          = MetadataCreateOnlyStatus::UnsafeCarrier;
         result.transfer_status = TransferStatus::UnsafeData;
         return result;
@@ -1917,19 +1932,20 @@ change_image(std::span<const std::byte> input,
         if (edit && mode == MetadataNamedEditMode::Remove)
             removed = last_fields(merged_snapshot.store, kind, work);
         request.include_exif_app1    = has_exif && !removed.exif;
-        request.include_xmp_app1     = has_xmp && !removed.xmp;
+        request.include_xmp_app1     = has_xmp && !removed.xmp && !linked_xmp;
         request.include_iptc_app13   = has_iptc && !removed.iptc;
         request.include_icc_app2     = false;
         request.xmp_project_exif     = false;
         request.xmp_project_iptc     = false;
         request.xmp_include_existing = true;
-        if (has_xmp) {
+        if (has_xmp && !linked_xmp) {
             request.xmp_portable_profile
                 = detail::xmp_profile_for_existing_names(base.store);
+            if (!options.xmp_namespaces.empty())
+                request.xmp_preferred_prefixes.assign(
+                    options.xmp_namespaces.begin(),
+                    options.xmp_namespaces.end());
         }
-        if (has_xmp && !options.xmp_namespaces.empty())
-            request.xmp_preferred_prefixes.assign(options.xmp_namespaces.begin(),
-                                                  options.xmp_namespaces.end());
         request.xmp_existing_namespace_policy
             = XmpExistingNamespacePolicy::PreserveCustom;
         request.xmp_existing_standard_namespace_policy
@@ -1953,6 +1969,15 @@ change_image(std::span<const std::byte> input,
                                          ? TransferStatus::Unsupported
                                          : prepared.status;
             return result;
+        }
+        if (linked_xmp) {
+            result.transfer_status = detail::prepare_named_extended_xmp(
+                input, read.snapshot, operations, merged_snapshot.store,
+                options.xmp_namespaces, removed.xmp, &bundle);
+            if (result.transfer_status != TransferStatus::Ok) {
+                result.status = MetadataCreateOnlyStatus::UnsafeCarrier;
+                return result;
+            }
         }
         if (removed.iptc)
             bundle.remove_existing_iptc = true;
@@ -2048,6 +2073,8 @@ change_image(std::span<const std::byte> input,
         = read_named_edit_snapshot(staged, verify_options, kind);
     if (verified.status != TransferStatus::Ok
         || verified.snapshot.raw_carrier_bytes_truncated
+        || (linked_xmp
+            && !detail::verify_named_extended_xmp(staged, verified, bundle))
         || (!edit
             && !verify_created_entries(requested, selected_entries,
                                        verified.snapshot))
@@ -2055,7 +2082,7 @@ change_image(std::span<const std::byte> input,
                                      verified.snapshot,
                                      kind == TransferTargetFormat::Tiff,
                                      has_xmp, has_iptc, edit != nullptr,
-                                     removed)) {
+                                     removed, linked_xmp)) {
         result.status          = MetadataCreateOnlyStatus::VerificationFailed;
         result.transfer_status = verified.status == TransferStatus::Ok
                                      ? TransferStatus::Malformed

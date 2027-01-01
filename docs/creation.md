@@ -118,8 +118,8 @@ OpenMeta can populate a single standard JPEG APP1 XMP packet containing
 an empty RDF document, optionally with one empty description. It checks
 the XML structure and accepts only a recognized writable wrapper when
 present. A zero decoded property count alone does not establish that a
-packet is empty. Extended XMP, unknown content in an otherwise empty
-packet and malformed XML still stop the edit. During serialization,
+packet is empty. Unknown content in an otherwise empty packet and
+malformed XML still stop the edit. During serialization,
 an empty standard list stays empty. An explicitly indexed empty item
 remains one item. A nested resource can contain both simple fields and
 arrays. For example, the version and tone curves of a Camera Raw look
@@ -169,6 +169,43 @@ metacreate --input photo.jpg --output copy.jpg --preferred 'Artist=A. Lee' Title
 For each of these detached outputs, all assignments must belong to the
 chosen family. EXIF output starts at the TIFF header. The command requires
 a new path and leaves the input file alone.
+
+#### Editing a JPEG with Extended XMP
+
+Use the same field names for both packets. This command sets a rating
+only if neither packet already contains one.
+
+```sh
+metacreate --input source.jpg --output copy.jpg XMP-xmp:Rating=4
+```
+
+OpenMeta requires one standard APP1 packet and one linked extension,
+complete coverage of the declared byte range and a matching packet
+identifier. A lowercase identifier works when the link and all chunk
+headers use exactly the same spelling. The identifier does not establish
+authenticity. Both UTF-8 packets must describe one RDF subject. An
+`xpacket` wrapper must permit writing. Each
+top-level property, identified by namespace URI and local name, must
+occur only once. A duplicate root, orphan group, conflicting subject or
+unreadable packet stops the XMP edit. A comment-only request leaves XMP
+untouched.
+
+The editor rewrites selected roots, including their list items or
+localized values, and retains the other properties in their original
+XML. New roots go into the standard packet when they fit. If the
+standard packet would exceed 65,502 bytes, the edited roots can move
+into the existing extension. The usual read and edit limits apply,
+including the 64 MiB limit on preserved raw metadata.
+
+A standard-only update copies the original extension segments in order.
+Changing the extension rebuilds its identifier and APP1 segments.
+Removing its last property also removes the link if the remaining
+properties fit in the standard packet. OpenMeta refuses to drop a
+packet if that would discard comments or other markup outside the
+selected properties. It checks the physical
+segments and reads the edited image before returning it. For creation
+of a new linked pair during transfer, see the
+[JPEG writer options](writer_target_contract.md).
 
 ### Edit named fields (0.8.65)
 

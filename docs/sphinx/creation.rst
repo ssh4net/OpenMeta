@@ -127,6 +127,24 @@ document can accept new properties after structural validation. A
 packet with no decoded fields can still contain material that cannot be
 rewritten. Such a packet blocks the XMP change.
 
+Named JPEG edits also support one standard XMP packet linked to one
+complete Extended XMP packet. The same names address either packet.
+Both must use UTF-8 and describe one RDF subject. A top-level property
+can occur only once across the pair. Extra groups, missing or overlapping
+chunks and an incorrect identifier stop the XMP edit. A packet identifier
+links the data and provides no proof of authenticity.
+
+OpenMeta keeps the original XML of unselected properties. A change confined
+to the standard packet preserves the extension chunks byte for byte. If
+the standard packet would exceed 65,502 bytes, edited properties can move
+to the existing extension. Updating the extension rebuilds its identifier
+and chunks. Removing its last property retires the link when the remaining
+data fits in the standard packet. OpenMeta refuses to remove a packet
+if that would discard an XML comment outside the selected properties.
+The 64 MiB raw metadata limit still applies.
+See :doc:`writer_target_contract` for the separate transfer option
+that creates a new linked pair.
+
 The writer preserves empty standard lists and groups scalar fields and
 arrays of a nested resource under one element, such as ``crs:Parameters``.
 It recognizes both ``rdf:about`` and legacy ``about`` on a description.

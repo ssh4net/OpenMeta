@@ -1,5 +1,13 @@
 # OpenMeta Changes
 
+## 0.8.67 - 2027-01-01
+
+- Support named XMP edits on JPEGs with one complete, linked Extended
+  XMP packet. Preserve unrelated XML and reuse the original chunks when
+  only the standard packet changes. Rebuild the link and chunks after
+  changing the extension. Refuse incomplete or ambiguous groups before
+  replacing the caller's output.
+
 ## 0.8.66 - 2027-01-01
 
 - Keep camera MakerNotes opaque when a named JPEG edit changes only XMP

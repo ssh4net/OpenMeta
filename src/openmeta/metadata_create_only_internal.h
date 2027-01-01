@@ -2,6 +2,7 @@
 #pragma once
 
 #include "metadata_creation_wire_internal.h"
+#include "openmeta/metadata_editing.h"
 #include "openmeta/metadata_transfer.h"
 
 namespace openmeta::detail {
@@ -34,6 +35,20 @@ PrepareTransferResult
 prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
                              const PrepareTransferRequest& request,
                              PreparedTransferBundle* out_bundle) noexcept;
+
+// Change only selected RDF roots of one complete linked JPEG packet pair.
+// The reader hides the wire link and may ignore unrelated extension groups.
+TransferStatus
+prepare_named_extended_xmp(
+    std::span<const std::byte> input, const TransferSourceSnapshot& source,
+    std::span<const MetadataTypedEditingOperation> operations,
+    const MetaStore& merged, std::span<const XmpNamespacePrefix> prefixes,
+    bool remove, PreparedTransferBundle* bundle) noexcept;
+
+bool
+verify_named_extended_xmp(std::span<const std::byte> staged,
+                          const ReadTransferSourceSnapshotBytesResult& after,
+                          const PreparedTransferBundle& bundle) noexcept;
 
 // Use one sized buffer for the complete replacement. Source ranges in the
 // plan borrow the original pixels until the last write.

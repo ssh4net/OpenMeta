@@ -438,6 +438,7 @@ set(OPENMETA_SOURCES
   src/openmeta/metadata_png_creation.cc
   src/openmeta/metadata_creation_wire.cc
   src/openmeta/metadata_create_only.cc
+  src/openmeta/metadata_jpeg_xmp_edit.cc
   src/openmeta/metadata_exv.cc
   src/openmeta/metadata_editing.cc
   src/openmeta/metadata_xmp_editing.cc

@@ -75,7 +75,9 @@ edit_named_metadata(const MetaStore& input, MetadataNamedEditMode mode,
                     const MetadataNamedOptions& options = {}) noexcept;
 
 /// Edit JPEG, classic TIFF, PNG, still WebP, JP2 or PSD v1. Use this overload
-/// for JPEG comments, PNG text and image-coordinate checks. Check ok() before
+/// for JPEG comments, PNG text and image-coordinate checks. JPEG XMP edits
+/// support one complete linked Extended XMP group. A changed extension
+/// receives a new packet identifier and chunk headers. Check ok() before
 /// reading counts. A failed request leaves the caller's output unchanged.
 MetadataNamedEditResult
 edit_named_metadata(std::span<const std::byte> input,

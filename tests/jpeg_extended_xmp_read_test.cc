@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "metadata_container_test_fixture.h"
+#include "openmeta/metadata_create_only.h"
+#include "openmeta/metadata_named_editing.h"
 #include "openmeta/simple_meta.h"
 
 #include "../src/openmeta/jpeg_xmp_guid_internal.h"
@@ -289,6 +292,99 @@ namespace {
         return count;
     }
 
+
+    static std::string make_named_main_packet(std::string_view guid,
+                                              std::string_view property,
+                                              std::string_view value,
+                                              bool include_link = true)
+    {
+        std::string packet
+            = "<x:xmpmeta xmlns:x='adobe:ns:meta/'>"
+              "<rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+              "<rdf:Description xmlns:lab='urn:example:lab'";
+        if (include_link) {
+            packet.append(" xmlns:assoc='http://ns.adobe.com/xmp/note/' "
+                          "assoc:HasExtendedXMP='");
+            packet.append(guid);
+            packet.push_back('\'');
+        }
+        packet.append("><lab:");
+        packet.append(property);
+        packet.push_back('>');
+        packet.append(value);
+        packet.append("</lab:");
+        packet.append(property);
+        packet.append("></rdf:Description></rdf:RDF></x:xmpmeta>");
+        return packet;
+    }
+
+
+    static std::string packet_guid(std::string_view packet)
+    {
+        const auto digest = detail::jpeg_extended_xmp_guid(
+            std::as_bytes(std::span(packet)));
+        return std::string(digest.begin(), digest.end());
+    }
+
+
+    static std::vector<std::byte>
+    make_editable_jpeg(std::string_view main_packet, std::string_view guid,
+                       std::string_view linked_packet,
+                       std::string_view unrelated_guid     = {},
+                       std::string_view unrelated_packet   = {},
+                       bool omit_linked_second_half        = false,
+                       bool duplicate_linked_first_half    = false,
+                       std::string_view second_main_packet = {},
+                       bool add_inconsistent_linked_chunk  = false)
+    {
+        std::vector<std::byte> jpeg
+            = make_jpeg(main_packet, guid, linked_packet, unrelated_guid,
+                        unrelated_packet, omit_linked_second_half,
+                        duplicate_linked_first_half, second_main_packet,
+                        add_inconsistent_linked_chunk);
+        jpeg.resize(jpeg.size() - 2U);
+        const container_test::JpegFixture scan
+            = container_test::make_jpeg_fixture();
+        jpeg.insert(jpeg.end(),
+                    scan.bytes.begin()
+                        + static_cast<std::ptrdiff_t>(scan.scan_offset),
+                    scan.bytes.end());
+        return jpeg;
+    }
+
+
+    static MetadataNamedOptions named_xmp_options()
+    {
+        static const XmpNamespacePrefix kNamespaces[] = {
+            { "urn:example:lab", "lab" },
+        };
+        static constexpr MetadataNamedXmpField kFields[] = {
+            { "XMP-lab:Standard" },
+            { "XMP-lab:Added" },
+            { "XMP-lab:Extended" },
+            { "XMP-lab:Shared" },
+        };
+        MetadataNamedOptions options;
+        options.xmp_namespaces = kNamespaces;
+        options.xmp_fields     = kFields;
+        return options;
+    }
+
+
+    static void
+    expect_named_create_refused(std::span<const std::byte> jpeg,
+                                std::span<const MetadataAssignment> fields,
+                                const MetadataNamedOptions& options)
+    {
+        const std::vector<std::byte> sentinel { std::byte { 0x41U },
+                                                std::byte { 0x42U } };
+        std::vector<std::byte> output = sentinel;
+        const MetadataCreateOnlyResult result
+            = create_missing_metadata(jpeg, fields, &output, options);
+        EXPECT_FALSE(result.ok())
+            << metadata_create_only_status_name(result.status);
+        EXPECT_EQ(output, sentinel);
+    }
 }  // namespace
 
 TEST(JpegExtendedXmpRead, AssociatesInterleavedChunksByFullGuid)
@@ -518,6 +614,282 @@ TEST(JpegExtendedXmpRead, ResourceBudgetFailurePublishesNoExtensionEntries)
     EXPECT_TRUE(has_xmp_value(store, "urn:example:main", "Main", "main-value"));
     EXPECT_FALSE(has_xmp_value(store, "urn:example:extended", "Detail",
                                "extended-value"));
+}
+
+
+TEST(JpegExtendedXmpNamedEditing, CreatesReplaysReplacesAndRemovesAcrossPackets)
+{
+    const std::string linked          = make_extended_packet("urn:example:lab",
+                                                             "Extended",
+                                                             "extension-original");
+    const std::string guid            = lowercase_hex(packet_guid(linked));
+    const std::string main            = make_named_main_packet(guid, "Standard",
+                                                               "standard-kept");
+    const std::vector<std::byte> jpeg = make_editable_jpeg(main, guid, linked);
+    const MetadataNamedOptions options = named_xmp_options();
+    MetaStore source_store;
+    const SimpleMetaResult source_read = read_jpeg(jpeg, &source_store);
+    ASSERT_EQ(source_read.xmp.status, XmpDecodeStatus::Ok);
+    EXPECT_TRUE(has_xmp_value(source_store, "urn:example:lab", "Standard",
+                              "standard-kept"));
+    EXPECT_TRUE(has_xmp_value(source_store, "urn:example:lab", "Extended",
+                              "extension-original"));
+    const MetadataAssignment create[] = { { "XMP-lab:Added", "created-value" } };
+    std::vector<std::byte> edited;
+    const MetadataCreateOnlyResult created
+        = create_missing_metadata(jpeg, create, &edited, options);
+    ASSERT_TRUE(created.ok())
+        << metadata_create_only_status_name(created.status);
+    EXPECT_EQ(created.created, 1U);
+
+    MetaStore store;
+    SimpleMetaResult read = read_jpeg(edited, &store);
+    ASSERT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+    EXPECT_TRUE(
+        has_xmp_value(store, "urn:example:lab", "Added", "created-value"));
+    EXPECT_TRUE(
+        has_xmp_value(store, "urn:example:lab", "Standard", "standard-kept"));
+    EXPECT_TRUE(has_xmp_value(store, "urn:example:lab", "Extended",
+                              "extension-original"));
+
+    const std::vector<std::byte> before_replay = edited;
+    const MetadataCreateOnlyResult replay
+        = create_missing_metadata(edited, create, &edited, options);
+    ASSERT_TRUE(replay.ok()) << metadata_create_only_status_name(replay.status);
+    EXPECT_EQ(replay.created, 0U);
+    EXPECT_EQ(edited, before_replay);
+
+    const MetadataAssignment replace[] = {
+        { "XMP-lab:Extended", "extension-replaced" },
+    };
+    const MetadataNamedEditResult replaced
+        = edit_named_metadata(edited, MetadataNamedEditMode::Replace, replace,
+                              &edited, options);
+    ASSERT_TRUE(replaced.ok())
+        << metadata_named_edit_status_name(replaced.status);
+    MetaStore replaced_store;
+    read = read_jpeg(edited, &replaced_store);
+    ASSERT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(count_xmp_path(replaced_store, "urn:example:lab", "Extended"),
+              1U);
+    EXPECT_TRUE(has_xmp_value(replaced_store, "urn:example:lab", "Extended",
+                              "extension-replaced"));
+    EXPECT_TRUE(has_xmp_value(replaced_store, "urn:example:lab", "Standard",
+                              "standard-kept"));
+    EXPECT_TRUE(has_xmp_value(replaced_store, "urn:example:lab", "Added",
+                              "created-value"));
+
+    const MetadataAssignment remove[] = { { "XMP-lab:Extended", {} } };
+    const MetadataNamedEditResult removed
+        = edit_named_metadata(edited, MetadataNamedEditMode::Remove, remove,
+                              &edited, options);
+    ASSERT_TRUE(removed.ok())
+        << metadata_named_edit_status_name(removed.status);
+    MetaStore removed_store;
+    read = read_jpeg(edited, &removed_store);
+    ASSERT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+    EXPECT_EQ(count_xmp_path(removed_store, "urn:example:lab", "Extended"), 0U);
+    EXPECT_TRUE(has_xmp_value(removed_store, "urn:example:lab", "Standard",
+                              "standard-kept"));
+    EXPECT_TRUE(has_xmp_value(removed_store, "urn:example:lab", "Added",
+                              "created-value"));
+}
+
+
+TEST(JpegExtendedXmpNamedEditing, RefusesMalformedOrAmbiguousLinkedGroups)
+{
+    const MetadataNamedOptions options = named_xmp_options();
+    const MetadataAssignment create[]  = {
+        { "XMP-lab:Added", "attempted-value" },
+    };
+    const std::string linked    = make_extended_packet("urn:example:lab",
+                                                       "Extended",
+                                                       "extension-original");
+    const std::string good_guid = lowercase_hex(packet_guid(linked));
+    const std::string main      = make_named_main_packet(good_guid, "Standard",
+                                                         "standard-kept");
+
+    constexpr std::string_view kBadGuid = "00000000000000000000000000000000";
+    const std::vector<std::byte> damaged_digest
+        = make_editable_jpeg(make_named_main_packet(kBadGuid, "Standard",
+                                                    "standard-kept"),
+                             kBadGuid, linked);
+    expect_named_create_refused(damaged_digest, create, options);
+
+    const std::vector<std::byte> missing_chunk
+        = make_editable_jpeg(main, good_guid, linked, {}, {}, true);
+    expect_named_create_refused(missing_chunk, create, options);
+
+    const std::vector<std::byte> overlapping_chunk
+        = make_editable_jpeg(main, good_guid, linked, {}, {}, false, true);
+    expect_named_create_refused(overlapping_chunk, create, options);
+
+    const std::string orphan = make_extended_packet("urn:example:lab", "Shared",
+                                                    "orphan-value");
+    const std::string orphan_guid = lowercase_hex(packet_guid(orphan));
+    const std::vector<std::byte> with_orphan
+        = make_editable_jpeg(main, good_guid, linked, orphan_guid, orphan);
+    expect_named_create_refused(with_orphan, create, options);
+
+    const std::string unlinked_standard
+        = make_named_main_packet({}, "OtherStandard", "second-standard", false);
+    const std::vector<std::byte> with_unlinked_standard
+        = make_editable_jpeg(main, good_guid, linked, {}, {}, false, false,
+                             unlinked_standard);
+    expect_named_create_refused(with_unlinked_standard, create, options);
+    expect_named_create_refused(make_editable_jpeg(unlinked_standard, good_guid,
+                                                   linked),
+                                create, options);
+    expect_named_create_refused(make_editable_jpeg(main, good_guid, linked, {},
+                                                   {}, false, false, {}, true),
+                                create, options);
+
+    // Content can be perfectly readable, but still unsafe to change.
+    const std::string read_only
+        = "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>" + main
+          + "<?xpacket end='r'?>";
+    expect_named_create_refused(make_editable_jpeg(read_only, good_guid, linked),
+                                create, options);
+    for (const auto* child : { "<Unqualified/>", "<rdf:ID/>", "<x:xmptk/>" }) {
+        SCOPED_TRACE(child);
+        std::string scoped = main;
+        scoped.insert(scoped.find("</rdf:Description>"), child);
+        expect_named_create_refused(make_editable_jpeg(scoped, good_guid,
+                                                       linked),
+                                    create, options);
+    }
+    for (const auto* attribute :
+         { "rdf:about='urn:different' ", "xml:lang='en' ",
+           "xml:base='urn:base' ", "rdf:nodeID='subject' " }) {
+        SCOPED_TRACE(attribute);
+        std::string scoped = main;
+        scoped.insert(scoped.find("xmlns:lab="), attribute);
+        expect_named_create_refused(make_editable_jpeg(scoped, good_guid,
+                                                       linked),
+                                    create, options);
+    }
+
+    constexpr std::string_view kOtherGuid = "7FCE20B858A88C400F4D9E5521D12EAB";
+    const std::string conflict = make_named_main_packet(kOtherGuid, "Standard",
+                                                        "standard-kept");
+    const std::vector<std::byte> conflicting_link
+        = make_editable_jpeg(main, good_guid, linked, {}, {}, false, false,
+                             conflict);
+    expect_named_create_refused(conflicting_link, create, options);
+
+    const std::vector<std::byte> duplicate_standard
+        = make_editable_jpeg(main, good_guid, linked, {}, {}, false, false,
+                             main);
+    expect_named_create_refused(duplicate_standard, create, options);
+
+    const std::string shared_extension
+        = make_extended_packet("urn:example:lab", "Shared", "same-value");
+    const std::string shared_guid = lowercase_hex(
+        packet_guid(shared_extension));
+    const std::string shared_main
+        = make_named_main_packet(shared_guid, "Shared", "same-value");
+    const std::vector<std::byte> duplicate_property
+        = make_editable_jpeg(shared_main, shared_guid, shared_extension);
+    expect_named_create_refused(duplicate_property, create, options);
+
+    // Digest comparison accepts lowercase. The link and all chunk IDs
+    // still have to match byte for byte.
+    const std::string other_case = packet_guid(linked);
+    ASSERT_NE(other_case, good_guid);
+    const std::string mismatch = make_named_main_packet(other_case, "Standard",
+                                                        "standard-kept");
+    expect_named_create_refused(make_editable_jpeg(mismatch, good_guid, linked),
+                                create, options);
+}
+
+
+TEST(JpegExtendedXmpNamedEditing, PreservesUnselectedMarkupOnRemoval)
+{
+    const auto options                 = named_xmp_options();
+    const MetadataAssignment remove[]  = { { "XMP-lab:Extended", {} } };
+    const MetadataAssignment replace[] = {
+        { "XMP-lab:Extended", "changed" },
+    };
+    for (const bool keep_standard : { true, false }) {
+        SCOPED_TRACE(keep_standard);
+        std::string extension = make_extended_packet("urn:example:lab",
+                                                     "Extended", "original");
+        extension.insert(extension.find("</rdf:Description>"), "<!-- keep -->");
+        const std::string guid = packet_guid(extension);
+        std::string main = make_named_main_packet(guid, "Standard", "retained");
+        if (!keep_standard) {
+            main.erase(main.find("<lab:Standard>"),
+                       std::string_view("<lab:Standard>retained</lab:Standard>")
+                           .size());
+        }
+        const auto input = make_editable_jpeg(main, guid, extension);
+        std::vector<std::byte> edited;
+        const auto changed = edit_named_metadata(input,
+                                                 MetadataNamedEditMode::Replace,
+                                                 replace, &edited, options);
+        ASSERT_TRUE(changed.ok())
+            << metadata_named_edit_status_name(changed.status);
+        const std::string_view raw(reinterpret_cast<const char*>(edited.data()),
+                                   edited.size());
+        EXPECT_NE(raw.find("<!-- keep -->"), raw.npos);
+        const auto before = edited;
+        const auto result = edit_named_metadata(edited,
+                                                MetadataNamedEditMode::Remove,
+                                                remove, &edited, options);
+        EXPECT_EQ(result.status, MetadataNamedEditStatus::UnsafeCarrier);
+        EXPECT_EQ(edited, before);
+    }
+}
+
+
+TEST(JpegExtendedXmpNamedEditing, RemovesLinkOnlyMainAndKeepsExplicitSubject)
+{
+    constexpr std::string_view rdf
+        = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+    const MetadataAssignment remove[] = { { "XMP-lab:Extended", {} } };
+    const auto options                = named_xmp_options();
+    for (const bool subject : { false, true }) {
+        SCOPED_TRACE(subject);
+        std::string start = "<r:RDF xmlns:r='";
+        start.append(rdf);
+        start.append("'><r:Description ");
+        if (subject)
+            start.append("r:about='urn:test:A&amp;B' ");
+        const std::string extension
+            = start
+              + "xmlns:q='urn:example:lab' q:Extended='original' /></r:RDF>";
+        const std::string guid = packet_guid(extension);
+        const std::string main
+            = start
+              + "xmlns:n='http://ns.adobe.com/xmp/note/'>"
+                "<n:HasExtendedXMP>"
+              + guid + "</n:HasExtendedXMP></r:Description></r:RDF>";
+        const auto jpeg = make_editable_jpeg(main, guid, extension);
+        std::vector<std::byte> output;
+        const auto result = edit_named_metadata(jpeg,
+                                                MetadataNamedEditMode::Remove,
+                                                remove, &output, options);
+        ASSERT_TRUE(result.ok())
+            << metadata_named_edit_status_name(result.status);
+        EXPECT_EQ(result.removed, 1U);
+        MetaStore store;
+        const auto read = read_jpeg(output, &store);
+        if (subject) {
+            EXPECT_EQ(read.xmp.status, XmpDecodeStatus::Ok);
+            EXPECT_EQ(read.xmp.entries_decoded, 1U);
+            EXPECT_TRUE(has_xmp_value(store, rdf, "About", "urn:test:A&B"));
+        } else {
+            const auto fixture = container_test::make_jpeg_fixture();
+            std::vector<std::byte> expected { std::byte { 0xFF },
+                                              std::byte { 0xD8 } };
+            expected.insert(expected.end(),
+                            fixture.bytes.begin()
+                                + static_cast<std::ptrdiff_t>(
+                                    fixture.scan_offset),
+                            fixture.bytes.end());
+            EXPECT_EQ(output, expected);
+        }
+    }
 }
 
 #endif

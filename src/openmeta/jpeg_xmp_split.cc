@@ -13,7 +13,6 @@
 namespace openmeta::detail {
 namespace {
 
-    static constexpr uint64_t kJpegXmpStandardLimit = 65502U;
     static constexpr uint64_t kMaxPortableXmpBytes  = 64ULL * 1024ULL * 1024ULL;
 
     static constexpr std::string_view kXmlDeclaration
@@ -61,6 +60,7 @@ namespace {
         size_t rdf_begin = 0U;
         size_t rdf_size  = 0U;
         std::string_view description;
+        std::string_view description_xml;
         std::vector<PropertyRange> properties;
     };
 
@@ -215,6 +215,7 @@ namespace {
         // Accept only the writer's single-attribute Description opening.
         if (!starts_at(input, position, kDescriptionPrefix))
             return false;
+        const size_t description_begin = position;
         const size_t end
             = input.find_first_of("\"<", position + kDescriptionPrefix.size());
         if (end == std::string_view::npos
@@ -230,6 +231,9 @@ namespace {
                 ++position;
             if (starts_at(input, position, kDescriptionEnd)) {
                 position += kDescriptionEnd.size();
+                layout->description_xml = input.substr(description_begin,
+                                                       position
+                                                           - description_begin);
                 break;
             }
             if (position >= input.size() || input[position] != '<')
@@ -402,13 +406,36 @@ namespace {
 
 }  // namespace
 
+bool
+jpeg_xmp_description(std::span<const std::byte> portable,
+                     std::string* out) noexcept
+{
+    if (portable.empty() || portable.size() > kMaxPortableXmpBytes)
+        return false;
+    const std::string_view input(reinterpret_cast<const char*>(portable.data()),
+                                 portable.size());
+    PacketLayout layout;
+    if (!parse_portable_packet(input, &layout) || layout.properties.empty())
+        return false;
+    constexpr std::string_view tag = "<rdf:Description";
+    const auto rdf   = input.substr(layout.rdf_begin, layout.rdf_size);
+    const auto start = layout.description_xml.find(tag);
+    if (start == std::string_view::npos)
+        return false;
+    out->assign(tag);
+    out->append(
+        rdf.substr(kRdfTagStart.size(), rdf.size() - kRdfTagStart.size() - 1U));
+    out->append(layout.description_xml.substr(start + tag.size()));
+    return true;
+}
+
 const char*
 partition_jpeg_xmp(std::span<const std::byte> portable,
                    JpegXmpPartition* out) noexcept
 {
     if (!out)
         return "JPEG XMP partition output is null";
-    if (portable.size() <= kJpegXmpStandardLimit)
+    if (portable.size() <= kStandardJpegXmpBytes)
         return "portable XMP packet does not exceed the JPEG standard limit";
     if (portable.size() > kMaxPortableXmpBytes)
         return "portable XMP packet exceeds the partition input limit";
@@ -440,7 +467,7 @@ partition_jpeg_xmp(std::span<const std::byte> portable,
     std::string_view standard_rdf_tag = input.substr(layout.rdf_begin,
                                                      layout.rdf_size);
     uint64_t standard_size            = full_standard_size;
-    if (standard_size > kJpegXmpStandardLimit) {
+    if (standard_size > kStandardJpegXmpBytes) {
         std::vector<Candidate> candidates;
         candidates.reserve(layout.properties.size());
         for (size_t i = 0U; i < layout.properties.size(); ++i) {
@@ -451,7 +478,7 @@ partition_jpeg_xmp(std::span<const std::byte> portable,
         }
         std::sort(candidates.begin(), candidates.end(), candidate_before);
         for (const Candidate& candidate : candidates) {
-            if (standard_size <= kJpegXmpStandardLimit)
+            if (standard_size <= kStandardJpegXmpBytes)
                 break;
             const size_t index  = static_cast<size_t>(candidate.property_index);
             const uint64_t cost = property_cost(layout.properties[index]);
@@ -460,7 +487,7 @@ partition_jpeg_xmp(std::span<const std::byte> portable,
             moved[index] = 1U;
             standard_size -= cost;
         }
-        if (standard_size > kJpegXmpStandardLimit) {
+        if (standard_size > kStandardJpegXmpBytes) {
             std::fill(moved.begin(), moved.end(), 1U);
             standard_rdf_tag = kCompactRdfTag;
             if (!tree_base_size(kXmpMetaStart, standard_rdf_tag.size(),
@@ -470,7 +497,7 @@ partition_jpeg_xmp(std::span<const std::byte> portable,
                 || !add_size(&standard_size,
                              static_cast<uint64_t>(kPacketEnd.size()))
                 || !add_size(&standard_size, link_size())
-                || standard_size > kJpegXmpStandardLimit) {
+                || standard_size > kStandardJpegXmpBytes) {
                 return "compact JPEG standard XMP packet exceeds the limit";
             }
         }

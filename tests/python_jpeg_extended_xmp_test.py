@@ -117,6 +117,16 @@ def unpack(data, expected):
     assert root.find(".//" + TAG + "Detail") is None
     (link,) = root.findall(".//" + NOTE)
     guid = link.text.encode("ascii")
+    full = reassemble(guid, chunks)
+    assert b"<?xpacket" not in full and b"<?xml " not in full
+    extension = ET.fromstring(full)
+    assert extension.findtext(".//" + TAG + "Detail") == expected
+    assert extension.find(".//" + TAG + "Samples") is None
+    assert extension.find(".//" + NOTE) is None
+    return main, chunks
+
+
+def reassemble(guid, chunks):
     assert len(guid) == 32
     full = bytearray()
     sizes = set()
@@ -131,12 +141,7 @@ def unpack(data, expected):
         full.extend(chunk[75:])
     assert sizes == {len(full)}
     assert hashlib.md5(full, usedforsecurity=False).hexdigest().upper().encode() == guid
-    assert b"<?xpacket" not in full and b"<?xml " not in full
-    extension = ET.fromstring(full)
-    assert extension.findtext(".//" + TAG + "Detail") == expected
-    assert extension.find(".//" + TAG + "Samples") is None
-    assert extension.find(".//" + NOTE) is None
-    return main, chunks
+    return bytes(full)
 
 
 def values(doc, field):
@@ -154,6 +159,76 @@ def check_read(data, expected):
     assert values(doc, "Samples") == [b"256"]
     assert not any(e.xmp_path == "HasExtendedXMP" for e in doc)
     assert sum(e.xmp_path == "XMPToolkit" for e in doc) == 1
+
+
+def check_named_overflow():
+    # Both compact properties and link use noncanonical prefixes. Only
+    # the indexed link value may change when the standard packet fills.
+    rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    start = f"<r:RDF xmlns:r='{rdf}'><r:Description xmlns:q7='{URI}' "
+    extension = (start + "q7:Retained='one > zero'/></r:RDF>").encode()
+    guid = hashlib.md5(extension, usedforsecurity=False).hexdigest().upper()
+    main = (
+        start + "q7:Compact='keep' xmlns:note='http://ns.adobe.com/xmp/note/' "
+        f"note:HasExtendedXMP='{guid}'/></r:RDF>"
+    ).encode()
+    payload = EXT + guid.encode() + struct.pack(">II", len(extension), 0) + extension
+    source = JPEG[:2] + app1(MAIN + main) + app1(payload) + JPEG[2:]
+    schema = {"xmp_namespaces": {URI: "lab"}, "xmp_fields": {"XMP-lab:Large": "text"}}
+    changes = [("XMP-lab:Large", "A" * 70000)]
+    image, counts = om.create_missing_metadata(source, changes, **schema)
+    assert counts["created"] == 1
+    assert om.create_missing_metadata(image, changes, **schema)[0] == image
+    for mode, value in [("create", changes[0][1]), ("replace", "edited"), ("remove", "")]:
+        if mode != "create":
+            image, _ = om.edit_named_metadata(image, [("XMP-lab:Large", value)], mode=mode, **schema)
+        (standard,), chunks = inspect_markers(image)
+        desc = ET.fromstring(standard).find(f"{{{rdf}}}Description")
+        current = desc.attrib[NOTE].encode()
+        assert standard == main.replace(guid.encode(), current)
+        full = reassemble(current, chunks)
+        if mode == "create":
+            assert len(chunks) == 2 and current != guid.encode()
+        assert [item.text for item in ET.fromstring(full).iter(TAG + "Large")] == (
+            [value] if value else []
+        )
+        doc = om.read_bytes(image, **DECODE)
+        assert doc.xmp_read_complete
+        assert values(doc, "Retained") == [b"one > zero"]
+        assert values(doc, "Compact") == [b"keep"]
+        assert values(doc, "Large") == ([value.encode()] if value else [])
+    assert full == extension
+
+    check_named_list(start, main, guid)
+
+
+def check_named_list(start, main, guid):
+    # A compact standard attribute and a list inside the extension can
+    # change together. The index must keep the two namespace scopes apart.
+    rdf = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+    sequence = (
+        start + "xmlns:dc='http://purl.org/dc/elements/1.1/'>"
+        "<dc:subject><r:Bag><r:li>one</r:li></r:Bag></dc:subject>"
+        "</r:Description></r:RDF>"
+    ).encode()
+    new_id = hashlib.md5(sequence, usedforsecurity=False).hexdigest().upper().encode()
+    standard = main.replace(guid.encode(), new_id)
+    group = EXT + new_id + struct.pack(">II", len(sequence), 0) + sequence
+    original = JPEG[:2] + app1(MAIN + standard) + app1(group) + JPEG[2:]
+    schema = {"xmp_namespaces": {URI: "lab"}, "xmp_fields": {"XMP-lab:Compact": "text"}}
+    changed, _ = om.edit_named_metadata(
+        original, [("XMP-lab:Compact", "next"), ("XMP-dc:Subject", "two")],
+        mode="replace", **schema,
+    )
+    appended, _ = om.edit_named_metadata(
+        changed, [("XMP-dc:Subject", "three")], mode="append"
+    )
+    (standard,), chunks = inspect_markers(appended)
+    tree = ET.fromstring(standard)
+    assert [node.text for node in tree.iter(TAG + "Compact")] == ["next"]
+    (current,) = [node.attrib[NOTE].encode() for node in tree.iter() if NOTE in node.attrib]
+    bag = ET.fromstring(reassemble(current, chunks)).find(f".//{{{rdf}}}Bag")
+    assert [item.text for item in bag] == ["two", "three"]
 
 
 def check_xmp_only_edit():
@@ -700,6 +775,7 @@ if __name__ == "__main__":
             for opts in (DECODE, {}):
                 assert not om.read_bytes(unsupported, **opts).xmp_read_complete
         if HAS_EXPAT:
+            check_named_overflow()
             check_xmp_only_edit()
             check_structured_depth(Path(folder))
             check_subject_providers(Path(folder))

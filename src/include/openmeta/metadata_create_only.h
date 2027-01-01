@@ -102,6 +102,9 @@ create_metadata_text_frames(ContainerFormat format,
  * compares all bytes outside the selected segments. Only the planned
  * size and offset changes in an MPF index are allowed. A single standard
  * XMP packet with verified empty RDF may receive new properties.
+ * A JPEG with one complete Extended XMP group can receive new properties
+ * when both UTF-8 packets describe one subject and each property root
+ * has a single owner. Unchanged extension chunks keep their original bytes.
  * JPEG comments form a single ordered group, including any markers between
  * scans. PNG and WebP accept EXIF and XMP. A WebP with one bare VP8 or
  * VP8L frame receives a VP8X header on the first addition. Neither has

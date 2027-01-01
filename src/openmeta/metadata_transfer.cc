@@ -20278,32 +20278,29 @@ has_jpeg_xmp_link(const MetaStore& store) noexcept
 
 // XMP Part 3, 1.1.3.1. Each prepared payload is an entire APP1 body.
 // All pieces use the existing XMP route and follow the main packet in order.
-static constexpr size_t kStandardJpegXmpBytes = 65502U;
-
-static const char*
-append_extended_jpeg_xmp(std::span<const std::byte> packet,
-                         PreparedTransferBundle* bundle) noexcept
+std::vector<std::byte>&
+detail::append_jpeg_xmp_block(PreparedTransferBundle* bundle) noexcept
 {
-    detail::JpegXmpPartition parts;
-    if (const char* error = detail::partition_jpeg_xmp(packet, &parts))
-        return error;
+    PreparedTransferBlock& b = bundle->blocks.emplace_back();
+    b.kind                   = TransferBlockKind::Xmp;
+    b.order                  = 110U;
+    b.route                  = "jpeg:app1-xmp";
+    return b.payload;
+}
+
+bool
+detail::append_jpeg_xmp_packets(const JpegXmpPartition& parts,
+                                PreparedTransferBundle* bundle) noexcept
+{
     if (parts.standard.empty() || parts.standard.size() > kStandardJpegXmpBytes
-        || parts.extended.empty()
         || parts.extended.size() > kMaxJpegExtendedXmpBytes)
-        return "invalid JPEG XMP partition size";
+        return false;
 
     constexpr char signature[] = "http://ns.adobe.com/xmp/extension/";
     constexpr size_t overhead  = sizeof(signature) + 32U + 4U + 4U;
     constexpr size_t capacity  = kMaxJpegSegmentPayload - overhead;
     static_assert(capacity == 65458U);
-    const auto append_block = [bundle]() -> std::vector<std::byte>& {
-        PreparedTransferBlock& b = bundle->blocks.emplace_back();
-        b.kind                   = TransferBlockKind::Xmp;
-        b.order                  = 110U;
-        b.route                  = "jpeg:app1-xmp";
-        return b.payload;
-    };
-    auto& main = append_block();
+    auto& main = append_jpeg_xmp_block(bundle);
     main.reserve(29U + parts.standard.size());
     append_ascii_bytes(&main, "http://ns.adobe.com/xap/1.0/");
     main.push_back(std::byte { 0 });
@@ -20314,7 +20311,7 @@ append_extended_jpeg_xmp(std::span<const std::byte> packet,
         const auto chunk
             = extended.subspan(offset,
                                std::min(capacity, extended.size() - offset));
-        auto& payload = append_block();
+        auto& payload = append_jpeg_xmp_block(bundle);
         payload.reserve(overhead + chunk.size());
         append_ascii_bytes(&payload, { signature, sizeof(signature) });
         append_ascii_bytes(&payload, { parts.guid.data(), parts.guid.size() });
@@ -20323,6 +20320,19 @@ append_extended_jpeg_xmp(std::span<const std::byte> packet,
         payload.insert(payload.end(), chunk.begin(), chunk.end());
         offset += chunk.size();
     }
+    return true;
+}
+
+static const char*
+append_extended_jpeg_xmp(std::span<const std::byte> packet,
+                         PreparedTransferBundle* bundle) noexcept
+{
+    detail::JpegXmpPartition parts;
+    if (const char* error = detail::partition_jpeg_xmp(packet, &parts))
+        return error;
+    if (parts.extended.empty()
+        || !detail::append_jpeg_xmp_packets(parts, bundle))
+        return "invalid JPEG XMP partition size";
     return nullptr;
 }
 
@@ -21789,7 +21799,8 @@ prepare_metadata_for_target_impl(
                 append_message(&r.message, "xmp/text_sanitized");
             }
             const bool partition = jpeg_limit
-                                   && xmp_packet.size() > kStandardJpegXmpBytes;
+                                   && xmp_packet.size()
+                                          > detail::kStandardJpegXmpBytes;
             if (partition) {
                 if (const char* error = append_extended_jpeg_xmp(xmp_packet,
                                                                  &bundle)) {
