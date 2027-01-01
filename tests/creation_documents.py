@@ -127,6 +127,8 @@ def check_documents(run, work, has_expat):
             assert xmp is None
         if has_expat:
             check_frame_facts(run, work, ext)
+    if has_expat:
+        check_psd_camera_raw_marker(run, work)
     for i, (source, field) in enumerate((
         (jp2_image(), "IPTC:Keywords=unsupported"),
         (jp2_image().replace(b"jp2 ", b"jph "), "IFD0:Artist=Other"),
@@ -194,3 +196,82 @@ def check_frame_facts(run, work, ext):
             ("http://purl.org/dc/elements/1.1/", "format", media_type),
         ):
             assert root.find(".//{" + uri + "}" + name).text == value
+
+
+def check_psd_camera_raw_marker(run, work):
+    crs_ns = "http://ns.adobe.com/camera-raw-settings/1.0/"
+    xmp_ns = "http://ns.adobe.com/xap/1.0/"
+    photoshop_ns = "http://ns.adobe.com/photoshop/1.0/"
+    rdf_ns = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+
+    def make_packet(marker, exposure=None):
+        raw_setting = ""
+        if exposure is not None:
+            raw_setting = f"<crs:Exposure2012>{exposure}</crs:Exposure2012>"
+        return (
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description rdf:about="urn:document:original" '
+            'xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" '
+            'xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+            'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">'
+            f"<crs:AlreadyApplied>{marker}</crs:AlreadyApplied>"
+            f"{raw_setting}"
+            "<xmp:CreatorTool>Existing tool</xmp:CreatorTool>"
+            "<photoshop:DocumentAncestors><rdf:Bag><rdf:li>urn:parent</rdf:li>"
+            "</rdf:Bag></photoshop:DocumentAncestors>"
+            "</rdf:Description></rdf:RDF></x:xmpmeta>"
+        ).encode()
+
+    def document(packet):
+        record = b"8BIM\x04\x24\x03abc" + struct.pack(">I", len(packet)) + packet
+        return psd_image(extra=record + bytes(len(packet) % 2))
+
+    def output_xmp(path):
+        _, resources, _, _ = psd_sections(path.read_bytes())
+        packets = [payload for key, payload, raw in resources
+                   if key == 0x424 and raw[6:10] == b"\x03abc"]
+        assert len(packets) == 1
+        return ET.fromstring(packets[0])
+
+    for index, marker in enumerate(("True", "False")):
+        original = work / f"psd-already-applied-{index}.psd"
+        original.write_bytes(document(make_packet(marker)))
+        for mode, fields in (
+            ("xmp", ["XMP-photoshop:Headline=Water"]),
+            ("mixed", ["IFD0:Artist=Kai", "XMP-photoshop:Headline=Water",
+                       "IPTC:Keywords=lake"]),
+        ):
+            output = work / f"psd-already-applied-{index}-{mode}.psd"
+            report = run("--input", original, "--output", output, *fields)
+            assert b"created=" in report
+            root = output_xmp(output)
+            assert root.find(f".//{{{crs_ns}}}AlreadyApplied").text == marker
+            assert root.find(f".//{{{photoshop_ns}}}Headline").text == "Water"
+            assert root.find(f".//{{{xmp_ns}}}CreatorTool").text == "Existing tool"
+            ancestors = root.findall(f".//{{{photoshop_ns}}}DocumentAncestors"
+                                     f"/{{{rdf_ns}}}Bag/{{{rdf_ns}}}li")
+            assert [entry.text for entry in ancestors] == ["urn:parent"]
+            if mode == "mixed":
+                _, resources, _, _ = psd_sections(output.read_bytes())
+                selected = {key: payload for key, payload, _ in resources}
+                assert b"Kai\0" in selected[0x422]
+                assert b"lake" in selected[0x404]
+
+            replay = work / f"psd-already-applied-{index}-{mode}-replay.psd"
+            replay_report = run("--input", output, "--output", replay, *fields)
+            assert b"created=0" in replay_report
+            assert replay.read_bytes() == output.read_bytes()
+
+    for index, packet in enumerate((
+        make_packet("True", exposure="+0.35"),
+        make_packet("maybe"),
+        make_packet("<rdf:Seq><rdf:li>True</rdf:li></rdf:Seq>"),
+    )):
+        original = work / f"psd-unsupported-crs-{index}.psd"
+        source = document(packet)
+        original.write_bytes(source)
+        rejected = work / f"psd-unsupported-crs-{index}-rejected.psd"
+        run("--input", original, "--output", rejected,
+            "XMP-photoshop:Headline=Water", success=False)
+        assert not rejected.exists() and original.read_bytes() == source

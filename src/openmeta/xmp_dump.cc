@@ -17369,8 +17369,12 @@ namespace {
 
 
 XmpPortableProfile
-detail::xmp_profile_for_existing_names(const MetaStore& store) noexcept
+detail::xmp_profile_for_existing_names(const MetaStore& store,
+                                       bool* needs_original_xml) noexcept
 {
+    bool standard      = false;
+    bool compatibility = false;
+    bool scalar_iso    = false;
     for (const Entry& entry : store.entries()) {
         if (entry.key.kind != MetaKeyKind::XmpProperty
             || any(entry.flags, EntryFlags::Deleted))
@@ -17383,13 +17387,25 @@ detail::xmp_profile_for_existing_names(const MetaStore& store) noexcept
             continue;
         const auto path = arena_string(store.arena(), key.property_path);
         const auto root = path.substr(0U, path.find_first_of("/["));
-        if (canonical_portable_property_name(prefix, root) != root
-            && canonical_portable_property_name(prefix, root,
-                                                XmpPortableProfile::Standard)
-                   == root)
-            return XmpPortableProfile::Standard;
+        const auto standard_name
+            = canonical_portable_property_name(prefix, root,
+                                               XmpPortableProfile::Standard);
+        if (standard_name != root)
+            compatibility = true;
+        else if (canonical_portable_property_name(prefix, root) != root)
+            standard = true;
+        if (standard && !needs_original_xml)
+            break;
+        // The standard spelling expects a sequence. The compatibility
+        // spelling would rename this scalar to ISO.
+        if (prefix == "exif" && path == "ISOSpeedRatings"
+            && entry.value.kind == MetaValueKind::Text)
+            scalar_iso = true;
     }
-    return XmpPortableProfile::Compatibility;
+    if (needs_original_xml)
+        *needs_original_xml = scalar_iso || (standard && compatibility);
+    return standard ? XmpPortableProfile::Standard
+                    : XmpPortableProfile::Compatibility;
 }
 
 bool

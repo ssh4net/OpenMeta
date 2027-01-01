@@ -102,6 +102,10 @@ create_metadata_text_frames(ContainerFormat format,
  * compares all bytes outside the selected segments. Only the planned
  * size and offset changes in an MPF index are allowed. A single standard
  * XMP packet with verified empty RDF may receive new properties.
+ * For JPEG and JP2, the editor can preserve unrelated XML in one
+ * writable UTF-8 packet with one subject and unique property roots.
+ * Retained image claims are not checked against the pixels or auxiliary
+ * data. Validate them independently before use.
  * A JPEG with one complete Extended XMP group can receive new properties
  * when both UTF-8 packets describe one subject and each property root
  * has a single owner. Unchanged extension chunks keep their original bytes.

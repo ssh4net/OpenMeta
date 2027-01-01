@@ -14135,6 +14135,7 @@ namespace {
         detail::XmpStructureRootFilter omit_root = detail::image_bound_xmp;
         bool keep_existing_xmp_facts             = false;
         bool keep_existing_exif_facts            = false;
+        bool keep_existing_psd_already_applied   = false;
     };
 
     // A named edit can rebuild an EXIF packet without changing the pixels.
@@ -14308,7 +14309,8 @@ namespace {
     }
 
     static bool entry_is_camera_raw_settings_for_rendered_transfer(
-        const MetaStore& store, const Entry& entry) noexcept
+        const MetaStore& store, const Entry& entry,
+        bool keep_existing_psd_already_applied = false) noexcept
     {
         if (any(entry.flags, EntryFlags::Deleted)
             || entry.key.kind != MetaKeyKind::XmpProperty) {
@@ -14317,7 +14319,26 @@ namespace {
         const std::string_view ns
             = arena_string(store.arena(),
                            entry.key.data.xmp_property.schema_ns);
-        return is_xmp_camera_raw_settings_transfer_property(ns);
+        if (!is_xmp_camera_raw_settings_transfer_property(ns)) {
+            return false;
+        }
+        const std::string_view path
+            = arena_string(store.arena(),
+                           entry.key.data.xmp_property.property_path);
+        if (keep_existing_psd_already_applied
+            && !any(entry.flags, EntryFlags::Dirty) && path == "AlreadyApplied"
+            && entry.value.kind == MetaValueKind::Text
+            && entry.value.text_encoding == TextEncoding::Utf8
+            && entry.origin.wire_type.family == WireFamily::Other
+            && entry.origin.wire_type.code == 0U
+            && entry.origin.wire_count == entry.value.count) {
+            const std::string_view value = arena_string(store.arena(),
+                                                        entry.value.data.span);
+            if (value == "True" || value == "False") {
+                return false;
+            }
+        }
+        return true;
     }
 
     static bool is_panasonic_rw2_raw_version_entry(
@@ -14791,8 +14812,9 @@ namespace {
                 continue;
             }
             if (filter_raw
-                && entry_is_camera_raw_settings_for_rendered_transfer(store,
-                                                                      entry)) {
+                && entry_is_camera_raw_settings_for_rendered_transfer(
+                    store, entry,
+                    image_filter.keep_existing_psd_already_applied)) {
                 out_counts->camera_raw_settings += 1U;
             }
         }
@@ -15044,8 +15066,9 @@ namespace {
                 continue;
             }
             if (filter_raw
-                && entry_is_camera_raw_settings_for_rendered_transfer(src,
-                                                                      entry)) {
+                && entry_is_camera_raw_settings_for_rendered_transfer(
+                    src, entry,
+                    image_filter.keep_existing_psd_already_applied)) {
                 if (out_counts) {
                     out_counts->camera_raw_settings += 1U;
                 }
@@ -20691,9 +20714,11 @@ prepare_metadata_for_target_impl(
     // turn the original XMP frame description into a donor projection.
     const bool same_image = caps.same_image_creation
                             && !request.include_icc_app2;
+    const bool keep_existing_xmp_facts = same_image && request.include_xmp_app1;
     const TransferImageFilter image_filter {
-        omit_image_root, same_image && request.include_xmp_app1,
-        same_image && request.include_exif_app1 && !native_tiff_exif_enabled
+        omit_image_root, keep_existing_xmp_facts,
+        same_image && request.include_exif_app1 && !native_tiff_exif_enabled,
+        keep_existing_xmp_facts && psd
     };
     count_transfer_safety_filter_entries(
         store, raster_safety, source_raw_descriptor, raw_inapplicable_entries,

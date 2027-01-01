@@ -56,7 +56,7 @@ namespace {
         std::string replacement;
     };
 
-    struct LinkedPackets final {
+    struct Packets final {
         Packet main;
         Packet extension;
         std::vector<ContainerBlockRef> chunks;
@@ -75,12 +75,24 @@ namespace {
                              static_cast<size_t>(block.outer_size) - 4U);
     }
 
-    // The ordinary reader validates the linked group but deliberately
-    // ignores other groups. A rewrite would erase them. Account for every
-    // physical XMP segment and reuse the reader's contiguous-coverage check.
+    static Bytes jp2_packet(Bytes input,
+                            const ContainerBlockRef& block) noexcept
+    {
+        if (block.format != ContainerFormat::Jp2
+            || block.kind != ContainerBlockKind::Xmp
+            || block.data_offset > input.size()
+            || block.data_size > input.size() - block.data_offset)
+            return {};
+        return input.subspan(static_cast<size_t>(block.data_offset),
+                             static_cast<size_t>(block.data_size));
+    }
+
+    // Account for every physical carrier. The JPEG reader validates a
+    // linked group but can ignore other groups that a rewrite would erase.
     static bool collect_packets(Bytes input,
                                 const TransferSourceSnapshot& source,
-                                LinkedPackets* pair) noexcept
+                                TransferTargetFormat target,
+                                Packets* pair) noexcept
     {
         constexpr char standard[] = "http://ns.adobe.com/xap/1.0/";
         uint64_t size             = 0U;
@@ -88,8 +100,18 @@ namespace {
             if (carrier.semantic_kind != TransferBlockKind::Xmp)
                 continue;
             const auto& block = carrier.block;
+            if (!carrier.payload_preserved || !block.data_size)
+                return false;
+            if (target == TransferTargetFormat::Jp2) {
+                if (!pair->main.bytes.empty())
+                    return false;
+                pair->main.bytes = jp2_packet(input, block);
+                if (pair->main.bytes.empty())
+                    return false;
+                continue;
+            }
             const Bytes body  = app1_body(input, block);
-            if (body.empty() || !carrier.payload_preserved || !block.data_size)
+            if (body.empty() || target != TransferTargetFormat::Jpeg)
                 return false;
             if (block.kind == ContainerBlockKind::Xmp) {
                 if (!pair->main.bytes.empty()
@@ -121,8 +143,12 @@ namespace {
             pair->guid = guid;
             pair->chunks.push_back(block);
         }
-        if (pair->main.bytes.empty() || pair->chunks.empty()
-            || size != pair->chunks.front().logical_size)
+        if (pair->main.bytes.empty()
+            || !index_jpeg_xmp_packet(pair->main.bytes, &pair->main.layout))
+            return false;
+        if (pair->chunks.empty())
+            return true;
+        if (size != pair->chunks.front().logical_size)
             return false;
         pair->assembled.resize(static_cast<size_t>(size));
         std::vector<uint32_t> scratch(pair->chunks.size());
@@ -131,17 +157,16 @@ namespace {
         if (extracted.status != PayloadStatus::Ok || extracted.written != size)
             return false;
         pair->extension.bytes = pair->assembled;
-        return index_jpeg_xmp_packet(pair->main.bytes, &pair->main.layout)
-               && index_jpeg_xmp_packet(pair->extension.bytes,
-                                        &pair->extension.layout)
+        return index_jpeg_xmp_packet(pair->extension.bytes,
+                                     &pair->extension.layout)
+               && !pair->extension.layout.properties.empty()
                && pair->main.layout.about == pair->extension.layout.about;
     }
 
     // The link may be a compact attribute or a property element. Only
     // replace a literal identifier in the indexed value, never another
     // occurrence in an unrelated property, comment or namespace.
-    static bool locate_link(const JpegXmpProperty& prop,
-                            LinkedPackets* pair) noexcept
+    static bool locate_link(const JpegXmpProperty& prop, Packets* pair) noexcept
     {
         const Bytes bytes = pair->main.bytes.subspan(prop.begin,
                                                      prop.end - prop.begin);
@@ -163,7 +188,7 @@ namespace {
     static bool
     select_roots(const MetaStore& original,
                  std::span<const MetadataTypedEditingOperation> operations,
-                 LinkedPackets* pair) noexcept
+                 Packets* pair) noexcept
     {
         std::vector<Root> physical;
         for (const auto& prop : pair->extension.layout.properties) {
@@ -178,7 +203,8 @@ namespace {
                 continue;
             const Root name = root_of(op.entry.key);
             if (name == kLink || name.second.empty()
-                || xmp_rdf_subject(name.first, name.second))
+                || (image_bound_xmp(name.first, name.second)
+                    && !creation_region(name.first, name.second)))
                 return false;
             selected.push_back(name);
         }
@@ -193,12 +219,13 @@ namespace {
             target.selected.push_back(name);
         }
         for (const auto& prop : pair->main.layout.properties) {
-            if (root_of(prop) == kLink && !locate_link(prop, pair))
+            if (root_of(prop) == kLink
+                && (pair->chunks.empty() || !locate_link(prop, pair)))
                 return false;
             physical.push_back(root_of(prop));
         }
         std::sort(physical.begin(), physical.end());
-        if (!pair->guid_begin
+        if ((!pair->chunks.empty() && !pair->guid_begin)
             || std::adjacent_find(physical.begin(), physical.end())
                    != physical.end())
             return false;
@@ -334,7 +361,7 @@ namespace {
                 plan.cuts.push_back({ property.begin, property.end });
             }
             // A nonempty rdf:about is itself metadata. Keep a description
-            // for it when the last linked property and its link disappear.
+            // for it even when the last property disappears.
             const bool keep_subject
                 = remove_link && !packet.layout.about.empty()
                   && packet.replacement.empty()
@@ -375,7 +402,7 @@ namespace {
     }
 
     static TransferStatus
-    prepare_packets(Bytes input, LinkedPackets* pair,
+    prepare_packets(Bytes input, Packets* pair,
                     PreparedTransferBundle* bundle) noexcept
     {
         auto& main            = pair->main;
@@ -384,9 +411,25 @@ namespace {
                                 == extension.layout.properties.size()
                             && extension.replacement.empty();
         Rewrite standard = plan_rewrite(main, vacant);
+        if (bundle->target_format == TransferTargetFormat::Jp2) {
+            if (standard.retained + main.replacement.size()
+                > XmpDecodeLimits {}.max_input_bytes)
+                return TransferStatus::LimitExceeded;
+            // The JP2 package writer frames a typed XMP block as a UUID.
+            PreparedTransferBlock block;
+            block.kind     = TransferBlockKind::Xmp;
+            block.order    = 110U;
+            block.route    = "jp2:box-xml";
+            block.box_type = { 'x', 'm', 'l', ' ' };
+            rewrite(main, standard, {}, &block.payload);
+            bundle->blocks.push_back(std::move(block));
+            return TransferStatus::Ok;
+        }
         std::string spill;
         if (standard.retained + main.replacement.size()
             > kStandardJpegXmpBytes) {
+            if (pair->chunks.empty())
+                return TransferStatus::LimitExceeded;
             spill = std::move(main.replacement);
             main.replacement.clear();
             if (vacant)
@@ -430,23 +473,23 @@ namespace {
 }  // namespace
 
 TransferStatus
-prepare_named_extended_xmp(
-    Bytes input, const TransferSourceSnapshot& source,
-    std::span<const MetadataTypedEditingOperation> operations,
-    const MetaStore& merged, std::span<const XmpNamespacePrefix> prefixes,
-    bool remove, PreparedTransferBundle* bundle) noexcept
+prepare_indexed_xmp(Bytes input, const TransferSourceSnapshot& source,
+                    std::span<const MetadataTypedEditingOperation> operations,
+                    const MetaStore& merged,
+                    std::span<const XmpNamespacePrefix> prefixes,
+                    bool remove_packet, PreparedTransferBundle* bundle) noexcept
 {
-    LinkedPackets pair;
-    if (!collect_packets(input, source, &pair)
-        || pair.extension.layout.properties.empty()
+    Packets pair;
+    if (!collect_packets(input, source, bundle->target_format, &pair)
         || !select_roots(source.store, operations, &pair))
         return TransferStatus::UnsafeData;
     // Never remove a raw property that wasn't selected, even when the
     // logical store has no remaining fields.
-    if (remove)
+    if (remove_packet)
         return !pair.main.layout.has_other_markup
                        && !pair.extension.layout.has_other_markup
-                       && pair.main.selected.size() + 1U
+                       && pair.main.selected.size()
+                                  + (pair.chunks.empty() ? 0U : 1U)
                               == pair.main.layout.properties.size()
                        && pair.extension.selected.size()
                               == pair.extension.layout.properties.size()
@@ -461,16 +504,17 @@ prepare_named_extended_xmp(
 }
 
 bool
-verify_named_extended_xmp(Bytes staged,
-                          const ReadTransferSourceSnapshotBytesResult& after,
-                          const PreparedTransferBundle& bundle) noexcept
+verify_indexed_xmp(Bytes staged,
+                   const ReadTransferSourceSnapshotBytesResult& after,
+                   const PreparedTransferBundle& bundle,
+                   bool remove_packet) noexcept
 {
-    // With no XMP left the reader has no packet to decode. Allow this
-    // result only for an explicit deletion, with no XMP carriers below.
+    // JP2 passes removal to the package writer separately. In both
+    // formats only an explicit whole-packet deletion permits absent XMP.
     if (after.read.scan.status != ScanStatus::Ok
         || after.read.payload.status != PayloadStatus::Ok
         || (after.read.xmp.status != XmpDecodeStatus::Ok
-            && !(bundle.remove_existing_xmp
+            && !(remove_packet
                  && after.read.xmp.status == XmpDecodeStatus::Unsupported)))
         return false;
     // The logical reader does not expose the link or orphan chunks. Also
@@ -479,14 +523,16 @@ verify_named_extended_xmp(Bytes staged,
     for (const auto& carrier : after.snapshot.raw_carriers) {
         if (carrier.semantic_kind != TransferBlockKind::Xmp)
             continue;
-        if (bundle.remove_existing_xmp)
+        if (remove_packet)
             return false;
         while (next < bundle.blocks.size()
                && bundle.blocks[next].kind != TransferBlockKind::Xmp)
             ++next;
         if (next == bundle.blocks.size())
             return false;
-        const Bytes actual   = app1_body(staged, carrier.block);
+        const Bytes actual   = bundle.target_format == TransferTargetFormat::Jp2
+                                   ? jp2_packet(staged, carrier.block)
+                                   : app1_body(staged, carrier.block);
         const auto& expected = bundle.blocks[next++].payload;
         if (actual.empty()
             || !std::equal(actual.begin(), actual.end(), expected.begin(),

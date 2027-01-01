@@ -123,6 +123,15 @@ namespace {
                               std::as_bytes(std::span(packet)));
     }
 
+    static bool contains_bytes(std::span<const std::byte> bytes,
+                               std::string_view text)
+    {
+        const auto sought = std::as_bytes(std::span(text));
+        return std::search(bytes.begin(), bytes.end(), sought.begin(),
+                           sought.end())
+               != bytes.end();
+    }
+
     static Bytes jpeg_with_zero_denominator_rational()
     {
         Bytes tiff = little_endian_tiff_header();
@@ -530,6 +539,149 @@ namespace {
                 create_missing_metadata(*source, fields, &output).ok());
             EXPECT_EQ(output, original);
         }
+    }
+
+    TEST(MetadataCreateOnly,
+         SameImageJpegNamedEditsKeepUnselectedStandardPacketClaims)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        // Single-component frame, 640 by 300. A mismatch with the
+        // existing panorama claims must not lead to a metadata rewrite.
+        auto fixture     = container_test::make_jpeg_fixture();
+        const auto frame = std::as_bytes(
+            std::span("\xff\xc0\x00\x0b\x08\x01\x2c\x02\x80\x01\x01\x11\x00",
+                      13U));
+        fixture.bytes.insert(fixture.bytes.begin()
+                                 + static_cast<std::ptrdiff_t>(
+                                     fixture.scan_offset),
+                             frame.begin(), frame.end());
+        // Keep the triggers separate. No one claim should be needed to
+        // prevent another from being renamed or converted to a list.
+        constexpr std::array<std::string_view, 3U> claims {
+            "<r:Description xmlns:e='http://ns.adobe.com/exif/1.0/'"
+            " e:FocalLengthIn35mmFormat='35'><e:PixelXDimension>4096"
+            "</e:PixelXDimension></r:Description>",
+            "<r:Description xmlns:e='http://ns.adobe.com/exif/1.0/'"
+            " e:ISOSpeedRatings='200'/>",
+            "<r:Description xmlns:p='http://ns.google.com/photos/1.0/panorama/'"
+            " xmlns:c='http://ns.google.com/photos/1.0/camera/'"
+            " p:FullPanoWidthPixels='12000' p:CroppedAreaImageWidthPixels='11000'>"
+            "<c:MicroVideoOffset>999999</c:MicroVideoOffset></r:Description>",
+        };
+        for (const auto claim : claims) {
+            SCOPED_TRACE(claim);
+            std::string packet
+                = "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>";
+            packet += claim;
+            packet += "</r:RDF>";
+            const auto input = jpeg_with_app1(
+                std::as_bytes(std::span("http://ns.adobe.com/xap/1.0/")),
+                std::as_bytes(std::span(packet)), fixture.bytes);
+            const MetadataAssignment label { "XMP-xmp:Label", "original" };
+            Bytes edited;
+            const MetadataCreateOnlyResult created
+                = create_missing_metadata(input, std::span(&label, 1U),
+                                          &edited);
+            ASSERT_TRUE(created.ok())
+                << metadata_create_only_status_name(created.status);
+            EXPECT_EQ(created.created, 1U);
+            EXPECT_TRUE(contains_bytes(edited, claim));
+            auto read = read_transfer_source_snapshot_bytes(edited);
+            ASSERT_EQ(read.status, TransferStatus::Ok);
+            EXPECT_EQ(text_value(read.snapshot.store,
+                                 make_xmp_property_key_view(
+                                     "http://ns.adobe.com/xap/1.0/", "Label")),
+                      "original");
+
+            Bytes replay;
+            const MetadataCreateOnlyResult repeated
+                = create_missing_metadata(edited, std::span(&label, 1U),
+                                          &replay);
+            ASSERT_TRUE(repeated.ok())
+                << metadata_create_only_status_name(repeated.status);
+            EXPECT_EQ(repeated.created, 0U);
+            EXPECT_EQ(replay, edited);
+
+            const MetadataAssignment replace { "XMP-xmp:Label", "replacement" };
+            const MetadataNamedEditResult replaced
+                = edit_named_metadata(edited, MetadataNamedEditMode::Replace,
+                                      std::span(&replace, 1U), &edited);
+            ASSERT_TRUE(replaced.ok())
+                << metadata_named_edit_status_name(replaced.status);
+            read = read_transfer_source_snapshot_bytes(edited);
+            ASSERT_EQ(read.status, TransferStatus::Ok);
+            EXPECT_EQ(text_value(read.snapshot.store,
+                                 make_xmp_property_key_view(
+                                     "http://ns.adobe.com/xap/1.0/", "Label")),
+                      "replacement");
+            EXPECT_TRUE(contains_bytes(edited, claim));
+
+            const MetadataAssignment remove { "XMP-xmp:Label", "" };
+            const MetadataNamedEditResult removed
+                = edit_named_metadata(edited, MetadataNamedEditMode::Remove,
+                                      std::span(&remove, 1U), &edited);
+            ASSERT_TRUE(removed.ok())
+                << metadata_named_edit_status_name(removed.status);
+            EXPECT_EQ(edited, input);
+        }
+    }
+
+    TEST(MetadataCreateOnly,
+         RefusesAmbiguousAndOversizedStandardJpegPacketEdits)
+    {
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        GTEST_SKIP() << "XMP readback requires Expat";
+#endif
+        const MetadataAssignment rating { "XMP-xmp:Rating", "4" };
+        const Bytes sentinel { std::byte { 0xA5U }, std::byte { 0x5AU } };
+        const std::string begin
+            = "<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'"
+              " xmlns:t='http://ns.adobe.com/tiff/1.0/'"
+              " xmlns:x='http://ns.adobe.com/xap/1.0/'"
+              " xmlns:n='http://ns.adobe.com/xmp/note/'>";
+        const std::array<std::string, 4U> refused_packets {
+            "<?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>" + begin
+                + "<r:Description t:Compression='1'/></r:RDF><?xpacket end='r'?>",
+            begin
+                + "<r:Description><x:Label>same</x:Label><x:Label>same</x:Label>"
+                  "</r:Description></r:RDF>",
+            begin
+                + "<r:Description t:Compression='1'"
+                  " n:HasExtendedXMP='0123456789ABCDEF0123456789ABCDEF'/></r:RDF>",
+            begin
+                + "<r:Description r:about='urn:one' t:Compression='1'/>"
+                  "<r:Description r:about='urn:two' x:CreatorTool='two'/></r:RDF>",
+        };
+        for (const auto& packet : refused_packets) {
+            SCOPED_TRACE(packet);
+            Bytes output       = sentinel;
+            const auto refused = create_missing_metadata(jpeg_with_xmp(packet),
+                                                         std::span(&rating, 1U),
+                                                         &output);
+            EXPECT_FALSE(refused.ok());
+            EXPECT_EQ(output, sentinel);
+        }
+
+        // A full standard APP1 packet must not silently gain an extension.
+        std::string full = begin
+                           + "<r:Description t:Compression='1' x:Label='old'/>";
+        constexpr std::string_view suffix = "</r:RDF>";
+        full.resize(65502U - suffix.size(), ' ');
+        full += suffix;
+        const auto input = jpeg_with_xmp(full);
+        const auto read  = read_transfer_source_snapshot_bytes(input);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        ASSERT_EQ(read.read.xmp.status, XmpDecodeStatus::Ok);
+        const MetadataAssignment replace { "XMP-xmp:Label", "a longer label" };
+        Bytes output = sentinel;
+        const auto result
+            = edit_named_metadata(input, MetadataNamedEditMode::Replace,
+                                  std::span(&replace, 1U), &output);
+        EXPECT_FALSE(result.ok());
+        EXPECT_EQ(result.transfer_status, TransferStatus::LimitExceeded);
+        EXPECT_EQ(output, sentinel);
     }
 
     TEST(MetadataCreateOnly, RefusesToDiscardDescriptionIds)

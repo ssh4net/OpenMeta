@@ -36,19 +36,22 @@ prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
                              const PrepareTransferRequest& request,
                              PreparedTransferBundle* out_bundle) noexcept;
 
-// Change only selected RDF roots of one complete linked JPEG packet pair.
+// Change only selected RDF roots in one JPEG or JP2 packet, or a linked pair.
 // The reader hides the wire link and may ignore unrelated extension groups.
 TransferStatus
-prepare_named_extended_xmp(
-    std::span<const std::byte> input, const TransferSourceSnapshot& source,
-    std::span<const MetadataTypedEditingOperation> operations,
-    const MetaStore& merged, std::span<const XmpNamespacePrefix> prefixes,
-    bool remove, PreparedTransferBundle* bundle) noexcept;
+prepare_indexed_xmp(std::span<const std::byte> input,
+                    const TransferSourceSnapshot& source,
+                    std::span<const MetadataTypedEditingOperation> operations,
+                    const MetaStore& merged,
+                    std::span<const XmpNamespacePrefix> prefixes,
+                    bool remove_packet,
+                    PreparedTransferBundle* bundle) noexcept;
 
 bool
-verify_named_extended_xmp(std::span<const std::byte> staged,
-                          const ReadTransferSourceSnapshotBytesResult& after,
-                          const PreparedTransferBundle& bundle) noexcept;
+verify_indexed_xmp(std::span<const std::byte> staged,
+                   const ReadTransferSourceSnapshotBytesResult& after,
+                   const PreparedTransferBundle& bundle,
+                   bool remove_packet) noexcept;
 
 // Use one sized buffer for the complete replacement. Source ranges in the
 // plan borrow the original pixels until the last write.

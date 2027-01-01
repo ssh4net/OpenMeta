@@ -90,6 +90,11 @@ image resources. It keeps the header, color mode data, unrelated resources,
 layers, masks and composite image intact. An IIM edit removes the stale
 IPTC digest. Adding EXIF Orientation and editing PSB files are unsupported.
 
+An unrelated named edit on the same PSD can retain the Camera Raw
+`crs:AlreadyApplied` marker as a plain scalar `True` or `False`.
+This does not apply Camera Raw settings. Other settings that would be
+lost during an XMP rewrite still block the edit.
+
 In addition to grayscale and RGB, the PSD v1 editor accepts single-channel
 1-bit bitmaps with no color mode data and single-channel 8-bit indexed
 images with a 768-byte palette. Both modes retain their original color
@@ -169,6 +174,31 @@ metacreate --input photo.jpg --output copy.jpg --preferred 'Artist=A. Lee' Title
 For each of these detached outputs, all assignments must belong to the
 chosen family. EXIF output starts at the TIFF header. The command requires
 a new path and leaves the input file alone.
+
+#### Preserving existing XMP on a JPEG or JP2
+
+Some properties cannot survive a rewrite through one XMP naming profile.
+Examples include a packet with both legacy and standard EXIF names and
+a scalar `exif:ISOSpeedRatings`. For these packets and for certain
+image-specific claims, OpenMeta locates the properties in the original
+XML and rewrites only the selected top-level properties. For example,
+adding a title can leave panorama dimensions, a motion photo reference
+or a JP2 `tiff:Compression` value exactly as written. A JP2 XML box
+that carries XMP becomes an XMP UUID box on output.
+
+This preserves an existing statement on the same image. It does not
+confirm that the statement agrees with the header or that referenced
+data exists. Check the image and any auxiliary data before using those
+values. This rule does not authorize creating those claims or carrying
+them over to a different image.
+
+To retain these XML ranges, the editor needs one complete, writable
+UTF-8 packet with one RDF subject and unique top-level properties.
+A read-only wrapper, ambiguous property, invalid byte after the XML
+or unresolved extension link stops this edit. Ordinary packet replacement
+can still serialize a new packet from the decoded fields. A single JPEG
+packet must fit in 65,502 bytes. OpenMeta does not create an extension
+to make room for a named edit.
 
 #### Editing a JPEG with Extended XMP
 

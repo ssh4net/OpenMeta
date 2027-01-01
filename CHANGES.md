@@ -1,5 +1,15 @@
 # OpenMeta Changes
 
+## 0.8.68 - 2027-01-01
+
+- Preserve unselected XMP properties during named edits on the same JPEG
+  or JP2 when rewriting the packet would drop image-specific claims,
+  rename mixed EXIF properties or convert a scalar ISO value to a list.
+  Check the edited packet and refuse ambiguous or incomplete input.
+- Keep an existing scalar `crs:AlreadyApplied` value of `True` or `False`
+  when editing unrelated metadata in a PSD v1 document. The rules for
+  transferring metadata to a different image are unchanged.
+
 ## 0.8.67 - 2027-01-01
 
 - Support named XMP edits on JPEGs with one complete, linked Extended

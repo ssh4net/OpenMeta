@@ -127,6 +127,19 @@ document can accept new properties after structural validation. A
 packet with no decoded fields can still contain material that cannot be
 rewritten. Such a packet blocks the XMP change.
 
+For a JPEG or JP2 with mixed EXIF spellings, scalar ISO or certain
+image-specific XMP properties, the editor changes only selected roots
+in the original XML. This requires one complete writable UTF-8 packet,
+a single RDF subject and unique roots. A single JPEG packet must fit
+in 65,502 bytes. JP2 writes the edited packet in an XMP UUID box.
+An untouched motion photo reference may point to missing data and
+an old compression value may disagree with the image header. Check the
+actual image before using either value.
+
+On the same PSD v1 document, an unrelated edit can retain a plain
+``crs:AlreadyApplied`` scalar of ``True`` or ``False``. These preservation
+rules do not change filtering when transferring to a different image.
+
 Named JPEG edits also support one standard XMP packet linked to one
 complete Extended XMP packet. The same names address either packet.
 Both must use UTF-8 and describe one RDF subject. A top-level property

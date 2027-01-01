@@ -11,10 +11,11 @@
 
 namespace openmeta::detail {
 
-// Keep the default spelling unless it would rename an existing standard
-// property. Callers still verify every name after writing the whole packet.
+// Mixed spellings and a legacy scalar ISO can require retaining the
+// original XML even after choosing the closest portable profile.
 XmpPortableProfile
-xmp_profile_for_existing_names(const MetaStore& store) noexcept;
+xmp_profile_for_existing_names(const MetaStore& store,
+                               bool* needs_original_xml = nullptr) noexcept;
 
 // Positions refer to emitted flat Bag/Seq items, after filtering and sorting.
 // Explicit XMP indices only. Generated IPTC positions do not identify XMP keys.

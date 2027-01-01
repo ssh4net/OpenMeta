@@ -828,6 +828,9 @@ namespace {
             = custom_xmp_test::initial_entries();
         entries.push_back(custom_xmp_test::text_entry(kCameraRawSchema,
                                                       "Exposure2012", "+0.35"));
+        entries.push_back(custom_xmp_test::text_entry(kCameraRawSchema,
+                                                      "AlreadyApplied",
+                                                      "True"));
         MetaStore store;
         const MetadataAuthoringResult creation = create_metadata_store(entries,
                                                                        &store);
@@ -863,6 +866,8 @@ namespace {
         expect_custom_content(compatible_decoded, false);
         expect_text(compatible_decoded, kCameraRawSchema, "Exposure2012",
                     "+0.35");
+        expect_text(compatible_decoded, kCameraRawSchema, "AlreadyApplied",
+                    "True");
 
         request.has_source_raw_data_descriptor = true;
         request.source_raw_data_descriptor.encoding
@@ -886,6 +891,25 @@ namespace {
                         .find_all(make_xmp_property_key_view(kCameraRawSchema,
                                                              "Exposure2012"))
                         .empty());
+        const auto marker = make_xmp_property_key_view(kCameraRawSchema,
+                                                       "AlreadyApplied");
+        EXPECT_TRUE(rendered_decoded.find_all(marker).empty());
+
+        // A clean marker read from the donor is still a Camera Raw setting
+        // when the destination is a different Photoshop document.
+        request.target_format = TransferTargetFormat::Psd;
+        PreparedTransferBundle psd;
+        ASSERT_EQ(prepare_metadata_for_target(compatible_decoded, request, &psd)
+                      .status,
+                  TransferStatus::Ok);
+        MetaStore psd_decoded;
+        ASSERT_EQ(decode_xmp_packet(psd.generated_xmp_sidecar, psd_decoded,
+                                    EntryFlags::None, decode_options)
+                      .status,
+                  XmpDecodeStatus::Ok);
+        psd_decoded.finalize();
+        expect_custom_content(psd_decoded, false);
+        EXPECT_TRUE(psd_decoded.find_all(marker).empty());
     }
 
     TEST(MetadataCustomXmpTransfer,

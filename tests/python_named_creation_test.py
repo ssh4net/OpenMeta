@@ -5,6 +5,7 @@
 from pathlib import Path
 import runpy
 import struct
+import xml.etree.ElementTree as ET
 
 import openmeta
 
@@ -415,6 +416,55 @@ def _test_named_editing():
     assert all(entry.is_deleted for entry in _entry_values(removed_document))
 
 
+def _test_indexed_jp2(documents):
+    # The old packet describes a prior encoding. Only the selected roots
+    # may change. A JP2 box has no JPEG APP1 size restriction.
+    prefix = (
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<r:Description r:about="" xmlns:t="http://ns.adobe.com/tiff/1.0/" '
+        b'xmlns:d="http://purl.org/dc/elements/1.1/" t:SamplesPerPixel="4" '
+        b'd:format="image/jpeg" t:PlanarConfiguration="1">'
+        b'<t:Compression>1</t:Compression><!-- untouched --></r:Description>'
+    )
+    suffix = b"</r:RDF></x:xmpmeta>"
+    base = documents["jp2_image"]()
+    uuid = documents["XMP_UUID"]
+    headline = "XMP-photoshop:Headline"
+    query = ".//{http://ns.adobe.com/photoshop/1.0/}Headline"
+
+    def source(box, packet):
+        body = packet if box == b"xml " else uuid + packet
+        return base + struct.pack(">I4s", len(body) + 8, box) + body
+
+    for box, pad in ((b"xml ", b""), (b"uuid", b" " * 65536)):
+        original = source(box, prefix + pad + suffix)
+        fields = [(headline, "Lake")]
+        edited, info = openmeta.create_missing_metadata(original, fields)
+        assert info["created"] == 1
+        assert openmeta.create_missing_metadata(edited, fields)[0] == edited
+        for mode, value in (("create", "Lake"), ("replace", "River"), ("remove", "")):
+            if mode != "create":
+                edited, _ = openmeta.edit_named_metadata(edited, [(headline, value)], mode=mode)
+            boxes = list(documents["jp2_boxes"](edited))
+            packet, = (b[16:] for k, b, _ in boxes if k == b"uuid" and b.startswith(uuid))
+            assert b"".join(raw for k, b, raw in boxes
+                            if k != b"uuid" or not b.startswith(uuid)) == base
+            assert packet.startswith(prefix + pad) and packet.endswith(suffix)
+            assert [item.text for item in ET.fromstring(packet).findall(query)] == (
+                [value] if value else []
+            )
+        assert packet == prefix + pad + suffix
+
+    bad = prefix.replace(b"<!-- untouched -->", b"<t:Compression>1</t:Compression>")
+    _expect_status(openmeta.create_missing_metadata, "unsafe_carrier", None,
+                   source(b"xml ", bad + suffix), fields)
+    # The general reader supports UTF-16. The XML range writer needs UTF-8.
+    wide = (prefix + suffix).decode("ascii").encode("utf-16")
+    _expect_status(openmeta.create_missing_metadata, "unsafe_carrier", None,
+                   source(b"uuid", wide), fields)
+
+
 def main():
     _test_exv()
     _test_named_editing()
@@ -450,6 +500,8 @@ def main():
                    [("IFD0:Artist", "Lee"), ("XMP-plus:DataMining", "guess")])
     # Wheel tests run with -I and no source tree on the module search path.
     documents = runpy.run_path(str(Path(__file__).with_name("creation_documents.py")))
+    if openmeta.build_info()["has_expat"]:
+        _test_indexed_jp2(documents)
     for image in (documents["jp2_image"](), documents["psd_image"](),
                   documents["geojp2_image"](), documents["geojp2_image"](extended=True)):
         case = [("IFD0:Artist", "Owner")]

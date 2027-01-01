@@ -231,6 +231,45 @@ def check_named_list(start, main, guid):
     assert [item.text for item in bag] == ["two", "three"]
 
 
+def check_unselected_image_claims():
+    # This is metadata on the original image, with no corresponding
+    # video in the fixture. It must survive without becoming editable.
+    camera = "http://ns.google.com/photos/1.0/camera/"
+    prefix = (
+        b"<r:RDF xmlns:r='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>"
+        b"<r:Description xmlns:c='http://ns.google.com/photos/1.0/camera/' "
+        b"c:MicroVideoOffset='998'><!--keep--></r:Description>"
+    )
+    suffix = b"</r:RDF>"
+
+    def source(packet):
+        return JPEG[:2] + app1(MAIN + packet) + JPEG[2:]
+
+    original = source(prefix + suffix)
+    field = "XMP-dc:Subject"
+    updated, _ = om.create_missing_metadata(original, [(field, "one")])
+    updated, _ = om.edit_named_metadata(updated, [(field, "two")], mode="append")
+    (standard,), chunks = inspect_markers(updated)
+    assert standard.startswith(prefix) and standard.endswith(suffix) and not chunks
+    items = ET.fromstring(standard).findall(".//{http://www.w3.org/1999/02/22-rdf-syntax-ns#}li")
+    assert [li.text for li in items] == ["one", "two"]
+    restored, _ = om.edit_named_metadata(updated, [(field, "")], mode="remove")
+    assert inspect_markers(restored) == ([prefix + suffix], [])
+
+    alias = "XMP-action:MicroVideo"
+    options = {"xmp_namespaces": {camera: "action"}, "xmp_fields": {alias: "text"}}
+    for image, terms, kwargs in [
+        (original, [(alias, "1")], options),
+        (source(prefix + suffix + b"\0"), [(field, "one")], {}),
+    ]:
+        try:
+            om.create_missing_metadata(image, terms, **kwargs)
+        except ValueError as error:
+            assert "unsafe_carrier" in str(error)
+        else:
+            raise AssertionError("an unsafe indexed update was accepted")
+
+
 def check_xmp_only_edit():
     # A camera-supplied XResolution rational with a zero denominator fails
     # full-store validation. Copy only the XMP into a new edit transaction.
@@ -775,6 +814,7 @@ if __name__ == "__main__":
             for opts in (DECODE, {}):
                 assert not om.read_bytes(unsupported, **opts).xmp_read_complete
         if HAS_EXPAT:
+            check_unselected_image_claims()
             check_named_overflow()
             check_xmp_only_edit()
             check_structured_depth(Path(folder))
