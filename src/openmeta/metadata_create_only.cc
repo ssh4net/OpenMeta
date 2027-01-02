@@ -9,6 +9,8 @@
 #include "openmeta/metadata_editing.h"
 #include "openmeta/metadata_xmp_editing.h"
 
+#include "meta_edit_internal.h"
+#include "meta_store_resource_internal.h"
 #include "metadata_create_only_internal.h"
 #include "metadata_creation_wire_internal.h"
 #include "metadata_learning_fields_internal.h"
@@ -17,6 +19,7 @@
 #include "metadata_named_xmp_internal.h"
 #include "metadata_png_creation_internal.h"
 #include "metadata_structured_fields_internal.h"
+#include "metadata_text_fields_internal.h"
 #include "psd_edit_internal.h"
 #include "transfer_xmp_internal.h"
 #include "xmp_probe_internal.h"
@@ -981,6 +984,168 @@ namespace detail {
                && key.data.xmp_property.property_path == "XMPToolkit";
     }
 
+    // A detached author cannot create these wire encodings. The same-image
+    // IFD0 overlay can leave them in the original TIFF payload instead.
+    static bool retained_exif_issue(const MetaStore& store,
+                                    const MetadataValidationIssue& issue,
+                                    TransferTargetFormat kind) noexcept
+    {
+        using Code = MetadataValidationIssueCode;
+        if (issue.entry >= store.entries().size())
+            return false;
+        const auto& entry = store.entry(issue.entry);
+        if (entry.key.kind != MetaKeyKind::ExifTag
+            || entry.origin.wire_type.family != WireFamily::Tiff
+            || entry.origin.wire_type.code != 2U
+            || any(entry.flags, EntryFlags::Dirty | EntryFlags::Deleted
+                                    | EntryFlags::Truncated
+                                    | EntryFlags::Unreadable))
+            return false;
+        const auto& tag = entry.key.data.exif_tag;
+        const auto ifd  = arena_string(store.arena(), tag.ifd);
+        if (kind == TransferTargetFormat::Webp)
+            return issue.code == Code::InvalidWireType && ifd.starts_with("mk_")
+                   && entry.value.kind == MetaValueKind::Bytes
+                   && entry.origin.wire_count == entry.value.count
+                   && store.find_all(make_exif_tag_key_view("exififd", 0x927cU))
+                              .size()
+                          == 1U;
+        if (ifd != "ifd0" || entry.value.kind != MetaValueKind::Text
+            || entry.value.text_encoding != TextEncoding::Ascii
+            || entry.origin.wire_count != entry.value.count + 1U)
+            return false;
+        const auto text = arena_string(store.arena(), entry.value.data.span);
+        bool ascii      = false;
+        if (text.size() != entry.value.count || !exif_text_valid(text, &ascii))
+            return false;
+        return (issue.code == Code::InvalidText && tag.tag == 0x010eU && !ascii)
+               || (issue.code == Code::WrongCount && tag.tag == 0x0132U && ascii
+                   && entry.origin.wire_count < 20U);
+    }
+
+    static bool make_ifd0_overlay_base(
+        const MetaStore& source, TransferTargetFormat kind,
+        std::span<const MetadataTypedEditingOperation> operations,
+        MetaStore* peers) noexcept
+    {
+        if (kind != TransferTargetFormat::Psd
+            && kind != TransferTargetFormat::Webp)
+            return false;
+        bool adds_ifd0 = false;
+        for (const auto& op : operations) {
+            if (op.kind != MetadataEditingOperationKind::Add)
+                return false;
+            const auto& key = op.entry.key;
+            if (key.kind != MetaKeyKind::ExifTag)
+                continue;
+            if (key.data.exif_tag.ifd != "ifd0"
+                || !source.find_all(key).empty())
+                return false;
+            adds_ifd0 = true;
+        }
+        if (!adds_ifd0)
+            return false;
+        const auto checked = validate_store(source);
+        if (checked.status != MetadataValidationStatus::InvalidMetadata
+            || checked.error_count == 0U
+            || checked.error_count != checked.issues.size())
+            return false;
+        for (const auto& issue : checked.issues)
+            if (!retained_exif_issue(source, issue, kind))
+                return false;
+
+        // The package writer merges additions with the destination EXIF.
+        // Other selected carriers still require their original properties.
+        MetaStoreResourceAccess::inherit(source, *peers);
+        const BlockId block = peers->add_block({});
+        if (block == kInvalidBlockId)
+            return false;
+        for (const Entry& entry : source.entries()) {
+            if (entry.key.kind != MetaKeyKind::IptcDataset
+                && entry.key.kind != MetaKeyKind::XmpProperty)
+                continue;
+            Entry copy;
+            if (!peers->check_entry_capacity()
+                || !copy_entry_to_arena(entry, source.arena(), peers->arena(),
+                                        &copy))
+                return false;
+            copy.origin.block          = block;
+            copy.origin.order_in_block = static_cast<uint32_t>(
+                peers->entries().size());
+            if (peers->add_entry(copy) == kInvalidEntryId)
+                return false;
+        }
+        peers->finalize();
+        return !peers->resource_limit_exceeded();
+    }
+
+    static std::span<const std::byte>
+    single_exif_tiff(const TransferSourceSnapshot& source) noexcept
+    {
+        std::span<const std::byte> payload;
+        for (const auto& carrier : source.raw_carriers) {
+            if (carrier.semantic_kind != TransferBlockKind::Exif)
+                continue;
+            if (!payload.empty() || !carrier.payload_preserved
+                || carrier.payload.size() < 8U)
+                return {};
+            payload = carrier.payload;
+        }
+        return payload;
+    }
+
+    static bool retained_exif_bytes(const TransferSourceSnapshot& before,
+                                    const TransferSourceSnapshot& after) noexcept
+    {
+        const auto original = single_exif_tiff(before);
+        const auto updated  = single_exif_tiff(after);
+        // Only the first-directory offset may change in the old TIFF range.
+        return !original.empty() && updated.size() >= original.size()
+               && bytes_equal(original.first(4U), updated.first(4U))
+               && bytes_equal(original.subspan(8U),
+                              updated.subspan(8U, original.size() - 8U));
+    }
+
+    // Some PSDs contain a signed spelling that the portable unsigned
+    // serializer cannot represent. Retain it only as untouched source XML.
+    static bool
+    only_psd_color_space_loss(const MetaStore& store,
+                              const PrepareTransferResult& result) noexcept
+    {
+        const auto& report = result.property_report;
+        if (result.status != TransferStatus::Unsupported
+            || result.code != PrepareTransferCode::PropertyLoss
+            || result.errors != 1U || report.truncated
+            || report.omitted != report.details.size())
+            return false;
+        bool color = false;
+        for (const auto& loss : report.details) {
+            if (loss.route != TransferPropertyRoute::Xmp
+                || loss.source_entry >= store.entries().size())
+                return false;
+            const auto& entry = store.entry(loss.source_entry);
+            if (entry.key.kind != MetaKeyKind::XmpProperty
+                || any(entry.flags, EntryFlags::Dirty | EntryFlags::Deleted))
+                return false;
+            const auto key = named_key_view(entry.key, store.arena());
+            if (toolkit(key) && loss.reason == TransferOmissionReason::Filtered)
+                continue;
+            const auto& prop = key.data.xmp_property;
+            if (color || loss.reason != TransferOmissionReason::Invalid
+                || prop.schema_ns != "http://ns.adobe.com/exif/1.0/"
+                || prop.property_path != "ColorSpace"
+                || entry.value.kind != MetaValueKind::Text
+                || entry.value.text_encoding != TextEncoding::Utf8
+                || entry.origin.wire_type.family != WireFamily::Other
+                || entry.origin.wire_type.code != 0U
+                || entry.origin.wire_count != 2U
+                || arena_string(store.arena(), entry.value.data.span) != "-1")
+                return false;
+            color = true;
+        }
+        return color && !detail::psd_xmp_would_be_filtered(store);
+    }
+
     // A directory link or serializer label does not keep an otherwise
     // empty carrier alive. A supplied RDF subject is still user metadata.
     static NamedCarrierRemovals last_fields(const MetaStore& store,
@@ -1889,7 +2054,7 @@ change_image(std::span<const std::byte> input,
     if (has_xmp && !linked_xmp)
         profile = detail::xmp_profile_for_existing_names(
             read.snapshot.store, can_index ? &preserve_xml : nullptr);
-    const bool indexed_xmp
+    bool indexed_xmp
         = linked_xmp
           || (has_xmp && can_index
               && (preserve_xml || needs_xmp_index(read.snapshot.store)));
@@ -1926,14 +2091,28 @@ change_image(std::span<const std::byte> input,
     PreparedTransferBundle bundle;
     TransferSourceSnapshot merged_snapshot;
     NamedCarrierRemovals removed;
+    bool ifd0_overlay = false;
     if (!operations.empty()) {
         MetadataTypedEditingOptions edit_options;
         edit_options.add_policy = MetadataTypedEditingAddPolicy::Append;
-        const MetadataTypedEditingResult edited
+        MetadataTypedEditingResult edited
             = edit_metadata_typed(base.store, operations,
                                   &merged_snapshot.store, edit_options);
+        if (has_exif
+            && edited.status == MetadataTypedEditingStatus::ValidationFailed
+            && edited.failed_operation_index
+                   == kInvalidMetadataEditingOperationIndex) {
+            MetaStore peers;
+            if (make_ifd0_overlay_base(base.store, kind, operations, &peers)) {
+                edited       = edit_metadata_typed(peers, operations,
+                                                   &merged_snapshot.store,
+                                                   edit_options);
+                ifd0_overlay = true;
+            }
+        }
         if (!edited.ok()
-            || (!edit && edited.entries_added != operations.size())) {
+            || ((!edit || ifd0_overlay)
+                && edited.entries_added != operations.size())) {
             result.status          = MetadataCreateOnlyStatus::EditFailed;
             result.transfer_status = TransferStatus::InternalError;
             return result;
@@ -1996,6 +2175,21 @@ change_image(std::span<const std::byte> input,
             || request.include_iptc_app13)
             prepared = detail::prepare_create_only_snapshot(merged_snapshot,
                                                             request, &bundle);
+        if (kind == TransferTargetFormat::Psd && request.include_xmp_app1
+            && read.read.scan.status == ScanStatus::Ok
+            && read.read.payload.status == PayloadStatus::Ok
+            && read.read.xmp.status == XmpDecodeStatus::Ok
+            && only_psd_color_space_loss(merged_snapshot.store, prepared)) {
+            indexed_xmp              = true;
+            request.include_xmp_app1 = false;
+            bundle                   = {};
+            bundle.target_format     = kind;
+            prepared                 = {};
+            if (request.include_exif_app1 || request.include_iptc_app13)
+                prepared = detail::prepare_create_only_snapshot(merged_snapshot,
+                                                                request,
+                                                                &bundle);
+        }
         if (prepared.status != TransferStatus::Ok || prepared.errors != 0U
             || prepared.property_report.truncated) {
             result.status = MetadataCreateOnlyStatus::PreparationFailed;
@@ -2107,17 +2301,19 @@ change_image(std::span<const std::byte> input,
         = read_named_edit_snapshot(staged, verify_options, kind);
     if (verified.status != TransferStatus::Ok
         || verified.snapshot.raw_carrier_bytes_truncated
+        || (ifd0_overlay
+            && (verified.read.exif.status != ExifDecodeStatus::Ok
+                || !retained_exif_bytes(base, verified.snapshot)))
         || (indexed_xmp
             && !detail::verify_indexed_xmp(staged, verified, bundle,
                                            removed.xmp))
-        || (!edit
+        || ((!edit || ifd0_overlay)
             && !verify_created_entries(requested, selected_entries,
                                        verified.snapshot))
-        || !verify_preserved_entries(edit ? merged_snapshot : base,
-                                     verified.snapshot,
-                                     kind == TransferTargetFormat::Tiff,
-                                     has_xmp, has_iptc, edit != nullptr,
-                                     removed, indexed_xmp)) {
+        || !verify_preserved_entries(
+            edit && !ifd0_overlay ? merged_snapshot : base, verified.snapshot,
+            kind == TransferTargetFormat::Tiff, has_xmp, has_iptc,
+            edit != nullptr, removed, indexed_xmp)) {
         result.status          = MetadataCreateOnlyStatus::VerificationFailed;
         result.transfer_status = verified.status == TransferStatus::Ok
                                      ? TransferStatus::Malformed

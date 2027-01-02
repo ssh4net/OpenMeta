@@ -121,7 +121,10 @@ create_metadata_text_frames(ContainerFormat format,
  * WebP. Named JP2 edits treat a geographic TIFF UUID as a separate,
  * unselected box. PSD v1 supports EXIF, XMP and IPTC IIM image resources
  * but cannot add EXIF Orientation. The original image and layer bytes must
- * survive.
+ * survive. A PSD XMP edit can retain a legacy exif:ColorSpace of -1 in
+ * the original XML. IFD0 additions can retain padded WebP MakerNote text
+ * or legacy PSD description and date encodings. They leave those values
+ * unchanged and do not certify their accuracy.
  */
 MetadataCreateOnlyResult
 create_missing_metadata(std::span<const std::byte> input,

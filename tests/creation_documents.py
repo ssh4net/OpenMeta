@@ -129,6 +129,7 @@ def check_documents(run, work, has_expat):
             check_frame_facts(run, work, ext)
     if has_expat:
         check_psd_camera_raw_marker(run, work)
+        check_psd_legacy_signed_color_space(run, work)
     for i, (source, field) in enumerate((
         (jp2_image(), "IPTC:Keywords=unsupported"),
         (jp2_image().replace(b"jp2 ", b"jph "), "IFD0:Artist=Other"),
@@ -272,6 +273,110 @@ def check_psd_camera_raw_marker(run, work):
         source = document(packet)
         original.write_bytes(source)
         rejected = work / f"psd-unsupported-crs-{index}-rejected.psd"
+        run("--input", original, "--output", rejected,
+            "XMP-photoshop:Headline=Water", success=False)
+        assert not rejected.exists() and original.read_bytes() == source
+
+
+def check_psd_legacy_signed_color_space(run, work):
+    exif_ns = "http://ns.adobe.com/exif/1.0/"
+    xmp_ns = "http://ns.adobe.com/xap/1.0/"
+    photoshop_ns = "http://ns.adobe.com/photoshop/1.0/"
+
+    def make_packet(color_space="-1", marker=None, exposure=None):
+        crs_namespace = (
+            'xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" '
+            if marker is not None or exposure is not None else ""
+        )
+        crs_setting = ""
+        if marker is not None:
+            crs_setting += f"<crs:AlreadyApplied>{marker}</crs:AlreadyApplied>"
+        if exposure is not None:
+            crs_setting += f"<crs:Exposure2012>{exposure}</crs:Exposure2012>"
+        return (
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+            '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+            '<rdf:Description rdf:about="urn:document:original" '
+            'xmlns:exif="http://ns.adobe.com/exif/1.0/" '
+            'xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+            f'{crs_namespace}'
+            f'exif:ColorSpace="{color_space}" exif:PixelXDimension="2" '
+            'xmp:CreatorTool="Existing tool">'
+            f"{crs_setting}</rdf:Description>"
+            '</rdf:RDF></x:xmpmeta>'
+        ).encode()
+
+    def xmp_record(packet):
+        record = b"8BIM\x04\x24\x03abc" + struct.pack(">I", len(packet)) + packet
+        return record + bytes(len(packet) % 2)
+
+    zero_tail = bytes(12)
+    rdf_about = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}about"
+
+    for mode, packet, fields in (
+        ("headline", make_packet(), ["XMP-photoshop:Headline=Water"]),
+        ("mixed", make_packet(), ["IFD0:Artist=Kai",
+                                  "XMP-photoshop:Headline=Water",
+                                  "IPTC:Keywords=lake"]),
+        ("already-applied", make_packet(marker="True"),
+         ["XMP-photoshop:Headline=Water"]),
+    ):
+        source = psd_image(extra=xmp_record(packet) + zero_tail)
+        rdf_close = packet.index(b"</rdf:RDF>")
+        original = work / f"psd-legacy-color-{mode}.psd"
+        original.write_bytes(source)
+        output = work / f"psd-legacy-color-{mode}-updated.psd"
+        report = run("--input", original, "--output", output, *fields)
+        assert b"created=" in report
+        assert original.read_bytes() == source
+        _, resources, tail, _ = psd_sections(output.read_bytes())
+        assert tail == zero_tail
+        packets = [payload for key, payload, raw in resources
+                   if key == 0x424 and raw[6:10] == b"\x03abc"]
+        assert len(packets) == 1
+        updated = packets[0]
+        assert updated[:rdf_close] == packet[:rdf_close]
+        assert updated.endswith(packet[rdf_close:])
+        root = ET.fromstring(updated)
+        descriptions = root.findall(
+            ".//{http://www.w3.org/1999/02/22-rdf-syntax-ns#}Description")
+        assert len(descriptions) == 2
+        retained, created = descriptions
+        assert retained.get(rdf_about) == "urn:document:original"
+        assert retained.get("{" + exif_ns + "}ColorSpace") == "-1"
+        assert retained.get("{" + exif_ns + "}PixelXDimension") == "2"
+        assert retained.get("{" + xmp_ns + "}CreatorTool") == "Existing tool"
+        if mode == "already-applied":
+            crs_ns = "http://ns.adobe.com/camera-raw-settings/1.0/"
+            assert retained.findtext("{" + crs_ns + "}AlreadyApplied") == "True"
+        assert created.get(rdf_about) == "urn:document:original"
+        headlines = created.findall(".//{" + photoshop_ns + "}Headline")
+        assert [item.text for item in headlines] == ["Water"]
+        if mode == "mixed":
+            selected = {key: payload for key, payload, _ in resources}
+            assert b"Kai\0" in selected[0x422]
+            assert b"lake" in selected[0x404]
+
+        replay = work / f"psd-legacy-color-{mode}-replay.psd"
+        replay_report = run("--input", output, "--output", replay, *fields)
+        assert b"created=0" in replay_report
+        assert replay.read_bytes() == output.read_bytes()
+
+    packet = make_packet()
+    read_only = (
+        b'<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>'
+        + packet + b'<?xpacket end="r"?>'
+    )
+    for name, records in (
+        ("unsigned", xmp_record(make_packet(color_space="-2"))),
+        ("exposure", xmp_record(make_packet(marker="True", exposure="+0.35"))),
+        ("duplicate", xmp_record(packet) * 2),
+        ("read-only", xmp_record(read_only)),
+    ):
+        original = work / f"psd-legacy-color-{name}.psd"
+        source = psd_image(extra=records)
+        original.write_bytes(source)
+        rejected = work / f"psd-legacy-color-{name}-out.psd"
         run("--input", original, "--output", rejected,
             "XMP-photoshop:Headline=Water", success=False)
         assert not rejected.exists() and original.read_bytes() == source

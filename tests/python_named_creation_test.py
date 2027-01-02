@@ -416,6 +416,44 @@ def _test_named_editing():
     assert all(entry.is_deleted for entry in _entry_values(removed_document))
 
 
+def _test_psd_legacy_exif(documents):
+    def original(description, date):
+        # The old file uses TIFF ASCII for UTF-8 and has a short DateTime.
+        tiff = (b"MM\0*\0\0\0\x08\0\x02"
+                + struct.pack(">HHII", 0x010E, 2, len(description), 38)
+                + struct.pack(">HHI4s", 0x0132, 2, 4, date)
+                + bytes(4) + description)
+        record = b"8BIM\x04\x22\003abc" + struct.pack(">I", len(tiff)) + tiff
+        return documents["psd_image"](extra=record + bytes(len(tiff) % 2)), tiff
+
+    image, source = original("Café\0".encode(), b"old\0")
+    fields = [("IFD0:Copyright", "Owner")]
+    if openmeta.build_info()["has_expat"]:
+        fields += [("XMP-xmp:Label", "Green"), ("IPTC:Keywords", "Forest")]
+    created, report = openmeta.create_missing_metadata(image, fields)
+    assert report == {"created": len(fields), "preserved": 0, "rejected": 0}
+    added, counts = openmeta.edit_named_metadata(image, fields, mode="add")
+    assert added == created and counts == {"added": len(fields), "removed": 0}
+    again, replay = openmeta.create_missing_metadata(created, fields)
+    assert again == created and replay["preserved"] == len(fields)
+    head, resources, _, tail = documents["psd_sections"](created)
+    old_head, old_resources, _, old_tail = documents["psd_sections"](image)
+    assert (head, tail, resources[0]) == (old_head, old_tail, old_resources[0])
+    tiff, = (data for k, data, wire in resources if k == 0x422 and wire[6:10] == b"\003abc")
+    assert tiff[:4] == source[:4] and tiff[8:len(source)] == source[8:]
+    offset, = struct.unpack_from(">I", tiff, 4)
+    count, = struct.unpack_from(">H", tiff, offset)
+    assert count == 3
+    assert tiff[offset + 2:offset + 26] == source[10:34]
+    tag, kind, length, value = struct.unpack_from(">HHII", tiff, offset + 26)
+    assert (tag, kind, length, tiff[value:value + length]) == (0x8298, 2, 6, b"Owner\0")
+    # Re-encoding an existing field cannot use the additive path.
+    _expect_status(openmeta.edit_named_metadata, "edit_failed", None, created,
+                   [("IFD0:Copyright", "Other")], mode="replace")
+    malformed, _ = original(b"bad\xff!\0", b"old\0")
+    _expect_status(openmeta.create_missing_metadata, "edit_failed", None, malformed, fields)
+
+
 def _test_indexed_jp2(documents):
     # The old packet describes a prior encoding. Only the selected roots
     # may change. A JP2 box has no JPEG APP1 size restriction.
@@ -500,6 +538,7 @@ def main():
                    [("IFD0:Artist", "Lee"), ("XMP-plus:DataMining", "guess")])
     # Wheel tests run with -I and no source tree on the module search path.
     documents = runpy.run_path(str(Path(__file__).with_name("creation_documents.py")))
+    _test_psd_legacy_exif(documents)
     if openmeta.build_info()["has_expat"]:
         _test_indexed_jp2(documents)
     for image in (documents["jp2_image"](), documents["psd_image"](),

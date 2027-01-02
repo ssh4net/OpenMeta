@@ -175,7 +175,7 @@ For each of these detached outputs, all assignments must belong to the
 chosen family. EXIF output starts at the TIFF header. The command requires
 a new path and leaves the input file alone.
 
-#### Preserving existing XMP on a JPEG or JP2
+#### Preserving existing XMP on a JPEG, JP2 or PSD
 
 Some properties cannot survive a rewrite through one XMP naming profile.
 Examples include a packet with both legacy and standard EXIF names and
@@ -185,6 +185,12 @@ XML and rewrites only the selected top-level properties. For example,
 adding a title can leave panorama dimensions, a motion photo reference
 or a JP2 `tiff:Compression` value exactly as written. A JP2 XML box
 that carries XMP becomes an XMP UUID box on output.
+
+Some PSD v1 files store `exif:ColorSpace="-1"` in XMP. The normal
+unsigned representation cannot express this spelling. An unrelated
+edit can keep it in the original XML when it is the only value that
+would otherwise be lost. OpenMeta checks the edited packet in the
+Photoshop image resources before returning the document.
 
 This preserves an existing statement on the same image. It does not
 confirm that the statement agrees with the header or that referenced
@@ -312,6 +318,13 @@ updated = document.edit_named_metadata(
   orientation, color space and component information such as
   `YCbCrPositioning`. This applies only to the same image. The editor
   checks that the fields survive. It cannot certify their original values.
+- Adding a missing IFD0 field such as `IFD0:Copyright` can leave padded
+  MakerNote text in a still WebP or a UTF-8 `ImageDescription` in a PSD
+  v1 TIFF ASCII field untouched. The PSD may also have a short `DateTime`.
+  OpenMeta appends a directory and checks that only the first directory
+  offset changed in the original TIFF bytes. WebP writes the TIFF payload
+  without the optional six-byte `Exif` prefix. This path permits additions
+  only. It cannot replace, remove or repair an existing EXIF field.
 - Replace a structured XMP property with a complete record, including all
   existing children. To remove an array of records, name the whole property,
   such as `XMP-iptcExt:LocationShown`. Supply the same namespace and field

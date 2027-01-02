@@ -1022,6 +1022,25 @@ namespace {
 
 }  // namespace
 
+std::span<const std::byte>
+unique_xmp_payload(std::span<const std::byte> resources) noexcept
+{
+    // Use the same record boundaries and zero-tail rules as readback.
+    constexpr std::array<bool, 3U> select_xmp { false, true, false };
+    ResourceCursor cursor { resources, 0U, resources.size() };
+    std::span<const std::byte> item;
+    while (cursor.offset < cursor.end) {
+        if (next_resource(&cursor, select_xmp, &item)
+            == ResourceWalkStatus::Invalid)
+            return {};
+    }
+    if (cursor.changed_count[1U] != 1U)
+        return {};
+    const ResourceRecord& record = cursor.changed_record[1U];
+    return resources.subspan(static_cast<size_t>(record.data_offset),
+                             static_cast<size_t>(record.data_size));
+}
+
 bool
 verify_creation(std::span<const std::byte> before,
                 std::span<const std::byte> after, bool changed_exif,

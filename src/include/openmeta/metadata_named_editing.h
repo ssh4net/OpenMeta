@@ -79,7 +79,8 @@ edit_named_metadata(const MetaStore& input, MetadataNamedEditMode mode,
 /// XMP on the same JPEG or JP2 can retain unverified image claims.
 /// Check the encoded image before relying on them. JPEG XMP edits
 /// support one complete linked Extended XMP group. A changed extension
-/// receives a new packet identifier and chunk headers. Check ok() before
+/// receives a new packet identifier and chunk headers. For retained
+/// WebP and PSD values, see create_missing_metadata(). Check ok() before
 /// reading counts. A failed request leaves the caller's output unchanged.
 MetadataNamedEditResult
 edit_named_metadata(std::span<const std::byte> input,

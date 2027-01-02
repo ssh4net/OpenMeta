@@ -1,5 +1,14 @@
 # OpenMeta Changes
 
+## 0.8.69 - 2027-01-02
+
+- Allow named additions to IFD0 on a still WebP with padded MakerNote text
+  or a PSD v1 with a UTF-8 description in a TIFF ASCII field or a short
+  DateTime. Keep the original TIFF bytes except for the first IFD offset.
+- Keep an existing `exif:ColorSpace="-1"` in its original PSD v1 XMP
+  packet when editing unrelated properties. Refuse ambiguous or read-only
+  packets. The rules for new values and cross-image transfer are unchanged.
+
 ## 0.8.68 - 2027-01-01
 
 - Preserve unselected XMP properties during named edits on the same JPEG

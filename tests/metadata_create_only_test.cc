@@ -6,6 +6,7 @@
 #include "openmeta/metadata_create_only.h"
 #include "openmeta/metadata_named_editing.h"
 #include "openmeta/metadata_transfer.h"
+#include "openmeta/validate.h"
 
 #include <gtest/gtest.h>
 
@@ -146,26 +147,50 @@ namespace {
         return jpeg_with_exif(tiff);
     }
 
-    static Bytes jpeg_with_incomplete_maker_text()
+    static Bytes tiff_with_note(const char (&make)[6], uint32_t note_size)
     {
-        // The outer TIFF and opaque note are complete. The vendor directory
-        // refers to text that the camera did not include after the note.
         Bytes tiff = little_endian_tiff_header();
         container_test::append_tiff_uint(&tiff, 2U, 2U, false);
         container_test::append_tiff_entry(&tiff, {}, 0x010FU, 2U, 6U, {}, 38U);
         container_test::append_tiff_scalar_entry(&tiff, {}, 0x8769U, 4U, 44U);
         container_test::append_tiff_uint(&tiff, 4U, 0U, false);
-        const auto make = std::as_bytes(std::span("SIGMA", 6U));
-        tiff.insert(tiff.end(), make.begin(), make.end());
+        container_test::append_bytes(&tiff, std::as_bytes(std::span(make)));
         container_test::append_tiff_uint(&tiff, 2U, 1U, false);
-        container_test::append_tiff_entry(&tiff, {}, 0x927CU, 7U, 28U, {}, 62U);
+        container_test::append_tiff_entry(&tiff, {}, 0x927CU, 7U, note_size, {},
+                                          62U);
         container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        return tiff;
+    }
+
+    static Bytes jpeg_with_incomplete_maker_text()
+    {
+        // The outer TIFF and opaque note are complete. The vendor directory
+        // refers to text that the camera did not include after the note.
+        Bytes tiff           = tiff_with_note("SIGMA", 28U);
         const auto signature = std::as_bytes(std::span("SIGMA\0\0\0\0\1", 10U));
         tiff.insert(tiff.end(), signature.begin(), signature.end());
         container_test::append_tiff_uint(&tiff, 2U, 1U, false);
         container_test::append_tiff_entry(&tiff, {}, 0x0002U, 2U, 8U, {}, 90U);
         container_test::append_tiff_uint(&tiff, 4U, 0U, false);
         return jpeg_with_exif(tiff);
+    }
+
+    static Bytes webp_with_canon_text()
+    {
+        Bytes tiff = tiff_with_note("Canon", 26U);
+        container_test::append_tiff_uint(&tiff, 2U, 1U, false);
+        container_test::append_tiff_entry(&tiff, {}, 0x0006U, 2U, 8U, {}, 80U);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        container_test::append_bytes(&tiff,
+                                     std::as_bytes(std::span("Body\0\0\0")));
+        Bytes webp = container_test::make_webp_fixture();
+        webp[20] |= std::byte { 8U };
+        container_test::append_webp_chunk(&webp, fourcc('E', 'X', 'I', 'F'),
+                                          tiff);
+        const uint32_t size = static_cast<uint32_t>(webp.size() - 8U);
+        for (uint32_t i = 0U; i < 4U; ++i)
+            webp[4U + i] = static_cast<std::byte>((size >> (8U * i)) & 0xffU);
+        return webp;
     }
 
     static Bytes jpeg_with_printim()
@@ -424,6 +449,57 @@ namespace {
         const auto truncated = std::span(jpeg).first(jpeg.size() - 2U);
         EXPECT_FALSE(create_missing_metadata(truncated, comment, &output).ok());
         EXPECT_EQ(output, before);
+    }
+
+    TEST(MetadataCreateOnly, KeepsPrivateWebpTextInPlaceDuringIfd0Addition)
+    {
+        const Bytes input = webp_with_canon_text();
+        ReadTransferSourceSnapshotOptions inspect;
+        inspect.decode_makernote      = true;
+        inspect.preserve_raw_carriers = true;
+        const auto before = read_transfer_source_snapshot_bytes(input, inspect);
+        ASSERT_EQ(before.status, TransferStatus::Ok);
+        const auto& store      = before.snapshot.store;
+        const auto private_key = make_exif_tag_key_view("mk_canon0", 0x0006U);
+        const auto fields      = store.find_all(private_key);
+        ASSERT_EQ(fields.size(), 1U);
+        const auto checked = validate_entry(store, fields.front());
+        ASSERT_EQ(checked.error_count, 1U);
+        ASSERT_EQ(checked.issues.size(), 1U);
+        EXPECT_EQ(checked.issues.front().code,
+                  MetadataValidationIssueCode::InvalidWireType);
+        const MetadataAssignment copyright[] = { { "IFD0:Copyright", "Owner" } };
+        Bytes output;
+        const auto added = create_missing_metadata(input, copyright, &output);
+        ASSERT_TRUE(added.ok())
+            << metadata_create_only_status_name(added.status);
+        EXPECT_EQ(added.created, 1U);
+        const auto after = read_transfer_source_snapshot_bytes(output, inspect);
+        ASSERT_EQ(after.status, TransferStatus::Ok);
+        const auto& updated = after.snapshot.store;
+        EXPECT_EQ(text_value(updated, make_exif_tag_key_view("ifd0", 0x8298U)),
+                  "Owner");
+        ASSERT_EQ(updated.find_all(private_key).size(), 1U);
+        const auto note = make_exif_tag_key_view("exififd", 0x927CU);
+        ASSERT_EQ(store.find_all(note).size(), 1U);
+        ASSERT_EQ(updated.find_all(note).size(), 1U);
+        const auto& old_note = store.entry(store.find_all(note).front());
+        const auto& new_note = updated.entry(updated.find_all(note).front());
+        ASSERT_EQ(old_note.origin.maker_note_offset, 62U);
+        EXPECT_EQ(old_note.origin.maker_note_offset,
+                  new_note.origin.maker_note_offset);
+        const auto a = store.arena().span(old_note.value.data.span);
+        const auto b = updated.arena().span(new_note.value.data.span);
+        ASSERT_EQ(a.size(), 26U);
+        EXPECT_TRUE(std::equal(a.begin(), a.end(), b.begin(), b.end()));
+        Bytes again;
+        const auto replay = create_missing_metadata(output, copyright, &again);
+        ASSERT_TRUE(replay.ok());
+        EXPECT_EQ(replay.preserved, 1U);
+        EXPECT_EQ(again, output);
+        const MetadataAssignment other[] = { { "ExifIFD:ISO", "320" } };
+        EXPECT_FALSE(create_missing_metadata(input, other, &again).ok());
+        EXPECT_EQ(again, output);
     }
 
     TEST(MetadataCreateOnly, ChangesJpegTextWithoutInterpretingMakerFields)

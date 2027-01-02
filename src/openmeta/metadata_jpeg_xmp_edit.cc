@@ -8,6 +8,7 @@
 #include "meta_edit_internal.h"
 #include "meta_store_resource_internal.h"
 #include "metadata_named_editing_internal.h"
+#include "psd_edit_internal.h"
 #include "transfer_xmp_internal.h"
 #include "xmp_projection_internal.h"
 
@@ -87,6 +88,47 @@ namespace {
                              static_cast<size_t>(block.data_size));
     }
 
+    // A PSD exposes the whole resource section and selected nested
+    // carriers. Only the section owns the physical XMP resource.
+    static Bytes
+    psd_packet(Bytes input,
+               std::span<const TransferSourceRawCarrier> carriers) noexcept
+    {
+        const TransferSourceRawCarrier* parent = nullptr;
+        for (const auto& carrier : carriers) {
+            if (carrier.semantic_kind == TransferBlockKind::Xmp
+                || carrier.block.kind == ContainerBlockKind::Xmp
+                || carrier.block.kind == ContainerBlockKind::XmpExtended
+                || (carrier.block.kind == ContainerBlockKind::PhotoshopIrB
+                    && carrier.semantic_kind != TransferBlockKind::PhotoshopIrb))
+                return {};
+            if (carrier.semantic_kind != TransferBlockKind::PhotoshopIrb)
+                continue;
+            if (parent)
+                return {};
+            parent = &carrier;
+        }
+        if (!parent || !parent->payload_preserved)
+            return {};
+        const auto& block = parent->block;
+        if (block.format != ContainerFormat::Psd
+            || block.kind != ContainerBlockKind::PhotoshopIrB
+            || block.id != 0x3842494dU || block.outer_size < 4U
+            || block.outer_offset > input.size()
+            || block.outer_size > input.size() - block.outer_offset
+            || block.data_offset != block.outer_offset + 4U
+            || block.data_size != block.outer_size - 4U
+            || static_cast<uint64_t>(parent->payload.size()) != block.data_size)
+            return {};
+        const Bytes resources
+            = input.subspan(static_cast<size_t>(block.data_offset),
+                            static_cast<size_t>(block.data_size));
+        if (!std::equal(resources.begin(), resources.end(),
+                        parent->payload.begin(), parent->payload.end()))
+            return {};
+        return psd_edit_internal::unique_xmp_payload(resources);
+    }
+
     // Account for every physical carrier. The JPEG reader validates a
     // linked group but can ignore other groups that a rewrite would erase.
     static bool collect_packets(Bytes input,
@@ -94,6 +136,12 @@ namespace {
                                 TransferTargetFormat target,
                                 Packets* pair) noexcept
     {
+        if (target == TransferTargetFormat::Psd) {
+            pair->main.bytes = psd_packet(input, source.raw_carriers);
+            return !pair->main.bytes.empty()
+                   && index_jpeg_xmp_packet(pair->main.bytes,
+                                            &pair->main.layout);
+        }
         constexpr char standard[] = "http://ns.adobe.com/xap/1.0/";
         uint64_t size             = 0U;
         for (const auto& carrier : source.raw_carriers) {
@@ -411,16 +459,22 @@ namespace {
                                 == extension.layout.properties.size()
                             && extension.replacement.empty();
         Rewrite standard = plan_rewrite(main, vacant);
-        if (bundle->target_format == TransferTargetFormat::Jp2) {
+        if (bundle->target_format == TransferTargetFormat::Jp2
+            || bundle->target_format == TransferTargetFormat::Psd) {
             if (standard.retained + main.replacement.size()
                 > XmpDecodeLimits {}.max_input_bytes)
                 return TransferStatus::LimitExceeded;
-            // The JP2 package writer frames a typed XMP block as a UUID.
+            // The JP2 writer wraps this block in a UUID box. The PSD
+            // writer puts the same XML payload in an image resource.
             PreparedTransferBlock block;
-            block.kind     = TransferBlockKind::Xmp;
-            block.order    = 110U;
-            block.route    = "jp2:box-xml";
-            block.box_type = { 'x', 'm', 'l', ' ' };
+            block.kind  = TransferBlockKind::Xmp;
+            block.order = 110U;
+            if (bundle->target_format == TransferTargetFormat::Jp2) {
+                block.route    = "jp2:box-xml";
+                block.box_type = { 'x', 'm', 'l', ' ' };
+            } else {
+                block.route = "psd:xmp";
+            }
             rewrite(main, standard, {}, &block.payload);
             bundle->blocks.push_back(std::move(block));
             return TransferStatus::Ok;
@@ -479,6 +533,8 @@ prepare_indexed_xmp(Bytes input, const TransferSourceSnapshot& source,
                     std::span<const XmpNamespacePrefix> prefixes,
                     bool remove_packet, PreparedTransferBundle* bundle) noexcept
 {
+    if (bundle->target_format == TransferTargetFormat::Psd && remove_packet)
+        return TransferStatus::UnsafeData;
     Packets pair;
     if (!collect_packets(input, source, bundle->target_format, &pair)
         || !select_roots(source.store, operations, &pair))
@@ -517,6 +573,23 @@ verify_indexed_xmp(Bytes staged,
             && !(remove_packet
                  && after.read.xmp.status == XmpDecodeStatus::Unsupported)))
         return false;
+    if (bundle.target_format == TransferTargetFormat::Psd) {
+        const Bytes packet = psd_packet(staged, after.snapshot.raw_carriers);
+        if (remove_packet || packet.empty())
+            return false;
+        const PreparedTransferBlock* expected = nullptr;
+        for (const auto& block : bundle.blocks) {
+            if (block.kind != TransferBlockKind::Xmp)
+                continue;
+            if (expected || block.route != "psd:xmp")
+                return false;
+            expected = &block;
+        }
+        return expected && packet.size() == expected->payload.size()
+               && std::equal(packet.begin(), packet.end(),
+                             expected->payload.begin(),
+                             expected->payload.end());
+    }
     // The logical reader does not expose the link or orphan chunks. Also
     // compare the physical sequence against the exact prepared payloads.
     size_t next = 0U;

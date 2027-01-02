@@ -23248,6 +23248,26 @@ detail::prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
                                                      out_bundle, true);
 }
 
+bool
+detail::psd_xmp_would_be_filtered(const MetaStore& store) noexcept
+{
+    // Projection losses only describe entries that reached the serializer.
+    // Do not reinstate settings dropped by the rendered-image filters.
+    const TransferImageFilter filter { omit_auxiliary_image_root, true, false,
+                                       true };
+    for (const Entry& entry : store.entries()) {
+        if (entry.key.kind != MetaKeyKind::XmpProperty)
+            continue;
+        if (entry_is_image_dependent_for_target_transfer(store, entry, true,
+                                                         false, filter)
+            || entry_is_raw_color_calibration_for_rendered_transfer(store, entry)
+            || entry_is_camera_raw_settings_for_rendered_transfer(store, entry,
+                                                                  true))
+            return true;
+    }
+    return false;
+}
+
 TransferStatus
 detail::apply_create_only_packet_edit(std::span<const std::byte> input,
                                       const PreparedTransferBundle& bundle,

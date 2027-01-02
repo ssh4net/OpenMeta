@@ -28,6 +28,9 @@ struct Edits {
     bool require_iptc_action = false;
 };
 
+std::span<const std::byte>
+unique_xmp_payload(std::span<const std::byte> resources) noexcept;
+
 bool
 verify_creation(std::span<const std::byte> before,
                 std::span<const std::byte> after, bool changed_exif,

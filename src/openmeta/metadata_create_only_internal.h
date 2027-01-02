@@ -36,7 +36,11 @@ prepare_create_only_snapshot(const TransferSourceSnapshot& snapshot,
                              const PrepareTransferRequest& request,
                              PreparedTransferBundle* out_bundle) noexcept;
 
-// Change only selected RDF roots in one JPEG or JP2 packet, or a linked pair.
+// An indexed edit must respect the filters applied before XMP projection.
+bool
+psd_xmp_would_be_filtered(const MetaStore& store) noexcept;
+
+// Change selected RDF roots in a JPEG, JP2 or PSD packet, or a linked JPEG pair.
 // The reader hides the wire link and may ignore unrelated extension groups.
 TransferStatus
 prepare_indexed_xmp(std::span<const std::byte> input,

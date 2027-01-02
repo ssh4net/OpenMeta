@@ -119,6 +119,12 @@ preserves existing frame properties such as ``YCbCrPositioning`` without
 certifying their accuracy. A logical deletion can leave unreferenced
 bytes in the image. Use a separate workflow for secure erasure.
 
+When adding a missing IFD0 field, the editor can retain padded MakerNote
+text in still WebP or a UTF-8 description stored as TIFF ASCII and a
+short ``DateTime`` in PSD v1. It checks the original TIFF bytes except
+for the first directory offset. This path only adds fields and leaves
+the old values as written.
+
 JPEG edits that select only XMP or comments leave MakerNotes opaque.
 OpenMeta still checks the outer EXIF and verifies the original bytes.
 Selecting EXIF or IPTC through a field or a synchronized peer requires
@@ -137,8 +143,11 @@ an old compression value may disagree with the image header. Check the
 actual image before using either value.
 
 On the same PSD v1 document, an unrelated edit can retain a plain
-``crs:AlreadyApplied`` scalar of ``True`` or ``False``. These preservation
-rules do not change filtering when transferring to a different image.
+``crs:AlreadyApplied`` scalar of ``True`` or ``False``. When the only
+value that would be lost is ``exif:ColorSpace="-1"``, the editor can
+keep it in the original XML. This requires a single writable XMP
+resource with one RDF subject and unique roots. These rules leave
+filtering for transfer to another image unchanged.
 
 Named JPEG edits also support one standard XMP packet linked to one
 complete Extended XMP packet. The same names address either packet.
