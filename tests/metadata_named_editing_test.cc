@@ -6,7 +6,10 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <span>
 #include <string_view>
 #include <vector>
@@ -34,6 +37,92 @@ namespace {
             return {};
         const auto bytes = store.arena().span(value.data.span);
         return { reinterpret_cast<const char*>(bytes.data()), bytes.size() };
+    }
+
+    TEST(NamedEdits, UpdatesOnlyTheSelectedIimPairAndClearsStaleTime)
+    {
+        MetadataNamedOptions options;
+        options.synchronize = true;
+        MetaStore store;
+        Field initial[] = {
+            { "IPTC:DateCreated", "2025:09:13" },
+            { "IPTC:TimeCreated", "08:42:04Z" },
+            { "IPTC:DigitalCreationDate", "20250915" },
+            { "IPTC:DigitalCreationTime", "120405+0530" },
+            { "IPTC:Contact", "Desk A" },
+        };
+        ASSERT_TRUE(create_named_metadata(initial, &store, options).ok());
+        const auto created
+            = make_xmp_property_key_view("http://ns.adobe.com/photoshop/1.0/",
+                                         "DateCreated");
+        const auto digital
+            = make_xmp_property_key_view("http://ns.adobe.com/xap/1.0/",
+                                         "CreateDate");
+        const auto contacts    = make_iptc_dataset_key_view(2U, 118U);
+        const Field appended[] = { { "IPTC:Contact", "Büro B" } };
+        EXPECT_EQ(edit_named_metadata(store, Mode::Append, appended, &store,
+                                      options)
+                      .status,
+                  Status::IncompatibleMetadata);
+        EXPECT_EQ(text_at(store, contacts), "Desk A");
+        initial[4].value = "Büro A";
+        ASSERT_TRUE(create_named_metadata(initial, &store, options).ok());
+        ASSERT_TRUE(
+            edit_named_metadata(store, Mode::Append, appended, &store, options)
+                .ok());
+        EXPECT_EQ(text_at(store, contacts, 0U), "Büro A");
+        EXPECT_EQ(text_at(store, contacts, 1U), "Büro B");
+        const Field orphan[] = { { "IPTC:TimeCreated", "" } };
+        EXPECT_EQ(edit_named_metadata(store, Mode::Remove, orphan, &store,
+                                      options)
+                      .named.status,
+                  MetadataNamedStatus::Unsupported);
+        const Field replace[] = { { "IPTC:DateCreated", "2020-05" } };
+        ASSERT_TRUE(
+            edit_named_metadata(store, Mode::Replace, replace, &store, options)
+                .ok());
+        EXPECT_EQ(text_at(store, created), "2020-05");
+        EXPECT_TRUE(
+            store.find_all(make_iptc_dataset_key_view(2U, 60U)).empty());
+        EXPECT_EQ(text_at(store, digital), "2025-09-15T12:04:05+05:30");
+        const Field remove[] = { { "IPTC:DigitalCreationDate", "" } };
+        ASSERT_TRUE(
+            edit_named_metadata(store, Mode::Remove, remove, &store, options)
+                .ok());
+        EXPECT_TRUE(
+            store.find_all(make_iptc_dataset_key_view(2U, 62U)).empty());
+        EXPECT_TRUE(
+            store.find_all(make_iptc_dataset_key_view(2U, 63U)).empty());
+        EXPECT_TRUE(store.find_all(digital).empty());
+        EXPECT_TRUE(
+            store.find_all(make_exif_tag_key_view("exififd", 0x9004U)).empty());
+        EXPECT_TRUE(
+            store.find_all(make_exif_tag_key_view("exififd", 0x9012U)).empty());
+        EXPECT_EQ(text_at(store, created), "2020-05");
+    }
+
+    TEST(NamedEdits, ReplacesNativeDateWithDateAndTimeInEitherOrder)
+    {
+        MetaStore store;
+        const Field dates[] = { { "IPTC:DateCreated", "2024" },
+                                { "IPTC:DigitalCreationDate", "2025-09" } };
+        ASSERT_TRUE(create_named_metadata(dates, &store).ok());
+        const Field complete[] = {
+            { "IPTC:TimeCreated", "11:00:00Z" },
+            { "IPTC:DateCreated", "2024-11-05" },
+            { "IPTC:DigitalCreationDate", "2025-09-15" },
+            { "IPTC:DigitalCreationTime", "16:19:00-09:30" },
+        };
+        ASSERT_TRUE(
+            edit_named_metadata(store, Mode::Replace, complete, &store).ok());
+        EXPECT_EQ(text_at(store, make_iptc_dataset_key_view(2U, 55U)),
+                  "20241105");
+        EXPECT_EQ(text_at(store, make_iptc_dataset_key_view(2U, 60U)),
+                  "110000+0000");
+        EXPECT_EQ(text_at(store, make_iptc_dataset_key_view(2U, 62U)),
+                  "20250915");
+        EXPECT_EQ(text_at(store, make_iptc_dataset_key_view(2U, 63U)),
+                  "161900-0930");
     }
 
     TEST(NamedEdits, PreconditionFailureCannotPublishPartialChanges)
@@ -275,6 +364,342 @@ namespace {
     }
 
     using Bytes = std::vector<std::byte>;
+
+    static void append_be16(Bytes* bytes, uint16_t value)
+    {
+        bytes->push_back(static_cast<std::byte>((value >> 8U) & 0xffU));
+        bytes->push_back(static_cast<std::byte>(value & 0xffU));
+    }
+
+    static void append_iim_dataset(Bytes* bytes, uint8_t record,
+                                   uint8_t dataset, std::string_view value)
+    {
+        bytes->push_back(std::byte { 0x1cU });
+        bytes->push_back(static_cast<std::byte>(record));
+        bytes->push_back(static_cast<std::byte>(dataset));
+        append_be16(bytes, static_cast<uint16_t>(value.size()));
+        for (const char byte : value)
+            bytes->push_back(static_cast<std::byte>(byte));
+    }
+
+    static Bytes make_photoshop_resource(uint16_t id,
+                                         std::span<const std::byte> payload)
+    {
+        Bytes resource;
+        container_test::append_bytes(&resource,
+                                     std::as_bytes(std::span("8BIM", 4U)));
+        append_be16(&resource, id);
+        resource.push_back(std::byte { 0U });
+        resource.push_back(std::byte { 0U });
+        container_test::append_tiff_uint(&resource, 4U, payload.size(), true);
+        container_test::append_bytes(&resource, payload);
+        if ((payload.size() & 1U) != 0U)
+            resource.push_back(std::byte { 0U });
+        return resource;
+    }
+
+    static Bytes
+    make_photoshop_app13(std::span<const std::byte> iim_resource,
+                         std::span<const std::byte> private_resource)
+    {
+        Bytes payload;
+        container_test::append_bytes(&payload,
+                                     std::as_bytes(
+                                         std::span("Photoshop 3.0\0", 14U)));
+        container_test::append_bytes(&payload, iim_resource);
+        container_test::append_bytes(&payload, private_resource);
+        Bytes segment { std::byte { 0xffU }, std::byte { 0xedU } };
+        append_be16(&segment, static_cast<uint16_t>(payload.size() + 2U));
+        container_test::append_bytes(&segment, payload);
+        return segment;
+    }
+
+    static Bytes make_private_app1(uint16_t tag,
+                                   std::span<const std::byte> payload)
+    {
+        Bytes tiff = { std::byte { 'I' }, std::byte { 'I' }, std::byte { 42U },
+                       std::byte { 0U },  std::byte { 8U },  std::byte { 0U },
+                       std::byte { 0U },  std::byte { 0U } };
+        container_test::append_tiff_uint(&tiff, 2U, 1U, false);
+        container_test::append_tiff_entry(&tiff, {}, tag, 7U, payload.size(),
+                                          payload, 26U);
+        container_test::append_tiff_uint(&tiff, 4U, 0U, false);
+        container_test::append_bytes(&tiff, payload);
+        Bytes segment { std::byte { 0xffU }, std::byte { 0xe1U } };
+        container_test::append_tiff_uint(&segment, 2U, 2U + 6U + tiff.size(),
+                                         true);
+        container_test::append_bytes(&segment,
+                                     std::as_bytes(std::span("Exif\0\0", 6U)));
+        container_test::append_bytes(&segment, tiff);
+        return segment;
+    }
+
+    static Bytes make_printim_app1()
+    {
+        constexpr std::array<uint8_t, 22U> printim
+            = { 'P', 'r', 'i', 'n', 't', 'I', 'M', 0U, '0', '3', '0',
+                '0', 0U,  0U,  1U,  0U,  1U,  0U,  0U, 3U,  2U,  1U };
+        const auto payload = std::as_bytes(std::span(printim));
+        return make_private_app1(0xc4a5U, payload);
+    }
+
+    static void insert_after_soi(Bytes* image, std::span<const std::byte> bytes)
+    {
+        image->insert(image->begin() + 2, bytes.begin(), bytes.end());
+    }
+
+    static size_t count_bytes(std::span<const std::byte> bytes,
+                              std::span<const std::byte> sought)
+    {
+        size_t count = 0U;
+        auto first   = bytes.begin();
+        while (first != bytes.end()) {
+            const auto found = std::search(first, bytes.end(), sought.begin(),
+                                           sought.end());
+            if (found == bytes.end())
+                break;
+            ++count;
+            first = found + 1;
+        }
+        return count;
+    }
+
+    static std::span<const std::byte>
+    jpeg_scan_tail(std::span<const std::byte> image)
+    {
+        constexpr std::array<std::byte, 2U> sos = { std::byte { 0xffU },
+                                                    std::byte { 0xdaU } };
+        const auto found = std::search(image.begin(), image.end(), sos.begin(),
+                                       sos.end());
+        if (found == image.end())
+            return {};
+        return { &*found, static_cast<size_t>(image.end() - found) };
+    }
+
+    static MetaKeyView printim_key(std::string_view field)
+    {
+        MetaKeyView key;
+        key.kind                     = MetaKeyKind::PrintImField;
+        key.data.printim_field.field = field;
+        return key;
+    }
+
+    static void
+    expect_legacy_carriers(std::span<const std::byte> image,
+                           std::span<const std::byte> source,
+                           std::span<const std::byte> exif_segment,
+                           std::span<const std::byte> private_resource)
+    {
+        EXPECT_EQ(count_bytes(image, exif_segment), 1U);
+        EXPECT_EQ(count_bytes(image, private_resource), 1U);
+        const auto source_scan = jpeg_scan_tail(source);
+        const auto output_scan = jpeg_scan_tail(image);
+        ASSERT_FALSE(source_scan.empty());
+        ASSERT_EQ(output_scan.size(), source_scan.size());
+        EXPECT_TRUE(std::equal(source_scan.begin(), source_scan.end(),
+                               output_scan.begin()));
+    }
+
+    TEST(NamedEdits, AddsAndEditsIimBesideUntouchedLegacyExif)
+    {
+        const Bytes exif_segment = make_printim_app1();
+        Bytes old_iim;
+        append_iim_dataset(&old_iim, 2U, 5U, "Original headline");
+        const auto iim_resource    = make_photoshop_resource(0x0404U, old_iim);
+        const auto private_payload = std::as_bytes(
+            std::span("PrivateVendorBytes-71", 21U));
+        const auto private_resource = make_photoshop_resource(0x1234U,
+                                                              private_payload);
+        const Bytes app13           = make_photoshop_app13(iim_resource,
+                                                           private_resource);
+        Bytes source                = container_test::make_jpeg_fixture().bytes;
+        insert_after_soi(&source, exif_segment);
+        insert_after_soi(&source, app13);
+        EXPECT_EQ(count_bytes(source, exif_segment), 1U);
+        EXPECT_EQ(count_bytes(source, private_resource), 1U);
+
+        const auto initial = read_transfer_source_snapshot_bytes(source);
+        ASSERT_EQ(initial.status, TransferStatus::Ok);
+        ASSERT_EQ(initial.read.exif.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(text_at(initial.snapshot.store, printim_key("version")),
+                  "0300");
+        EXPECT_EQ(text_at(initial.snapshot.store,
+                          make_iptc_dataset_key_view(2U, 5U)),
+                  "Original headline");
+
+        const Field exif_reauthor[] = { { "IFD0:Artist", "Camera edit" } };
+        const Bytes sentinel { std::byte { 0xa5U }, std::byte { 0x5aU } };
+        Bytes refused           = sentinel;
+        const auto exif_refused = edit_named_metadata(source, Mode::Add,
+                                                      exif_reauthor, &refused);
+        EXPECT_FALSE(exif_refused.ok())
+            << metadata_named_edit_status_name(exif_refused.status);
+        EXPECT_EQ(refused, sentinel);
+
+        const Field contact[] = { { "IPTC:Contact", "Desk A" } };
+        Bytes image;
+        const auto added = edit_named_metadata(source, Mode::Add, contact,
+                                               &image);
+        ASSERT_TRUE(added.ok())
+            << metadata_named_edit_status_name(added.status) << " "
+            << static_cast<int>(added.transfer_status);
+        expect_legacy_carriers(image, source, exif_segment, private_resource);
+        auto read = read_transfer_source_snapshot_bytes(image);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        ASSERT_EQ(read.read.exif.status, ExifDecodeStatus::Ok);
+        EXPECT_EQ(text_at(read.snapshot.store, printim_key("version")), "0300");
+        EXPECT_EQ(text_at(read.snapshot.store,
+                          make_iptc_dataset_key_view(2U, 118U)),
+                  "Desk A");
+        EXPECT_EQ(text_at(read.snapshot.store,
+                          make_iptc_dataset_key_view(2U, 5U)),
+                  "Original headline");
+
+        const Bytes after_contact = image;
+        EXPECT_EQ(edit_named_metadata(image, Mode::Add, contact, &image).status,
+                  Status::AlreadyExists);
+        EXPECT_EQ(image, after_contact);
+
+        const Field both[] = { { "IPTC:Caption-Abstract", "Desk caption" },
+                               { "XMP-dc:Title", "First title" } };
+        const auto mixed = edit_named_metadata(image, Mode::Add, both, &image);
+#if !defined(OPENMETA_HAS_EXPAT) || !OPENMETA_HAS_EXPAT
+        // XMP readback is unavailable. Never publish only the native half.
+        EXPECT_EQ(mixed.status, Status::VerificationFailed);
+        EXPECT_EQ(image, after_contact);
+#else
+        ASSERT_TRUE(mixed.ok())
+            << metadata_named_edit_status_name(mixed.status) << " "
+            << static_cast<int>(mixed.transfer_status);
+        expect_legacy_carriers(image, source, exif_segment, private_resource);
+        read = read_transfer_source_snapshot_bytes(image);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        EXPECT_EQ(text_at(read.snapshot.store,
+                          make_iptc_dataset_key_view(2U, 120U)),
+                  "Desk caption");
+        EXPECT_EQ(text_at(read.snapshot.store,
+                          make_xmp_property_key_view(
+                              kDc, "title[@xml:lang=x-default]")),
+                  "First title");
+
+        const Field replace[] = { { "IPTC:Contact", "Desk B" },
+                                  { "XMP-dc:Title", "Revised title" } };
+        const auto changed = edit_named_metadata(image, Mode::Replace, replace,
+                                                 &image);
+        ASSERT_TRUE(changed.ok())
+            << metadata_named_edit_status_name(changed.status) << " "
+            << static_cast<int>(changed.transfer_status);
+        expect_legacy_carriers(image, source, exif_segment, private_resource);
+        read = read_transfer_source_snapshot_bytes(image);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        EXPECT_EQ(text_at(read.snapshot.store,
+                          make_iptc_dataset_key_view(2U, 118U)),
+                  "Desk B");
+        EXPECT_EQ(text_at(read.snapshot.store,
+                          make_xmp_property_key_view(
+                              kDc, "title[@xml:lang=x-default]")),
+                  "Revised title");
+
+        const Field remove[] = { { "IPTC:Contact", "" },
+                                 { "XMP-dc:Title", "" } };
+        const auto erased    = edit_named_metadata(image, Mode::Remove, remove,
+                                                   &image);
+        ASSERT_TRUE(erased.ok())
+            << metadata_named_edit_status_name(erased.status) << " "
+            << static_cast<int>(erased.transfer_status);
+        expect_legacy_carriers(image, source, exif_segment, private_resource);
+        read = read_transfer_source_snapshot_bytes(image);
+        ASSERT_EQ(read.status, TransferStatus::Ok);
+        EXPECT_TRUE(
+            read.snapshot.store.find_all(make_iptc_dataset_key_view(2U, 118U))
+                .empty());
+        EXPECT_EQ(text_at(read.snapshot.store,
+                          make_iptc_dataset_key_view(2U, 120U)),
+                  "Desk caption");
+        EXPECT_TRUE(read.snapshot.store
+                        .find_all(make_xmp_property_key_view(
+                            kDc, "title[@xml:lang=x-default]"))
+                        .empty());
+        EXPECT_EQ(text_at(read.snapshot.store, printim_key("version")), "0300");
+#endif
+    }
+
+    TEST(NamedEdits, AcceptsEmptyIimAndOnlyZeroPaddingAfterWholeDatasets)
+    {
+        const Field add[] = { { "IPTC:Contact", "Desk" } };
+        for (unsigned kind = 0; kind < 3U; ++kind) {
+            SCOPED_TRACE(kind);
+            Bytes payload;
+            if (kind) {
+                append_iim_dataset(&payload, 2U, 25U, "Lake");
+                append_iim_dataset(&payload, 2U, 25U, "Reed");
+                payload.resize(payload.size() + 12U);
+                if (kind == 2U)
+                    payload.back() = std::byte { 0x71U };
+            }
+            const auto iim = make_photoshop_resource(0x0404U, payload);
+            Bytes image    = container_test::make_jpeg_fixture().bytes;
+            insert_after_soi(&image, make_photoshop_app13(iim, {}));
+            const Bytes original = image;
+            const auto result    = edit_named_metadata(image, Mode::Add, add,
+                                                       &image);
+            if (kind == 2U) {
+                EXPECT_EQ(result.status, Status::UnsafeCarrier);
+                EXPECT_EQ(image, original);
+                continue;
+            }
+            ASSERT_TRUE(result.ok())
+                << metadata_named_edit_status_name(result.status);
+            const auto read = read_transfer_source_snapshot_bytes(image);
+            ASSERT_EQ(read.status, TransferStatus::Ok);
+            const auto& store = read.snapshot.store;
+            EXPECT_EQ(text_at(store, make_iptc_dataset_key_view(2U, 118U)),
+                      "Desk");
+            const auto tags = make_iptc_dataset_key_view(2U, 25U);
+            ASSERT_EQ(store.find_all(tags).size(), kind ? 2U : 0U);
+            if (kind) {
+                EXPECT_EQ(text_at(store, tags, 0U), "Lake");
+                EXPECT_EQ(text_at(store, tags, 1U), "Reed");
+            }
+        }
+    }
+
+    TEST(NamedEdits, RefusesMovingEmbeddedIimOutOfExif)
+    {
+        Bytes payload;
+        append_iim_dataset(&payload, 2U, 25U, "Reed");
+        Bytes image = container_test::make_jpeg_fixture().bytes;
+        insert_after_soi(&image, make_private_app1(0x83bbU, payload));
+        const auto initial = read_transfer_source_snapshot_bytes(image);
+        ASSERT_EQ(initial.status, TransferStatus::Ok);
+        ASSERT_EQ(text_at(initial.snapshot.store,
+                          make_iptc_dataset_key_view(2U, 25U)),
+                  "Reed");
+        const Bytes original = image;
+        const Field add[]    = { { "IPTC:Contact", "Desk" } };
+        const auto result = edit_named_metadata(image, Mode::Add, add, &image);
+        EXPECT_EQ(result.status, Status::UnsafeCarrier);
+        EXPECT_EQ(image, original);
+    }
+
+    TEST(NamedEdits, RefusesMalformedTouchedIimWithoutChangingJpeg)
+    {
+        const Bytes exif_segment  = make_printim_app1();
+        const Bytes malformed_iim = { std::byte { 0x1cU }, std::byte { 2U },
+                                      std::byte { 5U },    std::byte { 0U },
+                                      std::byte { 8U },    std::byte { 'x' } };
+        const auto iim_resource   = make_photoshop_resource(0x0404U,
+                                                            malformed_iim);
+        Bytes source              = container_test::make_jpeg_fixture().bytes;
+        insert_after_soi(&source, exif_segment);
+        insert_after_soi(&source, make_photoshop_app13(iim_resource, {}));
+        const Bytes original = source;
+        const Field add[]    = { { "IPTC:Contact", "Desk" } };
+        const auto refused   = edit_named_metadata(source, Mode::Add, add,
+                                                   &source);
+        EXPECT_FALSE(refused.ok());
+        EXPECT_EQ(source, original);
+    }
 
     TEST(NamedEdits, ReplacesAndRemovesOneExifTagThenItsLastSibling)
     {

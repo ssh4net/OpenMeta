@@ -67,6 +67,52 @@ namespace {
         return store->add_entry(entry);
     }
 
+    static EntryId add_ifd0_rational(MetaStore* store, BlockId block,
+                                     uint16_t tag, uint32_t numerator,
+                                     uint32_t denominator, EntryFlags flags,
+                                     uint32_t order)
+    {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store->arena(), "ifd0", tag);
+        entry.value        = make_urational(numerator, denominator);
+        entry.origin.block = block;
+        entry.origin.order_in_block = order;
+        entry.flags                 = flags;
+        return store->add_entry(entry);
+    }
+
+    static EntryId add_ifd0_u16(MetaStore* store, BlockId block, uint16_t tag,
+                                uint16_t value, EntryFlags flags,
+                                uint32_t order)
+    {
+        Entry entry;
+        entry.key          = make_exif_tag_key(store->arena(), "ifd0", tag);
+        entry.value        = make_u16(value);
+        entry.origin.block = block;
+        entry.origin.order_in_block = order;
+        entry.flags                 = flags;
+        return store->add_entry(entry);
+    }
+
+    static MetaStore make_print_resolution_source(std::string_view x_resolution,
+                                                  std::string_view y_resolution,
+                                                  std::string_view unit,
+                                                  EntryFlags x_flags,
+                                                  EntryFlags y_flags,
+                                                  EntryFlags unit_flags)
+    {
+        MetaStore store;
+        const BlockId block = store.add_block(BlockInfo {});
+        (void)add_xmp_text(&store, block, "http://ns.adobe.com/tiff/1.0/",
+                           "XResolution", x_resolution, x_flags, 0U);
+        (void)add_xmp_text(&store, block, "http://ns.adobe.com/tiff/1.0/",
+                           "YResolution", y_resolution, y_flags, 1U);
+        (void)add_xmp_text(&store, block, "http://ns.adobe.com/tiff/1.0/",
+                           "ResolutionUnit", unit, unit_flags, 2U);
+        store.finalize();
+        return store;
+    }
+
     static EntryId add_exif_text(MetaStore* store, BlockId block, uint16_t tag,
                                  std::string_view value, uint32_t order)
     {
@@ -1045,6 +1091,449 @@ namespace {
             EXPECT_TRUE(arena_bytes_equal(output, sentinel_arena));
             EXPECT_TRUE(active_iptc_text(output, 5U, "sentinel"));
         }
+    }
+
+    TEST(MetadataTranslation,
+         PrintResolutionTranslatesCompleteGroupAsExactRationals)
+    {
+        MetaStore source = make_print_resolution_source("30000/101", "90.125",
+                                                        "2", EntryFlags::Dirty,
+                                                        EntryFlags::None,
+                                                        EntryFlags::None);
+        MetaStore translated;
+        const MetadataTechnicalTranslationResult result
+            = translate_xmp_print_resolution_metadata(
+                source, MetadataPrintResolutionTranslationOptions {},
+                &translated);
+        ASSERT_EQ(result.status, MetadataTechnicalTranslationStatus::Ok);
+        EXPECT_EQ(result.source_properties, 3U);
+        EXPECT_EQ(result.groups_translated, 1U);
+        EXPECT_EQ(result.entries_added, 3U);
+        const Entry* x    = active_exif_entry(translated, "ifd0", 0x011aU);
+        const Entry* y    = active_exif_entry(translated, "ifd0", 0x011bU);
+        const Entry* unit = active_exif_entry(translated, "ifd0", 0x0128U);
+        ASSERT_NE(x, nullptr);
+        ASSERT_NE(y, nullptr);
+        ASSERT_NE(unit, nullptr);
+        ASSERT_EQ(x->value.kind, MetaValueKind::Scalar);
+        ASSERT_EQ(y->value.kind, MetaValueKind::Scalar);
+        ASSERT_EQ(unit->value.kind, MetaValueKind::Scalar);
+        ASSERT_EQ(x->value.elem_type, MetaElementType::URational);
+        ASSERT_EQ(y->value.elem_type, MetaElementType::URational);
+        ASSERT_EQ(unit->value.elem_type, MetaElementType::U16);
+        EXPECT_EQ(x->value.data.ur.numer, 30000U);
+        EXPECT_EQ(x->value.data.ur.denom, 101U);
+        EXPECT_EQ(y->value.data.ur.numer, 721U);
+        EXPECT_EQ(y->value.data.ur.denom, 8U);
+        EXPECT_EQ(unit->value.data.u64, 2U);
+        EXPECT_STREQ(tiff_resolution_unit_name(2U), "inches");
+
+        const size_t before = translated.entries().size();
+        const MetadataTechnicalTranslationResult repeated
+            = translate_xmp_print_resolution_metadata(
+                translated, MetadataPrintResolutionTranslationOptions {},
+                &translated);
+        ASSERT_EQ(repeated.status, MetadataTechnicalTranslationStatus::Ok);
+        EXPECT_EQ(repeated.groups_unchanged, 1U);
+        EXPECT_EQ(repeated.entries_added, 0U);
+        EXPECT_EQ(translated.entries().size(), before);
+
+        MetaStore in_place
+            = make_print_resolution_source("180/7", "450/13", "3",
+                                           EntryFlags::Dirty, EntryFlags::None,
+                                           EntryFlags::None);
+        const MetadataTechnicalTranslationResult in_place_result
+            = translate_xmp_print_resolution_metadata(
+                in_place, MetadataPrintResolutionTranslationOptions {},
+                &in_place);
+        ASSERT_EQ(in_place_result.status,
+                  MetadataTechnicalTranslationStatus::Ok);
+        EXPECT_EQ(in_place_result.entries_added, 3U);
+        EXPECT_NE(active_exif_entry(in_place, "ifd0", 0x011aU), nullptr);
+        EXPECT_NE(active_exif_entry(in_place, "ifd0", 0x011bU), nullptr);
+        EXPECT_NE(active_exif_entry(in_place, "ifd0", 0x0128U), nullptr);
+    }
+
+    TEST(MetadataTranslation,
+         PrintResolutionRejectsMalformedGroupsAndHonorsLimits)
+    {
+        MetaStore sentinel;
+        const BlockId sentinel_block = sentinel.add_block(BlockInfo {});
+        ASSERT_NE(sentinel_block, kInvalidBlockId);
+        ASSERT_NE(add_iptc_bytes(&sentinel, sentinel_block, 5U, "sentinel", 0U),
+                  kInvalidEntryId);
+        sentinel.finalize();
+        const std::vector<std::byte> sentinel_arena(
+            sentinel.arena().bytes().begin(), sentinel.arena().bytes().end());
+
+        MetaStore incomplete;
+        const BlockId incomplete_block = incomplete.add_block(BlockInfo {});
+        ASSERT_NE(incomplete_block, kInvalidBlockId);
+        ASSERT_NE(add_xmp_text(&incomplete, incomplete_block,
+                               "http://ns.adobe.com/tiff/1.0/", "XResolution",
+                               "180/1", EntryFlags::Dirty, 0U),
+                  kInvalidEntryId);
+        incomplete.finalize();
+        MetaStore output = sentinel;
+        MetadataTechnicalTranslationResult result
+            = translate_xmp_print_resolution_metadata(
+                incomplete, MetadataPrintResolutionTranslationOptions {},
+                &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::UnsupportedSourceShape);
+        EXPECT_EQ(result.failed_mapping,
+                  MetadataTechnicalTranslationMapping::TiffYResolution);
+        EXPECT_EQ(output.entries().size(), sentinel.entries().size());
+        EXPECT_TRUE(arena_bytes_equal(output, sentinel_arena));
+
+        using Status  = MetadataTechnicalTranslationStatus;
+        using Mapping = MetadataTechnicalTranslationMapping;
+        struct Invalid final {
+            std::string_view x;
+            std::string_view unit;
+            EntryFlags y_flags;
+            Status status;
+            Mapping mapping;
+        };
+        constexpr Invalid invalid[] = {
+            { "0/1", "2", EntryFlags::None, Status::InvalidSourceValue,
+              Mapping::TiffXResolution },
+            { "-1/7", "2", EntryFlags::None, Status::InvalidSourceValue,
+              Mapping::TiffXResolution },
+            { "2/0", "2", EntryFlags::None, Status::InvalidSourceValue,
+              Mapping::TiffXResolution },
+            { "1/4294967296", "2", EntryFlags::None,
+              Status::UnsupportedPrecision, Mapping::TiffXResolution },
+            { "4294967296", "2", EntryFlags::None, Status::UnsupportedPrecision,
+              Mapping::TiffXResolution },
+            { "180/1", "4", EntryFlags::None, Status::InvalidSourceValue,
+              Mapping::TiffResolutionUnit },
+            { "180/1", "2.0", EntryFlags::None, Status::InvalidSourceValue,
+              Mapping::TiffResolutionUnit },
+            { "180/1", "2", EntryFlags::Truncated, Status::InvalidSourceValue,
+              Mapping::TiffYResolution },
+            { "180/1", "2", EntryFlags::Unreadable, Status::InvalidSourceValue,
+              Mapping::TiffYResolution },
+        };
+        for (const auto& bad : invalid) {
+            const auto source
+                = make_print_resolution_source(bad.x, "90/1", bad.unit,
+                                               EntryFlags::Dirty, bad.y_flags,
+                                               EntryFlags::None);
+            result = translate_xmp_print_resolution_metadata(source, {},
+                                                             &output);
+            EXPECT_EQ(result.status, bad.status) << bad.x << " " << bad.unit;
+            EXPECT_EQ(result.failed_mapping, bad.mapping);
+            EXPECT_EQ(output.entries().size(), sentinel.entries().size());
+            EXPECT_TRUE(arena_bytes_equal(output, sentinel_arena));
+        }
+
+        for (const std::string_view path :
+             { "XResolution", "XResolution[1]", "XResolution/rdf:value" }) {
+            MetaStore store;
+            const auto block              = store.add_block(BlockInfo {});
+            constexpr std::string_view ns = "http://ns.adobe.com/tiff/1.0/";
+            ASSERT_NE(add_xmp_text(&store, block, ns, "XResolution", "180/1",
+                                   EntryFlags::Dirty, 0U),
+                      kInvalidEntryId);
+            ASSERT_NE(add_xmp_text(&store, block, ns, "YResolution", "90/1",
+                                   EntryFlags::None, 1U),
+                      kInvalidEntryId);
+            ASSERT_NE(add_xmp_text(&store, block, ns, "ResolutionUnit", "2",
+                                   EntryFlags::None, 2U),
+                      kInvalidEntryId);
+            ASSERT_NE(add_xmp_text(&store, block, ns, path, "181/1",
+                                   EntryFlags::None, 3U),
+                      kInvalidEntryId);
+            store.finalize();
+            result = translate_xmp_print_resolution_metadata(store, {},
+                                                             &output);
+            EXPECT_EQ(result.status, path == "XResolution"
+                                         ? Status::AmbiguousSource
+                                         : Status::UnsupportedSourceShape);
+            EXPECT_EQ(result.failed_mapping, Mapping::TiffXResolution);
+            EXPECT_TRUE(arena_bytes_equal(output, sentinel_arena));
+        }
+
+        MetaStore container;
+        const BlockId container_block = container.add_block(BlockInfo {});
+        ASSERT_NE(container_block, kInvalidBlockId);
+        const std::array<std::byte, 2U> container_bytes = { std::byte { 1U },
+                                                            std::byte { 2U } };
+        MetaValue container_value;
+        container_value.kind      = MetaValueKind::Array;
+        container_value.elem_type = MetaElementType::U8;
+        container_value.count     = 2U;
+        container_value.data.span = container.arena().append(
+            std::span<const std::byte>(container_bytes.data(),
+                                       container_bytes.size()));
+        ASSERT_NE(add_xmp_value(&container, container_block,
+                                "http://ns.adobe.com/tiff/1.0/", "XResolution",
+                                container_value, EntryFlags::None, 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&container, container_block,
+                               "http://ns.adobe.com/tiff/1.0/", "YResolution",
+                               "90/1", EntryFlags::Dirty, 1U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&container, container_block,
+                               "http://ns.adobe.com/tiff/1.0/",
+                               "ResolutionUnit", "2", EntryFlags::None, 2U),
+                  kInvalidEntryId);
+        container.finalize();
+        result = translate_xmp_print_resolution_metadata(
+            container, MetadataPrintResolutionTranslationOptions {}, &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::InvalidSourceValue);
+        EXPECT_EQ(result.failed_mapping,
+                  MetadataTechnicalTranslationMapping::TiffXResolution);
+
+        MetaStore cross_origin;
+        const BlockId first_block  = cross_origin.add_block(BlockInfo {});
+        const BlockId second_block = cross_origin.add_block(BlockInfo {});
+        ASSERT_NE(first_block, kInvalidBlockId);
+        ASSERT_NE(second_block, kInvalidBlockId);
+        ASSERT_NE(add_xmp_text(&cross_origin, first_block,
+                               "http://ns.adobe.com/tiff/1.0/", "XResolution",
+                               "180/1", EntryFlags::Dirty, 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&cross_origin, second_block,
+                               "http://ns.adobe.com/tiff/1.0/", "YResolution",
+                               "90/1", EntryFlags::None, 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&cross_origin, second_block,
+                               "http://ns.adobe.com/tiff/1.0/",
+                               "ResolutionUnit", "2", EntryFlags::None, 1U),
+                  kInvalidEntryId);
+        cross_origin.finalize();
+        result = translate_xmp_print_resolution_metadata(
+            cross_origin, MetadataPrintResolutionTranslationOptions {},
+            &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::AmbiguousSource);
+        EXPECT_EQ(result.failed_mapping,
+                  MetadataTechnicalTranslationMapping::TiffYResolution);
+
+        MetaStore bounded = make_print_resolution_source("30000/101", "90.125",
+                                                         "2", EntryFlags::Dirty,
+                                                         EntryFlags::None,
+                                                         EntryFlags::None);
+        MetadataPrintResolutionTranslationOptions options;
+        options.max_text_bytes_per_property = 4U;
+        result = translate_xmp_print_resolution_metadata(bounded, options,
+                                                         &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::ValueTooLong);
+        options.max_text_bytes_per_property
+            = kMetadataTechnicalTranslationMaxTextBytesPerProperty;
+        options.max_added_entries = 2U;
+        result = translate_xmp_print_resolution_metadata(bounded, options,
+                                                         &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::EntryLimitExceeded);
+        options.max_added_entries
+            = kMetadataPrintResolutionTranslationMaxAddedEntries;
+        options.max_operations = 2U;
+        result = translate_xmp_print_resolution_metadata(bounded, options,
+                                                         &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::OperationLimitExceeded);
+        EXPECT_EQ(output.entries().size(), sentinel.entries().size());
+        EXPECT_TRUE(arena_bytes_equal(output, sentinel_arena));
+
+        MetaStore over_text_budget
+            = make_print_resolution_source("30000/101", "90.125", "2",
+                                           EntryFlags::Dirty, EntryFlags::None,
+                                           EntryFlags::None);
+        options.max_operations = kMetadataTechnicalTranslationMaxOperations;
+        options.max_total_text_bytes = 10U;
+        result = translate_xmp_print_resolution_metadata(over_text_budget,
+                                                         options, &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::SourceLimitExceeded);
+        EXPECT_EQ(output.entries().size(), sentinel.entries().size());
+        EXPECT_TRUE(arena_bytes_equal(output, sentinel_arena));
+
+        MetaStore resource_limited;
+        const BlockId resource_block = resource_limited.add_block(BlockInfo {});
+        ASSERT_NE(resource_block, kInvalidBlockId);
+        resource_limited.constrain_resources(1U, 1024U);
+        ASSERT_NE(add_xmp_text(&resource_limited, resource_block,
+                               "http://ns.adobe.com/xap/1.0/", "CreatorTool",
+                               "used", EntryFlags::None, 0U),
+                  kInvalidEntryId);
+        EXPECT_EQ(add_xmp_text(&resource_limited, resource_block,
+                               "http://ns.adobe.com/xap/1.0/", "CreatorTool",
+                               "rejected", EntryFlags::None, 1U),
+                  kInvalidEntryId);
+        resource_limited.finalize();
+        ASSERT_TRUE(resource_limited.resource_limit_exceeded());
+        result = translate_xmp_print_resolution_metadata(
+            resource_limited, MetadataPrintResolutionTranslationOptions {},
+            &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::SourceLimitExceeded);
+        EXPECT_EQ(output.entries().size(), sentinel.entries().size());
+        EXPECT_TRUE(arena_bytes_equal(output, sentinel_arena));
+    }
+
+    TEST(MetadataTranslation,
+         PrintResolutionReconcilesNativeConflictsByFieldAndPolicy)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        const EntryId x_source
+            = add_xmp_text(&source, block, "http://ns.adobe.com/tiff/1.0/",
+                           "XResolution", "30000/101", EntryFlags::Dirty, 0U);
+        const EntryId y_source
+            = add_xmp_text(&source, block, "http://ns.adobe.com/tiff/1.0/",
+                           "YResolution", "90.125", EntryFlags::None, 1U);
+        ASSERT_NE(x_source, kInvalidEntryId);
+        ASSERT_NE(y_source, kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&source, block, "http://ns.adobe.com/tiff/1.0/",
+                               "ResolutionUnit", "2", EntryFlags::None, 2U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_ifd0_rational(&source, block, 0x011aU, 30000U, 101U,
+                                    EntryFlags::None, 3U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_ifd0_rational(&source, block, 0x011bU, 100U, 1U,
+                                    EntryFlags::None, 4U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_ifd0_u16(&source, block, 0x0128U, 2U, EntryFlags::None,
+                               5U),
+                  kInvalidEntryId);
+        source.finalize();
+        const std::vector<std::byte> source_arena(source.arena().bytes().begin(),
+                                                  source.arena().bytes().end());
+        const size_t source_entries = source.entries().size();
+
+        MetaStore output;
+        MetadataTechnicalTranslationResult result
+            = translate_xmp_print_resolution_metadata(
+                source, MetadataPrintResolutionTranslationOptions {}, &output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::NativeConflict);
+        EXPECT_EQ(result.failed_mapping,
+                  MetadataTechnicalTranslationMapping::TiffYResolution);
+        EXPECT_EQ(result.failed_source_entry, y_source);
+
+        MetadataPrintResolutionTranslationOptions options;
+        options.conflict_policy
+            = MetadataTechnicalTranslationConflictPolicy::PreserveExisting;
+        result = translate_xmp_print_resolution_metadata(source, options,
+                                                         &output);
+        ASSERT_EQ(result.status, MetadataTechnicalTranslationStatus::Ok);
+        EXPECT_EQ(result.groups_preserved, 1U);
+        const Entry* preserved_y = active_exif_entry(output, "ifd0", 0x011bU);
+        ASSERT_NE(preserved_y, nullptr);
+        EXPECT_EQ(preserved_y->value.data.ur.numer, 100U);
+        EXPECT_EQ(output.entries().size(), source_entries);
+
+        options.conflict_policy
+            = MetadataTechnicalTranslationConflictPolicy::ReplaceExisting;
+        result = translate_xmp_print_resolution_metadata(source, options,
+                                                         &output);
+        ASSERT_EQ(result.status, MetadataTechnicalTranslationStatus::Ok);
+        EXPECT_EQ(result.groups_translated, 1U);
+        EXPECT_EQ(result.entries_updated, 1U);
+        const Entry* translated_y = active_exif_entry(output, "ifd0", 0x011bU);
+        ASSERT_NE(translated_y, nullptr);
+        EXPECT_EQ(translated_y->value.data.ur.numer, 721U);
+        EXPECT_EQ(translated_y->value.data.ur.denom, 8U);
+
+        MetaStore unit_conflict;
+        const BlockId unit_block = unit_conflict.add_block(BlockInfo {});
+        ASSERT_NE(unit_block, kInvalidBlockId);
+        const EntryId unit_source
+            = add_xmp_text(&unit_conflict, unit_block,
+                           "http://ns.adobe.com/tiff/1.0/", "ResolutionUnit",
+                           "2", EntryFlags::Dirty, 2U);
+        ASSERT_NE(unit_source, kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&unit_conflict, unit_block,
+                               "http://ns.adobe.com/tiff/1.0/", "XResolution",
+                               "30000/101", EntryFlags::None, 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&unit_conflict, unit_block,
+                               "http://ns.adobe.com/tiff/1.0/", "YResolution",
+                               "90.125", EntryFlags::None, 1U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_ifd0_rational(&unit_conflict, unit_block, 0x011aU, 30000U,
+                                    101U, EntryFlags::None, 3U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_ifd0_rational(&unit_conflict, unit_block, 0x011bU, 721U,
+                                    8U, EntryFlags::None, 4U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_ifd0_u16(&unit_conflict, unit_block, 0x0128U, 3U,
+                               EntryFlags::None, 5U),
+                  kInvalidEntryId);
+        unit_conflict.finalize();
+        MetaStore unit_output;
+        result = translate_xmp_print_resolution_metadata(
+            unit_conflict, MetadataPrintResolutionTranslationOptions {},
+            &unit_output);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::NativeConflict);
+        EXPECT_EQ(result.failed_mapping,
+                  MetadataTechnicalTranslationMapping::TiffResolutionUnit);
+        EXPECT_EQ(result.failed_source_entry, unit_source);
+
+        MetaStore alias = source;
+        const std::vector<std::byte> alias_arena(alias.arena().bytes().begin(),
+                                                 alias.arena().bytes().end());
+        result = translate_xmp_print_resolution_metadata(
+            alias, MetadataPrintResolutionTranslationOptions {}, &alias);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::NativeConflict);
+        EXPECT_EQ(alias.entries().size(), source_entries);
+        EXPECT_TRUE(arena_bytes_equal(alias, alias_arena));
+        EXPECT_EQ(source.entries().size(), source_entries);
+        EXPECT_TRUE(arena_bytes_equal(source, source_arena));
+    }
+
+    TEST(MetadataTranslation, PrintResolutionPropagatesCompleteDirtyDeletion)
+    {
+        MetaStore source;
+        const BlockId block = source.add_block(BlockInfo {});
+        ASSERT_NE(block, kInvalidBlockId);
+        const EntryFlags deleted = EntryFlags::Dirty | EntryFlags::Deleted;
+        ASSERT_NE(add_xmp_text(&source, block, "http://ns.adobe.com/tiff/1.0/",
+                               "XResolution", "", deleted, 0U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&source, block, "http://ns.adobe.com/tiff/1.0/",
+                               "YResolution", "", deleted, 1U),
+                  kInvalidEntryId);
+        ASSERT_NE(add_xmp_text(&source, block, "http://ns.adobe.com/tiff/1.0/",
+                               "ResolutionUnit", "", deleted, 2U),
+                  kInvalidEntryId);
+        source.finalize();
+
+        MetaStore translated;
+        MetadataTechnicalTranslationResult result
+            = translate_xmp_print_resolution_metadata(
+                source, MetadataPrintResolutionTranslationOptions {},
+                &translated);
+        ASSERT_EQ(result.status, MetadataTechnicalTranslationStatus::Ok);
+        EXPECT_EQ(result.entries_added, 3U);
+        EXPECT_TRUE(has_exif_dirty_tombstone(translated, "ifd0", 0x011aU));
+        EXPECT_TRUE(has_exif_dirty_tombstone(translated, "ifd0", 0x011bU));
+        EXPECT_TRUE(has_exif_dirty_tombstone(translated, "ifd0", 0x0128U));
+        const size_t translated_size = translated.entries().size();
+        result                       = translate_xmp_print_resolution_metadata(
+            translated, MetadataPrintResolutionTranslationOptions {},
+            &translated);
+        ASSERT_EQ(result.status, MetadataTechnicalTranslationStatus::Ok);
+        EXPECT_EQ(result.groups_unchanged, 1U);
+        EXPECT_EQ(result.entries_added, 0U);
+        EXPECT_EQ(translated.entries().size(), translated_size);
+
+        MetaStore partial
+            = make_print_resolution_source("", "90/1", "2", deleted,
+                                           EntryFlags::None, EntryFlags::None);
+        result = translate_xmp_print_resolution_metadata(
+            partial, MetadataPrintResolutionTranslationOptions {}, &translated);
+        EXPECT_EQ(result.status,
+                  MetadataTechnicalTranslationStatus::UnsupportedSourceShape);
+        EXPECT_EQ(result.entries_added, 0U);
     }
 
     TEST(MetadataTranslation, HonorsSourceSelectionAndRejectsDuplicates)

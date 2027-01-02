@@ -2,6 +2,7 @@
 
 #include "openmeta/metadata_translation.h"
 
+#include "metadata_iptc_datetime_internal.h"
 #include "metadata_logical_field_internal.h"
 
 #include "openmeta/meta_edit.h"
@@ -659,6 +660,20 @@ namespace {
     }
 
 }  // namespace
+
+uint8_t
+detail::iptc_date_precision(std::string_view text) noexcept
+{
+    DateParts date;
+    return parse_date(text, &date) == Status::Ok ? date.precision : 0U;
+}
+
+bool
+detail::valid_iptc_time(std::string_view text) noexcept
+{
+    TimeParts time;
+    return parse_time(text, &time) == Status::Ok;
+}
 
 MetadataIptcDateToXmpResult
 translate_iptc_dates_to_xmp(const MetaStore& source,

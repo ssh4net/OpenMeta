@@ -140,10 +140,44 @@ creation of a new CFA or LinearRaw primary from already rendered values as
 outside this export profile. A qualifying DNG needs a valid backing container
 and image plane. [Existing DNG target contract](../writer_target_contract.md)
 
+## Photographic readback in 0.8.70
+
+One Nikon NEF, a camera TIFF, a PSD v1, a JPEG with a replacement frame
+and an OpenEXR image with added capture attributes supplied the source
+metadata. Each source ran against one encoded profile per destination.
+The test used 55 embedded edits, 10 BMP or Netpbm sidecars and five EXR
+files written by the host from prepared attributes. DNG tests used a
+separate existing LinearRaw target. They cover metadata editing on that
+target and give no evidence of RAW pixel conversion.
+
+All 70 cases retained the target image data and passed their output checks.
+The 65 file and sidecar routes refused a contradictory width and left the
+previous output intact. The EXR host owned the other five image layouts.
+
+The source inventory contained 2,117 field and destination combinations.
+Eight camera make or model values belonged to the existing DNG target.
+For the other 2,109 cases, readback used ExifTool 13.68 and the EXR host.
+
+| Source policy | Source values retained | Remaining differences |
+| --- | ---: | --- |
+| Include existing XMP with default precedence | 2,087 | 13 modification dates and nine creation times on the PSD routes |
+| Prefer existing XMP on those PSD routes | 2,100 | Nine creation times on targets without native IIM |
+
+The PSD has minute-precision XMP modification time with a zone and a
+second-precision EXIF time without a zone. Its IIM creation time also has
+a zone absent from the Photoshop XMP date. In a separate trial the host
+selected the IIM zone for the matching local creation time and preferred
+existing XMP. All 13 routes retained that choice. This changed 13 source
+XMP values and is excluded from the original-value counts above.
+Report the choice to the caller when both sources matter.
+
+These measurements apply to the selected fields and profiles. They leave
+other camera families, layouts and field combinations open.
+
 ## Current pair coverage
 
-The percentages estimate how much of this contract has an implementation
-and evidence. The unit is readiness of the specified workflow. Field
+The 0.8.43 percentages below estimate how much of this contract has an
+implementation and evidence. The unit is readiness of the specified workflow. Field
 retention and independent profile qualification have their own checks below.
 
 | Destination | Camera RAW | TIFF | PSD | EXR | JPEG reference | Available destination route |

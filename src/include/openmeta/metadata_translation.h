@@ -182,6 +182,9 @@ enum class MetadataTechnicalTranslationMapping : uint8_t {
     XmpLensMake,
     XmpLensModel,
     XmpLensSerialNumber,
+    TiffXResolution,
+    TiffYResolution,
+    TiffResolutionUnit,
 };
 
 /// Caller-selected bounded reverse technical mappings.
@@ -273,6 +276,51 @@ metadata_technical_translation_status_name(
 const char*
 metadata_technical_translation_mapping_name(
     MetadataTechnicalTranslationMapping mapping) noexcept;
+
+/// Experimental reverse TIFF print-resolution translation contract.
+inline constexpr uint32_t kMetadataPrintResolutionTranslationContractVersion
+    = 1U;
+inline constexpr uint32_t kMetadataPrintResolutionTranslationMaxAddedEntries
+    = 3U;
+
+/// Caller-selected bounded reverse print-resolution mapping.
+struct MetadataPrintResolutionTranslationOptions final {
+    MetadataTechnicalTranslationSourceMode source_mode
+        = MetadataTechnicalTranslationSourceMode::DirtyOnly;
+    MetadataTechnicalTranslationConflictPolicy conflict_policy
+        = MetadataTechnicalTranslationConflictPolicy::FailOnConflict;
+    uint32_t max_added_entries
+        = kMetadataPrintResolutionTranslationMaxAddedEntries;
+    uint32_t max_operations = kMetadataTechnicalTranslationMaxOperations;
+    uint32_t max_text_bytes_per_property
+        = kMetadataTechnicalTranslationMaxTextBytesPerProperty;
+    uint64_t max_total_text_bytes
+        = kMetadataTechnicalTranslationMaxTotalTextBytes;
+};
+
+/**
+ * \brief Translate one complete XMP/TIFF print-resolution group into IFD0.
+ *
+ * This call is opt-in and maps exact `tiff:XResolution`, `tiff:YResolution`,
+ * and `tiff:ResolutionUnit` values together. Resolution values accept exact
+ * positive integers, decimals or fractions that fit TIFF unsigned rationals.
+ * Floating-point scalars, unreadable or truncated properties and multiple
+ * origin blocks fail the group. Authored fields can share kInvalidBlockId.
+ * Supply the exact host settings in the store before calling this function.
+ * The default policy rejects a different or partial native group. Units are
+ * limited to TIFF values 1 (None), 2 (Inches), and 3 (cm). In DirtyOnly mode,
+ * one dirty member selects all three exact active properties, including clean
+ * companions. Three dirty tombstones carry native delete intent. Incomplete
+ * and mixed-deletion groups fail. This function handles IFD0 print
+ * settings only. It does not translate focal-plane resolution or infer image
+ * geometry. On failure the output remains unchanged, including when
+ * out_store aliases the source.
+ */
+MetadataTechnicalTranslationResult
+translate_xmp_print_resolution_metadata(
+    const MetaStore& source,
+    const MetadataPrintResolutionTranslationOptions& options,
+    MetaStore* out_store);
 
 /// Experimental camera/lens/spectral ASCII writeback contract.
 inline constexpr uint32_t kMetadataCameraTextTranslationContractVersion = 2U;

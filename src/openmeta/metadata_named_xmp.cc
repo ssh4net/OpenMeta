@@ -3,12 +3,14 @@
 #include "metadata_named_xmp_internal.h"
 
 #include "metadata_logical_field_internal.h"
+#include "metadata_named_coordinate_internal.h"
 #include "xmp_datetime_internal.h"
 #include "xmp_prefix_internal.h"
 #include "xmp_structure_internal.h"
 
 #include <algorithm>
 #include <charconv>
+#include <utility>
 
 namespace openmeta {
 
@@ -400,6 +402,25 @@ namespace detail {
                     if (!present)
                         return { Status::InvalidValue, records[begin].field };
                 }
+                for (const auto& pair : kNamedPairedRecordMembers) {
+                    if (!record_named(records[begin], pair.uri, pair.record))
+                        continue;
+                    uint32_t first_field  = kInvalidMetadataCreationFieldIndex;
+                    uint32_t second_field = kInvalidMetadataCreationFieldIndex;
+                    for (size_t i = begin; i < end; ++i) {
+                        if (records[i].member == pair.first)
+                            first_field = records[i].field;
+                        else if (records[i].member == pair.second)
+                            second_field = records[i].field;
+                    }
+                    const bool first_present
+                        = first_field != kInvalidMetadataCreationFieldIndex;
+                    const bool second_present
+                        = second_field != kInvalidMetadataCreationFieldIndex;
+                    if (first_present != second_present)
+                        return { Status::InvalidValue,
+                                 first_present ? first_field : second_field };
+                }
                 begin = end;
             }
             return {};
@@ -520,6 +541,149 @@ namespace detail {
             return true;
         }
 
+        static Status append_u64(uint64_t value, std::string* out) noexcept
+        {
+            char digits[20];
+            const auto converted
+                = std::to_chars(digits, digits + sizeof(digits), value);
+            if (converted.ec != std::errc {})
+                return Status::LimitExceeded;
+            out->append(digits, static_cast<size_t>(converted.ptr - digits));
+            return Status::Ok;
+        }
+
+        static Status gps_coordinate(View value, bool latitude,
+                                     std::string* normalized) noexcept
+        {
+            if (value.find(',') != View::npos) {
+                std::array<URational, 3> components {};
+                char reference = 0;
+                return metadata_gps_coordinate(value, latitude, &components,
+                                               &reference)
+                           ? Status::Ok
+                           : Status::InvalidValue;
+            }
+            if (value.size() > 128U)
+                return Status::LimitExceeded;
+            std::array<URational, 3> components {};
+            bool negative = false;
+            const capture::NumericParseStatus parsed
+                = metadata_named_decimal_coordinate(value, latitude,
+                                                    &components, &negative);
+            if (parsed == capture::NumericParseStatus::OutOfRange)
+                return Status::OutOfRange;
+            if (parsed != capture::NumericParseStatus::Ok)
+                return Status::InvalidValue;
+
+            normalized->clear();
+            Status status = append_u64(components[0].numer, normalized);
+            if (status != Status::Ok)
+                return status;
+            normalized->push_back(',');
+            status = append_u64(components[1].numer, normalized);
+            if (status != Status::Ok)
+                return status;
+            normalized->push_back(',');
+            const URational seconds = components[2];
+            if (seconds.denom == 0U)
+                return Status::OutOfRange;
+            const uint64_t whole = seconds.numer / seconds.denom;
+            uint64_t remainder   = seconds.numer % seconds.denom;
+            status               = append_u64(whole, normalized);
+            if (status != Status::Ok)
+                return status;
+            if (remainder != 0U) {
+                normalized->push_back('.');
+                uint32_t digits = 0U;
+                while (remainder != 0U && digits < 18U) {
+                    remainder *= 10U;
+                    const uint64_t digit = remainder / seconds.denom;
+                    remainder %= seconds.denom;
+                    normalized->push_back(static_cast<char>('0' + digit));
+                    ++digits;
+                }
+                if (remainder != 0U)
+                    return Status::OutOfRange;
+            }
+            normalized->push_back(latitude ? (negative ? 'S' : 'N')
+                                           : (negative ? 'W' : 'E'));
+
+            std::array<URational, 3> reparsed {};
+            char reference = 0;
+            if (!metadata_gps_coordinate(*normalized, latitude, &reparsed,
+                                         &reference)
+                || reference
+                       != (latitude ? (negative ? 'S' : 'N')
+                                    : (negative ? 'W' : 'E')))
+                return Status::OutOfRange;
+            for (size_t i = 0U; i < components.size(); ++i) {
+                if (static_cast<uint64_t>(components[i].numer)
+                        * reparsed[i].denom
+                    != static_cast<uint64_t>(reparsed[i].numer)
+                           * components[i].denom)
+                    return Status::OutOfRange;
+            }
+            return Status::Ok;
+        }
+
+        static Status gps_altitude(View value, std::string* normalized) noexcept
+        {
+            if (value.empty() || value.front() == '+' || value.front() == '-'
+                || value.find_first_of("eE") != View::npos)
+                return Status::InvalidValue;
+            capture::ExactRatio altitude;
+            const capture::NumericParseStatus parsed
+                = capture::parse_exact_ratio(value, false, &altitude);
+            if (parsed == capture::NumericParseStatus::OutOfRange)
+                return Status::OutOfRange;
+            if (parsed != capture::NumericParseStatus::Ok)
+                return Status::InvalidValue;
+            if (altitude.numerator > UINT32_MAX
+                || altitude.denominator > UINT32_MAX)
+                return Status::OutOfRange;
+            const auto status = append_u64(altitude.numerator, normalized);
+            if (status != Status::Ok)
+                return status;
+            normalized->push_back('/');
+            return append_u64(altitude.denominator, normalized);
+        }
+
+        static bool plus_telephone_type(View value) noexcept
+        {
+            constexpr View prefix = "http://ns.useplus.org/ldf/vocab/";
+            if (!value.starts_with(prefix))
+                return false;
+            value.remove_prefix(prefix.size());
+            return value == "work" || value == "home" || value == "cell"
+                   || value == "fax" || value == "pager";
+        }
+
+        static Status typed_xmp_value(const Matched& match, View value,
+                                      std::string* normalized) noexcept
+        {
+            if (match.declared)
+                return Status::Ok;
+            if (match.uri == kNamedIptcExt) {
+                if (match.type == "degrees")
+                    return gps_coordinate(value,
+                                          match.name.ends_with(
+                                              "/exif:GPSLatitude"),
+                                          normalized);
+                if (match.type == "metres")
+                    return gps_altitude(value, normalized);
+                if (match.type == "reference" && value != "0" && value != "1")
+                    return Status::InvalidValue;
+            } else if (match.uri == kNamedPlus
+                       && (match.name
+                               == "XMP-plus:Licensor[]/LicensorTelephoneType1"
+                           || match.name
+                                  == "XMP-plus:Licensor[]/LicensorTelephoneType2")
+                       && !plus_telephone_type(value)) {
+                return Status::InvalidValue;
+            }
+            return Status::Ok;
+        }
+
         struct Occurrence final {
             View name;
             View language;
@@ -621,6 +785,19 @@ namespace detail {
                 || (match.type == "uri" && !named_absolute_uri(field.value))
                 || (match.type == "country_code" && !country_code(field.value)))
                 return { Status::InvalidValue, owner };
+            std::string normalized;
+            const Status typed = typed_xmp_value(match, field.value,
+                                                 &normalized);
+            if (typed != Status::Ok)
+                return { typed, owner };
+            View value = field.value;
+            if (!normalized.empty()) {
+                // Size once, before taking views into owned strings.
+                if (plan->normalized_values.empty())
+                    plan->normalized_values.resize(selected.size());
+                plan->normalized_values[i] = std::move(normalized);
+                value                      = plan->normalized_values[i];
+            }
             if (match.type == "xmp_date") {
                 xmp_datetime::ParsedXmpDateTime parsed;
                 if (!xmp_datetime::parse_xmp_datetime(field.value, &parsed,
@@ -663,7 +840,7 @@ namespace detail {
             plan->entries.push_back(
                 { owner,
                   { make_xmp_property_key_view(match.uri, path),
-                    make_value_view_text(field.value, TextEncoding::Utf8) } });
+                    make_value_view_text(value, TextEncoding::Utf8) } });
         }
         const auto limited = check_record_limits(records);
         if (!limited.ok())

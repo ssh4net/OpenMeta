@@ -7,11 +7,12 @@
 #include "openmeta/meta_value.h"
 #include "openmeta/printim_decode.h"
 
+#include "exif_directory_scope_internal.h"
 #include "exif_tiff_decode_internal.h"
-#include "mrw_decode_internal.h"
-#include "sony_sr2_decode_internal.h"
 #include "geotiff_decode_internal.h"
 #include "metadata_structured_fields_internal.h"
+#include "mrw_decode_internal.h"
+#include "sony_sr2_decode_internal.h"
 
 #include <array>
 #include <cstdint>
@@ -3208,6 +3209,46 @@ namespace {
         uint64_t offset  = 0;
     };
 
+    // Only an unambiguous scalar ExifIFD pointer in IFD0 owns the
+    // modification-time companions. Other TIFF trees may share a store.
+    struct PrimaryExifLink final {
+        BlockId root    = kInvalidBlockId;
+        uint64_t offset = 0U;
+        bool seen       = false;
+
+        BlockInfo info(const IfdTask& task, BlockId next) noexcept
+        {
+            if (task.kind == ExifIfdKind::Ifd && task.index == 0U) {
+                root = next;
+                return exif_internal::primary_exif_info(root);
+            }
+            if (task.kind == ExifIfdKind::ExifIfd && offset != 0U
+                && task.offset == offset)
+                return exif_internal::primary_exif_info(root);
+            return {};
+        }
+
+        void observe(const TiffConfig& cfg, BlockId block, uint16_t type,
+                     uint64_t count, uint64_t field) noexcept
+        {
+            if (block != root || root == kInvalidBlockId)
+                return;
+            // Include invalid or duplicate pointers in the ambiguity check.
+            const bool single = !seen && count == 1U;
+            seen              = true;
+            offset            = 0U;
+            if (!single)
+                return;
+            if (type == 4U || type == 13U) {
+                // BigTIFF stores LONG/IFD in the first half of an 8-byte slot.
+                offset = static_cast<uint32_t>(
+                    cfg.bigtiff && !cfg.le ? field >> 32U : field);
+            } else if (cfg.bigtiff && (type == 16U || type == 18U)) {
+                offset = field;
+            }
+        }
+    };
+
     struct IfdSink final {
         ExifIfdRef* out = nullptr;
         uint32_t cap    = 0;
@@ -5440,6 +5481,7 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
     ExifOuterLayout layout(options.decode_makernote && !cfg.bigtiff
                            && !maker_tiff_base
                            && tiff_bytes.size() <= UINT16_MAX);
+    PrimaryExifLink primary_link;
     std::array<IfdTask, 256> stack_buf {};
     std::array<uint64_t, 256> visited_offs {};
     std::array<uint8_t, 256> visited_masks {};
@@ -5622,7 +5664,8 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
         }
 
         layout.occupy(task.offset, next_ifd_off_pos - task.offset + 4U);
-        BlockId block = store.add_block(BlockInfo {});
+        BlockId block = store.add_block(
+            primary_link.info(task, store.block_count()));
         ExifIfdRef ref;
         ref.kind   = task.kind;
         ref.index  = task.index;
@@ -5695,6 +5738,9 @@ decode_exif_tiff_contiguous(std::span<const std::byte> tiff_bytes,
                 value_or_off    = v64;
                 value_field_off = eoff + 12;
             }
+
+            if (tag == 0x8769U)
+                primary_link.observe(cfg, block, type, count, value_or_off);
 
             const uint64_t unit = tiff_type_size(type);
             if (unit == 0) {
@@ -7822,6 +7868,7 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
 
     ExifOuterLayout layout(options.decode_makernote && !cfg.bigtiff
                            && !maker_tiff_base && tiff.size <= UINT16_MAX);
+    PrimaryExifLink primary_link;
     std::array<IfdTask, 256> tasks {};
     std::array<uint64_t, 256> visited_offsets {};
     std::array<uint8_t, 256> visited_masks {};
@@ -7923,7 +7970,8 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
         }
 
         layout.occupy(task.offset, next_offset - task.offset + 4U);
-        const BlockId block = store.add_block(BlockInfo {});
+        const BlockId block = store.add_block(
+            primary_link.info(task, store.block_count()));
         ExifIfdRef ifd_ref;
         ifd_ref.kind   = task.kind;
         ifd_ref.index  = task.index;
@@ -7999,6 +8047,9 @@ decode_exif_tiff_callback(const RandomAccessSourceRange& tiff, MetaStore& store,
                 count           = count32;
                 value_or_offset = value32;
             }
+
+            if (tag == 0x8769U)
+                primary_link.observe(cfg, block, type, count, value_or_offset);
 
             const uint64_t unit  = tiff_type_size(type);
             uint64_t value_bytes = 0U;

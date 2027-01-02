@@ -14887,8 +14887,8 @@ namespace {
         }
         const auto& property        = key.data.xmp_property;
         const std::string_view ns   = arena_string(arena, property.schema_ns);
-        const std::string_view name = xmp_transfer_property_base(
-            arena_string(arena, property.property_path));
+        const auto path = arena_string(arena, property.property_path);
+        const std::string_view name = xmp_transfer_property_base(path);
         const bool exif = ns == "http://ns.adobe.com/exif/1.0/"
                           || ns == "http://cipa.jp/exif/1.0/";
         const bool tiff = ns == "http://ns.adobe.com/tiff/1.0/";
@@ -14898,13 +14898,26 @@ namespace {
                     && (name == "GPSTag" || name == "GPSInfoIFDPointer")))) {
             return true;
         }
+        // Structured members retain the namespace of their root. Only
+        // remove coordinates, leaving the rest of each location intact.
+        if (gps && ns == "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
+            && (name == "LocationCreated" || name == "LocationShown")) {
+            const size_t member = path.find('/');
+            if (member != path.npos
+                && xmp_transfer_property_base(path.substr(member + 1U))
+                       .starts_with("GPS"))
+                return true;
+        }
         if (!personal) {
             return false;
         }
+        if (ns == "http://ns.useplus.org/ldf/xmp/1.0/") {
+            return name == "Licensor" || name == "Licensee"
+                   || name == "CopyrightOwner" || name == "ImageCreator"
+                   || name == "ImageSupplier";
+        }
         // Subjects can identify the original file. Regions can name people.
-        if (detail::xmp_region_or_subject(ns,
-                                          arena_string(arena,
-                                                       property.property_path)))
+        if (detail::xmp_region_or_subject(ns, path))
             return true;
         if (ns == "http://purl.org/dc/elements/1.1/") {
             return name == "creator" || name == "rights"

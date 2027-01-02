@@ -1218,7 +1218,9 @@ struct PrepareTransferRequest final {
     /// supply native text.
     bool xmp_sync_descriptive_to_native = false;
     /// Omit known GPS fields from regenerated metadata, including EXR
-    /// projection and EXIF/XMP aliases. With JPEG EXIF enabled, also
+    /// projection, EXIF/XMP aliases and GPS members of IPTC Extension
+    /// LocationCreated and LocationShown. Text and identifiers in those
+    /// records can still identify places. With JPEG EXIF enabled, also
     /// remove recognized GPS records from retained FLIR APP1 data. JPEG,
     /// PNG, WebP, HEIF, AVIF and CR3 require replacement or removal of
     /// enabled EXIF and XMP. PNG also removes known GPS text and raw profiles.
@@ -1227,7 +1229,9 @@ struct PrepareTransferRequest final {
     /// Check application-specific data separately before sharing an image.
     bool omit_gps = false;
     /// Omit recognized creator, copyright, owner, contact, person and serial
-    /// fields from regenerated metadata. With JPEG EXIF enabled, also clear
+    /// fields from regenerated metadata. This includes PLUS Licensor,
+    /// Licensee, ImageCreator, ImageSupplier and CopyrightOwner records.
+    /// With JPEG EXIF enabled, also clear
     /// FLIR camera, lens and filter serials in the destination. JPEG, PNG,
     /// WebP, HEIF, AVIF and CR3 require replacement or removal of enabled
     /// EXIF and XMP. JPEG also requires an IPTC decision. PNG removes recognized

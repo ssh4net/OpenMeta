@@ -107,17 +107,21 @@ metacreate --input photo.jp2 --output copy.jp2 IFD0:Artist=Lee XMP-dc:Title=Lake
 metacreate --input layers.psd --output copy.psd IFD0:Artist=Lee IPTC:Keywords=lake
 ```
 
-For a JPEG edit that adds only XMP, comments or both, OpenMeta validates the
-changed metadata and compares every byte outside those segments. In multi-picture JPEGs,
+For a named JPEG edit that selects only XMP, IPTC-IIM or comments,
+OpenMeta leaves camera EXIF intact and skips the MakerNote decoder. The
+outer EXIF must still be readable. Selecting EXIF directly or through a
+synchronized peer requires full validation. In multi-picture JPEGs,
 only the primary image size and secondary image offsets in the MPF index
 may change. OpenMeta checks the updated index against the planned values
 and requires identical image data through the end of the file.
 
-JPEG XMP and comment edits leave the MakerNote bytes inside EXIF and
-skip the vendor decoder. A private directory that the decoder cannot
-interpret therefore need not block the edit. The outer EXIF must still
-be readable. Requests that select EXIF or IPTC, including synchronized
-peers and removals, still use the full read and validation path.
+For IPTC changes, OpenMeta compares the original Photoshop APP13 datasets
+with the decoded values in order, including duplicates. It accepts an empty
+IPTC slot and zero padding after complete datasets. It refuses unexplained
+bytes or an attempt to move IPTC out of EXIF. A mixed APP13 can split
+into separate markers. Other Photoshop resources keep their original bytes
+and order. OpenMeta does not recalculate an existing Photoshop IPTC digest.
+See [JPEG resource handling](canonical_serialization.md).
 
 OpenMeta can populate a single standard JPEG APP1 XMP packet containing
 an empty RDF document, optionally with one empty description. It checks
@@ -160,6 +164,8 @@ with open("photo.jpg", "rb") as image:
 With `preferred`, an unqualified name uses EXIF, then IPTC-IIM, then XMP
 in order of availability. The example selects IFD0 Artist, IPTC Headline
 and XMP-dc Title. A qualified name always selects its specified group.
+For compatibility, unqualified `DateCreated` still selects Photoshop XMP.
+Use `IPTC:DateCreated` to select the IIM date.
 
 `metacreate` accepts UTF-8 arguments. On Windows it converts the native
 Unicode command line to UTF-8 for both filenames and metadata values.
@@ -371,7 +377,7 @@ include ICC profiles. MIE, VRD and DR4 output are not supported.
 ### Catalog and synchronized creation
 
 Named creation uses contract 3. EXV support brings the create-only API to contract 4.
-Discovery lists 357 primary names. Rebuild C++ clients with matching
+Discovery lists 385 primary names. Rebuild C++ clients with matching
 headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 
 | Group | Names | Coverage and limits |
@@ -380,8 +386,8 @@ headers and binaries after the change to `MetadataNamedOptions` on ABI 4.
 | ExifIFD | 101 | Exposure, sensitivity, lens, date, identity, rendering, sensors, comments, subject coordinates, processing history and capture measurements. |
 | GPS | 31 | All native GPS fields except the automatically generated GPSVersionID. |
 | Composite | 1 | Composite:ISO generates a sensitivity group. Grouped dates and signed GPS values use the native descriptors and aliases. |
-| IPTC-IIM | 20 | The full descriptive, priority, location and editorial mapping table. |
-| XMP | 172 | The 20 shared property families, dates, rights, identifiers, labels, ratings, people and the additional fields below. |
+| IPTC-IIM | 27 | The 20 descriptive, priority, location and editorial datasets, two date/time pairs, program, version and contact. |
+| XMP | 193 | The 20 shared property families, dates, rights, identifiers, labels, ratings, people and the additional fields below. |
 | JPEG | 1 | Ordered native comments in the primary image. |
 | PNG | 20 | Descriptive text, collections and language variants in native text chunks. |
 
@@ -411,14 +417,49 @@ metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee I
   bridge handles description, a single creator and copyright. Localized
   siblings are retained. The other 15 editorial and location mappings use
   the IPTC/XMP translators.
+- Content creation uses Photoshop DateCreated and IPTC DateCreated with
+  optional TimeCreated. The date can have year, month or day precision.
 - Digital creation time uses XMP CreateDate, EXIF DateTimeDigitized with
-  companions and IPTC digital creation date/time. A fractional second cannot
+  companions and IPTC digital creation date/time. EXIF needs a full day
+  and clock time. A fractional second cannot
   be represented in IPTC and causes refusal. Capture and modification time
   stay independent.
 - Other names stay in the selected native group. Existing mismatched values,
   partial lists and contradictory input groups fail a synchronized edit.
   Disable synchronization for ordinary create-only preservation. In the
   CLI, use `--synchronize` with `--input` or `--format exv`.
+
+### IIM dates, program and contact (0.8.70)
+
+```sh
+metacreate --format iptc --output session.iim \
+  IPTC:DateCreated=2024-02-29 IPTC:TimeCreated=08:15:40+09:00 \
+  IPTC:DigitalCreationDate=20240301 IPTC:DigitalCreationTime=120000Z \
+  IPTC:OriginatingProgram=Studio IPTC:ProgramVersion=1.2 \
+  'IPTC:Contact=Editorial desk' 'IPTC:Contact=Rights office'
+```
+
+The writer encodes each date as eight digits. Supply `YYYY`, `YYYY-MM`,
+`YYYY-MM-DD`, the corresponding forms with colons, or `YYYYMMDD` with
+zeroes for unknown month and day. A time requires a full day in the same
+request. Order does not matter. Use `HH:MM:SS` or `HHMMSS` with an optional
+`Z`, `±HH:MM` or `±HHMM` suffix. An omitted offset stays absent. `Z`
+writes `+0000` and `-0000` keeps its sign. Fractions fail the request.
+See [date translation](translation.md#native-iptc-creation-dates-to-xmp-0818)
+for calendar and clock limits.
+
+Replacing an IIM date without a time also clears its previous time.
+Removing the date removes both members. You can remove a time alone
+with synchronization off. With synchronization on, include the date in
+the removal or replace the content date with a date-only value.
+
+`OriginatingProgram`, `ProgramVersion` and each `Contact` allow 32, 10
+and 128 encoded bytes respectively. Repeat `Contact` in the desired order.
+These datasets have no exact portable XMP mapping. In particular, a contact
+need not identify the creator. JPEG, classic TIFF and PSD v1 named edits
+can store them in IIM. For cross-format transfers use `--loss-policy report`
+to inspect omitted properties or `--loss-policy preserve` to stop if no
+selected carrier retains them.
 
 ### Versioned EXIF and capture records
 
@@ -618,16 +659,16 @@ within a parent. You may submit records out of order. Repeat a list field
 to add items in input order. Use `-fr` or another language suffix for an
 alternative. The default language is `x-default`.
 
-| Group | New names | What the fields describe |
+| Group | Names | What the fields describe |
 | --- | ---: | --- |
 | IPTC Core | 5 | Localized alt text and extended descriptions, intellectual genre, scene codes and subject codes. |
 | IPTC Core | 8 | Creator address, city, region, postal code, country, work phone, email and URL. The short names and `CreatorContactInfo/Ci…` paths select the same fields. |
-| IPTC Extension | 16 | One capture location and any number of depicted locations within the request limits. Both support localized names, location IDs and address fields. |
+| IPTC Extension | 26 | One capture location and a list of depicted locations with localized names, two identifier lists, GPS fields and addresses. |
 | PLUS and XMP Rights | 3 | Licensee names and IDs in an ordered list, plus a bag of owners. |
 | IPTC Extension | 15 | Image regions, including boundaries, names, identifiers, roles and content types. |
 | Metadata Working Group | 11 | Image dimensions, named regions, types, descriptions and normalized rectangular areas. |
 | IPTC Extension | 62 | Events, organizations, AI source information, model and availability details, artwork, people, products, contributors, terms, registry entries and rights expressions. |
-| PLUS | 18 | Release information, restrictions, creators, suppliers, owners and licensors. |
+| PLUS | 29 | Release information, restrictions, copyright status, creators, suppliers, owners, licensor addresses and telephone pairs. |
 
 #### IPTC Extension and PLUS records
 
@@ -660,6 +701,23 @@ For `Licensor` the writer follows the [PLUS XMP schema](https://ns.useplus.org/L
 and ExifTool and writes an ordered `rdf:Seq`. IPTC section 11.24 lists
 `rdf:Bag` for the same property.
 
+Use complete PLUS vocabulary URIs for `XMP-plus:CopyrightStatus` and
+telephone types. Append `CS-PRO`, `CS-PUB` or `CS-UNK` for protected,
+public domain or unknown status to `http://ns.useplus.org/ldf/vocab/`.
+Each `Licensor[n]` can include `LicensorStreetAddress`,
+`LicensorExtendedAddress`, `LicensorCity`, `LicensorRegion`,
+`LicensorPostalCode` and `LicensorCountry`. Supply each telephone with
+its type in the same record. Use suffix `1` or `2` on both fields.
+The type URI ends in `work`, `home`, `cell`, `fax` or `pager`.
+
+```sh
+metacreate --format xmp --output license.xmp \
+  XMP-plus:CopyrightStatus=http://ns.useplus.org/ldf/vocab/CS-PRO \
+  'XMP-plus:Licensor[1]/LicensorCity=Paris' \
+  'XMP-plus:Licensor[1]/LicensorTelephone1=+12025550101' \
+  'XMP-plus:Licensor[1]/LicensorTelephoneType1=http://ns.useplus.org/ldf/vocab/work'
+```
+
 #### Core and location fields
 
 Use `XMP-iptcCore:AltTextAccessibility` and `XMP-iptcCore:ExtDescrAccessibility`
@@ -686,6 +744,29 @@ metacreate --format xmp --output credits.xmp \
 `LocationShown[2]` and so on for places depicted in the photograph.
 Supply an absolute URI for each `LocationId`. A location `CountryCode`
 takes two or three ASCII letters. The caller checks the assigned ISO code.
+Both location records also accept repeated `xmp:Identifier` URIs in a
+separate unordered list. Keep the `xmp:` and `exif:` prefixes on members.
+
+```sh
+metacreate --format xmp --output location.xmp \
+  'XMP-iptcExt:LocationShown[1]/exif:GPSLatitude=12.25' \
+  'XMP-iptcExt:LocationShown[1]/exif:GPSLongitude=-34.5' \
+  'XMP-iptcExt:LocationShown[1]/exif:GPSAltitude=213/2' \
+  'XMP-iptcExt:LocationShown[1]/exif:GPSAltitudeRef=0' \
+  'XMP-iptcExt:LocationShown[1]/xmp:Identifier=urn:place:42'
+```
+
+Supply latitude with longitude, and altitude with its reference, in
+the same record. Signed decimal degrees become exact XMP coordinates.
+You can also supply XMP notation such as `12,15,0N` or `34,30W`.
+Altitude takes nonnegative metres as a decimal or fraction. Use `0`
+for above sea level or `1` for below it. The fields describe the selected
+place. They do not set the camera GPS directory.
+
+Transfer with `omit_gps` removes these GPS members. Names, addresses and
+identifiers can still reveal a location. `omit_personal` removes PLUS
+licensor, licensee, creator, supplier and copyright owner records, and IIM
+contacts. It retains the copyright status. Review free text separately.
 
 #### Regions and the target image
 

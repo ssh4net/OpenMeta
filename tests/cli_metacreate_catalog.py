@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 
 from cli_metacreate_structures import check_structured_catalog
 from creation_iptc_ext import check_extension_catalog
+from creation_photographic import check_photographic_catalog
 from creation_capture import capture_fields, capture_values, plain_tiff
 from creation_native_text import itxt, jpeg_comment
 
@@ -249,6 +250,7 @@ def check_catalog(run, work):
         assert node.text == value, (path, node.text, value)
     names.update(check_structured_catalog(run, work))
     names.update(check_extension_catalog(run, work))
+    names.update(check_photographic_catalog(run, work))
     captures = capture_fields()
     native = write("exif", "capture.exif", captures)
     assert parse_exif(native) == capture_values("<" if native[:2] == b"II" else ">")

@@ -503,7 +503,38 @@ def _test_indexed_jp2(documents):
                    source(b"uuid", wide), fields)
 
 
+def _test_iim_locations_and_licensor():
+    photo = runpy.run_path(str(Path(__file__).with_name("creation_photographic.py")))
+    source = _jpeg_1x1()
+    for second in (False, True):
+        fields = photo["photographic_fields"](second)
+        store = openmeta.create_named_metadata(fields)
+        photo["check_iim"](store.serialize_iptc_iim(), second)
+        packet, _ = store.dump_xmp_portable(
+            include_exif=False, include_iptc=False, include_existing_xmp=True,
+        )
+        photo["check_packet"](packet, second)
+        if openmeta.build_info()["has_expat"]:
+            image, counts = openmeta.edit_named_metadata(
+                source, fields, mode="replace" if second else "add",
+            )
+            assert counts["added"] > 0 and (counts["removed"] > 0) == second
+            result = openmeta.read_bytes(image)
+            photo["check_iim"](result.serialize_iptc_iim(), second)
+            packet, _ = result.dump_xmp_portable(
+                include_exif=False, include_iptc=False, include_existing_xmp=True,
+            )
+            photo["check_packet"](packet, second)
+            source = image
+    _expect_status(openmeta.create_named_metadata, "invalid_value", 1,
+                   [("IPTC:DateCreated", "2024-02"), ("IPTC:TimeCreated", "010203")])
+    _expect_status(openmeta.create_named_metadata, "conflict", 1,
+                   [("IPTC:DateCreated", "20240101"),
+                    ("XMP-photoshop:DateCreated", "2024-01-02")], synchronize=True)
+
+
 def main():
+    _test_iim_locations_and_licensor()
     _test_exv()
     _test_named_editing()
     capture = runpy.run_path(str(Path(__file__).with_name("creation_capture.py")))

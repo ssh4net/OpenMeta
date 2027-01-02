@@ -9,6 +9,7 @@
 #include "openmeta/metadata_transfer.h"
 #include "openmeta/simple_meta.h"
 #include "openmeta/vendor_raw_processing.h"
+#include "openmeta/xmp_dump.h"
 
 #include <gtest/gtest.h>
 
@@ -533,6 +534,108 @@ namespace {
             }
         }
     }
+
+    // Three IFD0 entries, one child directory, then two ASCII values.
+    static std::vector<std::byte> modification_tiff(bool big_endian, bool date,
+                                                    bool link, bool duplicate)
+    {
+        const auto u16 = big_endian ? append_u16be : append_u16le;
+        const auto u32 = big_endian ? append_u32be : append_u32le;
+        std::vector<std::byte> bytes;
+        append_bytes(&bytes, big_endian ? "MM" : "II");
+        u16(&bytes, 42U);
+        u32(&bytes, 8U);
+        u16(&bytes, 3U);
+        u16(&bytes, date ? 0x0132U : 0x013BU);
+        u16(&bytes, 2U);
+        u32(&bytes, 20U);
+        u32(&bytes, 80U);
+        for (unsigned n = 0U; n != 2U; ++n) {
+            u16(&bytes, (n == 0U ? link : duplicate)
+                            ? 0x8769U
+                            : (n == 0U ? 0xC700U : 0xC701U));
+            u16(&bytes, 4U);
+            u32(&bytes, 1U);
+            u32(&bytes, 50U);
+        }
+        u32(&bytes, 0U);
+        u16(&bytes, 2U);
+        u16(&bytes, 0x9010U);
+        u16(&bytes, 2U);
+        u32(&bytes, 7U);
+        u32(&bytes, 100U);
+        u16(&bytes, 0x9290U);
+        u16(&bytes, 2U);
+        u32(&bytes, 3U);
+        append_bytes(&bytes, std::string_view("03\0\0", 4U));
+        u32(&bytes, 0U);
+        append_bytes(&bytes,
+                     std::string_view("2026:12:31 01:02:03\0-04:30\0", 27U));
+        return bytes;
+    }
+
+
+    TEST(ExifTiffDecodeTest, ProjectsOnlyLinkedModificationTimeCompanions)
+    {
+        enum class Source { Linked, DuplicatePointer, SeparatePayloads };
+        for (const auto kind : { Source::Linked, Source::DuplicatePointer,
+                                 Source::SeparatePayloads }) {
+            for (const bool callback : { false, true }) {
+                for (const bool big_endian : { false, true }) {
+                    MetaStore store;
+                    const bool split = kind == Source::SeparatePayloads;
+                    ExifDecodeOptions options;
+                    options.include_pointer_tags = big_endian;
+                    for (unsigned n = 0U; n < (split ? 2U : 1U); ++n) {
+                        const auto bytes = modification_tiff(
+                            big_endian, n == 0U, !split || n == 1U,
+                            kind == Source::DuplicatePointer);
+                        if (callback) {
+                            TiffCallbackState state { bytes };
+                            const auto input
+                                = make_callback_random_access_source(
+                                    bytes.size(), &state, tiff_read_at);
+                            std::array<std::byte, 32> window {}, value {};
+                            ExifRandomAccessScratch scratch;
+                            scratch.read_window = window;
+                            scratch.value       = value;
+                            const auto res = decode_exif_tiff_random_access(
+                                make_random_access_source_range(input), store,
+                                {}, scratch, options);
+                            ASSERT_TRUE(res.complete());
+                            ASSERT_EQ(res.decode.status, ExifDecodeStatus::Ok);
+                        } else {
+                            ASSERT_EQ(decode_exif_tiff(bytes, store, {}, options)
+                                          .status,
+                                      ExifDecodeStatus::Ok);
+                        }
+                    }
+                    store.finalize();
+                    ASSERT_EQ(
+                        store.find_all(exif_key("exififd", 0x9010U)).size(),
+                        1U);
+                    ASSERT_EQ(
+                        store.find_all(exif_key("exififd", 0x9290U)).size(),
+                        1U);
+                    XmpPortableOptions profile;
+                    profile.profile = XmpPortableProfile::Standard;
+                    std::array<std::byte, 4096> out {};
+                    const auto result = dump_xmp_portable(store, out, profile);
+                    ASSERT_EQ(result.status, XmpDumpStatus::Ok);
+                    const std::string_view packet(
+                        reinterpret_cast<const char*>(out.data()),
+                        static_cast<size_t>(result.written));
+                    const auto expected
+                        = kind == Source::Linked
+                              ? "<xmp:ModifyDate>2026-12-31T01:02:03.03-04:30</xmp:ModifyDate>"
+                              : "<xmp:ModifyDate>2026-12-31T01:02:03</xmp:ModifyDate>";
+                    EXPECT_NE(packet.find(expected), std::string_view::npos)
+                        << packet;
+                }
+            }
+        }
+    }
+
 
     TEST(ExifTiffDecodeTest, SharedArenaBudgetStopsAliasedValueAmplification)
     {

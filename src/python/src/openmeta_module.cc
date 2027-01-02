@@ -7038,6 +7038,53 @@ translate_technical_metadata_document(
 }
 
 static std::shared_ptr<PyDocument>
+translate_print_resolution_metadata_document(
+    std::shared_ptr<PyDocument> source,
+    MetadataTechnicalTranslationSourceMode source_mode,
+    MetadataTechnicalTranslationConflictPolicy conflict_policy,
+    uint32_t max_added_entries, uint32_t max_operations,
+    uint32_t max_text_bytes_per_property, uint64_t max_total_text_bytes)
+{
+    MetadataPrintResolutionTranslationOptions options;
+    options.source_mode                 = source_mode;
+    options.conflict_policy             = conflict_policy;
+    options.max_added_entries           = max_added_entries;
+    options.max_operations              = max_operations;
+    options.max_text_bytes_per_property = max_text_bytes_per_property;
+    options.max_total_text_bytes        = max_total_text_bytes;
+
+    MetaStore translated;
+    MetadataTechnicalTranslationResult result;
+    {
+        nb::gil_scoped_release gil_release;
+        result = translate_xmp_print_resolution_metadata(source->store, options,
+                                                         &translated);
+    }
+    if (result.status != MetadataTechnicalTranslationStatus::Ok) {
+        std::string message = "metadata print-resolution translation failed: ";
+        message += metadata_technical_translation_status_name(result.status);
+        if (result.failed_mapping
+            != MetadataTechnicalTranslationMapping::None) {
+            message += " for ";
+            message += metadata_technical_translation_mapping_name(
+                result.failed_mapping);
+        }
+        if (result.failed_source_entry != kInvalidEntryId) {
+            message += " at source entry ";
+            message += std::to_string(result.failed_source_entry);
+        }
+        throw std::invalid_argument(message);
+    }
+
+    auto document   = std::make_shared<PyDocument>();
+    document->store = std::move(translated);
+    record_translation_result(*document, "print_resolution", result);
+    document->result.xmp.entries_decoded = active_xmp_entry_count(
+        document->store);
+    return document;
+}
+
+static std::shared_ptr<PyDocument>
 translate_camera_text_metadata_document(
     std::shared_ptr<PyDocument> source,
     MetadataTechnicalTranslationSourceMode source_mode,
@@ -10692,7 +10739,13 @@ NB_MODULE(_openmeta, m)
         .value("XmpLensModel",
                MetadataTechnicalTranslationMapping::XmpLensModel)
         .value("XmpLensSerialNumber",
-               MetadataTechnicalTranslationMapping::XmpLensSerialNumber);
+               MetadataTechnicalTranslationMapping::XmpLensSerialNumber)
+        .value("TiffXResolution",
+               MetadataTechnicalTranslationMapping::TiffXResolution)
+        .value("TiffYResolution",
+               MetadataTechnicalTranslationMapping::TiffYResolution)
+        .value("TiffResolutionUnit",
+               MetadataTechnicalTranslationMapping::TiffResolutionUnit);
 
     nb::enum_<MetadataTechnicalTranslationStatus>(
         m, "MetadataTechnicalTranslationStatus")
@@ -10831,6 +10884,10 @@ NB_MODULE(_openmeta, m)
         = nb::int_(kMetadataTechnicalTranslationMaxTextBytesPerProperty);
     m.attr("METADATA_TECHNICAL_TRANSLATION_MAX_TOTAL_TEXT_BYTES") = nb::int_(
         kMetadataTechnicalTranslationMaxTotalTextBytes);
+    m.attr("METADATA_PRINT_RESOLUTION_TRANSLATION_CONTRACT_VERSION") = nb::int_(
+        kMetadataPrintResolutionTranslationContractVersion);
+    m.attr("METADATA_PRINT_RESOLUTION_TRANSLATION_MAX_ADDED_ENTRIES")
+        = nb::int_(kMetadataPrintResolutionTranslationMaxAddedEntries);
     m.def("metadata_technical_translation_status_name",
           &metadata_technical_translation_status_name, "status"_a);
     m.def("metadata_technical_translation_mapping_name",
@@ -12352,6 +12409,21 @@ NB_MODULE(_openmeta, m)
              = kMetadataTechnicalTranslationMaxTextBytesPerProperty,
              "max_total_text_bytes"_a
              = kMetadataTechnicalTranslationMaxTotalTextBytes)
+        .def("translate_print_resolution_metadata",
+             &translate_print_resolution_metadata_document,
+             "source_mode"_a = MetadataTechnicalTranslationSourceMode::DirtyOnly,
+             "conflict_policy"_a
+             = MetadataTechnicalTranslationConflictPolicy::FailOnConflict,
+             "max_added_entries"_a
+             = kMetadataPrintResolutionTranslationMaxAddedEntries,
+             "max_operations"_a = kMetadataTechnicalTranslationMaxOperations,
+             "max_text_bytes_per_property"_a
+             = kMetadataTechnicalTranslationMaxTextBytesPerProperty,
+             "max_total_text_bytes"_a
+             = kMetadataTechnicalTranslationMaxTotalTextBytes,
+             "Explicitly translate one complete XMP TIFF print-resolution group "
+             "into IFD0. This does not change focal-plane resolution or infer "
+             "image geometry. Read success counters from translation_result.")
         .def("translate_camera_text_metadata",
              &translate_camera_text_metadata_document,
              "source_mode"_a = MetadataTechnicalTranslationSourceMode::DirtyOnly,

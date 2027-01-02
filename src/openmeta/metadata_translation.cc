@@ -2,6 +2,7 @@
 
 #include "openmeta/metadata_translation.h"
 
+#include "metadata_ratio_internal.h"
 #include "xmp_datetime_internal.h"
 
 #include "openmeta/meta_edit.h"
@@ -2314,6 +2315,208 @@ namespace {
         return result;
     }
 
+    struct PrintResolutionDescriptor final {
+        std::string_view path;
+        MetadataTechnicalTranslationMapping mapping;
+        uint16_t native_tag;
+        bool rational;
+    };
+
+    static constexpr std::array<PrintResolutionDescriptor, 3U>
+        kPrintResolutionDescriptors = { {
+            { "XResolution",
+              MetadataTechnicalTranslationMapping::TiffXResolution, 0x011aU,
+              true },
+            { "YResolution",
+              MetadataTechnicalTranslationMapping::TiffYResolution, 0x011bU,
+              true },
+            { "ResolutionUnit",
+              MetadataTechnicalTranslationMapping::TiffResolutionUnit, 0x0128U,
+              false },
+        } };
+
+    struct PrintResolutionField final {
+        EntryId source        = kInvalidEntryId;
+        EntryId nested        = kInvalidEntryId;
+        EntryId first_active  = kInvalidEntryId;
+        EntryId clean_delete  = kInvalidEntryId;
+        uint32_t active_count = 0U;
+        bool dirty_delete     = false;
+        bool duplicate        = false;
+        bool first_equal      = false;
+        MetaValue desired;
+    };
+
+    static bool print_resolution_xmp_member(const MetaStore& store,
+                                            const Entry& entry,
+                                            uint8_t* out_field,
+                                            bool* out_nested) noexcept
+    {
+        if (!out_field || !out_nested
+            || entry.key.kind != MetaKeyKind::XmpProperty
+            || arena_text(store.arena(), entry.key.data.xmp_property.schema_ns)
+                   != kXmpNsTiff) {
+            return false;
+        }
+        const std::string_view path
+            = arena_text(store.arena(),
+                         entry.key.data.xmp_property.property_path);
+        for (uint8_t i = 0U; i < kPrintResolutionDescriptors.size(); ++i) {
+            const std::string_view root = kPrintResolutionDescriptors[i].path;
+            if (path == root) {
+                *out_field  = i;
+                *out_nested = false;
+                return true;
+            }
+            if (path.size() > root.size() && path.starts_with(root)
+                && (path[root.size()] == '[' || path[root.size()] == '/'
+                    || path[root.size()] == '?')) {
+                *out_field  = i;
+                *out_nested = true;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool print_resolution_native_member(const MetaStore& store,
+                                               const Entry& entry,
+                                               uint8_t* out_field) noexcept
+    {
+        if (!out_field || entry.key.kind != MetaKeyKind::ExifTag
+            || arena_text(store.arena(), entry.key.data.exif_tag.ifd)
+                   != "ifd0") {
+            return false;
+        }
+        for (uint8_t i = 0U; i < kPrintResolutionDescriptors.size(); ++i) {
+            if (entry.key.data.exif_tag.tag
+                == kPrintResolutionDescriptors[i].native_tag) {
+                *out_field = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool print_resolution_equal(const Entry& native,
+                                       const MetaValue& expected) noexcept
+    {
+        const auto& actual = native.value;
+        if (any(native.flags, EntryFlags::Truncated | EntryFlags::Unreadable)
+            || actual.kind != MetaValueKind::Scalar || actual.count != 1U
+            || actual.elem_type != expected.elem_type)
+            return false;
+        if (expected.elem_type == MetaElementType::U16)
+            return actual.data.u64 == expected.data.u64;
+        const URational a = actual.data.ur;
+        const URational b = expected.data.ur;
+        return a.denom != 0U
+               && static_cast<uint64_t>(a.numer) * b.denom
+                      == static_cast<uint64_t>(b.numer) * a.denom;
+    }
+
+    static MetadataTechnicalTranslationStatus parse_print_resolution(
+        const MetaStore& store, const MetaValue& value, bool rational,
+        const MetadataPrintResolutionTranslationOptions& limits,
+        uint64_t* total_text, MetaValue* out) noexcept
+    {
+        using Status = MetadataTechnicalTranslationStatus;
+        using Number = detail::capture::NumericParseStatus;
+        detail::capture::ExactRatio ratio;
+        if (value.kind == MetaValueKind::Text) {
+            if (value.text_encoding != TextEncoding::Unknown
+                && value.text_encoding != TextEncoding::Ascii
+                && value.text_encoding != TextEncoding::Utf8)
+                return Status::InvalidSourceValue;
+            const auto text = arena_text(store.arena(), value.data.span);
+            if (value.count != text.size())
+                return Status::InvalidSourceValue;
+            if (text.size() > limits.max_text_bytes_per_property)
+                return Status::ValueTooLong;
+            *total_text += text.size();
+            if (*total_text > limits.max_total_text_bytes)
+                return Status::SourceLimitExceeded;
+            if (rational) {
+                const auto parsed
+                    = detail::capture::parse_exact_ratio(text, false, &ratio);
+                if (parsed == Number::OutOfRange)
+                    return Status::UnsupportedPrecision;
+                if (parsed != Number::Ok)
+                    return Status::InvalidSourceValue;
+            } else if (detail::capture::parse_digits(text, &ratio.numerator)
+                       != Number::Ok) {
+                return Status::InvalidSourceValue;
+            }
+        } else if (value.kind == MetaValueKind::Scalar && value.count == 1U) {
+            switch (value.elem_type) {
+            case MetaElementType::U8:
+            case MetaElementType::U16:
+            case MetaElementType::U32:
+            case MetaElementType::U64: ratio.numerator = value.data.u64; break;
+            case MetaElementType::URational:
+                if (!rational)
+                    return Status::InvalidSourceValue;
+                ratio.numerator   = value.data.ur.numer;
+                ratio.denominator = value.data.ur.denom;
+                break;
+            default: return Status::InvalidSourceValue;
+            }
+        } else {
+            return Status::InvalidSourceValue;
+        }
+        if (ratio.numerator == 0U || ratio.denominator == 0U)
+            return Status::InvalidSourceValue;
+        if (!rational) {
+            if (ratio.numerator > 3U)
+                return Status::InvalidSourceValue;
+            *out = make_u16(static_cast<uint16_t>(ratio.numerator));
+            return Status::Ok;
+        }
+        const uint64_t divisor = detail::capture::gcd_u64(ratio.numerator,
+                                                          ratio.denominator);
+        ratio.numerator /= divisor;
+        ratio.denominator /= divisor;
+        if (ratio.numerator > UINT32_MAX || ratio.denominator > UINT32_MAX)
+            return Status::UnsupportedPrecision;
+        *out = make_urational(static_cast<uint32_t>(ratio.numerator),
+                              static_cast<uint32_t>(ratio.denominator));
+        return Status::Ok;
+    }
+
+    static bool append_print_resolution_entry(MetaEdit* edit,
+                                              const MetaStore& source,
+                                              const PrintResolutionField& state,
+                                              uint8_t field,
+                                              bool deleted) noexcept
+    {
+        Entry entry;
+        entry.key
+            = make_exif_tag_key(edit->arena(), "ifd0",
+                                kPrintResolutionDescriptors[field].native_tag);
+        entry.value  = deleted ? (kPrintResolutionDescriptors[field].rational
+                                      ? make_urational(0U, 1U)
+                                      : make_u16(0U))
+                               : state.desired;
+        entry.origin = source.entry(state.source).origin;
+        const uint32_t order_delta = static_cast<uint32_t>(field) + 1U;
+        if (entry.origin.order_in_block <= UINT32_MAX - order_delta) {
+            entry.origin.order_in_block += order_delta;
+        } else {
+            entry.origin.order_in_block = UINT32_MAX;
+        }
+        if (entry.origin.wire_type_name.size > 0U) {
+            entry.origin.wire_type_name = edit->arena().append(
+                source.arena().span(entry.origin.wire_type_name));
+        }
+        entry.flags = deleted ? EntryFlags::Dirty | EntryFlags::Deleted
+                              : EntryFlags::Dirty;
+        if (edit->arena().limit_exceeded()) {
+            return false;
+        }
+        edit->add_entry(entry);
+        return true;
+    }
+
 
 }  // namespace
 
@@ -2856,6 +3059,226 @@ translate_xmp_technical_metadata(
 }
 
 MetadataTechnicalTranslationResult
+translate_xmp_print_resolution_metadata(
+    const MetaStore& source,
+    const MetadataPrintResolutionTranslationOptions& options,
+    MetaStore* out_store)
+{
+    using Status = MetadataTechnicalTranslationStatus;
+    using Mode   = MetadataTechnicalTranslationSourceMode;
+    using Policy = MetadataTechnicalTranslationConflictPolicy;
+    if (!out_store) {
+        return technical_translation_error(Status::NullOutput);
+    }
+    if (!source.is_finalized()) {
+        return technical_translation_error(Status::SourceNotFinalized);
+    }
+    if (source.resource_limit_exceeded()) {
+        return technical_translation_error(Status::SourceLimitExceeded);
+    }
+    if ((options.source_mode != Mode::DirtyOnly
+         && options.source_mode != Mode::All)
+        || (options.conflict_policy != Policy::PreserveExisting
+            && options.conflict_policy != Policy::FailOnConflict
+            && options.conflict_policy != Policy::ReplaceExisting)
+        || options.max_added_entries == 0U
+        || options.max_added_entries
+               > kMetadataPrintResolutionTranslationMaxAddedEntries
+        || options.max_operations == 0U
+        || options.max_operations > kMetadataTechnicalTranslationMaxOperations
+        || options.max_text_bytes_per_property == 0U
+        || options.max_text_bytes_per_property
+               > kMetadataTechnicalTranslationMaxTextBytesPerProperty
+        || options.max_total_text_bytes == 0U
+        || options.max_total_text_bytes
+               > kMetadataTechnicalTranslationMaxTotalTextBytes) {
+        return technical_translation_error(Status::InvalidOptions);
+    }
+
+    // One dirty member selects its clean companions. Collect all three
+    // before deciding which source properties and native fields participate.
+    std::array<PrintResolutionField, kPrintResolutionDescriptors.size()>
+        fields {};
+    EntryId selected = kInvalidEntryId;
+    for (EntryId id = 0U; id < source.entries().size(); ++id) {
+        const Entry& entry = source.entry(id);
+        uint8_t field      = 0U;
+        bool nested        = false;
+        const bool deleted = any(entry.flags, EntryFlags::Deleted);
+        const bool dirty   = any(entry.flags, EntryFlags::Dirty);
+        if (print_resolution_xmp_member(source, entry, &field, &nested)) {
+            if (deleted && !dirty)
+                continue;
+            auto& state = fields[field];
+            if (nested) {
+                if (state.nested == kInvalidEntryId)
+                    state.nested = id;
+            } else if (state.source == kInvalidEntryId) {
+                state.source = id;
+            } else {
+                state.duplicate = true;
+            }
+            if (selected == kInvalidEntryId
+                && (options.source_mode == Mode::All || dirty))
+                selected = id;
+        } else if (print_resolution_native_member(source, entry, &field)) {
+            auto& state = fields[field];
+            if (!deleted) {
+                if (!state.active_count)
+                    state.first_active = id;
+                ++state.active_count;
+            } else if (dirty) {
+                state.dirty_delete = true;
+            } else if (state.clean_delete == kInvalidEntryId) {
+                state.clean_delete = id;
+            }
+        }
+    }
+    MetadataTechnicalTranslationResult result;
+    if (selected == kInvalidEntryId) {
+        *out_store = source;
+        return result;
+    }
+
+    const Entry& anchor = source.entry(selected);
+    const bool deleting = any(anchor.flags, EntryFlags::Deleted);
+    uint64_t total_text = 0U;
+    bool existing       = false;
+    size_t conflict     = fields.size();
+    for (size_t i = 0U; i < fields.size(); ++i) {
+        auto& state             = fields[i];
+        const auto& description = kPrintResolutionDescriptors[i];
+        const auto mapping      = description.mapping;
+        if (state.nested != kInvalidEntryId)
+            return technical_translation_error(Status::UnsupportedSourceShape,
+                                               mapping, state.nested);
+        if (state.source == kInvalidEntryId)
+            return technical_translation_error(Status::UnsupportedSourceShape,
+                                               mapping, selected);
+        const Entry& member = source.entry(state.source);
+        if (any(member.flags, EntryFlags::Unreadable | EntryFlags::Truncated)
+            || (member.origin.block != kInvalidBlockId
+                && member.origin.block >= source.block_count()))
+            return technical_translation_error(Status::InvalidSourceValue,
+                                               mapping, state.source);
+        if (state.duplicate || member.origin.block != anchor.origin.block)
+            return technical_translation_error(Status::AmbiguousSource, mapping,
+                                               state.source);
+        if (any(member.flags, EntryFlags::Deleted) != deleting)
+            return technical_translation_error(Status::UnsupportedSourceShape,
+                                               mapping, state.source);
+        if (!deleting) {
+            const auto parsed = parse_print_resolution(source, member.value,
+                                                       description.rational,
+                                                       options, &total_text,
+                                                       &state.desired);
+            if (parsed != Status::Ok)
+                return technical_translation_error(parsed, mapping,
+                                                   state.source);
+            if (state.active_count)
+                state.first_equal
+                    = print_resolution_equal(source.entry(state.first_active),
+                                             state.desired);
+        }
+        existing |= state.active_count != 0U || state.dirty_delete;
+        const bool equal = deleting
+                               ? !state.active_count && state.dirty_delete
+                               : state.active_count == 1U && state.first_equal;
+        if (!equal && conflict == fields.size())
+            conflict = i;
+    }
+    result.source_properties = static_cast<uint32_t>(fields.size());
+    if (existing && options.conflict_policy == Policy::PreserveExisting) {
+        result.groups_preserved = 1U;
+        *out_store              = source;
+        return result;
+    }
+    if (conflict == fields.size()) {
+        result.groups_unchanged = 1U;
+        *out_store              = source;
+        return result;
+    }
+    if (existing && options.conflict_policy == Policy::FailOnConflict)
+        return technical_translation_error(
+            Status::NativeConflict,
+            kPrintResolutionDescriptors[conflict].mapping,
+            fields[conflict].source);
+
+    // Count native updates, duplicate retirement and tombstone reuse before
+    // allocating edit storage. A deletion with no native entry needs a marker.
+    uint32_t operations = 0U;
+    uint32_t additions  = 0U;
+    for (const auto& state : fields) {
+        if (state.active_count) {
+            operations += state.active_count
+                          - static_cast<uint32_t>(state.first_equal);
+        } else if (!deleting || !state.dirty_delete) {
+            ++operations;
+            if (!deleting || state.clean_delete == kInvalidEntryId)
+                ++additions;
+        }
+    }
+    if (additions > options.max_added_entries
+        || source.entries().size() > static_cast<size_t>(kInvalidEntryId)
+        || static_cast<size_t>(additions) > static_cast<size_t>(kInvalidEntryId)
+                                                - source.entries().size()) {
+        result.status = Status::EntryLimitExceeded;
+        return result;
+    }
+    if (operations > options.max_operations) {
+        result.status = Status::OperationLimitExceeded;
+        return result;
+    }
+
+    MetaEdit edit;
+    edit.reserve_ops(operations);
+    for (EntryId id = 0U; id < source.entries().size(); ++id) {
+        const Entry& entry = source.entry(id);
+        uint8_t field      = 0U;
+        if (!print_resolution_native_member(source, entry, &field)
+            || any(entry.flags, EntryFlags::Deleted)) {
+            continue;
+        }
+        const auto& state = fields[field];
+        if (deleting || id != state.first_active) {
+            edit.tombstone(id);
+            ++result.entries_removed;
+        } else if (!state.first_equal) {
+            edit.set_value(id, state.desired, WireType {}, 0U);
+            ++result.entries_updated;
+        }
+    }
+    for (uint8_t i = 0U; i < fields.size(); ++i) {
+        const auto& state = fields[i];
+        if (state.active_count || (deleting && state.dirty_delete))
+            continue;
+        if (deleting && state.clean_delete != kInvalidEntryId) {
+            edit.tombstone(state.clean_delete);
+            ++result.entries_updated;
+        } else {
+            if (!append_print_resolution_entry(&edit, source, state, i,
+                                               deleting))
+                return technical_translation_error(Status::InternalError);
+            ++result.entries_added;
+        }
+    }
+    if (edit.ops().size() != operations || edit.arena().limit_exceeded()
+        || result.entries_added != additions
+        || result.entries_added + result.entries_updated
+                   + result.entries_removed
+               != operations) {
+        return technical_translation_error(Status::InternalError);
+    }
+    MetaStore candidate = commit(source, std::span<const MetaEdit>(&edit, 1U));
+    if (candidate.resource_limit_exceeded()) {
+        return technical_translation_error(Status::InternalError);
+    }
+    *out_store               = std::move(candidate);
+    result.groups_translated = 1U;
+    return result;
+}
+
+MetadataTechnicalTranslationResult
 translate_xmp_camera_text_metadata(
     const MetaStore& source,
     const MetadataCameraTextTranslationOptions& options, MetaStore* out_store)
@@ -3060,6 +3483,12 @@ metadata_technical_translation_mapping_name(
     case MetadataTechnicalTranslationMapping::TiffModel: return "tiff_model";
     case MetadataTechnicalTranslationMapping::XmpCreatorTool:
         return "xmp_creator_tool";
+    case MetadataTechnicalTranslationMapping::TiffXResolution:
+        return "tiff_x_resolution";
+    case MetadataTechnicalTranslationMapping::TiffYResolution:
+        return "tiff_y_resolution";
+    case MetadataTechnicalTranslationMapping::TiffResolutionUnit:
+        return "tiff_resolution_unit";
     }
     return "unknown";
 }

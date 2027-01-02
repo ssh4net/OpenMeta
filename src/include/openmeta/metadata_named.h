@@ -64,15 +64,18 @@ metadata_named_xmp_kind(std::string_view type, XmpContainerKind* kind) noexcept;
 
 struct MetadataNamedOptions final {
     /// Accept unqualified names in EXIF, IIM, XMP order where available.
-    /// A destination without IIM uses the corresponding XMP property.
+    /// A destination without IIM can use a mapped XMP property.
+    /// Unqualified DateCreated keeps its Photoshop XMP meaning. Use the
+    /// IPTC group for native date and time assignments.
     bool preferred = false;
     /// These budgets may only be tightened. Text includes names and values,
     /// namespace URIs, prefixes and custom field names. The field count limits
     /// assignments. At most 1,024 custom field declarations may be supplied.
     uint32_t max_fields     = kMetadataCreationMaxFields;
     uint64_t max_text_bytes = kMetadataCreationMaxTotalTextBytes;
-    /// Reconcile shared descriptive, location and editorial fields and the
-    /// digital creation timestamp. Fail on conflicts or precision loss.
+    /// Reconcile shared descriptive, location and editorial fields and
+    /// the separate content and digital creation timestamps. Reject
+    /// conflicts and precision loss. IIM times require a full matching date.
     bool synchronize = false;
     /// Borrowed until return. Explicit URI/prefix pairs and custom field
     /// shapes are local to this request. Unused declarations write nothing.

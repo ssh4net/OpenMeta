@@ -5,6 +5,7 @@
 #include "openmeta/meta_edit.h"
 #include "openmeta/metadata_creation.h"
 #include "openmeta/metadata_editing.h"
+#include "openmeta/metadata_named.h"
 #include "openmeta/metadata_transfer.h"
 
 #include <gtest/gtest.h>
@@ -1137,6 +1138,61 @@ namespace {
                 expected.insert(expected.end() - 12, gps.begin(), gps.end());
             expected.insert(expected.end() - 12, safe.begin(), safe.end());
             expect_carrier_output(input, bundle, expected);
+        }
+    }
+
+    TEST(MetadataEditingTransfer,
+         FiltersNestedCoordinatesAndPersonalRecordsIndependently)
+    {
+        const MetadataAssignment fields[] = {
+            { "IPTC:Contact", "private-desk" },
+            { "IPTC:OriginatingProgram", "public-tool" },
+            { "XMP-iptcExt:LocationCreated[1]/City", "public-city" },
+            { "XMP-iptcExt:LocationCreated[1]/exif:GPSLatitude", "42,19,1N" },
+            { "XMP-iptcExt:LocationCreated[1]/exif:GPSLongitude", "81,32,3W" },
+            { "XMP-iptcExt:LocationShown[1]/exif:GPSAltitude", "341/4" },
+            { "XMP-iptcExt:LocationShown[1]/exif:GPSAltitudeRef", "0" },
+            { "XMP-iptcExt:LocationShown[1]/xmp:Identifier",
+              "urn:public-place" },
+            { "XMP-plus:Licensor[1]/LicensorTelephoneType1",
+              "http://ns.useplus.org/ldf/vocab/work" },
+            { "XMP-plus:Licensor[1]/LicensorTelephone1", "+12025550123" },
+            { "XMP-plus:Licensor[1]/LicensorStreetAddress", "private-street" },
+            { "XMP-plus:Licensee[1]/LicenseeName", "private-licensee" },
+            { "XMP-plus:CopyrightOwner[1]/CopyrightOwnerName", "private-owner" },
+            { "XMP-plus:ImageCreator[1]/ImageCreatorName", "private-author" },
+            { "XMP-plus:ImageSupplier[1]/ImageSupplierName",
+              "private-supplier" },
+            { "XMP-plus:CopyrightStatus",
+              "http://ns.useplus.org/ldf/vocab/CS-PRO" },
+        };
+        MetaStore source;
+        const auto made = create_named_metadata(fields, &source);
+        ASSERT_TRUE(made.ok()) << made.failed_field;
+        for (unsigned mask = 0U; mask < 4U; ++mask) {
+            SCOPED_TRACE(mask);
+            PrepareTransferRequest request;
+            request.omit_personal = (mask & 1U) != 0U;
+            request.omit_gps      = (mask & 2U) != 0U;
+            PreparedTransferBundle bundle;
+            ASSERT_EQ(
+                prepare_metadata_for_target(source, request, &bundle).status,
+                TransferStatus::Ok);
+            for (const auto* preserved :
+                 { "public-tool", "public-city", "urn:public-place", "CS-PRO" })
+                EXPECT_TRUE(bundle_contains_text(bundle, preserved))
+                    << preserved;
+            for (const auto* gps :
+                 { "42,19,1N", "81,32,3W", "341/4", "GPSAltitudeRef" })
+                EXPECT_EQ(bundle_contains_text(bundle, gps), !request.omit_gps)
+                    << gps;
+            for (const auto* identity :
+                 { "private-desk", "+12025550123", "private-street",
+                   "private-licensee", "private-owner", "private-author",
+                   "private-supplier", "LicensorTelephoneType1" })
+                EXPECT_EQ(bundle_contains_text(bundle, identity),
+                          !request.omit_personal)
+                    << identity;
         }
     }
 

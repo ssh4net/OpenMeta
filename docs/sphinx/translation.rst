@@ -204,6 +204,7 @@ XMP properties.
 The APIs are experimental and versioned by
 ``kMetadataDateTranslationContractVersion == 3`` and
 ``kMetadataTechnicalTranslationContractVersion == 2`` and
+``kMetadataPrintResolutionTranslationContractVersion == 1`` and
 ``kMetadataCaptureTranslationContractVersion == 1`` and
 ``kMetadataGeometryTranslationContractVersion == 1`` and
 ``kMetadataDescriptiveTranslationContractVersion == 1`` and
@@ -342,6 +343,37 @@ deleting the last native dataset derives explicit carrier removal when IPTC
 output is enabled. Active charset and version records still retain the carrier;
 delete them explicitly to clear it. Omission and disabled output preserve the
 destination. See :doc:`canonical_serialization`.
+
+Print resolution
+----------------
+
+Since 0.8.70, call ``translate_xmp_print_resolution_metadata`` with
+``MetadataPrintResolutionTranslationOptions`` for host-selected print
+settings. It translates ``tiff:XResolution``, ``tiff:YResolution`` and
+``tiff:ResolutionUnit`` as one IFD0 group. Pixel dimensions, focal-plane
+density and the ordinary technical translator are independent.
+
+Use positive exact values such as ``30000/101`` and ``90.125``. Both
+must fit unsigned TIFF rationals after reduction. Unit 1 has no absolute
+scale, 2 means inches and 3 means centimetres. The translator rejects
+floating-point scalars, incomplete groups and mixed packet origins.
+
+One dirty member selects the complete group by default. Use ``All`` to
+translate a clean XMP packet. For example, with ``openmeta`` imported as
+``om`` and a source document containing all three properties, use
+
+.. code-block:: python
+
+   translated = document.translate_print_resolution_metadata(
+       source_mode=om.MetadataTechnicalTranslationSourceMode.All
+   )
+
+``FailOnConflict`` rejects a partial or differing native group.
+``PreserveExisting`` keeps the native group and ``ReplaceExisting``
+replaces it. Failed operations leave the output unchanged. Three dirty
+tombstones request removal together. To remove print data from an
+existing file, edit the image directly. Ordinary donor transfer keeps
+destination-only print fields.
 
 Technical EXIF mappings
 -----------------------

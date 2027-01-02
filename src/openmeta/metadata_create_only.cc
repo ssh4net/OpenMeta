@@ -9,6 +9,8 @@
 #include "openmeta/metadata_editing.h"
 #include "openmeta/metadata_xmp_editing.h"
 
+#include "iptc_iim_decode_internal.h"
+#include "jpeg_photoshop_irb.h"
 #include "meta_edit_internal.h"
 #include "meta_store_resource_internal.h"
 #include "metadata_create_only_internal.h"
@@ -1023,6 +1025,32 @@ namespace detail {
                    && entry.origin.wire_count < 20U);
     }
 
+    static bool copy_editorial_fields(const MetaStore& source, bool include_xmp,
+                                      MetaStore* peers) noexcept
+    {
+        MetaStoreResourceAccess::inherit(source, *peers);
+        const BlockId block = peers->add_block({});
+        if (block == kInvalidBlockId)
+            return false;
+        for (const Entry& entry : source.entries()) {
+            if (entry.key.kind != MetaKeyKind::IptcDataset
+                && !(include_xmp && entry.key.kind == MetaKeyKind::XmpProperty))
+                continue;
+            Entry copy;
+            if (!peers->check_entry_capacity()
+                || !copy_entry_to_arena(entry, source.arena(), peers->arena(),
+                                        &copy))
+                return false;
+            copy.origin.block          = block;
+            copy.origin.order_in_block = static_cast<uint32_t>(
+                peers->entries().size());
+            if (peers->add_entry(copy) == kInvalidEntryId)
+                return false;
+        }
+        peers->finalize();
+        return !peers->resource_limit_exceeded();
+    }
+
     static bool make_ifd0_overlay_base(
         const MetaStore& source, TransferTargetFormat kind,
         std::span<const MetadataTypedEditingOperation> operations,
@@ -1056,27 +1084,7 @@ namespace detail {
 
         // The package writer merges additions with the destination EXIF.
         // Other selected carriers still require their original properties.
-        MetaStoreResourceAccess::inherit(source, *peers);
-        const BlockId block = peers->add_block({});
-        if (block == kInvalidBlockId)
-            return false;
-        for (const Entry& entry : source.entries()) {
-            if (entry.key.kind != MetaKeyKind::IptcDataset
-                && entry.key.kind != MetaKeyKind::XmpProperty)
-                continue;
-            Entry copy;
-            if (!peers->check_entry_capacity()
-                || !copy_entry_to_arena(entry, source.arena(), peers->arena(),
-                                        &copy))
-                return false;
-            copy.origin.block          = block;
-            copy.origin.order_in_block = static_cast<uint32_t>(
-                peers->entries().size());
-            if (peers->add_entry(copy) == kInvalidEntryId)
-                return false;
-        }
-        peers->finalize();
-        return !peers->resource_limit_exceeded();
+        return copy_editorial_fields(source, true, peers);
     }
 
     static std::span<const std::byte>
@@ -1480,21 +1488,23 @@ namespace detail {
         return true;
     }
 
-    // A JPEG packet or comment edit verifies the complete EXIF segment by
+    // JPEG XMP, IIM and comment edits verify complete EXIF segments by
     // byte comparison. Removal has selectors but no requested values, and
     // synchronization may select native peers as well as the named field.
-    static bool jpeg_text_only_request(const NamedEditPlan& work) noexcept
+    static bool jpeg_non_exif_request(const NamedEditPlan& work) noexcept
     {
         if (!work.png.empty())
             return false;
         for (const auto& field : work.fields) {
             for (const auto& target : field.targets) {
-                if (target.kind != MetaKeyKind::XmpProperty)
+                if (target.kind != MetaKeyKind::XmpProperty
+                    && target.kind != MetaKeyKind::IptcDataset)
                     return false;
             }
         }
         for (const auto& entry : work.requested.entries()) {
             if (entry.key.kind != MetaKeyKind::XmpProperty
+                && entry.key.kind != MetaKeyKind::IptcDataset
                 && entry.key.kind != MetaKeyKind::Comment)
                 return false;
         }
@@ -1508,6 +1518,8 @@ namespace detail {
         std::span<const TransferSourceRawCarrier> carriers;
         bool skip_xmp;
         bool skip_comments;
+        bool skip_iptc;
+        size_t decoded_iptc_resources;
         size_t position = 0U;
 
         bool next(std::span<const std::byte>* run) noexcept
@@ -1519,10 +1531,13 @@ namespace detail {
                 const bool xmp     = block.kind == ContainerBlockKind::Xmp
                                  || block.kind
                                         == ContainerBlockKind::XmpExtended;
-                if (!(skip_xmp && xmp) && !(skip_comments && comment))
+                const bool irb = block.kind == ContainerBlockKind::PhotoshopIrB;
+                if (!(skip_xmp && xmp) && !(skip_comments && comment)
+                    && !(skip_iptc && irb))
                     continue;
-                if (block.format != ContainerFormat::Jpeg
-                    || block.id != (comment ? 0xFFFEU : 0xFFE1U)
+                const uint32_t marker = irb ? 0xFFEDU
+                                            : (comment ? 0xFFFEU : 0xFFE1U);
+                if (block.format != ContainerFormat::Jpeg || block.id != marker
                     || block.outer_offset < position
                     || block.outer_offset > bytes.size()
                     || block.outer_size < 4U
@@ -1542,6 +1557,61 @@ namespace detail {
         }
     };
 
+    // A mixed APP13 may split into an IIM-only marker and a residual
+    // Photoshop marker. Check every non-IIM resource, including its name,
+    // padding and order, before excluding APP13 from the prefix comparison.
+    static bool next_photoshop_residual(JpegOutsideEdits* image,
+                                        std::vector<std::byte>* scratch,
+                                        std::span<const std::byte>* out) noexcept
+    {
+        while (!image->carriers.empty()) {
+            const auto& block = image->carriers.front().block;
+            image->carriers   = image->carriers.subspan(1U);
+            if (block.kind != ContainerBlockKind::PhotoshopIrB)
+                continue;
+            if (block.outer_offset > image->bytes.size()
+                || block.outer_size < 4U
+                || block.outer_size > image->bytes.size() - block.outer_offset)
+                return false;
+            const auto payload = image->bytes.subspan(
+                static_cast<size_t>(block.outer_offset) + 4U,
+                static_cast<size_t>(block.outer_size) - 4U);
+            JpegPhotoshopIptcInfo info;
+            if (!inspect_jpeg_photoshop_iptc(payload, &info)
+                || info.iptc_resources > image->decoded_iptc_resources)
+                return false;
+            image->decoded_iptc_resources -= info.iptc_resources;
+            if (!info.iptc_resources) {
+                *out = payload;
+                return true;
+            }
+            if (info.other_resources) {
+                scratch->resize(info.retained_payload_size);
+                copy_jpeg_photoshop_without_iptc(payload, *scratch);
+                *out = *scratch;
+                return true;
+            }
+        }
+        *out = {};
+        // Never move a Photoshop dataset nested in EXIF into JPEG APP13.
+        return image->decoded_iptc_resources == 0U;
+    }
+
+    static bool same_photoshop_residuals(JpegOutsideEdits a,
+                                         JpegOutsideEdits b) noexcept
+    {
+        std::vector<std::byte> first, second;
+        for (;;) {
+            std::span<const std::byte> left, right;
+            if (!next_photoshop_residual(&a, &first, &left)
+                || !next_photoshop_residual(&b, &second, &right)
+                || !bytes_equal(left, right))
+                return false;
+            if (left.empty())
+                return true;
+        }
+    }
+
     static bool jpeg_bytes_preserved(JpegOutsideEdits before,
                                      JpegOutsideEdits after, bool check_prefix,
                                      const detail::JpegMpfRewrite& mpf) noexcept
@@ -1559,6 +1629,8 @@ namespace detail {
 
         before.bytes     = before.bytes.first(before_scan);
         after.bytes      = after.bytes.first(after_scan);
+        if (before.skip_iptc && !same_photoshop_residuals(before, after))
+            return false;
         bool check_table = !mpf.table.empty();
         std::span<const std::byte> left;
         std::span<const std::byte> right;
@@ -1849,7 +1921,7 @@ change_image(std::span<const std::byte> input,
 
     ReadTransferSourceSnapshotOptions read_options;
     read_options.decode_makernote = kind != TransferTargetFormat::Jpeg
-                                    || !jpeg_text_only_request(work);
+                                    || !jpeg_non_exif_request(work);
     read_options.preserve_custom_xmp_structures = true;
     read_options.preserve_raw_carriers          = true;
     ReadTransferSourceSnapshotBytesResult read
@@ -2076,18 +2148,33 @@ change_image(std::span<const std::byte> input,
         return result;
     }
 
-    // Verify unaffected bytes directly for packet edits. Camera EXIF and
-    // PrintIM need no re-authoring when only XMP or COM changes.
-    const bool text_only = kind != TransferTargetFormat::Tiff && !has_exif
-                           && !has_iptc;
-    TransferSourceSnapshot existing_xmp;
-    if (text_only && has_xmp
-        && !extract_xmp_store(read.snapshot.store, &existing_xmp.store).ok()) {
-        result.status          = MetadataCreateOnlyStatus::UnsafeCarrier;
-        result.transfer_status = TransferStatus::UnsafeData;
-        return result;
+    // A same-image IIM edit on JPEG does not re-author the camera
+    // directories. Verify untouched segments directly after the write.
+    const bool packet_only = kind != TransferTargetFormat::Tiff && !has_exif
+                             && (!has_iptc
+                                 || kind == TransferTargetFormat::Jpeg);
+    size_t source_iptc_resources = 0U;
+    TransferSourceSnapshot editorial;
+    if (packet_only) {
+        if (has_iptc) {
+            if (!matches_photoshop_iptc(read.snapshot.store,
+                                        source_iptc_resources)
+                || !copy_editorial_fields(read.snapshot.store, has_xmp,
+                                          &editorial.store)
+                || !validate_store(editorial.store).ok()) {
+                result.status = MetadataCreateOnlyStatus::UnsafeCarrier;
+                result.transfer_status = TransferStatus::UnsafeData;
+                return result;
+            }
+        } else if (has_xmp
+                   && !extract_xmp_store(read.snapshot.store, &editorial.store)
+                           .ok()) {
+            result.status          = MetadataCreateOnlyStatus::UnsafeCarrier;
+            result.transfer_status = TransferStatus::UnsafeData;
+            return result;
+        }
     }
-    const auto& base = text_only ? existing_xmp : read.snapshot;
+    const auto& base = packet_only ? editorial : read.snapshot;
     PreparedTransferBundle bundle;
     TransferSourceSnapshot merged_snapshot;
     NamedCarrierRemovals removed;
@@ -2245,7 +2332,7 @@ change_image(std::span<const std::byte> input,
         }
         const EmitTransferResult applied
             = detail::apply_jpeg_edit_with_mpf(input, bundle, plan, &staged,
-                                               text_only ? &mpf : nullptr);
+                                               packet_only ? &mpf : nullptr);
         if (applied.status != TransferStatus::Ok) {
             result.status          = MetadataCreateOnlyStatus::EditFailed;
             result.transfer_status = applied.status;
@@ -2321,17 +2408,23 @@ change_image(std::span<const std::byte> input,
         return result;
     }
     if (kind == TransferTargetFormat::Jpeg) {
+        size_t output_iptc_resources = 0U;
         CommentList after;
-        if ((!comments.empty()
-             && (detail::collect_jpeg_comments(staged, &after)
-                     != TransferStatus::Ok
-                 || !same_comments(add_comments ? comments : original_comments,
-                                   after)))
+        if ((packet_only && has_iptc
+             && !matches_photoshop_iptc(verified.snapshot.store,
+                                        output_iptc_resources))
+            || (!comments.empty()
+                && (detail::collect_jpeg_comments(staged, &after)
+                        != TransferStatus::Ok
+                    || !same_comments(
+                        add_comments ? comments : original_comments, after)))
             || !jpeg_bytes_preserved({ input, read.snapshot.raw_carriers,
-                                       has_xmp, false },
+                                       has_xmp, false, has_iptc,
+                                       source_iptc_resources },
                                      { staged, verified.snapshot.raw_carriers,
-                                       has_xmp, add_comments },
-                                     text_only, mpf)) {
+                                       has_xmp, add_comments, has_iptc,
+                                       output_iptc_resources },
+                                     packet_only, mpf)) {
             result.status = MetadataCreateOnlyStatus::VerificationFailed;
             result.transfer_status = TransferStatus::UnsafeData;
             return result;

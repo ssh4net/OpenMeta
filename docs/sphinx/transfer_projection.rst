@@ -390,6 +390,11 @@ leaves an existing destination packet alone. Use ``emit_empty_xmp`` for
 a deliberate empty packet. Explicit removals and privacy edits retain
 their own replacement rules.
 
+For BMP and Netpbm sidecars, the native CLI prints the omission reason,
+key and retention status even when the loss policy refuses the write.
+A free-text IIM contact has no automatic XMP equivalent. Use
+``--loss-policy preserve`` if losing that field is unacceptable.
+
 Disabling XMP output with ``include_xmp_app1 = false`` or ``--no-xmp``
 also disables the IPTC fallback packet. If IPTC and its projection are
 requested on a target without a native IPTC carrier, the report lists

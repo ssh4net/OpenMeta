@@ -125,10 +125,19 @@ short ``DateTime`` in PSD v1. It checks the original TIFF bytes except
 for the first directory offset. This path only adds fields and leaves
 the old values as written.
 
-JPEG edits that select only XMP or comments leave MakerNotes opaque.
-OpenMeta still checks the outer EXIF and verifies the original bytes.
-Selecting EXIF or IPTC through a field or a synchronized peer requires
-the full read. A single standard APP1 XMP packet with an empty RDF
+Named JPEG edits that select only XMP, IPTC-IIM or comments leave
+MakerNotes opaque. OpenMeta checks the outer EXIF and verifies its
+original bytes. Selecting EXIF directly or through a synchronized peer
+requires a full read.
+
+When editing IPTC, OpenMeta checks every Photoshop APP13 dataset in
+order. An empty IPTC resource and zero padding after complete datasets
+are allowed. An unexplained tail or IPTC stored inside EXIF blocks the
+edit. A mixed APP13 can split into separate markers. Other Photoshop
+resources retain their bytes and order. OpenMeta does not recalculate
+an existing Photoshop IPTC digest.
+
+A single standard APP1 XMP packet with an empty RDF
 document can accept new properties after structural validation. A
 packet with no decoded fields can still contain material that cannot be
 rewritten. Such a packet blocks the XMP change.
@@ -232,8 +241,8 @@ singletons fail the request.
 Catalog and synchronization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Contract 3 provides 357 primary names. They include 11 IFD0, 101 ExifIFD,
-31 GPS, one composite ISO, 20 IPTC, 172 XMP, one JPEG and 20 PNG assignments. Use native
+Contract 3 provides 385 primary names. They include 11 IFD0, 101 ExifIFD,
+31 GPS, one composite ISO, 27 IPTC, 193 XMP, one JPEG and 20 PNG assignments. Use native
 APEX units for shutter and aperture values. ``LensSpecification`` takes
 four numbers in minimum and maximum focal length order followed by their
 maximum apertures. Speed, distance and direction require their unit or
@@ -249,6 +258,27 @@ requires existing selected values to agree with the request.
 .. code-block:: console
 
     metacreate --input photo.jpg --output tagged.jpg --synchronize IFD0:Artist=Lee IPTC:City=Rome
+
+IIM dates and contacts
+~~~~~~~~~~~~~~~~~~~~~~
+
+Version 0.8.70 adds seven named IIM datasets. Supply a time with its
+matching date. A date alone can have year, month or day precision.
+Use the IPTC prefix. Unqualified ``DateCreated`` with ``preferred`` keeps
+its Photoshop XMP meaning.
+
+.. code-block:: console
+
+    metacreate --format iptc --output session.iim IPTC:DateCreated=2024-02-29 IPTC:TimeCreated=08:15:40+09:00 IPTC:DigitalCreationDate=20240301 IPTC:DigitalCreationTime=120000Z
+
+Synchronization relates the first pair to ``photoshop:DateCreated``.
+The digital pair needs a complete time to synchronize with EXIF.
+A date replacement clears an omitted time. Synchronized removal of a
+time requires the date too. Fractional seconds fail the request.
+The native-only fields ``IPTC:OriginatingProgram``, ``IPTC:ProgramVersion``
+and repeated ``IPTC:Contact`` take at most 32, 10 and 128 encoded bytes
+per value. Use ``--loss-policy preserve`` to reject a transfer when no
+selected destination carrier retains a requested value.
 
 Versioned EXIF and capture records
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -318,6 +348,26 @@ PLUS controlled choices take full vocabulary URIs. Use at most three
 creators, copyright owners and licensors per list and one supplier.
 Licensors are ordered as in the PLUS XMP schema and ExifTool. IPTC
 section 11.24 lists an unordered bag.
+
+Version 0.8.70 adds six address fields and two telephone pairs to each
+licensor. Supply ``LicensorTelephone1`` and ``LicensorTelephoneType1``
+together and use suffix 2 for the second pair. The type takes the full
+PLUS vocabulary URI ending in ``work``, ``home``, ``cell``, ``fax`` or ``pager``.
+For ``XMP-plus:CopyrightStatus`` use ``http://ns.useplus.org/ldf/vocab/``
+followed by ``CS-PRO``, ``CS-PUB`` or ``CS-UNK``.
+
+Each location record has separate ``LocationId`` and ``xmp:Identifier``
+lists of absolute URIs. Supply both coordinates together as signed
+degrees or XMP coordinate text. Supply nonnegative metres in
+``exif:GPSAltitude`` and a matching ``exif:GPSAltitudeRef`` of 0 or 1.
+
+.. code-block:: console
+
+    metacreate --format xmp --output place.xmp 'XMP-iptcExt:LocationShown[1]/exif:GPSLatitude=12.25' 'XMP-iptcExt:LocationShown[1]/exif:GPSLongitude=-34.5' 'XMP-iptcExt:LocationShown[1]/xmp:Identifier=urn:place:42'
+
+Transfer with ``omit_gps`` filters these coordinates and altitudes.
+Location names and identifiers remain. The ``omit_personal`` option filters
+IIM contacts and PLUS party records and retains the copyright status.
 
 ``LocationCreated`` accepts one record. ``LocationShown`` accepts multiple
 records. Each ``ImageRegion[n]/RegionBoundary`` needs ``rbShape`` and

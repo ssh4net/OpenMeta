@@ -92,6 +92,13 @@ constexpr MetadataNamedChoice kDifferential[] = {
 
 constexpr Definition kSimpleDefinitions[] = {
 #include "metadata_named_generated.inc"
+    native_iptc("IPTC:DateCreated", 55U, 8U, Type::IptcDate),
+    native_iptc("IPTC:TimeCreated", 60U, 11U, Type::IptcTime),
+    native_iptc("IPTC:DigitalCreationDate", 62U, 8U, Type::IptcDate),
+    native_iptc("IPTC:DigitalCreationTime", 63U, 11U, Type::IptcTime),
+    native_iptc("IPTC:OriginatingProgram", 65U, 32U),
+    native_iptc("IPTC:ProgramVersion", 70U, 10U),
+    native_iptc("IPTC:Contact", 118U, 128U, Type::Text, true),
     exif("Composite:ISO", 0x8827, Type::Iso),
     xmp("XMP-xmp:CreatorTool", kXmp, "CreatorTool", Type::Text),
     xmp("XMP-xmp:CreateDate", kXmp, "CreateDate", Type::XmpDate),
@@ -121,6 +128,7 @@ constexpr Definition kSimpleDefinitions[] = {
     xmp("XMP-iptcExt:ModelAge", detail::kNamedIptcExt, "ModelAge", Type::ModelAge),
     xmp("XMP-iptcExt:OrganisationInImageCode", detail::kNamedIptcExt, "OrganisationInImageCode", Type::Bag),
     xmp("XMP-iptcExt:OrganisationInImageName", detail::kNamedIptcExt, "OrganisationInImageName", Type::Bag),
+    xmp("XMP-plus:CopyrightStatus", detail::kNamedPlus, "CopyrightStatus", Type::PlusTerm),
     xmp("XMP-plus:DataMining", detail::kNamedPlus, "DataMining", Type::PlusTerm),
     xmp("XMP-plus:ImageSupplierImageID", detail::kNamedPlus, "ImageSupplierImageID", Type::Text),
     xmp("XMP-plus:MinorModelAgeDisclosure", detail::kNamedPlus, "MinorModelAgeDisclosure", Type::PlusTerm),

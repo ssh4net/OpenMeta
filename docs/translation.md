@@ -160,6 +160,7 @@ Native IPTC text/priority groups can also become materialized XMP properties.
 The APIs are experimental and versioned by
 `kMetadataDateTranslationContractVersion == 3` and
 `kMetadataTechnicalTranslationContractVersion == 2` and
+`kMetadataPrintResolutionTranslationContractVersion == 1` and
 `kMetadataCaptureTranslationContractVersion == 1` and
 `kMetadataGeometryTranslationContractVersion == 1` and
 `kMetadataDescriptiveTranslationContractVersion == 1` and
@@ -323,6 +324,52 @@ TIFF/BigTIFF files. Preparation carries the explicit native removal list;
 source omission still preserves the destination. Version 0.7.0 adds the grouped
 DateTime/OffsetTime/SubSecTime deletion contract. See
 [technical identity deletion](editing.md#technical-identity-deletion-062).
+
+## Print resolution (0.8.70)
+
+Call this translator only when the host has selected the intended print
+settings for the output. It maps `tiff:XResolution`, `tiff:YResolution`
+and `tiff:ResolutionUnit` together to IFD0 tags `0x011A`, `0x011B` and
+`0x0128`. It leaves pixel dimensions and focal-plane resolution alone.
+The technical and geometry translators keep their earlier behavior.
+
+Given a finalized store with all three properties, translate clean XMP
+from one packet as follows.
+
+```cpp
+openmeta::MetadataPrintResolutionTranslationOptions options;
+options.source_mode = openmeta::MetadataTechnicalTranslationSourceMode::All;
+openmeta::MetaStore translated;
+const auto result = openmeta::translate_xmp_print_resolution_metadata(
+    source, options, &translated);
+```
+
+Use the output only when `result.status` is
+`openmeta::MetadataTechnicalTranslationStatus::Ok`. In Python, the method
+returns a new document and records the operation in `translation_result`.
+
+```python
+translated = document.translate_print_resolution_metadata(
+    source_mode=om.MetadataTechnicalTranslationSourceMode.All
+)
+```
+
+- Use positive integers, exact decimal text such as `90.125` or fractions
+  such as `30000/101`. Both axes must fit unsigned TIFF rationals after
+  reduction. Floating-point scalars are rejected. Unit 1 has no absolute
+  scale, 2 means inches and 3 means centimetres.
+- The default `DirtyOnly` mode selects the complete group if one member
+  changed. Clean companions in the same block are included. Omission of
+  the whole group leaves the destination unchanged. Partial, duplicated,
+  unreadable and mixed-block input groups fail.
+- The default `FailOnConflict` rejects a partial or differing native group.
+  Choose `PreserveExisting` or `ReplaceExisting` to keep or replace the
+  native group as a unit. Entry, operation and text limits apply before
+  publication. A failure leaves the output intact even for in-place calls.
+- Three dirty tombstones select native removal together. Editing the store
+  and editing a file are separate operations. To remove print fields from
+  an existing image, use [direct image editing](creation.md).
+  Ordinary donor transfer leaves destination-only print fields intact.
 
 ## Grouped EXIF timestamp synchronization (0.7.0)
 

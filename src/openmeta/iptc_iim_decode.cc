@@ -57,49 +57,101 @@ namespace {
         return true;
     }
 
+    static const Entry*
+    next_iptc_dataset(std::span<const Entry>* entries) noexcept
+    {
+        while (!entries->empty()) {
+            const Entry& entry = entries->front();
+            *entries           = entries->subspan(1U);
+            if (entry.key.kind == MetaKeyKind::IptcDataset
+                && !any(entry.flags, EntryFlags::Deleted))
+                return &entry;
+        }
+        return nullptr;
+    }
+
+    static bool match_iptc_stream(const MetaStore& store,
+                                  std::span<const std::byte> bytes,
+                                  std::span<const Entry>* remaining) noexcept
+    {
+        // Compare in wire order, including duplicate datasets, binary fields
+        // and charset declarations. A resource can contain several records.
+        bool found = false;
+        while (!bytes.empty() && u8(bytes.front()) == 0x1CU) {
+            const auto* next = next_iptc_dataset(remaining);
+            if (!next)
+                return false;
+            const Entry& entry = *next;
+            const auto& key    = entry.key.data.iptc_dataset;
+            const auto& value  = entry.value;
+            if (any(entry.flags, EntryFlags::Dirty | EntryFlags::Truncated
+                                     | EntryFlags::Unreadable)
+                || value.kind != MetaValueKind::Bytes
+                || value.count != value.data.span.size
+                || value.data.span.offset > store.arena().bytes().size()
+                || bytes.size() < 5U || u8(bytes[1]) != key.record
+                || u8(bytes[2]) != key.dataset)
+                return false;
+            uint64_t length = 0U;
+            uint64_t width  = 0U;
+            if (!read_iptc_length(bytes, 3U, &length, &width)
+                || length != value.count)
+                return false;
+            bytes              = bytes.subspan(3U + static_cast<size_t>(width));
+            const auto payload = store.arena().span(value.data.span);
+            if (payload.size() != length || bytes.size() < length
+                || !std::equal(payload.begin(), payload.end(), bytes.begin()))
+                return false;
+            bytes = bytes.subspan(payload.size());
+            found = true;
+        }
+        // Some Photoshop resources reserve space after the last dataset. An
+        // extra record or an unexplained tail invalidates the whole comparison.
+        for (const auto byte : bytes) {
+            if (byte != std::byte { 0 })
+                return false;
+        }
+        return found;
+    }
+
 }  // namespace
 
 bool
 detail::matches_decoded_iptc_iim(const MetaStore& store,
                                  std::span<const std::byte> bytes) noexcept
 {
-    // Compare in wire order, including duplicate datasets, binary fields and
-    // charset declarations. Do not infer an encoding for authored text.
-    bool found = false;
-    for (const Entry& entry : store.entries()) {
-        if (entry.key.kind != MetaKeyKind::IptcDataset
+    auto remaining = store.entries();
+    return match_iptc_stream(store, bytes, &remaining)
+           && !next_iptc_dataset(&remaining);
+}
+
+bool
+detail::matches_photoshop_iptc(const MetaStore& store,
+                               size_t& resources) noexcept
+{
+    resources      = 0U;
+    auto remaining = store.entries();
+    for (const auto& entry : store.entries()) {
+        if (entry.key.kind != MetaKeyKind::PhotoshopIrb
+            || entry.key.data.photoshop_irb.resource_id != 0x0404U
             || any(entry.flags, EntryFlags::Deleted))
             continue;
-        const auto& key   = entry.key.data.iptc_dataset;
         const auto& value = entry.value;
         if (any(entry.flags, EntryFlags::Dirty | EntryFlags::Truncated
                                  | EntryFlags::Unreadable)
             || value.kind != MetaValueKind::Bytes
-            || value.count != value.data.span.size
-            || value.data.span.offset > store.arena().bytes().size()
-            || bytes.size() < 5U || u8(bytes[0]) != 0x1cU
-            || u8(bytes[1]) != key.record || u8(bytes[2]) != key.dataset)
+            || value.count != value.data.span.size)
             return false;
-        uint64_t length = 0U;
-        uint64_t width  = 0U;
-        if (!read_iptc_length(bytes, 3U, &length, &width)
-            || length != value.count)
-            return false;
-        bytes              = bytes.subspan(3U + static_cast<size_t>(width));
-        const auto payload = store.arena().span(value.data.span);
-        if (payload.size() != length || bytes.size() < length
-            || !std::equal(payload.begin(), payload.end(), bytes.begin()))
-            return false;
-        bytes = bytes.subspan(payload.size());
-        found = true;
-    }
-    // Some Photoshop resources reserve space after the last dataset. An
-    // extra record or an unexplained tail invalidates the whole comparison.
-    for (const auto byte : bytes) {
-        if (byte != std::byte { 0 })
+        ++resources;
+        if (!value.count)
+            continue;
+        const auto data = store.arena().span(value.data.span);
+        if (data.size() != value.count
+            || !match_iptc_stream(store, data, &remaining))
             return false;
     }
-    return found;
+    // Do not import datasets from an unrelated carrier, e.g. TIFF inside EXIF.
+    return !next_iptc_dataset(&remaining);
 }
 
 IptcIimDecodeResult

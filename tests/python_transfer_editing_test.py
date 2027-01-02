@@ -257,6 +257,76 @@ def test_logical_fields():
     assert native_values(translated(original)) == expected
 
 
+def test_print_resolution_translation():
+    assert om.METADATA_PRINT_RESOLUTION_TRANSLATION_CONTRACT_VERSION == 1
+    assert om.METADATA_PRINT_RESOLUTION_TRANSLATION_MAX_ADDED_ENTRIES == 3
+    namespace = "http://ns.adobe.com/tiff/1.0/"
+    key = om.metadata_typed_xmp_key
+    entry = om.metadata_typed_entry
+    add = om.metadata_typed_add
+    text = om.metadata_typed_text
+    source = om.create_metadata_store([]).edit_metadata_typed(
+        [
+            add(entry(key(namespace, "XResolution"), text("30000/101"))),
+            add(entry(key(namespace, "YResolution"), text("90.125"))),
+            add(entry(key(namespace, "ResolutionUnit"), text("3"))),
+        ]
+    )
+    translated = source.translate_print_resolution_metadata()
+    assert native_values(translated) == {
+        0x011A: (30000, 101),
+        0x011B: (721, 8),
+        0x0128: 3,
+    }
+    assert translated.translation_result == {
+        "family": "print_resolution",
+        "source_properties": 3,
+        "groups_translated": 1,
+        "groups_preserved": 0,
+        "groups_unchanged": 0,
+        "entries_added": 3,
+        "entries_updated": 0,
+        "entries_removed": 0,
+    }
+    repeated = translated.translate_print_resolution_metadata()
+    assert repeated.translation_result["groups_unchanged"] == 1
+    assert repeated.translation_result["entries_added"] == 0
+    assert native_values(repeated) == native_values(translated)
+
+    clean = om.create_metadata_store(
+        [
+            entry(key(namespace, "XResolution"), text("180/7")),
+            entry(key(namespace, "YResolution"), text("450/13")),
+            entry(key(namespace, "ResolutionUnit"), text("2")),
+        ]
+    )
+    all_sources = clean.translate_print_resolution_metadata(
+        source_mode=om.MetadataTechnicalTranslationSourceMode.All
+    )
+    assert native_values(all_sources) == {
+        0x011A: (180, 7),
+        0x011B: (450, 13),
+        0x0128: 2,
+    }
+    assert om.tiff_resolution_unit_name(2) == "inches"
+
+    invalid = om.create_metadata_store(
+        [
+            entry(key(namespace, "XResolution"), text("180/7")),
+            entry(key(namespace, "YResolution"), text("450/13")),
+            entry(key(namespace, "ResolutionUnit"), text("4")),
+        ]
+    )
+    try:
+        invalid.translate_print_resolution_metadata(
+            source_mode=om.MetadataTechnicalTranslationSourceMode.All
+        )
+    except ValueError as error:
+        assert "tiff_resolution_unit" in str(error)
+    else:
+        raise AssertionError("invalid XMP resolution unit was accepted")
+
+
 def test_prefixes():
     doc = camera()
     options = {"include_existing_xmp": True, "existing_namespace_policy": CUSTOM}
@@ -536,6 +606,7 @@ if __name__ == "__main__":
     test_chunk_privacy_decisions()
     test_projected_time_writeback()
     test_logical_fields()
+    test_print_resolution_translation()
     test_prefixes()
     if "expat" in om.info_lines()[0]:
         test_flat_namespaces()

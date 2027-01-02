@@ -1,5 +1,25 @@
 # OpenMeta Changes
 
+## 0.8.70 - 2027-01-02
+
+- Add 28 named inputs in C++, Python and `metacreate`. Write both IIM
+  creation date and time pairs, program information and repeatable contacts.
+  Add GPS coordinates and identifier lists to IPTC Extension locations.
+  Support PLUS copyright status, licensor addresses and typed telephones.
+- Allow named JPEG edits to update Photoshop IPTC alongside XMP or
+  comments without rewriting camera EXIF. Check original datasets in
+  order and preserve the other Photoshop resources byte for byte.
+- Translate XMP print resolution into the three IFD0 fields with
+  `translate_xmp_print_resolution_metadata` or Python
+  `Document.translate_print_resolution_metadata`. This opt-in operation
+  checks exact fractions and treats the three fields as a single change.
+- Preserve fractional seconds and the UTC offset in Standard XMP
+  `xmp:ModifyDate` after reading IFD0 and its linked EXIF directory.
+  Separate TIFF payloads and ambiguous pointers stay independent.
+- Filter location GPS members with `omit_gps` and PLUS party records with
+  `omit_personal`. Show property loss and retention details in the native
+  `metatransfer` CLI for BMP and Netpbm sidecars, including refused writes.
+
 ## 0.8.69 - 2027-01-02
 
 - Allow named additions to IFD0 on a still WebP with padded MakerNote text

@@ -29,6 +29,11 @@ inline constexpr MetadataNamedTag kNamedStructuredTags[] = {
     { "XMP-iptcExt:LocationCreated[]/WorldRegion", {}, "text" },
     { "XMP-iptcExt:LocationCreated[]/LocationName", {}, "lang_alt", false, true },
     { "XMP-iptcExt:LocationCreated[]/LocationId", {}, "uri", true },
+    { "XMP-iptcExt:LocationCreated[]/exif:GPSLatitude", {}, "degrees" },
+    { "XMP-iptcExt:LocationCreated[]/exif:GPSLongitude", {}, "degrees" },
+    { "XMP-iptcExt:LocationCreated[]/exif:GPSAltitude", {}, "metres" },
+    { "XMP-iptcExt:LocationCreated[]/exif:GPSAltitudeRef", {}, "reference" },
+    { "XMP-iptcExt:LocationCreated[]/xmp:Identifier", {}, "uri", true },
     { "XMP-iptcExt:LocationShown[]/Sublocation", {}, "text" },
     { "XMP-iptcExt:LocationShown[]/City", {}, "text" },
     { "XMP-iptcExt:LocationShown[]/ProvinceState", {}, "text" },
@@ -37,6 +42,11 @@ inline constexpr MetadataNamedTag kNamedStructuredTags[] = {
     { "XMP-iptcExt:LocationShown[]/WorldRegion", {}, "text" },
     { "XMP-iptcExt:LocationShown[]/LocationName", {}, "lang_alt", false, true },
     { "XMP-iptcExt:LocationShown[]/LocationId", {}, "uri", true },
+    { "XMP-iptcExt:LocationShown[]/exif:GPSLatitude", {}, "degrees" },
+    { "XMP-iptcExt:LocationShown[]/exif:GPSLongitude", {}, "degrees" },
+    { "XMP-iptcExt:LocationShown[]/exif:GPSAltitude", {}, "metres" },
+    { "XMP-iptcExt:LocationShown[]/exif:GPSAltitudeRef", {}, "reference" },
+    { "XMP-iptcExt:LocationShown[]/xmp:Identifier", {}, "uri", true },
     { "XMP-plus:Licensee[]/LicenseeName", {}, "text" },
     { "XMP-plus:Licensee[]/LicenseeID", {}, "text" },
     { "XMP-iptcExt:ImageRegion[]/rId", {}, "text" },
@@ -159,6 +169,16 @@ inline constexpr MetadataNamedTag kNamedStructuredTags[] = {
     { "XMP-plus:Licensor[]/LicensorID", {}, "text" },
     { "XMP-plus:Licensor[]/LicensorEmail", {}, "text" },
     { "XMP-plus:Licensor[]/LicensorURL", {}, "uri" },
+    { "XMP-plus:Licensor[]/LicensorStreetAddress", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorExtendedAddress", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorCity", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorRegion", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorPostalCode", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorCountry", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorTelephone1", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorTelephoneType1", {}, "uri" },
+    { "XMP-plus:Licensor[]/LicensorTelephone2", {}, "text" },
+    { "XMP-plus:Licensor[]/LicensorTelephoneType2", {}, "uri" },
 };
 
 /// Container and value types that cannot both fit in MetadataNamedTag::type.
@@ -193,6 +213,27 @@ inline constexpr NamedRequiredRecordMember kNamedRequiredRecordMembers[] = {
     { kNamedIptcExt, "LinkedEncRightsExpr", "LinkedRightsExpr" },
     { kNamedIptcExt, "RegistryId", "RegOrgId" },
     { kNamedIptcExt, "RegistryId", "RegItemId" },
+};
+
+struct NamedPairedRecordMember final {
+    std::string_view uri;
+    std::string_view record;
+    std::string_view first;
+    std::string_view second;
+};
+
+/// These pairs are optional as a whole. If either member is assigned, its
+/// partner must be assigned in the same concrete record.
+inline constexpr NamedPairedRecordMember kNamedPairedRecordMembers[] = {
+    { kNamedIptcExt, "LocationCreated", "exif:GPSLatitude",
+      "exif:GPSLongitude" },
+    { kNamedIptcExt, "LocationCreated", "exif:GPSAltitude",
+      "exif:GPSAltitudeRef" },
+    { kNamedIptcExt, "LocationShown", "exif:GPSLatitude", "exif:GPSLongitude" },
+    { kNamedIptcExt, "LocationShown", "exif:GPSAltitude",
+      "exif:GPSAltitudeRef" },
+    { kNamedPlus, "Licensor", "LicensorTelephone1", "LicensorTelephoneType1" },
+    { kNamedPlus, "Licensor", "LicensorTelephone2", "LicensorTelephoneType2" },
 };
 
 struct NamedRecordLimit final {
@@ -245,9 +286,10 @@ struct NamedXmpEntry final {
 };
 
 /// Paths own the storage borrowed by entries until create_metadata_store
-/// copies the complete mixed-family request. Never resize paths after binding.
+/// copies the complete mixed-family request. Keep paths and normalized values stable after binding.
 struct NamedXmpPlan final {
     std::vector<std::string> paths;
+    std::vector<std::string> normalized_values;
     std::vector<NamedXmpEntry> entries;
     NamedRegionBounds bounds;
 };

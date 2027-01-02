@@ -23,6 +23,8 @@ inline constexpr uint32_t kMetadataNamedEditingContractVersion = 1U;
 /// One mode applies to the entire request. Repeated names form one list.
 /// A group includes native companions and, with synchronization enabled,
 /// supported peers. At least one peer must exist to replace or remove it.
+/// Replacing an IIM date without a time clears the previous time.
+/// Synchronized removal of a time must include its date.
 /// Appending requires agreement among all existing peer lists.
 enum class MetadataNamedEditMode : uint8_t {
     Add,      ///< Require every selected group to be absent.

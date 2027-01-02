@@ -116,6 +116,14 @@ property, EXIF-derived output is emitted first and wins. With the
 and XMP alias only after it passes format and calendar checks. A valid
 stored timestamp survives an invalid EXIF date under all three policies.
 
+For Standard output, `IFD0:DateTime` can use `ExifIFD:OffsetTime` and
+`ExifIFD:SubSecTime` from the same authored block or its linked EXIF
+directory. The TIFF readers follow one scalar IFD0 EXIF pointer. They
+keep separate origin blocks and record the link even when the caller
+omits pointer tags. A duplicate pointer or a second TIFF payload cannot
+supply that link. Standard output keeps `exif:DateTimeDigitized`
+separate from the independently authored `xmp:CreateDate`.
+
 With `CurrentBehavior` and existing XMP enabled, both portable profiles
 retain the fractional seconds and zone of an existing `xmp:CreateDate` or
 `xmp:ModifyDate` when the generated EXIF date agrees through the whole

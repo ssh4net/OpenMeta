@@ -1076,6 +1076,38 @@ namespace {
         return "unknown";
     }
 
+    static void print_property_report(const TransferPropertyReport& report)
+    {
+        if (report.omitted || report.reindexed) {
+            std::printf(
+                "  projection: omitted=%llu affected_entries=%u filtered=%llu retained_elsewhere=%llu truncated=%s target_image=%llu reindexed=%llu\n",
+                static_cast<unsigned long long>(report.omitted),
+                report.affected_entries,
+                static_cast<unsigned long long>(report.filtered),
+                static_cast<unsigned long long>(report.retained_elsewhere),
+                report.truncated ? "yes" : "no",
+                static_cast<unsigned long long>(report.target_image),
+                static_cast<unsigned long long>(report.reindexed));
+            for (const auto& item : report.details) {
+                if (item.reason == TransferOmissionReason::Reindexed) {
+                    std::printf(
+                        "  remap: route=%s reason=%s entry=%u key=%s output_key=%s\n",
+                        transfer_property_route_name(item.route),
+                        transfer_omission_reason_name(item.reason),
+                        item.source_entry, item.key.c_str(),
+                        item.output_key.c_str());
+                    continue;
+                }
+                std::printf(
+                    "  omission: route=%s reason=%s entry=%u retained_elsewhere=%s key=%s\n",
+                    transfer_property_route_name(item.route),
+                    transfer_omission_reason_name(item.reason),
+                    item.source_entry, item.retained_elsewhere ? "yes" : "no",
+                    item.key.c_str());
+            }
+        }
+    }
+
     static void print_build_info_header()
     {
         std::string line1;
@@ -4026,6 +4058,7 @@ main(int argc, char** argv)
                                                      ? nullptr
                                                      : source_path.c_str(),
                                                  job);
+            print_property_report(result.prepared.prepare.property_report);
             if (result.prepared.file_status != TransferFileStatus::Ok
                 || result.prepared.prepare.status != TransferStatus::Ok
                 || result.execute.edit_plan_status != TransferStatus::Ok) {
@@ -4837,35 +4870,7 @@ main(int argc, char** argv)
             static_cast<unsigned>(prepared.bundle.blocks.size()),
             prepared.prepare.warnings, prepared.prepare.errors,
             prepared.bundle.remove_existing_iptc ? "yes" : "no");
-        const auto& report = prepared.prepare.property_report;
-        if (report.omitted || report.reindexed) {
-            std::printf(
-                "  projection: omitted=%llu affected_entries=%u filtered=%llu retained_elsewhere=%llu truncated=%s target_image=%llu reindexed=%llu\n",
-                static_cast<unsigned long long>(report.omitted),
-                report.affected_entries,
-                static_cast<unsigned long long>(report.filtered),
-                static_cast<unsigned long long>(report.retained_elsewhere),
-                report.truncated ? "yes" : "no",
-                static_cast<unsigned long long>(report.target_image),
-                static_cast<unsigned long long>(report.reindexed));
-            for (const auto& item : report.details) {
-                if (item.reason == TransferOmissionReason::Reindexed) {
-                    std::printf(
-                        "  remap: route=%s reason=%s entry=%u key=%s output_key=%s\n",
-                        transfer_property_route_name(item.route),
-                        transfer_omission_reason_name(item.reason),
-                        item.source_entry, item.key.c_str(),
-                        item.output_key.c_str());
-                    continue;
-                }
-                std::printf(
-                    "  omission: route=%s reason=%s entry=%u retained_elsewhere=%s key=%s\n",
-                    transfer_property_route_name(item.route),
-                    transfer_omission_reason_name(item.reason),
-                    item.source_entry, item.retained_elsewhere ? "yes" : "no",
-                    item.key.c_str());
-            }
-        }
+        print_property_report(prepared.prepare.property_report);
         if (!prepared.prepare.message.empty()) {
             std::printf("  prepare_message=%s\n",
                         prepared.prepare.message.c_str());

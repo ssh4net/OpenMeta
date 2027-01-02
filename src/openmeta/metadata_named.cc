@@ -8,8 +8,10 @@
 #include "metadata_capture_fields_internal.h"
 #include "metadata_exif_text_authoring_internal.h"
 #include "metadata_gps_fields_internal.h"
+#include "metadata_iptc_datetime_internal.h"
 #include "metadata_logical_field_internal.h"
 #include "metadata_named_capture_internal.h"
+#include "metadata_named_coordinate_internal.h"
 #include "metadata_named_editing_internal.h"
 #include "metadata_named_exif_internal.h"
 #include "metadata_named_xmp_internal.h"
@@ -73,6 +75,8 @@ namespace {
         GpsDate,
         Prefixed,
         Lens,
+        IptcDate,
+        IptcTime,
         XmpDate,
         Boolean,
         Uri,
@@ -94,6 +98,9 @@ namespace {
         uint16_t id;
         std::string_view group;
         std::string_view path;
+        // A nonzero limit denotes an IIM field outside the one-to-one
+        // descriptive table (a timestamp member or native text).
+        uint16_t native_limit = 0U;
     };
 
     constexpr std::string_view type_name(Type type) noexcept
@@ -128,6 +135,8 @@ namespace {
         case Type::GpsDate: return "utc_date";
         case Type::Lens: return "lens_specification";
         case Type::Prefixed: return "ascii_comment";
+        case Type::IptcDate: return "iptc_date";
+        case Type::IptcTime: return "iptc_time";
         case Type::XmpDate: return "xmp_date";
         case Type::Boolean: return "boolean";
         case Type::Uri: return "uri";
@@ -178,6 +187,19 @@ namespace {
                  id,
                  {},
                  {} };
+    }
+
+    constexpr Definition native_iptc(std::string_view name, uint16_t id,
+                                     uint16_t limit, Type type = Type::Text,
+                                     bool repeated = false) noexcept
+    {
+        return { { name, {}, type_name(type), repeated },
+                 Family::Iptc,
+                 type,
+                 id,
+                 {},
+                 {},
+                 limit };
     }
 
     constexpr Definition xmp(std::string_view name, std::string_view uri,
@@ -266,6 +288,7 @@ namespace {
             if (def.tag.name.find(':') == std::string_view::npos
                 || (def.type == Type::Capture && !def.id)
                 || (def.family != Family::Exif && def.id != 0U
+                    && !def.native_limit
                     && mapping(def.id).iptc_dataset != def.id))
                 return false;
         }
@@ -351,6 +374,10 @@ namespace {
         const bool short_name = unqualified || exif_group || xmp_group;
         bool ambiguous        = false;
         for (const Definition& def : kDefinitions) {
+            // Preserve the established preferred DateCreated (Photoshop
+            // XMP). Native dates use a distinct grammar and explicit group.
+            if (unqualified && def.family == Family::Iptc && def.id == 55U)
+                continue;
             if (short_name
                 && (def.type == Type::Iso || def.family == Family::Jpeg
                     || def.family == Family::Png))
@@ -512,6 +539,11 @@ namespace {
         return Status::Ok;
     }
 
+    struct IptcPair final {
+        bool complete_day = false;
+        uint32_t time     = kInvalidMetadataCreationFieldIndex;
+    };
+
     struct Plan final {
         std::span<const MetadataAssignment> fields;
         std::vector<Resolved> resolved;
@@ -521,6 +553,7 @@ namespace {
         std::vector<MetadataAuthoringEntry> entries;
         std::vector<uint32_t> owners;
         size_t count     = 0U;
+        std::array<IptcPair, 2U> dates {};
         bool iptc_utf8   = false;
         bool gps_version = false;
         bool full        = false;
@@ -628,37 +661,13 @@ namespace {
                        ? Status::Ok
                        : Status::InvalidValue;
         }
-        ExactRatio angle;
-        const auto status = parse_exact_ratio(text, true, &angle);
+        bool negative = false;
+        const NumericParseStatus status
+            = detail::metadata_named_decimal_coordinate(text, latitude,
+                                                        &field.components,
+                                                        &negative);
         if (status != NumericParseStatus::Ok)
             return number_status(status);
-        const uint64_t degrees = angle.numerator / angle.denominator;
-        const uint64_t max     = latitude ? 90U : 180U;
-        uint64_t part          = angle.numerator % angle.denominator;
-        if (degrees > max || (degrees == max && part != 0U))
-            return Status::OutOfRange;
-        // Split without a floating-point round trip. Reduce each factor of
-        // sixty before multiplying, then check the final TIFF rational.
-        uint64_t denominator = angle.denominator;
-        field.components[0]  = { static_cast<uint32_t>(degrees), 1U };
-        for (unsigned i = 1; i <= 2; ++i) {
-            const uint64_t divisor = detail::capture::gcd_u64(denominator, 60U);
-            denominator /= divisor;
-            const uint64_t factor = 60U / divisor;
-            if (part > UINT64_MAX / factor)
-                return Status::OutOfRange;
-            part *= factor;
-            if (i == 1U) {
-                field.components[1]
-                    = { static_cast<uint32_t>(part / denominator), 1U };
-                part %= denominator;
-            }
-        }
-        if (part > UINT32_MAX || denominator > UINT32_MAX)
-            return Status::OutOfRange;
-        field.components[2] = { static_cast<uint32_t>(part),
-                                static_cast<uint32_t>(denominator) };
-        const bool negative = text.front() == '-';
         *ref = latitude ? (negative ? 'S' : 'N') : (negative ? 'W' : 'E');
         return Status::Ok;
     }
@@ -993,11 +1002,81 @@ namespace {
         return true;
     }
 
+    // Normalize only separators and complete missing date components with
+    // IIM unknowns. A missing zone stays absent. Never round a fraction.
+    static bool iptc_date(Resolved& field, std::string_view* text,
+                          IptcPair* pair) noexcept
+    {
+        const auto input = *text;
+        auto& out        = field.storage;
+        if (input.size() == 8U) {
+            std::memcpy(out.data(), input.data(), 8U);
+        } else {
+            if (input.size() != 4U && input.size() != 7U && input.size() != 10U)
+                return false;
+            std::memcpy(out.data(), input.data(), 4U);
+            std::memset(out.data() + 4U, '0', 4U);
+            if (input.size() >= 7U) {
+                if (input[4] != '-' && input[4] != ':')
+                    return false;
+                std::memcpy(out.data() + 4U, input.data() + 5U, 2U);
+            }
+            if (input.size() == 10U) {
+                if (input[7] != input[4])
+                    return false;
+                std::memcpy(out.data() + 6U, input.data() + 8U, 2U);
+            }
+        }
+        *text                   = { out.data(), 8U };
+        const uint8_t precision = detail::iptc_date_precision(*text);
+        pair->complete_day      = precision == 3U;
+        return precision != 0U;
+    }
+
+    static bool iptc_time(Resolved& field, std::string_view* text) noexcept
+    {
+        auto input = *text;
+        auto& out  = field.storage;
+        if (input.size() >= 8U && input[2] == ':' && input[5] == ':') {
+            for (size_t i = 0U; i < 3U; ++i)
+                std::memcpy(out.data() + 2U * i, input.data() + 3U * i, 2U);
+            input.remove_prefix(8U);
+        } else if (input.size() >= 6U) {
+            std::memcpy(out.data(), input.data(), 6U);
+            input.remove_prefix(6U);
+        } else {
+            return false;
+        }
+        if (input == "Z")
+            input = "+0000";
+        if (input.size() == 6U && input[3] == ':') {
+            std::memcpy(out.data() + 6U, input.data(), 3U);
+            std::memcpy(out.data() + 9U, input.data() + 4U, 2U);
+        } else if (input.size() == 5U) {
+            std::memcpy(out.data() + 6U, input.data(), 5U);
+        } else if (!input.empty()) {
+            return false;
+        }
+        *text = { out.data(), input.empty() ? 6U : 11U };
+        return detail::valid_iptc_time(*text);
+    }
+
     static Status iptc_value(Plan& plan, uint32_t index,
                              std::string_view text) noexcept
     {
-        const Definition& def = *plan.resolved[index].def;
-        if (text.size() > mapping(def.id).max_bytes)
+        auto& field           = plan.resolved[index];
+        const Definition& def = *field.def;
+        if (def.type == Type::IptcDate) {
+            if (!iptc_date(field, &text, &plan.dates[def.id == 55U ? 0U : 1U]))
+                return Status::InvalidValue;
+        } else if (def.type == Type::IptcTime) {
+            if (!iptc_time(field, &text))
+                return Status::InvalidValue;
+            plan.dates[def.id == 60U ? 0U : 1U].time = index;
+        }
+        const uint16_t limit = def.native_limit ? def.native_limit
+                                                : mapping(def.id).max_bytes;
+        if (text.size() > limit)
             return Status::LimitExceeded;
         if (!valid_descriptive(def.id, text))
             return Status::InvalidValue;
@@ -1024,6 +1103,8 @@ namespace {
         if (!input.starts_with(prefix))
             return false;
         input.remove_prefix(prefix.size());
+        if (property == "CopyrightStatus")
+            return input == "CS-PRO" || input == "CS-PUB" || input == "CS-UNK";
         if (property == "ModelReleaseStatus")
             return input == "MR-NON" || input == "MR-NAP" || input == "MR-UMR"
                    || input == "MR-LMR";
@@ -1325,6 +1406,12 @@ namespace {
         }
         if (next_capture != plan.capture.entries.size())
             return failure(Status::ValidationFailed);
+        // Check both pairs after assignment so time may precede the date.
+        for (const auto& pair : plan.dates) {
+            if (pair.time != kInvalidMetadataCreationFieldIndex
+                && !pair.complete_day)
+                return failure(Status::InvalidValue, pair.time);
+        }
         return check_sensitivity(plan);
     }
 
@@ -1348,7 +1435,8 @@ namespace {
             }
             return SyncField::None;
         }
-        if (def.group == kXmp && def.path == "CreateDate")
+        if ((def.group == kXmp && def.path == "CreateDate")
+            || (def.family == Family::Iptc && (def.id == 62U || def.id == 63U)))
             return SyncField::CreationTimestamp;
         switch (def.id) {
         case 5U: return SyncField::Title;
@@ -1372,7 +1460,8 @@ namespace {
             const auto& def = *plan.resolved[i - 1U].def;
             if ((group != SyncField::None && sync_group(def) == group)
                 || (target != Mapping::None && def.family != Family::Exif
-                    && def.id && mapping(def.id).mapping == target))
+                    && def.id && !def.native_limit
+                    && mapping(def.id).mapping == target))
                 return failure(status, static_cast<uint32_t>(i - 1U));
         }
         return failure(status);
@@ -1401,21 +1490,73 @@ namespace {
         return Status::ValidationFailed;
     }
 
+    static bool created_pair(const Definition& def) noexcept
+    {
+        return (def.family == Family::Iptc && (def.id == 55U || def.id == 60U))
+               || (def.group == detail::kIptcXmpNsPhotoshop
+                   && def.path == "DateCreated");
+    }
+
+    // Photoshop DateCreated describes the creation of the content. It
+    // never votes on CreateDate, the separate digitization timestamp.
+    static MetadataNamedResult synchronize_created(MetaStore* store,
+                                                   bool from_iptc,
+                                                   uint32_t index) noexcept
+    {
+        MetaStore next;
+        if (from_iptc) {
+            MetadataIptcDateToXmpOptions options;
+            options.digital_creation = false;
+            const auto status
+                = translate_iptc_dates_to_xmp(*store, options, &next).status;
+            using Code = MetadataIptcDateToXmpStatus;
+            if (status == Code::DestinationConflict)
+                return failure(Status::Conflict, index);
+            if (status == Code::UnsupportedPrecision)
+                return failure(Status::Unsupported, index);
+            if (status != Code::Ok)
+                return failure(Status::ValidationFailed, index);
+        } else {
+            MetadataDateTranslationOptions options;
+            options.source_mode = MetadataDateTranslationSourceMode::All;
+            options.create_date_to_exif_digitized        = false;
+            options.create_date_to_iptc_digital_creation = false;
+            options.date_time_original_to_exif_original  = false;
+            const auto status
+                = translate_xmp_creation_dates(*store, options, &next).status;
+            using Code = MetadataDateTranslationStatus;
+            if (status == Code::NativeConflict)
+                return failure(Status::Conflict, index);
+            if (status == Code::UnsupportedPrecision)
+                return failure(Status::Unsupported, index);
+            if (status != Code::Ok)
+                return failure(Status::ValidationFailed, index);
+        }
+        *store = std::move(next);
+        return {};
+    }
+
     static MetadataNamedResult synchronize_fields(const Plan& plan,
                                                   MetaStore* store,
                                                   bool native_iptc) noexcept
     {
         bool descriptive = false, timestamp = false, iptc = false, xmp = false;
-        for (const auto& field : plan.resolved) {
+        bool from_iptc   = false;
+        uint32_t created = kInvalidMetadataCreationFieldIndex;
+        for (uint32_t i = 0U; i < plan.resolved.size(); ++i) {
+            const auto& field = plan.resolved[i];
             if (!field.def)
                 continue;
             const auto& def  = *field.def;
             const auto group = sync_group(def);
-            if (group == SyncField::CreationTimestamp)
+            if (created_pair(def)) {
+                created = i;
+                from_iptc |= def.family == Family::Iptc;
+            } else if (group == SyncField::CreationTimestamp)
                 timestamp = true;
             else if (group != SyncField::None)
                 descriptive = true;
-            else if (def.family == Family::Iptc)
+            else if (def.family == Family::Iptc && !def.native_limit)
                 iptc = true;
             else if (def.family == Family::Xmp && def.id != 0U)
                 xmp = true;
@@ -1459,6 +1600,11 @@ namespace {
                                     SyncField::None, result.failed_mapping);
             *store = std::move(next);
         }
+        if (created != kInvalidMetadataCreationFieldIndex && native_iptc) {
+            const auto result = synchronize_created(store, from_iptc, created);
+            if (!result.ok())
+                return result;
+        }
         if (timestamp) {
             MetadataCreationTimestampReconcileOptions options;
             options.participate_iptc = native_iptc;
@@ -1489,21 +1635,34 @@ namespace {
                            detail::NamedEditField* selected)
     {
         const auto sync = sync_group(def);
+        if (created_pair(def)) {
+            if (def.family == Family::Iptc)
+                selected->targets.push_back({ MetaKeyKind::XmpProperty,
+                                              detail::kIptcXmpNsPhotoshop, 0U,
+                                              "DateCreated" });
+            else if (native_iptc) {
+                selected->targets.push_back(
+                    { MetaKeyKind::IptcDataset, {}, 55U });
+                selected->targets.push_back(
+                    { MetaKeyKind::IptcDataset, {}, 60U });
+            }
+            return;
+        }
         if (sync == SyncField::CreationTimestamp) {
-            if (def.family == Family::Xmp)
+            if (def.family != Family::Exif)
                 selected->targets.push_back(
                     { MetaKeyKind::ExifTag, "exififd", 0x9004U });
-            else
+            if (def.family != Family::Xmp)
                 selected->targets.push_back(
                     { MetaKeyKind::XmpProperty, kXmp, 0U, "CreateDate" });
-            if (native_iptc)
+            if (native_iptc && def.family != Family::Iptc)
                 for (const uint16_t id : std::array<uint16_t, 2U> { 62U, 63U })
                     selected->targets.push_back(
                         { MetaKeyKind::IptcDataset, {}, id });
             return;
         }
         if (sync == SyncField::None
-            && (def.family == Family::Exif || def.id == 0U))
+            && (def.family == Family::Exif || def.id == 0U || def.native_limit))
             return;
         for (const auto& alias : detail::kExifAliases)
             if (alias.field == sync)
@@ -1621,6 +1780,7 @@ detail::describe_named_edits(MetadataNamedEditMode mode,
 {
     using Mode          = MetadataNamedEditMode;
     const bool removing = mode == Mode::Remove;
+    std::array<IptcPair, 2U> dates {};
     // Value-bearing requests have already passed build_named_store. Removed
     // names go through the same limits and resolver without inventing values.
     uint64_t remaining = options.max_text_bytes;
@@ -1692,6 +1852,22 @@ detail::describe_named_edits(MetadataNamedEditMode mode,
             if (!native_iptc && def.family == Family::Iptc)
                 return failure(Status::Unsupported, i);
             selected.targets.push_back(edit_target(def, field.language));
+            // Replacing the day without a time clears the stale companion.
+            // A standalone time removal may only affect the native field.
+            if (def.type == Type::IptcDate) {
+                const uint16_t time = def.id == 55U ? 60U : 63U;
+                selected.targets.push_back(
+                    { MetaKeyKind::IptcDataset, {}, time });
+                dates[def.id == 55U ? 0U : 1U].complete_day = true;
+            } else if (def.type == Type::IptcTime) {
+                dates[def.id == 60U ? 0U : 1U].time = i;
+                // Replacing a date-only value may supply its first time.
+                if (mode == Mode::Replace) {
+                    const uint16_t day = def.id == 60U ? 55U : 62U;
+                    selected.targets.push_back(
+                        { MetaKeyKind::IptcDataset, {}, day });
+                }
+            }
             if (options.synchronize
                 && (field.language.empty()
                     || xmp_structure_language_is_default(field.language)))
@@ -1717,6 +1893,13 @@ detail::describe_named_edits(MetadataNamedEditMode mode,
             plan->fields.push_back(std::move(selected));
         else if (removing)
             return failure(Status::Duplicate, i);
+    }
+    // Removing just the time must not silently erase a peer's date.
+    if (removing && options.synchronize) {
+        for (const auto& pair : dates)
+            if (pair.time != kInvalidMetadataCreationFieldIndex
+                && !pair.complete_day)
+                return failure(Status::Unsupported, pair.time);
     }
     return {};
 }

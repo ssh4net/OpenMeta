@@ -32,6 +32,140 @@ namespace {
 
     static constexpr std::string_view kDc = "http://purl.org/dc/elements/1.1/";
 
+    TEST(NamedMetadata, WritesBothIimPairsAndNativeContactWithoutGuessingXmp)
+    {
+        const Field fields[] = {
+            { "IPTC:TimeCreated", "15:00:01-00:00" },
+            { "IPTC:DigitalCreationTime", "230102+0930" },
+            { "IPTC:DateCreated", "2024:02:29" },
+            { "IPTC:DigitalCreationDate", "2025-01-02" },
+            { "IPTC:OriginatingProgram", "Editor 2" },
+            { "IPTC:ProgramVersion", "1.0" },
+            { "IPTC:Contact", "Desk A" },
+            { "IPTC:Contact", "Büro B" },
+        };
+        MetaStore store;
+        const auto created
+            = make_xmp_property_key_view("http://ns.adobe.com/photoshop/1.0/",
+                                         "DateCreated");
+        const auto digital
+            = make_xmp_property_key_view("http://ns.adobe.com/xap/1.0/",
+                                         "CreateDate");
+        ASSERT_TRUE(create_named_metadata(fields, &store).ok());
+        EXPECT_TRUE(store.find_all(created).empty());
+        EXPECT_TRUE(store.find_all(digital).empty());
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 55U)), "20240229");
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 60U)),
+                  "150001-0000");
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 62U)), "20250102");
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 63U)),
+                  "230102+0930");
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 65U)), "Editor 2");
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 70U)), "1.0");
+        EXPECT_EQ(store.find_all(make_iptc_dataset_key_view(1U, 90U)).size(),
+                  1U);
+        EXPECT_EQ(store.find_all(make_iptc_dataset_key_view(2U, 118U)).size(),
+                  2U);
+
+        MetadataNamedOptions options;
+        options.synchronize = true;
+        const auto result   = create_named_metadata(fields, &store, options);
+        ASSERT_TRUE(result.ok()) << metadata_named_status_name(result.status)
+                                 << " at " << result.failed_field;
+        EXPECT_EQ(text(store, created), "2024-02-29T15:00:01-00:00");
+        EXPECT_EQ(text(store, digital), "2025-01-02T23:01:02+09:30");
+        EXPECT_EQ(text(store, make_exif_tag_key_view("exififd", 0x9004U)),
+                  "2025:01:02 23:01:02");
+        EXPECT_TRUE(store
+                        .find_all(make_xmp_property_key_view(
+                            "http://ns.adobe.com/xap/1.0/", "CreatorTool"))
+                        .empty());
+        EXPECT_TRUE(
+            store.find_all(make_xmp_property_key_view(kDc, "creator[1]"))
+                .empty());
+
+        const Field conflict[]
+            = { fields[0],
+                fields[2],
+                { "XMP-photoshop:DateCreated", "2024-03-01T12:30:00Z" } };
+        const auto failed = create_named_metadata(conflict, &store, options);
+        EXPECT_EQ(failed.status, Status::Conflict);
+        EXPECT_EQ(failed.failed_field, 2U);
+        EXPECT_EQ(text(store, created), "2024-02-29T15:00:01-00:00");
+
+        options.preferred     = true;
+        const Field reverse[] = { { "DateCreated", "2023-09" } };
+        ASSERT_TRUE(create_named_metadata(reverse, &store, options).ok());
+        EXPECT_EQ(text(store, created), "2023-09");
+        const auto ids = store.find_all(make_iptc_dataset_key_view(2U, 55U));
+        ASSERT_EQ(ids.size(), 1U);
+        const auto& value = store.entry(ids.front()).value;
+        ASSERT_EQ(value.kind, MetaValueKind::Bytes);
+        const auto payload = store.arena().span(value.data.span);
+        ASSERT_EQ(payload.size(), 8U);
+        EXPECT_EQ(std::memcmp(payload.data(), "20230900", 8U), 0);
+        EXPECT_TRUE(
+            store.find_all(make_iptc_dataset_key_view(2U, 60U)).empty());
+        EXPECT_TRUE(store.find_all(digital).empty());
+        const Field fraction[]
+            = { { "DateCreated", "2023-09-19T15:00:01.35Z" } };
+        EXPECT_EQ(create_named_metadata(fraction, &store, options).status,
+                  Status::Unsupported);
+        EXPECT_EQ(text(store, created), "2023-09");
+    }
+
+    TEST(NamedMetadata, ValidatesIimPrecisionCompanionsAndEncodedByteLimits)
+    {
+        MetaStore store;
+        const Field dates[] = { { "IPTC:DateCreated", "2022" },
+                                { "IPTC:DigitalCreationDate", "20241000" } };
+        ASSERT_TRUE(create_named_metadata(dates, &store).ok());
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 55U)), "20220000");
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 62U)), "20241000");
+        for (const auto& bad : {
+                 Field { "IPTC:DateCreated", "1900-02-29" },
+                 Field { "IPTC:DateCreated", "2023-01:29" },
+                 Field { "IPTC:DateCreated", "00000000" },
+                 Field { "IPTC:DigitalCreationDate", "20240031" },
+                 Field { "IPTC:TimeCreated", "00:00:00" },
+                 Field { "IPTC:DigitalCreationTime", "123456Z" },
+             }) {
+            const Field values[] = { { "IPTC:Contact", "Changed" }, bad };
+            const auto error     = create_named_metadata(values, &store);
+            EXPECT_EQ(error.status, Status::InvalidValue) << bad.value;
+            EXPECT_EQ(error.failed_field, 1U);
+        }
+        for (const auto& invalid :
+             { "24:00:00", "12:60:00", "115961", "14:15", "23:12:00+24:00",
+               "000001-1260", "13:00:45.0" }) {
+            const Field values[] = { { "IPTC:DateCreated", "2024-02-29" },
+                                     { "IPTC:TimeCreated", invalid } };
+            EXPECT_EQ(create_named_metadata(values, &store).status,
+                      Status::InvalidValue)
+                << invalid;
+        }
+        const Field partial[] = { dates[0], { "IPTC:TimeCreated", "010203" } };
+        EXPECT_EQ(create_named_metadata(partial, &store).status,
+                  Status::InvalidValue);
+        EXPECT_EQ(text(store, make_iptc_dataset_key_view(2U, 55U)), "20220000");
+
+        struct Limit {
+            std::string_view name;
+            size_t bytes;
+        };
+        for (const Limit& limit : { Limit { "IPTC:OriginatingProgram", 32U },
+                                    Limit { "IPTC:ProgramVersion", 10U },
+                                    Limit { "IPTC:Contact", 128U } }) {
+            const std::string exact  = std::string(limit.bytes - 2U, 'a') + "é";
+            const std::string excess = exact + 'a';
+            const Field valid[]      = { { limit.name, exact } };
+            const Field invalid[]    = { { limit.name, excess } };
+            ASSERT_TRUE(create_named_metadata(valid, &store).ok());
+            EXPECT_EQ(create_named_metadata(invalid, &store).status,
+                      Status::LimitExceeded);
+        }
+    }
+
     TEST(NamedMetadata, ValidatesExtensionNumbersAndClosedPlusTerms)
     {
         constexpr std::string_view ns
@@ -39,6 +173,8 @@ namespace {
         const Field fields[] = {
             { "Event-de", "Eröffnung" },
             { "Event", "Opening" },
+            { "XMP-plus:CopyrightStatus",
+              "http://ns.useplus.org/ldf/vocab/CS-PRO" },
             { "ModelAge", "0" },
             { "ModelAge", "22" },
             { "MaxAvailWidth", "2000" },
@@ -62,6 +198,8 @@ namespace {
         EXPECT_EQ(text(store, make_xmp_property_key_view(ns, "DigImageGUID")),
                   "urn:item:7");
         const Field bad[] = {
+            { "CopyrightStatus", "CS-PRO" },
+            { "CopyrightStatus", "http://ns.useplus.org/ldf/vocab/MR-UMR" },
             { "ModelAge", "-1" },
             { "ModelAge", "12.5" },
             { "MaxAvailHeight", "0" },

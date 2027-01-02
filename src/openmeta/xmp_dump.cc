@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include "exif_directory_scope_internal.h"
 #include "metadata_capture_fields_internal.h"
 #include "metadata_development_fields_internal.h"
 #include "metadata_gps_fields_internal.h"
@@ -263,6 +264,7 @@ namespace {
         std::span<const PortablePathOverride> path_overrides;
         std::span<const PortableExplicitStructuredLookup>
             explicit_structured_children;
+        const MetaStore* portable_source = nullptr;
         std::span<detail::ProjectionOutcome> projection_outcomes;
         detail::XmpIndexChanges* index_changes = nullptr;
         XmpPortableProfile profile = XmpPortableProfile::Compatibility;
@@ -4876,8 +4878,13 @@ namespace {
         if (scope_block != kInvalidBlockId) {
             for (EntryId id = 0U; id < entries.size(); ++id) {
                 const Entry& e = entries[id];
+                if (any(e.flags, EntryFlags::Deleted))
+                    continue;
                 if (e.origin.block != scope_block
-                    || any(e.flags, EntryFlags::Deleted))
+                    && (from_xmp || field.tag != 0x0132U || !w->portable_source
+                        || e.key.kind != MetaKeyKind::ExifTag
+                        || !exif_internal::primary_exif_link(
+                            *w->portable_source, scope_block, e.origin.block)))
                     continue;
                 bool is_offset = false;
                 if (from_xmp) {
@@ -17510,6 +17517,7 @@ dump_xmp_portable_impl(const MetaStore& store, std::span<std::byte> out,
         return r;
 
     SpanWriter w(out, options.limits.max_output_bytes);
+    w.portable_source     = &store;
     w.projection_outcomes = outcomes;
     w.profile             = options.profile;
     w.index_changes       = indices;

@@ -500,6 +500,11 @@ bit depth. Each CLI command below writes or changes one output. Use
 ./build/metatransfer --target-netpbm --xmp-destination-sidecar strip_existing rendered.ppm
 ```
 
+Use `--loss-policy report` to inspect sidecar omissions. For example, an
+IIM contact has no lossless mapping to an XMP contact record. The native
+CLI prints the affected key and whether another output kept it. Use
+`--loss-policy preserve` to refuse a write that would lose the value.
+
 To install a selected compatible ICC profile in a V5 BMP, supply a
 profile donor and a distinct output image. To remove the embedded
 profile, use `--bmp-remove-icc`.
